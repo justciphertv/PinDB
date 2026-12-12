@@ -10,7 +10,7 @@ The second increment adds slotted pages and a paged B+ tree in `pincore`. A slot
 
 The memory pager can free and reuse page slots. Reuse increments the allocation generation so old references cannot access the new contents. B+ tree deletion merges siblings when the combined records fit and the parent can remain valid. It frees merged pages for reuse and shrinks the root in place. Deleting the last record returns the tree to one empty root page. A full interior sibling can lend a child to repair a parent after a merge when the replacement separator fits. Overflow values, durable transactions, SQL, and the public database API are planned milestones.
 
-A standalone file page store reads and writes checksummed pages under an exclusive lock. It supports reopening a page file and detects partial tails and corrupt page images. The standalone file pager records free slots on disk and rebuilds its free list on reopen. It verifies page generations before reading or reusing a slot. Connecting the B+ tree to the file pager, WAL and crash recovery are pending.
+A standalone file page store reads and writes checksummed pages under an exclusive lock. It supports reopening a page file and detects partial tails and corrupt page images. The standalone file pager records free slots on disk and rebuilds its free list on reopen. It verifies page generations before reading or reusing a slot. The B+ tree can use either pager. A dedicated tree file stores its root in the first slot and validates the entire tree on reopen. WAL and crash recovery are pending.
 
 ```sh
 cargo test --workspace --locked --offline

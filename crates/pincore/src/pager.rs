@@ -8,7 +8,7 @@
 //! rejected instead of reading or overwriting the new contents. The decision is
 //! recorded in `docs/adr/0002-page-reclamation.md`.
 
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 use pindb_types::{Error, PageGeneration, PageId, Result};
 
@@ -34,6 +34,30 @@ impl PageRef {
     /// Reads still verify the identity and generation against the page image.
     pub(crate) fn from_parts(id: PageId, generation: PageGeneration) -> Self {
         Self { id, generation }
+    }
+}
+
+/// Storage operations shared by the memory and file B+ tree backends.
+pub trait TreePager {
+    type Error: From<Error>;
+
+    fn allocated_pages(&self) -> usize;
+    fn free_pages(&self) -> usize;
+    fn allocate(&mut self, payload: &[u8]) -> std::result::Result<PageRef, Self::Error>;
+    fn read(&self, page: PageRef) -> std::result::Result<Cow<'_, [u8]>, Self::Error>;
+    fn write(&mut self, page: PageRef, payload: &[u8]) -> std::result::Result<(), Self::Error>;
+    fn free(&mut self, page: PageRef) -> std::result::Result<(), Self::Error>;
+
+    /// Runs one logical mutation. A backend may invalidate its handle if an
+    /// error follows a partial update.
+    fn apply_mutation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> std::result::Result<T, Self::Error>,
+    ) -> std::result::Result<T, Self::Error>
+    where
+        Self: Sized,
+    {
+        operation(self)
     }
 }
 
@@ -181,6 +205,34 @@ impl MemoryPager {
             Ordering::Less => Err(Error::StalePage(page.id)),
             Ordering::Greater => Err(Error::Corruption("reference from a future generation")),
         }
+    }
+}
+
+impl TreePager for MemoryPager {
+    type Error = Error;
+
+    fn allocated_pages(&self) -> usize {
+        self.allocated_pages()
+    }
+
+    fn free_pages(&self) -> usize {
+        self.free_pages()
+    }
+
+    fn allocate(&mut self, payload: &[u8]) -> Result<PageRef> {
+        self.allocate(payload)
+    }
+
+    fn read(&self, page: PageRef) -> Result<Cow<'_, [u8]>> {
+        self.read(page).map(Cow::Borrowed)
+    }
+
+    fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<()> {
+        self.write(page, payload)
+    }
+
+    fn free(&mut self, page: PageRef) -> Result<()> {
+        self.free(page)
     }
 }
 

@@ -3,14 +3,14 @@
 
 //! Allocates and reclaims checksummed slots in an exclusively locked page file.
 
-use std::{cmp::Ordering, path::Path};
+use std::{borrow::Cow, cmp::Ordering, path::Path};
 
 use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     format::{PageImage, decode_slot, encode_free_slot, encode_page},
-    pager::PageRef,
+    pager::{PageRef, TreePager},
 };
 
 /// A bounded allocator whose free slots and generations survive reopening a
@@ -37,7 +37,7 @@ impl FilePager {
     /// Checks all slots and rebuilds the free list. Reopened reusable slots
     /// are consumed from highest to lowest identifier.
     pub fn open(path: impl AsRef<Path>, max_pages: usize) -> Result<Self, FilePageError> {
-        let mut store = FilePageStore::open(path)?;
+        let store = FilePageStore::open(path)?;
         let mut free_slots = reserve_free_list(max_pages, store.page_count())?;
         let mut live_pages = 0;
         for raw_id in 1..=store.page_count() {
@@ -99,7 +99,7 @@ impl FilePager {
         Ok(PageRef::from_parts(id, generation))
     }
 
-    pub fn read(&mut self, page: PageRef) -> Result<Vec<u8>, FilePageError> {
+    pub fn read(&self, page: PageRef) -> Result<Vec<u8>, FilePageError> {
         let image = self.store.read_image(page.id())?;
         Ok(live_payload(&image, page)?.to_vec())
     }
@@ -125,6 +125,47 @@ impl FilePager {
 
     pub fn sync(&mut self) -> Result<(), FilePageError> {
         self.store.sync()
+    }
+}
+
+impl TreePager for FilePager {
+    type Error = FilePageError;
+
+    fn allocated_pages(&self) -> usize {
+        self.allocated_pages()
+    }
+
+    fn free_pages(&self) -> usize {
+        self.free_pages()
+    }
+
+    fn allocate(&mut self, payload: &[u8]) -> Result<PageRef, Self::Error> {
+        self.allocate(payload)
+    }
+
+    fn read(&self, page: PageRef) -> Result<Cow<'_, [u8]>, Self::Error> {
+        self.read(page).map(Cow::Owned)
+    }
+
+    fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<(), Self::Error> {
+        self.write(page, payload)
+    }
+
+    fn free(&mut self, page: PageRef) -> Result<(), Self::Error> {
+        self.free(page)
+    }
+
+    fn apply_mutation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, Self::Error>,
+    ) -> Result<T, Self::Error> {
+        self.store.ensure_open()?;
+        let before = self.store.write_checkpoint();
+        let result = operation(self);
+        if result.is_err() && self.store.write_checkpoint() != before {
+            self.store.require_reopen();
+        }
+        result
     }
 }
 
@@ -197,7 +238,7 @@ mod tests {
         pager.sync().unwrap();
         drop(pager);
 
-        let mut pager = FilePager::open(&temp.path, 2).unwrap();
+        let pager = FilePager::open(&temp.path, 2).unwrap();
         assert!(matches!(
             pager.read(old),
             Err(FilePageError::Storage(Error::StalePage(_)))

@@ -12,13 +12,15 @@
 //! The node layout is specified in
 //! `specs/btree-node.md`.
 
-use std::{cmp::Ordering, collections::BTreeMap, ops::Bound};
+use std::{cmp::Ordering, collections::BTreeMap, ops::Bound, path::Path};
 
 use pindb_types::{Error, PageGeneration, PageId, Result};
 
 use crate::{
+    file_pager::FilePager,
+    file_pages::FilePageError,
     format::MAX_PAYLOAD_SIZE,
-    pager::{MemoryPager, PageRef},
+    pager::{MemoryPager, PageRef, TreePager},
     slotted::{self, SLOT_SIZE, SlottedPage},
 };
 
@@ -29,6 +31,8 @@ pub const MAX_VALUE_SIZE: usize = 2048;
 
 /// A key and its value, as returned by range scans.
 pub type Entry = (Vec<u8>, Vec<u8>);
+
+type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
 
 const NODE_HEADER_SIZE: usize = 24;
 const AREA_SIZE: usize = MAX_PAYLOAD_SIZE - NODE_HEADER_SIZE;
@@ -64,9 +68,37 @@ pub struct BTree {
 
 impl BTree {
     /// Allocates an empty root leaf.
-    pub fn create(pager: &mut MemoryPager) -> Result<Self> {
+    pub fn create<P: TreePager>(pager: &mut P) -> PagerResult<P, Self> {
         let root = pager.allocate(&Node::new(0, None)?.encode())?;
         Ok(Self { root })
+    }
+
+    /// Creates a dedicated prototype tree file with its root in slot one.
+    pub fn create_file(
+        path: impl AsRef<Path>,
+        max_pages: usize,
+    ) -> std::result::Result<(Self, FilePager), FilePageError> {
+        if max_pages == 0 {
+            return Err(Error::LimitExceeded.into());
+        }
+        let mut pager = FilePager::create(path, max_pages)?;
+        let tree = Self::create(&mut pager)?;
+        Ok((tree, pager))
+    }
+
+    /// Opens a dedicated tree file and validates its entire tree and allocation.
+    pub fn open_file(
+        path: impl AsRef<Path>,
+        max_pages: usize,
+    ) -> std::result::Result<(Self, FilePager), FilePageError> {
+        let pager = FilePager::open(path, max_pages)?;
+        let root = PageRef::from_parts(PageId::new(1).unwrap(), PageGeneration::INITIAL);
+        let tree = Self::open(root);
+        let stats = tree.validate(&pager)?;
+        if stats.leaf_pages + stats.interior_pages != pager.allocated_pages() {
+            return Err(Error::Corruption("tree file has unreachable live pages").into());
+        }
+        Ok((tree, pager))
     }
 
     /// Opens a tree previously created in the same pager.
@@ -78,7 +110,7 @@ impl BTree {
         self.root
     }
 
-    pub fn get(self, pager: &MemoryPager, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn get<P: TreePager>(self, pager: &P, key: &[u8]) -> PagerResult<P, Option<Vec<u8>>> {
         let leaf = self.descend(pager, Some(key))?.pop().map(|(_, node)| node);
         let leaf = leaf.ok_or(Error::Corruption("empty tree path"))?;
         Ok(match leaf.search(key) {
@@ -90,14 +122,23 @@ impl BTree {
     /// Inserts or replaces a value and returns the previous value. Fails with
     /// [`Error::LimitExceeded`] for oversized keys or values, or when the pager
     /// cannot supply the pages a split could need; the tree is then unchanged.
-    pub fn insert(
+    pub fn insert<P: TreePager>(
         self,
-        pager: &mut MemoryPager,
+        pager: &mut P,
         key: &[u8],
         value: &[u8],
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> PagerResult<P, Option<Vec<u8>>> {
+        pager.apply_mutation(|pager| self.insert_entry(pager, key, value))
+    }
+
+    fn insert_entry<P: TreePager>(
+        self,
+        pager: &mut P,
+        key: &[u8],
+        value: &[u8],
+    ) -> PagerResult<P, Option<Vec<u8>>> {
         if key.len() > MAX_KEY_SIZE || value.len() > MAX_VALUE_SIZE {
-            return Err(Error::LimitExceeded);
+            return Err(Error::LimitExceeded.into());
         }
         let mut path = self.descend(pager, Some(key))?;
         let (page, mut leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
@@ -128,12 +169,12 @@ impl BTree {
                 return Ok(previous);
             }
             Err(Error::PageFull) => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
 
         // Every level may split, and splitting the root takes two pages.
         if pager.free_pages() < path.len() + 2 {
-            return Err(Error::LimitExceeded);
+            return Err(Error::LimitExceeded.into());
         }
         let mut records = leaf.records();
         if previous.is_some() {
@@ -159,19 +200,19 @@ impl BTree {
                     records.insert(slot, record);
                     split = self.split(pager, page, &parent, records, entries)?;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         self.write_root_count(pager, &path, root_count_changed)?;
         Ok(previous)
     }
 
-    fn write_root_count(
+    fn write_root_count<P: TreePager>(
         self,
-        pager: &mut MemoryPager,
+        pager: &mut P,
         path: &[(PageRef, Node)],
         changed: bool,
-    ) -> Result<()> {
+    ) -> PagerResult<P, ()> {
         // If the split reached the root, its new count was already stored.
         if changed && let Some((_, root)) = path.first() {
             pager.write(self.root, &root.encode())?;
@@ -179,20 +220,32 @@ impl BTree {
         Ok(())
     }
 
-    fn entry_count(self, pager: &MemoryPager, root: &Node) -> Result<u32> {
+    fn entry_count<P: TreePager>(self, pager: &P, root: &Node) -> PagerResult<P, u32> {
         if root.is_leaf() {
-            return u32::try_from(root.area.len()).map_err(|_| Error::LimitExceeded);
+            return u32::try_from(root.area.len()).map_err(|_| Error::LimitExceeded.into());
         }
         if root.root_entries != 0 {
             return Ok(root.root_entries);
         }
         // A zero count on an interior root identifies an older node.
-        u32::try_from(self.inspect(pager)?.stats.entries).map_err(|_| Error::LimitExceeded)
+        u32::try_from(self.inspect(pager)?.stats.entries).map_err(|_| Error::LimitExceeded.into())
     }
 
     /// Removes a key and returns its value, reclaiming pages through sibling
     /// merges and shrinking the root in place when possible.
-    pub fn delete(self, pager: &mut MemoryPager, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn delete<P: TreePager>(
+        self,
+        pager: &mut P,
+        key: &[u8],
+    ) -> PagerResult<P, Option<Vec<u8>>> {
+        pager.apply_mutation(|pager| self.delete_entry(pager, key))
+    }
+
+    fn delete_entry<P: TreePager>(
+        self,
+        pager: &mut P,
+        key: &[u8],
+    ) -> PagerResult<P, Option<Vec<u8>>> {
         let mut path = self.descend(pager, Some(key))?;
         let (page, mut leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let Ok(slot) = leaf.search(key) else {
@@ -242,12 +295,12 @@ impl BTree {
 
     /// Scans entries in key order between two bounds. Inverted or empty bounds
     /// yield nothing.
-    pub fn range<'pager>(
+    pub fn range<'pager, P: TreePager>(
         self,
-        pager: &'pager MemoryPager,
+        pager: &'pager P,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
-    ) -> Result<Range<'pager>> {
+    ) -> PagerResult<P, Range<'pager, P>> {
         let mut range = Range {
             pager,
             buffered: Vec::new().into_iter(),
@@ -288,17 +341,23 @@ impl BTree {
     /// lie within their parent's separator bounds, every leaf sits at the same
     /// depth, no page is reachable twice, and the sibling chain links the
     /// leaves in key order.
-    pub fn validate(self, pager: &MemoryPager) -> Result<TreeStats> {
+    pub fn validate<P: TreePager>(self, pager: &P) -> PagerResult<P, TreeStats> {
         Ok(self.inspect(pager)?.stats)
     }
 
-    fn inspect(self, pager: &MemoryPager) -> Result<Validation<'_>> {
+    fn inspect<P: TreePager>(self, pager: &P) -> PagerResult<P, Validation<'_, P>> {
         let root = read_node(pager, self.root)?;
-        if usize::from(root.level) >= pager.allocated_pages() {
-            return Err(Error::Corruption("tree height exceeds page count"));
+        // Every interior node has at least two children. Bound recursion by
+        // the minimum possible number of leaves for the claimed height.
+        if pager
+            .allocated_pages()
+            .checked_ilog2()
+            .is_none_or(|max_level| u32::from(root.level) > max_level)
+        {
+            return Err(Error::Corruption("tree height exceeds page count").into());
         }
         if root.is_leaf() && root.link.is_some() {
-            return Err(Error::Corruption("root leaf has a sibling"));
+            return Err(Error::Corruption("root leaf has a sibling").into());
         }
         let mut validation = Validation {
             pager,
@@ -319,21 +378,23 @@ impl BTree {
             .skip(1)
             .map(|&(page, _)| Some(page));
         if !links.eq(successors.chain([None])) {
-            return Err(Error::Corruption("leaf sibling chain out of order"));
+            return Err(Error::Corruption("leaf sibling chain out of order").into());
         }
         if root.root_entries != 0
             && usize::try_from(root.root_entries).ok() != Some(validation.stats.entries)
         {
-            return Err(Error::Corruption(
-                "root count disagrees with reachable entries",
-            ));
+            return Err(Error::Corruption("root count disagrees with reachable entries").into());
         }
         Ok(validation)
     }
 
     /// Reads the nodes from the root to the leaf that would hold `key`, or to
     /// the leftmost leaf when `key` is `None`.
-    fn descend(self, pager: &MemoryPager, key: Option<&[u8]>) -> Result<Vec<(PageRef, Node)>> {
+    fn descend<P: TreePager>(
+        self,
+        pager: &P,
+        key: Option<&[u8]>,
+    ) -> PagerResult<P, Vec<(PageRef, Node)>> {
         let mut page = self.root;
         let mut node = read_node(pager, page)?;
         let mut path = Vec::new();
@@ -344,7 +405,7 @@ impl BTree {
             };
             let child_node = read_child(pager, child)?;
             if child_node.level.checked_add(1) != Some(node.level) {
-                return Err(Error::Corruption("child level mismatch"));
+                return Err(Error::Corruption("child level mismatch").into());
             }
             path.push((page, node));
             (page, node) = (child, child_node);
@@ -356,14 +417,14 @@ impl BTree {
     /// Splits an overflowing node whose full record list is `records`. Returns
     /// the separator and new right page for the parent, or `None` after the
     /// root has grown in place.
-    fn split(
+    fn split<P: TreePager>(
         self,
-        pager: &mut MemoryPager,
+        pager: &mut P,
         page: PageRef,
         node: &Node,
         mut records: Vec<Vec<u8>>,
         entries: u32,
-    ) -> Result<Option<(Vec<u8>, PageRef)>> {
+    ) -> PagerResult<P, Option<(Vec<u8>, PageRef)>> {
         let middle = split_point(&records, !node.is_leaf())?;
         let mut right_records = records.split_off(middle);
         let left_records = records;
@@ -397,8 +458,8 @@ impl BTree {
 
 /// An ordered scan over a key range. Each step yields an entry or the error
 /// that stopped the scan.
-pub struct Range<'pager> {
-    pager: &'pager MemoryPager,
+pub struct Range<'pager, P: TreePager = MemoryPager> {
+    pager: &'pager P,
     buffered: std::vec::IntoIter<Entry>,
     next_leaf: Option<PageRef>,
     upper: Bound<Vec<u8>>,
@@ -406,7 +467,7 @@ pub struct Range<'pager> {
     leaves_left: usize,
 }
 
-impl Range<'_> {
+impl<P: TreePager> Range<'_, P> {
     /// Buffers a leaf's entries from `start` up to the upper bound, and decides
     /// whether the scan continues with the next sibling.
     fn fill(&mut self, leaf: &Node, start: usize) {
@@ -431,27 +492,27 @@ impl Range<'_> {
         self.buffered = entries.into_iter();
     }
 
-    fn load_next(&mut self, page: PageRef) -> Result<()> {
+    fn load_next(&mut self, page: PageRef) -> PagerResult<P, ()> {
         self.leaves_left = self
             .leaves_left
             .checked_sub(1)
             .ok_or(Error::Corruption("leaf sibling cycle"))?;
         let leaf = read_node(self.pager, page)?;
         if !leaf.is_leaf() {
-            return Err(Error::Corruption("sibling link to an interior node"));
+            return Err(Error::Corruption("sibling link to an interior node").into());
         }
         if let (Some(last), Some(first)) = (&self.last_key, leaf.area.iter().next())
             && record_key(first) <= last.as_slice()
         {
-            return Err(Error::Corruption("leaf siblings out of order"));
+            return Err(Error::Corruption("leaf siblings out of order").into());
         }
         self.fill(&leaf, 0);
         Ok(())
     }
 }
 
-impl Iterator for Range<'_> {
-    type Item = Result<Entry>;
+impl<P: TreePager> Iterator for Range<'_, P> {
+    type Item = PagerResult<P, Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -466,14 +527,14 @@ impl Iterator for Range<'_> {
     }
 }
 
-struct Validation<'pager> {
-    pager: &'pager MemoryPager,
+struct Validation<'pager, P: TreePager> {
+    pager: &'pager P,
     visited: BTreeMap<PageId, PageRef>,
     leaves: Vec<(PageRef, Option<PageRef>)>,
     stats: TreeStats,
 }
 
-impl Validation<'_> {
+impl<P: TreePager> Validation<'_, P> {
     /// Checks a subtree whose keys must satisfy `lower <= key < upper`.
     fn subtree(
         &mut self,
@@ -481,14 +542,14 @@ impl Validation<'_> {
         node: &Node,
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
-    ) -> Result<()> {
+    ) -> PagerResult<P, ()> {
         if self.visited.insert(page.id(), page).is_some() {
-            return Err(Error::Corruption("page reachable twice"));
+            return Err(Error::Corruption("page reachable twice").into());
         }
         for record in node.area.iter() {
             let key = record_key(record);
             if lower.is_some_and(|lower| key < lower) || upper.is_some_and(|upper| key >= upper) {
-                return Err(Error::Corruption("key outside separator bounds"));
+                return Err(Error::Corruption("key outside separator bounds").into());
             }
         }
         if node.is_leaf() {
@@ -508,7 +569,7 @@ impl Validation<'_> {
             };
             let child_node = read_child(self.pager, child)?;
             if child_node.level.checked_add(1) != Some(node.level) {
-                return Err(Error::Corruption("child level mismatch"));
+                return Err(Error::Corruption("child level mismatch").into());
             }
             self.subtree(child, &child_node, child_lower, child_upper)?;
             if slot < node.area.len() {
@@ -665,7 +726,7 @@ struct DeleteEdits {
 }
 
 impl DeleteEdits {
-    fn apply(self, pager: &mut MemoryPager) -> Result<()> {
+    fn apply<P: TreePager>(self, pager: &mut P) -> PagerResult<P, ()> {
         // All touched pages were read while planning, and encoding fits a
         // fixed page. Publish links before returning any slots to the pager.
         for (page, node) in self.writes {
@@ -681,14 +742,14 @@ impl DeleteEdits {
 /// Tries the right sibling, then the left. A merge consumes the right page
 /// and its separator. A unary non-root parent must merge or borrow a child
 /// before either change can be published.
-fn plan_merge(
-    pager: &MemoryPager,
+fn plan_merge<P: TreePager>(
+    pager: &P,
     path: &mut Vec<(PageRef, Node)>,
     key: &[u8],
     page: PageRef,
     node: &Node,
     edits: &mut DeleteEdits,
-) -> Result<bool> {
+) -> PagerResult<P, bool> {
     let Some((parent_page, mut parent)) = path.pop() else {
         return Ok(false);
     };
@@ -705,10 +766,10 @@ fn plan_merge(
         } else if right_page == page {
             (false, left_page)
         } else {
-            return Err(Error::Corruption("parent does not reference child"));
+            return Err(Error::Corruption("parent does not reference child").into());
         };
         if sibling_page.id() == page.id() {
-            return Err(Error::Corruption("siblings share a page"));
+            return Err(Error::Corruption("siblings share a page").into());
         }
         let sibling = read_child(pager, sibling_page)?;
         let (left, right) = if is_left {
@@ -857,14 +918,14 @@ fn merge_nodes(
     Ok(Some(merged))
 }
 
-fn read_node(pager: &MemoryPager, page: PageRef) -> Result<Node> {
-    Node::decode(pager.read(page)?)
+fn read_node<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
+    Ok(Node::decode(pager.read(page)?.as_ref())?)
 }
 
-fn read_child(pager: &MemoryPager, page: PageRef) -> Result<Node> {
+fn read_child<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
     let child = read_node(pager, page)?;
     if child.root_entries != 0 {
-        return Err(Error::Corruption("entry count on non-root node"));
+        return Err(Error::Corruption("entry count on non-root node").into());
     }
     Ok(child)
 }
@@ -983,6 +1044,165 @@ mod tests {
             .unwrap()
             .collect::<Result<_>>()
             .unwrap()
+    }
+
+    #[test]
+    fn file_tree_reopens_and_reuses_pages_after_deletion() {
+        use crate::file_pages::tests::TempFile;
+
+        let temp = TempFile::new();
+        let capacity = 72;
+        let (tree, mut pager) = BTree::create_file(&temp.path, capacity).unwrap();
+        let root = tree.root();
+        let key = |index: u8| [index; MAX_KEY_SIZE];
+        let value = [7; MAX_VALUE_SIZE];
+        for index in 0..48 {
+            tree.insert(&mut pager, &key(index), &value).unwrap();
+        }
+        assert!(tree.validate(&pager).unwrap().height >= 3);
+        pager.sync().unwrap();
+        drop(pager);
+
+        let (tree, mut pager) = BTree::open_file(&temp.path, capacity).unwrap();
+        assert_eq!(tree.root(), root);
+        assert_eq!(
+            tree.get(&pager, &key(16)).unwrap().as_deref(),
+            Some(&value[..])
+        );
+        let entries = tree
+            .range(&pager, Excluded(&key(15)), Included(&key(18)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            entries,
+            (16..=18)
+                .map(|index| (key(index).to_vec(), value.to_vec()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tree.insert(&mut pager, &key(16), b"replacement")
+                .unwrap()
+                .as_deref(),
+            Some(&value[..])
+        );
+
+        for index in (0..48).rev() {
+            assert!(tree.delete(&mut pager, &key(index)).unwrap().is_some());
+        }
+        assert_eq!(pager.allocated_pages(), 1);
+        pager.sync().unwrap();
+        let physical_before = std::fs::metadata(&temp.path).unwrap().len();
+        drop(pager);
+
+        let (tree, mut pager) = BTree::open_file(&temp.path, capacity).unwrap();
+        assert_eq!(tree.root(), root);
+        assert_eq!(tree.validate(&pager).unwrap().entries, 0);
+        for index in 0..48 {
+            tree.insert(&mut pager, &key(index), &value).unwrap();
+        }
+        pager.sync().unwrap();
+        assert_eq!(
+            std::fs::metadata(&temp.path).unwrap().len(),
+            physical_before
+        );
+        assert_eq!(tree.validate(&pager).unwrap().entries, 48);
+    }
+
+    #[test]
+    fn file_tree_rejects_allocated_pages_outside_the_tree() {
+        use crate::file_pages::{FilePageError, tests::TempFile};
+
+        let temp = TempFile::new();
+        let (_, mut pager) = BTree::create_file(&temp.path, 2).unwrap();
+        pager.allocate(b"unlinked page").unwrap();
+        pager.sync().unwrap();
+        drop(pager);
+
+        assert!(matches!(
+            BTree::open_file(&temp.path, 2),
+            Err(FilePageError::Storage(Error::Corruption(_)))
+        ));
+    }
+
+    #[test]
+    fn file_tree_mutation_errors_invalidate_only_after_a_write() {
+        use crate::file_pages::tests::TempFile;
+
+        let temp = TempFile::new();
+        let (tree, mut pager) = BTree::create_file(&temp.path, 2).unwrap();
+        let fail = || FilePageError::Io(std::io::Error::other("injected I/O failure"));
+
+        let result = pager.apply_mutation(|_| Err::<(), _>(fail()));
+        assert!(matches!(result, Err(FilePageError::Io(_))));
+        assert_eq!(tree.get(&pager, b"missing").unwrap(), None);
+        assert!(matches!(
+            tree.insert(&mut pager, b"too big", &[0; MAX_VALUE_SIZE + 1]),
+            Err(FilePageError::Storage(Error::LimitExceeded))
+        ));
+
+        let result = pager.apply_mutation(|pager| {
+            pager.allocate(b"unpublished page")?;
+            Err::<(), _>(fail())
+        });
+        assert!(matches!(result, Err(FilePageError::Io(_))));
+        assert!(matches!(
+            tree.get(&pager, b"missing"),
+            Err(FilePageError::NeedsReopen)
+        ));
+        assert!(matches!(pager.sync(), Err(FilePageError::NeedsReopen)));
+        drop(pager);
+        assert!(BTree::open_file(&temp.path, 2).is_err());
+    }
+
+    #[test]
+    fn file_tree_rejects_impossible_height_before_descending() {
+        use crate::file_pages::tests::TempFile;
+
+        let temp = TempFile::new();
+        let (tree, mut pager) = BTree::create_file(&temp.path, 4).unwrap();
+        for _ in 0..3 {
+            pager.allocate(b"unlinked page").unwrap();
+        }
+        let missing = PageRef::from_parts(PageId::new(5).unwrap(), PageGeneration::INITIAL);
+        let oversized =
+            Node::with_records(3, Some(missing), &[interior_record(b"x", missing)]).unwrap();
+        pager.write(tree.root(), &oversized.encode()).unwrap();
+        pager.sync().unwrap();
+        drop(pager);
+
+        assert!(matches!(
+            BTree::open_file(&temp.path, 4),
+            Err(FilePageError::Storage(Error::Corruption(
+                "tree height exceeds page count"
+            )))
+        ));
+    }
+
+    #[test]
+    fn file_tree_readers_share_the_cursor_safely() {
+        use crate::file_pages::tests::TempFile;
+
+        let temp = TempFile::new();
+        let (tree, mut pager) = BTree::create_file(&temp.path, 24).unwrap();
+        for index in 0..12 {
+            tree.insert(&mut pager, &[index], &[index; MAX_VALUE_SIZE])
+                .unwrap();
+        }
+        let pager = &pager;
+        std::thread::scope(|scope| {
+            for start in 0..4 {
+                scope.spawn(move || {
+                    for offset in 0..24 {
+                        let index = (start + offset) % 12;
+                        assert_eq!(
+                            tree.get(pager, &[index]).unwrap().as_deref(),
+                            Some(&[index; MAX_VALUE_SIZE][..])
+                        );
+                    }
+                });
+            }
+        });
     }
 
     #[test]

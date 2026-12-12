@@ -11,6 +11,7 @@ use std::{
     fs::{File, TryLockError},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Mutex,
 };
 
 use pindb_types::{Error, PageGeneration, PageId};
@@ -35,9 +36,9 @@ impl fmt::Display for FilePageError {
             Self::Io(error) => write!(formatter, "page file I/O failed: {error}"),
             Self::Storage(error) => error.fmt(formatter),
             Self::Busy => formatter.write_str("page file is locked by another handle"),
-            Self::NeedsReopen => {
-                formatter.write_str("page file must be reopened after a failed write or sync")
-            }
+            Self::NeedsReopen => formatter.write_str(
+                "page file must be reopened after an incomplete mutation or failed sync",
+            ),
         }
     }
 }
@@ -66,7 +67,7 @@ impl From<Error> for FilePageError {
 
 /// A file of consecutive page images, accessed through a single locked handle.
 pub struct FilePageStore {
-    file: File,
+    file: Mutex<File>,
     state: PageFileState,
 }
 
@@ -103,7 +104,10 @@ impl FilePageStore {
             .into());
         }
         let state = PageFileState::new(metadata.len())?;
-        Ok(Self { file, state })
+        Ok(Self {
+            file: Mutex::new(file),
+            state,
+        })
     }
 
     /// Counts slots in the aligned file at open plus complete appends.
@@ -116,7 +120,8 @@ impl FilePageStore {
         id: PageId,
         generation: PageGeneration,
     ) -> Result<Vec<u8>, FilePageError> {
-        self.state.read(&mut self.file, id, generation)
+        let mut file = self.file.lock().map_err(|_| FilePageError::NeedsReopen)?;
+        self.state.read(&mut *file, id, generation)
     }
 
     /// Overwrites a validated slot or appends the next consecutive slot.
@@ -126,15 +131,31 @@ impl FilePageStore {
         generation: PageGeneration,
         payload: &[u8],
     ) -> Result<(), FilePageError> {
-        self.state.write(&mut self.file, id, generation, payload)
+        self.state.write(
+            self.file
+                .get_mut()
+                .map_err(|_| FilePageError::NeedsReopen)?,
+            id,
+            generation,
+            payload,
+        )
+    }
+
+    pub(crate) fn write_checkpoint(&self) -> u64 {
+        self.state.completed_writes
+    }
+
+    pub(crate) fn require_reopen(&mut self) {
+        self.state.needs_reopen = true;
     }
 
     pub(crate) fn ensure_open(&self) -> Result<(), FilePageError> {
         self.state.ensure_open()
     }
 
-    pub(crate) fn read_image(&mut self, id: PageId) -> Result<PageImage, FilePageError> {
-        self.state.read_image(&mut self.file, id)
+    pub(crate) fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
+        let mut file = self.file.lock().map_err(|_| FilePageError::NeedsReopen)?;
+        self.state.read_image(&mut *file, id)
     }
 
     /// Writes an allocator transition whose old slot and new image have
@@ -144,12 +165,22 @@ impl FilePageStore {
         id: PageId,
         image: &PageImage,
     ) -> Result<(), FilePageError> {
-        self.state.write_image(&mut self.file, id, image)
+        self.state.write_image(
+            self.file
+                .get_mut()
+                .map_err(|_| FilePageError::NeedsReopen)?,
+            id,
+            image,
+        )
     }
 
     /// Requests synchronization of file content and metadata.
     pub fn sync(&mut self) -> Result<(), FilePageError> {
-        self.state.sync(|| self.file.sync_all())
+        let file = self
+            .file
+            .get_mut()
+            .map_err(|_| FilePageError::NeedsReopen)?;
+        self.state.sync(|| file.sync_all())
     }
 }
 
@@ -158,6 +189,7 @@ impl FilePageStore {
 struct PageFileState {
     page_count: u64,
     needs_reopen: bool,
+    completed_writes: u64,
 }
 
 impl PageFileState {
@@ -171,6 +203,7 @@ impl PageFileState {
         Ok(Self {
             page_count: length / FILE_PAGE_SIZE,
             needs_reopen: false,
+            completed_writes: 0,
         })
     }
 
@@ -238,6 +271,7 @@ impl PageFileState {
         file.seek(SeekFrom::Start(offset))?;
         self.record_write_result(file.write_all(image))?;
         self.page_count = self.page_count.max(id.get());
+        self.completed_writes = self.completed_writes.wrapping_add(1);
         Ok(())
     }
 
