@@ -2,6 +2,9 @@
 // Copyright © 2026 Hive Foundry LLC
 
 //! Allocates and reclaims checksummed slots in an exclusively locked page file.
+//!
+//! The allocator works over either the file or a private set of pending page
+//! images. Both paths use the same free-slot and generation checks.
 
 use std::{borrow::Cow, cmp::Ordering, path::Path};
 
@@ -109,6 +112,8 @@ impl FilePager {
         if !(1..=MAX_BATCH_PAGES).contains(&max_frames) {
             return Err(Error::LimitExceeded.into());
         }
+        // Each newly freed slot needs its own staged image, so the frame budget
+        // also bounds the number of entries this free list can gain.
         let mut free_slots = Vec::new();
         let free_capacity = self
             .allocator
@@ -215,6 +220,8 @@ impl StagedPager<'_> {
         Ok(page_frames(&self.store.images))
     }
 
+    /// Transfers the final images and allocator state out of the staged view.
+    /// The caller can then write the WAL and publish this exact set.
     pub(crate) fn prepare(self) -> Result<PreparedStage, FilePageError> {
         self.store.ensure_open()?;
         Ok(PreparedStage {

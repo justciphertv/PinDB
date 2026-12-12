@@ -171,6 +171,7 @@ impl WalFile {
         Ok(Self { file, state })
     }
 
+    /// Visits the replay suffix after the full log was checked under this lock.
     pub(crate) fn visit_batches<E: From<WalFileError>>(
         &mut self,
         expected: WalStart,
@@ -179,6 +180,7 @@ impl WalFile {
         let mut state = WalState::new(expected);
         if let Some((checkpoint, end)) = self.state.checkpoint {
             state.end = end;
+            // The checkpoint itself consumes neither an LSN nor a commit sequence.
             state.record_commit(checkpoint.commit_lsn, checkpoint.commit_sequence);
         }
         self.file
@@ -290,6 +292,8 @@ impl WalState {
             if read == 0 {
                 return Ok(self);
             }
+            // A short record can be the result of an interrupted append.
+            // Leave the bytes intact for a recovery policy with a trusted boundary.
             if read < header.len() {
                 if !CHECKPOINT_MAGIC.starts_with(&header[..read.min(CHECKPOINT_MAGIC.len())]) {
                     decode_batch(&header[..read], self.identity).map_err(WalFileError::from)?;
@@ -413,6 +417,7 @@ impl WalState {
             self.needs_reopen = true;
             return Err(ambiguous(error));
         }
+        // The next append can use this offset only after sync succeeds.
         self.end = end;
         Ok(())
     }

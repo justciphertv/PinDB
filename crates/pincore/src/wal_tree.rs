@@ -2,6 +2,10 @@
 // Copyright © 2026 Hive Foundry LLC
 
 //! Commit coordination and redo recovery for a prototype tree and WAL pair.
+//!
+//! A mutation first builds a private set of complete page images. The WAL
+//! must contain a synced copy before any of those images reach the tree file.
+//! Recovery can then finish an interrupted publication using the logged bytes.
 
 use std::{fmt, io, ops::Bound, path::Path};
 
@@ -125,6 +129,7 @@ impl WalTree {
         if original_slots > capacity as u64 {
             return Err(FilePageError::Storage(Error::LimitExceeded).into());
         }
+        // Check the entire history before replay can overwrite any page.
         let mut extent = ReplayExtent {
             logical_slots: ROOT_ID,
             physical_slots: original_slots,
@@ -148,6 +153,8 @@ impl WalTree {
             }
             Ok::<(), WalTreeError>(())
         })?;
+        // Replay starts after the checkpoint, so it cannot supply a missing
+        // slot that was already covered by that checkpoint.
         if wal
             .last_checkpoint()
             .is_some_and(|checkpoint| original_slots < checkpoint.page_count)
@@ -166,6 +173,8 @@ impl WalTree {
             .into());
         }
 
+        // Redo writes full images at fixed offsets. It can replace a torn
+        // previous image without decoding it first.
         wal.visit_batches(expected, |batch| {
             for frame in batch.frames() {
                 store.write_image(frame.id, frame.image)?;
@@ -207,6 +216,8 @@ impl WalTree {
 
     /// Syncs the tree and records the latest published commit as a recovery point.
     pub fn checkpoint(&mut self) -> Result<Option<WalCheckpoint>, WalTreeError> {
+        // Main-file sync comes first. A complete checkpoint found after an
+        // uncertain WAL sync can still describe pages already on disk.
         self.pager.sync()?;
         match self.wal.checkpoint(self.pager.physical_slots()) {
             Ok(checkpoint) => Ok(checkpoint),
@@ -272,6 +283,8 @@ impl WalTree {
             .map_err(|_| FilePageError::Storage(Error::LimitExceeded))?;
         images.extend(frames);
 
+        // After this append succeeds, the log is the source of truth. A
+        // publication failure requires recovery before the tree can serve reads.
         let commit = match append(&mut self.wal, transaction_id, &images) {
             Ok(commit) => commit,
             Err(error) => {
@@ -300,6 +313,8 @@ fn file_capacity(tree_pages: usize) -> Result<usize, FilePageError> {
         .ok_or_else(|| Error::LimitExceeded.into())
 }
 
+/// Tracks the extent implied by WAL history and the extent redo can build
+/// from the file left by the crash. Each grows only by consecutive slots.
 struct ReplayExtent {
     logical_slots: u64,
     physical_slots: u64,
