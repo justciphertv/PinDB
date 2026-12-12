@@ -32,7 +32,7 @@ Each tree node fills one page payload of exactly 8,160 bytes. The payload is a 2
 | 0 | 1 | Kind | `1` for a leaf, `2` for an interior node |
 | 1 | 1 | Reserved | Zero |
 | 2 | 2 | Level | `0` for leaves and nonzero for interior nodes |
-| 4 | 4 | Reserved | Zero |
+| 4 | 4 | Root entry count | Nonzero on a counted interior root. Zero on other nodes and on legacy interior roots. |
 | 8 | 8 | Link page identifier | See below |
 | 16 | 8 | Link allocation generation | See below |
 | 24 | 8,136 | Slotted area | Node records in strictly ascending key order |
@@ -55,4 +55,5 @@ In an interior node with leftmost child `c0` and records `(k1, c1)` through `(kn
 - Deletion tries the right sibling and then the left sibling under the same parent. A merge retains the left page, removes the parent separator, and frees the right page after updating links. Leaf merges adopt the right page's sibling link. Interior merges insert the parent separator and the right node's leftmost child between the two record lists.
 - Merges cascade up the tree. A non-root parent with one child must merge or borrow a child from an adjacent interior sibling. Borrowing rotates a separator through the grandparent and requires room for the replacement separator. If neither repair fits, the lower merge is deferred. The root uses its existing page for the remaining child's contents when it shrinks. Deleting the last record releases any remaining empty branches.
 - Range scans descend to the lower bound, then follow sibling links. Each scan visits at most as many leaves as the pager has allocated, and it reports corruption when sibling keys are out of order.
-- The validator decodes every reachable page. It checks key order, separator bounds, levels, single reachability and the sibling chain. It reports the height, page counts and entry count.
+- The interior root tracks the number of live entries as a little-endian unsigned 32-bit integer. Inserts and deletes update the count, and replacements leave it unchanged. A successful mutation reconstructs a legacy root's count by validating the tree first. A new entry beyond the counter's maximum returns `LimitExceeded`. Deletion checks this count to detect the final entry and validates the full tree before freeing its remaining branches.
+- The validator decodes every reachable page. It checks key order, separator bounds, levels, single reachability, the sibling chain and the stored count when present. It reports the height, page counts and entry count.
