@@ -28,6 +28,7 @@ pub enum FilePageError {
     Storage(Error),
     Busy,
     NeedsReopen,
+    StageFailed,
 }
 
 impl fmt::Display for FilePageError {
@@ -36,6 +37,9 @@ impl fmt::Display for FilePageError {
             Self::Io(error) => write!(formatter, "page file I/O failed: {error}"),
             Self::Storage(error) => error.fmt(formatter),
             Self::Busy => formatter.write_str("page file is locked by another handle"),
+            Self::StageFailed => {
+                formatter.write_str("page stage must be discarded after a failed tree mutation")
+            }
             Self::NeedsReopen => formatter.write_str(
                 "page file must be reopened after an incomplete mutation or failed sync",
             ),
@@ -48,7 +52,7 @@ impl std::error::Error for FilePageError {
         match self {
             Self::Io(error) => Some(error),
             Self::Storage(error) => Some(error),
-            Self::Busy | Self::NeedsReopen => None,
+            Self::Busy | Self::NeedsReopen | Self::StageFailed => None,
         }
     }
 }

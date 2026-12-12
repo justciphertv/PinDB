@@ -49,3 +49,9 @@ A file starts with a 52-byte generation header followed by consecutive batches. 
 The caller supplies the expected identity, epoch, and initial position. The opener holds an exclusive file lock, verifies the header against those values, and scans one bounded batch at a time. The initial batch must start at the supplied position. Each later batch starts one LSN after the previous commit marker and uses the next commit sequence. An exhausted counter prevents further appends. An incomplete record, malformed record, or out-of-order batch causes open to fail and leaves the file intact.
 
 Append returns success after writing the complete batch and syncing the file. A transfer or sync error returns `CommitUnknown` and stops further appends until reopen. A complete batch found after reopen may have reached disk before the error, so its presence does not prove a successful acknowledgment. The generation header and batches do not detect loss of a whole suffix at a valid batch boundary. Durable publication of a newly created filename, a trusted recovery boundary, and integration with main-file writeback remain separate work.
+
+## Staged page changes
+
+A tree mutation can run against a private staged pager. Reads see staged changes first, and allocation and reclamation use the same generation rules as the file pager. The frame budget limits distinct page IDs. Changes to the same ID produce one final image, and a reclaimed slot produces a free-slot image unless reused in that stage. Export returns the images in ascending page-ID order. An empty stage produces no WAL batch.
+
+Any failing tree mutation invalidates the entire stage and prevents export. Dropping a stage discards its images and allocation changes. Page references acquired from it are provisional. Staging leaves the base file untouched. A later commit coordinator must sync the WAL before it can publish these images to the base file.

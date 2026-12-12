@@ -11,12 +11,17 @@ use crate::{
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     format::{PageImage, decode_slot, encode_free_slot, encode_page},
     pager::{PageRef, TreePager},
+    wal::{MAX_BATCH_PAGES, PageFrame},
 };
 
 /// A bounded allocator whose free slots and generations survive reopening a
 /// page file. Mutations update individual images in place.
 pub struct FilePager {
     store: FilePageStore,
+    allocator: SlotAllocator,
+}
+
+struct SlotAllocator {
     free_slots: Vec<PageRef>,
     live_pages: usize,
     max_pages: usize,
@@ -28,9 +33,11 @@ impl FilePager {
         let store = FilePageStore::create(path)?;
         Ok(Self {
             store,
-            free_slots,
-            live_pages: 0,
-            max_pages,
+            allocator: SlotAllocator {
+                free_slots,
+                live_pages: 0,
+                max_pages,
+            },
         })
     }
 
@@ -52,75 +59,69 @@ impl FilePager {
         }
         Ok(Self {
             store,
-            free_slots,
-            live_pages,
-            max_pages,
+            allocator: SlotAllocator {
+                free_slots,
+                live_pages,
+                max_pages,
+            },
         })
     }
 
     pub fn allocated_pages(&self) -> usize {
-        self.live_pages
+        self.allocator.live_pages
     }
 
     /// Counts unused or reusable slots, excluding retired slots.
     pub fn free_pages(&self) -> usize {
-        // Creation and reopen bound physical slots to max_pages.
-        self.max_pages - self.store.page_count() as usize + self.free_slots.len()
+        self.allocator.free_pages(&self.store)
     }
 
     pub fn allocate(&mut self, payload: &[u8]) -> Result<PageRef, FilePageError> {
-        self.store.ensure_open()?;
-        if self.free_pages() == 0 {
-            return Err(Error::LimitExceeded.into());
-        }
-        let reusable = self.free_slots.last().copied();
-        let (id, generation) = if let Some(previous) = reusable {
-            let image = self.store.read_image(previous.id())?;
-            let slot = decode_slot(&image, previous.id())?;
-            if slot.payload.is_some() || slot.generation != previous.generation() {
-                return Err(Error::Corruption("free list disagrees with slot").into());
-            }
-            let generation = slot
-                .generation
-                .checked_next()
-                .ok_or(Error::Corruption("exhausted slot on free list"))?;
-            (previous.id(), generation)
-        } else {
-            let id = PageId::new(self.store.page_count() + 1).ok_or(Error::LimitExceeded)?;
-            (id, PageGeneration::INITIAL)
-        };
-
-        self.store
-            .write_image(id, &encode_page(id, generation, payload)?)?;
-        if reusable.is_some() {
-            self.free_slots.pop();
-        }
-        self.live_pages += 1;
-        Ok(PageRef::from_parts(id, generation))
+        self.allocator.allocate(&mut self.store, payload)
     }
 
     pub fn read(&self, page: PageRef) -> Result<Vec<u8>, FilePageError> {
-        let image = self.store.read_image(page.id())?;
-        Ok(live_payload(&image, page)?.to_vec())
+        SlotAllocator::read(&self.store, page)
     }
 
     pub fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<(), FilePageError> {
-        live_payload(&self.store.read_image(page.id())?, page)?;
-        self.store.write_image(
-            page.id(),
-            &encode_page(page.id(), page.generation(), payload)?,
-        )
+        SlotAllocator::write(&mut self.store, page, payload)
     }
 
     pub fn free(&mut self, page: PageRef) -> Result<(), FilePageError> {
-        live_payload(&self.store.read_image(page.id())?, page)?;
-        self.store
-            .write_image(page.id(), &encode_free_slot(page.id(), page.generation())?)?;
-        if page.generation().checked_next().is_some() {
-            self.free_slots.push(page);
+        self.allocator.free(&mut self.store, page)
+    }
+
+    /// Creates a private write set with a limit on distinct page images.
+    /// Dropping the stage discards its changes.
+    pub fn stage(&mut self, max_frames: usize) -> Result<StagedPager<'_>, FilePageError> {
+        self.store.ensure_open()?;
+        if !(1..=MAX_BATCH_PAGES).contains(&max_frames) {
+            return Err(Error::LimitExceeded.into());
         }
-        self.live_pages -= 1;
-        Ok(())
+        let mut free_slots = Vec::new();
+        let free_capacity = self
+            .allocator
+            .max_pages
+            .min(self.allocator.free_slots.len().saturating_add(max_frames));
+        free_slots
+            .try_reserve_exact(free_capacity)
+            .map_err(|_| Error::LimitExceeded)?;
+        free_slots.extend_from_slice(&self.allocator.free_slots);
+        Ok(StagedPager {
+            store: StagedImages {
+                base: &self.store,
+                page_count: self.store.page_count(),
+                images: Vec::new(),
+                max_frames,
+                failed: false,
+            },
+            allocator: SlotAllocator {
+                free_slots,
+                live_pages: self.allocator.live_pages,
+                max_pages: self.allocator.max_pages,
+            },
+        })
     }
 
     pub fn sync(&mut self) -> Result<(), FilePageError> {
@@ -169,6 +170,207 @@ impl TreePager for FilePager {
     }
 }
 
+/// A bounded in-memory view of pending file page changes. Page references it
+/// allocates are provisional until the set is committed by a storage writer.
+pub struct StagedPager<'file> {
+    store: StagedImages<'file>,
+    allocator: SlotAllocator,
+}
+
+impl StagedPager<'_> {
+    /// Returns the final image for each changed slot in ascending page-ID
+    /// order. An empty set has no WAL batch.
+    pub fn frames(&self) -> Result<impl ExactSizeIterator<Item = PageFrame<'_>>, FilePageError> {
+        self.store.ensure_open()?;
+        Ok(self
+            .store
+            .images
+            .iter()
+            .map(|(id, image)| PageFrame { id: *id, image }))
+    }
+}
+
+impl TreePager for StagedPager<'_> {
+    type Error = FilePageError;
+
+    fn allocated_pages(&self) -> usize {
+        self.allocator.live_pages
+    }
+
+    fn free_pages(&self) -> usize {
+        self.allocator.free_pages(&self.store)
+    }
+
+    fn allocate(&mut self, payload: &[u8]) -> Result<PageRef, Self::Error> {
+        self.allocator.allocate(&mut self.store, payload)
+    }
+
+    fn read(&self, page: PageRef) -> Result<Cow<'_, [u8]>, Self::Error> {
+        SlotAllocator::read(&self.store, page).map(Cow::Owned)
+    }
+
+    fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<(), Self::Error> {
+        SlotAllocator::write(&mut self.store, page, payload)
+    }
+
+    fn free(&mut self, page: PageRef) -> Result<(), Self::Error> {
+        self.allocator.free(&mut self.store, page)
+    }
+
+    fn apply_mutation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, Self::Error>,
+    ) -> Result<T, Self::Error> {
+        self.store.ensure_open()?;
+        let result = operation(self);
+        if result.is_err() {
+            self.store.failed = true;
+        }
+        result
+    }
+}
+
+trait SlotImages {
+    fn page_count(&self) -> u64;
+    fn ensure_open(&self) -> Result<(), FilePageError>;
+    fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError>;
+    fn write_image(&mut self, id: PageId, image: &PageImage) -> Result<(), FilePageError>;
+}
+
+impl SlotImages for FilePageStore {
+    fn page_count(&self) -> u64 {
+        self.page_count()
+    }
+
+    fn ensure_open(&self) -> Result<(), FilePageError> {
+        self.ensure_open()
+    }
+
+    fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
+        self.read_image(id)
+    }
+
+    fn write_image(&mut self, id: PageId, image: &PageImage) -> Result<(), FilePageError> {
+        self.write_image(id, image)
+    }
+}
+
+struct StagedImages<'file> {
+    base: &'file FilePageStore,
+    page_count: u64,
+    images: Vec<(PageId, Box<PageImage>)>,
+    max_frames: usize,
+    failed: bool,
+}
+
+impl SlotImages for StagedImages<'_> {
+    fn page_count(&self) -> u64 {
+        self.page_count
+    }
+
+    fn ensure_open(&self) -> Result<(), FilePageError> {
+        if self.failed {
+            return Err(FilePageError::StageFailed);
+        }
+        self.base.ensure_open()
+    }
+
+    fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
+        self.ensure_open()?;
+        match self.images.binary_search_by_key(&id, |(id, _)| *id) {
+            Ok(index) => Ok(*self.images[index].1),
+            Err(_) => self.base.read_image(id),
+        }
+    }
+
+    fn write_image(&mut self, id: PageId, image: &PageImage) -> Result<(), FilePageError> {
+        self.ensure_open()?;
+        match self.images.binary_search_by_key(&id, |(id, _)| *id) {
+            Ok(index) => *self.images[index].1 = *image,
+            Err(index) => {
+                if self.images.len() == self.max_frames {
+                    return Err(Error::LimitExceeded.into());
+                }
+                self.images
+                    .try_reserve(1)
+                    .map_err(|_| Error::LimitExceeded)?;
+                self.images.insert(index, (id, Box::new(*image)));
+            }
+        }
+        self.page_count = self.page_count.max(id.get());
+        Ok(())
+    }
+}
+
+impl SlotAllocator {
+    /// Counts unused or reusable slots, excluding retired slots.
+    fn free_pages(&self, store: &impl SlotImages) -> usize {
+        // Creation and reopen bound physical slots to max_pages.
+        self.max_pages - store.page_count() as usize + self.free_slots.len()
+    }
+
+    fn allocate(
+        &mut self,
+        store: &mut impl SlotImages,
+        payload: &[u8],
+    ) -> Result<PageRef, FilePageError> {
+        store.ensure_open()?;
+        if self.free_pages(store) == 0 {
+            return Err(Error::LimitExceeded.into());
+        }
+        let reusable = self.free_slots.last().copied();
+        let (id, generation) = if let Some(previous) = reusable {
+            let image = store.read_image(previous.id())?;
+            let slot = decode_slot(&image, previous.id())?;
+            if slot.payload.is_some() || slot.generation != previous.generation() {
+                return Err(Error::Corruption("free list disagrees with slot").into());
+            }
+            let generation = slot
+                .generation
+                .checked_next()
+                .ok_or(Error::Corruption("exhausted slot on free list"))?;
+            (previous.id(), generation)
+        } else {
+            let id = PageId::new(store.page_count() + 1).ok_or(Error::LimitExceeded)?;
+            (id, PageGeneration::INITIAL)
+        };
+
+        store.write_image(id, &encode_page(id, generation, payload)?)?;
+        if reusable.is_some() {
+            self.free_slots.pop();
+        }
+        self.live_pages += 1;
+        Ok(PageRef::from_parts(id, generation))
+    }
+
+    fn read(store: &impl SlotImages, page: PageRef) -> Result<Vec<u8>, FilePageError> {
+        let image = store.read_image(page.id())?;
+        Ok(live_payload(&image, page)?.to_vec())
+    }
+
+    fn write(
+        store: &mut impl SlotImages,
+        page: PageRef,
+        payload: &[u8],
+    ) -> Result<(), FilePageError> {
+        live_payload(&store.read_image(page.id())?, page)?;
+        store.write_image(
+            page.id(),
+            &encode_page(page.id(), page.generation(), payload)?,
+        )
+    }
+
+    fn free(&mut self, store: &mut impl SlotImages, page: PageRef) -> Result<(), FilePageError> {
+        live_payload(&store.read_image(page.id())?, page)?;
+        store.write_image(page.id(), &encode_free_slot(page.id(), page.generation())?)?;
+        if page.generation().checked_next().is_some() {
+            self.free_slots.push(page);
+        }
+        self.live_pages -= 1;
+        Ok(())
+    }
+}
+
 fn reserve_free_list(max_pages: usize, physical_slots: u64) -> Result<Vec<PageRef>, Error> {
     let capacity = u64::try_from(max_pages).map_err(|_| Error::LimitExceeded)?;
     if capacity > MAX_FILE_PAGES || physical_slots > capacity {
@@ -196,6 +398,149 @@ mod tests {
     use std::fs;
 
     use crate::{file_pages::tests::TempFile, format::MAX_PAYLOAD_SIZE};
+
+    #[test]
+    fn staged_root_split_reads_its_updates_and_leaves_the_file_unchanged() {
+        use crate::btree::{BTree, MAX_VALUE_SIZE};
+
+        let temp = TempFile::new();
+        let (tree, mut pager) = BTree::create_file(&temp.path, 8).unwrap();
+        let value = [9; MAX_VALUE_SIZE];
+        for key in 0..3 {
+            tree.insert(&mut pager, &[key], &value).unwrap();
+        }
+        pager.sync().unwrap();
+        drop(pager);
+        let before = fs::read(&temp.path).unwrap();
+
+        let (_, mut pager) = BTree::open_file(&temp.path, 8).unwrap();
+        let mut stage = pager.stage(3).unwrap();
+        tree.insert(&mut stage, &[3], &value).unwrap();
+        assert_eq!(tree.get(&stage, &[3]).unwrap().as_deref(), Some(&value[..]));
+        assert_eq!(tree.validate(&stage).unwrap().height, 2);
+        let frames: Vec<_> = stage.frames().unwrap().collect();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.id.get())
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        drop(stage);
+
+        assert_eq!(pager.allocated_pages(), 1);
+        assert_eq!(tree.get(&pager, &[3]).unwrap(), None);
+        drop(pager);
+        assert_eq!(fs::read(&temp.path).unwrap(), before);
+    }
+
+    #[test]
+    fn staged_tree_drain_exports_tombstones_accepted_by_the_wal() {
+        use crate::{
+            btree::{BTree, MAX_VALUE_SIZE},
+            wal::{BatchMetadata, BatchRead, WalIdentity, decode_batch, encode_batch},
+        };
+
+        let temp = TempFile::new();
+        let (tree, mut pager) = BTree::create_file(&temp.path, 6).unwrap();
+        for key in 0..4 {
+            tree.insert(&mut pager, &[key], &[9; MAX_VALUE_SIZE])
+                .unwrap();
+        }
+
+        let mut stage = pager.stage(3).unwrap();
+        assert_eq!(stage.frames().unwrap().len(), 0);
+        for key in 0..4 {
+            assert!(tree.delete(&mut stage, &[key]).unwrap().is_some());
+        }
+        assert_eq!(stage.allocated_pages(), 1);
+        assert_eq!(tree.validate(&stage).unwrap().entries, 0);
+        let identity = WalIdentity {
+            database_id: [1; 16],
+            epoch: 1,
+        };
+        let metadata = BatchMetadata {
+            identity,
+            transaction_id: 1,
+            commit_sequence: 1,
+            first_lsn: 1,
+        };
+        let frames: Vec<_> = stage.frames().unwrap().collect();
+        let bytes = encode_batch(metadata, &frames).unwrap();
+        let BatchRead::Complete(batch) = decode_batch(&bytes, identity).unwrap() else {
+            panic!("missing staged batch");
+        };
+        let kinds: Vec<_> = batch
+            .frames()
+            .map(|frame| {
+                (
+                    frame.id.get(),
+                    decode_slot(frame.image, frame.id)
+                        .unwrap()
+                        .payload
+                        .is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(kinds, [(1, true), (2, false), (3, false)]);
+        drop(stage);
+        assert_eq!(pager.allocated_pages(), 3);
+        assert_eq!(tree.validate(&pager).unwrap().entries, 4);
+    }
+
+    #[test]
+    fn stage_limit_invalidates_partial_tree_mutations() {
+        use crate::btree::{BTree, MAX_VALUE_SIZE};
+
+        let temp = TempFile::new();
+        let (tree, mut pager) = BTree::create_file(&temp.path, 8).unwrap();
+        let value = [9; MAX_VALUE_SIZE];
+        for key in 0..2 {
+            tree.insert(&mut pager, &[key], &value).unwrap();
+        }
+
+        let mut stage = pager.stage(1).unwrap();
+        tree.insert(&mut stage, &[2], &value).unwrap();
+        assert_eq!(stage.frames().unwrap().len(), 1);
+        assert!(matches!(
+            tree.insert(&mut stage, &[3], &value),
+            Err(FilePageError::Storage(Error::LimitExceeded))
+        ));
+        assert!(matches!(stage.frames(), Err(FilePageError::StageFailed)));
+        drop(stage);
+
+        assert_eq!(pager.allocated_pages(), 1);
+        assert_eq!(tree.get(&pager, &[2]).unwrap(), None);
+        assert_eq!(tree.validate(&pager).unwrap().entries, 2);
+    }
+
+    #[test]
+    fn stage_reuses_freed_slots_with_one_final_frame_per_id() {
+        let temp = TempFile::new();
+        let mut pager = FilePager::create(&temp.path, 1).unwrap();
+        let old = pager.allocate(b"original").unwrap();
+        let mut stage = pager.stage(1).unwrap();
+        stage.free(old).unwrap();
+        let new = stage.allocate(b"replacement").unwrap();
+        assert_eq!(old.id(), new.id());
+        assert_eq!(new.generation(), old.generation().checked_next().unwrap());
+        assert!(matches!(
+            stage.read(old),
+            Err(FilePageError::Storage(Error::StalePage(_)))
+        ));
+        let [frame] = stage
+            .frames()
+            .unwrap()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_slot(frame.image, new.id()).unwrap().payload,
+            Some(b"replacement".as_slice())
+        );
+        drop(stage);
+        assert_eq!(pager.read(old).unwrap(), b"original");
+    }
 
     #[test]
     fn freed_slots_and_new_generations_survive_reopen() {
