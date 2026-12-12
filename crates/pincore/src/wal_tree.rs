@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-//! Commit coordination and redo recovery for a prototype tree and WAL pair.
+//! Commit coordination and redo recovery for a WAL-backed prototype tree.
 //!
 //! A mutation first builds a private set of complete page images. The WAL
-//! must contain a synced copy before any of those images reach the tree file.
-//! Recovery can then finish an interrupted publication using the logged bytes.
+//! and recovery journal must be synced before those images reach the tree.
+//! Recovery checks the recorded boundary before applying the logged bytes.
 
-use std::{fmt, io, ops::Bound, path::Path};
+use std::{
+    fmt, io,
+    ops::Bound,
+    path::{Path, PathBuf},
+};
 
 use pindb_types::{Error, PageGeneration, PageId};
 
@@ -16,6 +20,7 @@ use crate::{
     file_pager::{FilePager, PreparedStage, StagedPager},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::PageRef,
+    recovery_boundary::{RecoveryBoundary, RecoveryJournal},
     wal::{BatchMetadata, MAX_BATCH_PAGES, PageFrame},
     wal_file::{
         WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart, encode_generation_header,
@@ -24,13 +29,19 @@ use crate::{
 
 const BINDING_ID: u64 = 1;
 const ROOT_ID: u64 = 2;
-const BINDING_MAGIC: &[u8; 4] = b"PNWT";
+const BINDING_MAGIC: &[u8; 4] = b"PNWJ";
 
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum WalTreeError {
     Page(FilePageError),
     Wal(WalFileError),
+    Journal(FilePageError),
+    /// The batch is synced but the recovery boundary update failed.
+    BoundaryUpdateFailed {
+        commit: BatchMetadata,
+        source: FilePageError,
+    },
     /// The WAL is synced, but publishing the recorded pages failed.
     RecoveryRequired {
         commit: BatchMetadata,
@@ -43,6 +54,12 @@ impl fmt::Display for WalTreeError {
         match self {
             Self::Page(error) => error.fmt(formatter),
             Self::Wal(error) => error.fmt(formatter),
+            Self::Journal(error) => write!(formatter, "recovery journal: {error}"),
+            Self::BoundaryUpdateFailed { commit, source } => write!(
+                formatter,
+                "WAL commit {} requires recovery after a journal update failure ({source})",
+                commit.commit_sequence,
+            ),
             Self::RecoveryRequired { commit, source } => write!(
                 formatter,
                 "WAL commit {} requires recovery after a page publication failure ({source})",
@@ -55,7 +72,10 @@ impl fmt::Display for WalTreeError {
 impl std::error::Error for WalTreeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Page(error) | Self::RecoveryRequired { source: error, .. } => Some(error),
+            Self::Page(error)
+            | Self::Journal(error)
+            | Self::BoundaryUpdateFailed { source: error, .. }
+            | Self::RecoveryRequired { source: error, .. } => Some(error),
             Self::Wal(error) => Some(error),
         }
     }
@@ -73,17 +93,18 @@ impl From<WalFileError> for WalTreeError {
     }
 }
 
-/// Owns one tree and its write-ahead log. Creation initializes two new files.
-/// Reopening validates the pair and replays the retained WAL before reading the tree.
+/// Owns one tree, its write-ahead log and an independent recovery journal.
+/// Reopen validates the bound files before applying any logged changes.
 pub struct WalTree {
     tree: BTree,
     pager: FilePager,
     wal: WalFile,
+    journal: RecoveryJournal,
 }
 
 impl WalTree {
-    /// Creates two new files and syncs the empty tree and WAL header.
-    /// If the second creation fails, the initialized tree file may remain.
+    /// Creates and syncs the tree, WAL and recovery journal.
+    /// If creation fails, any files already initialized may remain.
     pub fn create(
         main_path: impl AsRef<Path>,
         wal_path: impl AsRef<Path>,
@@ -92,10 +113,12 @@ impl WalTree {
     ) -> Result<Self, WalTreeError> {
         let binding = encode_generation_header(start, BINDING_MAGIC).map_err(WalFileError::from)?;
         let capacity = file_capacity(max_pages)?;
-        if main_path.as_ref() == wal_path.as_ref() {
+        let wal_path = wal_path.as_ref();
+        let boundary_path = journal_path(wal_path);
+        if main_path.as_ref() == wal_path || main_path.as_ref() == boundary_path {
             return Err(FilePageError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "tree and WAL paths must differ",
+                "tree, WAL and recovery journal paths must differ",
             ))
             .into());
         }
@@ -103,11 +126,18 @@ impl WalTree {
         pager.allocate(&binding)?;
         let tree = BTree::create(&mut pager)?;
         pager.sync()?;
+        let journal =
+            RecoveryJournal::create(boundary_path, start).map_err(WalTreeError::Journal)?;
         let wal = WalFile::create(wal_path, start)?;
-        Ok(Self { tree, pager, wal })
+        Ok(Self {
+            tree,
+            pager,
+            wal,
+            journal,
+        })
     }
 
-    /// Checks both files against the expected identity and initial position,
+    /// Checks all three files against the expected identity and initial position,
     /// validates the entire WAL, then applies batches after the last checkpoint.
     pub fn open(
         main_path: impl AsRef<Path>,
@@ -135,7 +165,15 @@ impl WalTree {
             physical_slots: original_slots,
             capacity: capacity as u64,
         };
-        let mut wal = WalFile::open_with(wal_path, expected, |record| {
+        let wal_path = wal_path.as_ref();
+        let mut journal = RecoveryJournal::open(journal_path(wal_path), expected)
+            .map_err(WalTreeError::Journal)?;
+        let recorded = journal.current().map_err(WalTreeError::Journal)?;
+        let mut latest = None;
+        let mut wal = WalFile::open_with(wal_path, expected, recorded, |record| {
+            if let Some(boundary) = record.commit_boundary() {
+                latest = Some(boundary);
+            }
             match record {
                 WalRecord::Batch { batch, .. } => {
                     for frame in batch.frames() {
@@ -173,6 +211,13 @@ impl WalTree {
             .into());
         }
 
+        // A newer complete batch may have survived an ambiguous commit.
+        // Secure its WAL bytes and journal position before replay can expose it.
+        if let Some(boundary) = latest {
+            wal.sync_for_recovery()?;
+            journal.advance(boundary).map_err(WalTreeError::Journal)?;
+        }
+
         // Redo writes full images at fixed offsets. It can replace a torn
         // previous image without decoding it first.
         wal.visit_batches(expected, |batch| {
@@ -195,7 +240,12 @@ impl WalTree {
             ))
             .into());
         }
-        Ok(Self { tree, pager, wal })
+        Ok(Self {
+            tree,
+            pager,
+            wal,
+            journal,
+        })
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, WalTreeError> {
@@ -242,7 +292,8 @@ impl WalTree {
         self.commit_with(
             transaction_id,
             |tree, stage| tree.insert(stage, key, value),
-            WalFile::append,
+            WalFile::append_with_boundary,
+            RecoveryJournal::advance,
             FilePager::publish,
         )
     }
@@ -255,7 +306,8 @@ impl WalTree {
         self.commit_with(
             transaction_id,
             |tree, stage| tree.delete(stage, key),
-            WalFile::append,
+            WalFile::append_with_boundary,
+            RecoveryJournal::advance,
             FilePager::publish,
         )
     }
@@ -264,7 +316,12 @@ impl WalTree {
         &mut self,
         transaction_id: u64,
         mutate: impl FnOnce(BTree, &mut StagedPager<'_>) -> Result<T, FilePageError>,
-        append: impl FnOnce(&mut WalFile, u64, &[PageFrame<'_>]) -> Result<BatchMetadata, WalFileError>,
+        append: impl FnOnce(
+            &mut WalFile,
+            u64,
+            &[PageFrame<'_>],
+        ) -> Result<(BatchMetadata, RecoveryBoundary), WalFileError>,
+        advance: impl FnOnce(&mut RecoveryJournal, RecoveryBoundary) -> Result<(), FilePageError>,
         publish: impl FnOnce(&mut FilePager, PreparedStage) -> Result<(), FilePageError>,
     ) -> Result<T, WalTreeError> {
         let mut stage = self.pager.stage(MAX_BATCH_PAGES)?;
@@ -285,7 +342,7 @@ impl WalTree {
 
         // After this append succeeds, the log is the source of truth. A
         // publication failure requires recovery before the tree can serve reads.
-        let commit = match append(&mut self.wal, transaction_id, &images) {
+        let (commit, boundary) = match append(&mut self.wal, transaction_id, &images) {
             Ok(commit) => commit,
             Err(error) => {
                 if matches!(
@@ -298,12 +355,23 @@ impl WalTree {
             }
         };
         drop(images);
+        // Record the synced batch independently before it can reach the tree.
+        if let Err(source) = advance(&mut self.journal, boundary) {
+            self.pager.require_reopen();
+            return Err(WalTreeError::BoundaryUpdateFailed { commit, source });
+        }
         if let Err(source) = publish(&mut self.pager, prepared) {
             self.pager.require_reopen();
             return Err(WalTreeError::RecoveryRequired { commit, source });
         }
         Ok(result)
     }
+}
+
+fn journal_path(wal_path: &Path) -> PathBuf {
+    let mut name = wal_path.as_os_str().to_os_string();
+    name.push(".boundary");
+    PathBuf::from(name)
 }
 
 fn file_capacity(tree_pages: usize) -> Result<usize, FilePageError> {
@@ -347,6 +415,13 @@ mod tests {
     };
     use std::{fs, io};
 
+    fn temp_log() -> TempFile {
+        let mut file = TempFile::new();
+        let journal = journal_path(&file.path);
+        file.track_extra(journal);
+        file
+    }
+
     const START: WalStart = WalStart {
         identity: WalIdentity {
             database_id: [5; 16],
@@ -359,9 +434,40 @@ mod tests {
     };
 
     #[test]
+    fn tree_open_rejects_rollback_to_an_older_complete_log() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(1, b"key", b"first").unwrap();
+        drop(tree);
+        let older_log = fs::read(&log.path).unwrap();
+
+        let mut tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(2, b"key", b"second").unwrap();
+        drop(tree);
+        let newer_log = fs::read(&log.path).unwrap();
+        let main_before = fs::read(&main.path).unwrap();
+
+        fs::write(&log.path, &older_log).unwrap();
+        assert!(matches!(
+            WalTree::open(&main.path, &log.path, 4, START),
+            Err(WalTreeError::Wal(WalFileError::Format(Error::Corruption(
+                "WAL does not contain the recorded recovery boundary"
+            ))))
+        ));
+        assert_eq!(fs::read(&main.path).unwrap(), main_before);
+        fs::write(&log.path, &newer_log).unwrap();
+        let tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+    }
+
+    #[test]
     fn committed_splits_and_reclaims_reopen_after_clean_close() {
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
         let value = [9; MAX_VALUE_SIZE];
         for key in 0..4 {
@@ -398,7 +504,7 @@ mod tests {
     #[test]
     fn checkpoint_skips_covered_batches_and_replays_later_commits() {
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
         assert_eq!(tree.checkpoint().unwrap(), None);
         tree.insert(1, b"a", b"one").unwrap();
@@ -413,7 +519,8 @@ mod tests {
         let error = tree.commit_with(
             3,
             |tree, stage| tree.insert(stage, b"c", b"three"),
-            WalFile::append,
+            WalFile::append_with_boundary,
+            RecoveryJournal::advance,
             |_, _| {
                 Err(FilePageError::Io(io::Error::other(
                     "interrupted publication",
@@ -451,7 +558,7 @@ mod tests {
     #[test]
     fn recovery_rejects_a_checkpoint_with_an_incorrect_extent() {
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
         tree.insert(1, b"a", b"one").unwrap();
         tree.wal.checkpoint(3).unwrap();
@@ -470,7 +577,7 @@ mod tests {
     #[test]
     fn recovery_rejects_a_tree_missing_checkpointed_slots() {
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
         tree.insert(1, b"a", b"one").unwrap();
         tree.checkpoint().unwrap();
@@ -494,7 +601,7 @@ mod tests {
         use std::io::Write;
 
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let value = [7; MAX_VALUE_SIZE];
         let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
         for key in 0..3 {
@@ -503,7 +610,8 @@ mod tests {
         let error = tree.commit_with(
             4,
             |tree, stage| tree.insert(stage, &[3], &value),
-            WalFile::append,
+            WalFile::append_with_boundary,
+            RecoveryJournal::advance,
             |_, _| {
                 Err(FilePageError::Io(io::Error::other(
                     "interrupted publication",
@@ -539,7 +647,7 @@ mod tests {
         use std::io::{Seek, SeekFrom, Write};
 
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
         tree.insert(1, b"key", b"logged value").unwrap();
         drop(tree);
@@ -596,7 +704,7 @@ mod tests {
         use std::io::Write;
 
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         drop(BTree::create_file(&main.path, 4).unwrap());
         drop(WalFile::create(&log.path, START).unwrap());
         let before = fs::read(&main.path).unwrap();
@@ -604,7 +712,7 @@ mod tests {
         assert_eq!(fs::read(&main.path).unwrap(), before);
 
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         drop(WalTree::create(&main.path, &log.path, 4, START).unwrap());
         let mut file = fs::OpenOptions::new()
             .append(true)
@@ -625,9 +733,9 @@ mod tests {
     #[test]
     fn mismatched_file_pairs_are_rejected_without_touching_main() {
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let other_main = TempFile::new();
-        let other_log = TempFile::new();
+        let other_log = temp_log();
         let other = WalStart {
             identity: WalIdentity {
                 database_id: [6; 16],
@@ -647,7 +755,7 @@ mod tests {
     #[test]
     fn ambiguous_wal_error_never_publishes_main_pages() {
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
         let error = tree.commit_with(
             1,
@@ -657,6 +765,7 @@ mod tests {
                     "injected WAL sync failure",
                 )))
             },
+            |_, _| panic!("journal update ran before confirmed WAL sync"),
             |_, _| panic!("publication ran before confirmed WAL sync"),
         );
         assert!(matches!(
@@ -674,9 +783,87 @@ mod tests {
     }
 
     #[test]
+    fn journal_update_failure_defers_publication_to_recovery() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(1, b"key", b"first").unwrap();
+        drop(tree);
+        let before = fs::read(&main.path).unwrap();
+
+        let mut tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        let error = tree.commit_with(
+            2,
+            |tree, stage| tree.insert(stage, b"key", b"second"),
+            WalFile::append_with_boundary,
+            |_, _| {
+                Err(FilePageError::Io(io::Error::other(
+                    "injected journal failure",
+                )))
+            },
+            |_, _| panic!("publication ran before confirmed journal sync"),
+        );
+        assert!(matches!(
+            error,
+            Err(WalTreeError::BoundaryUpdateFailed { commit, .. }) if commit.commit_sequence == 2
+        ));
+        assert!(matches!(
+            tree.get(b"key"),
+            Err(WalTreeError::Page(FilePageError::NeedsReopen))
+        ));
+        drop(tree);
+        assert_eq!(fs::read(&main.path).unwrap(), before);
+
+        let journal = RecoveryJournal::open(journal_path(&log.path), START).unwrap();
+        assert_eq!(journal.current().unwrap().unwrap().commit_sequence, 1);
+        drop(journal);
+        let tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        assert_eq!(tree.journal.current().unwrap().unwrap().commit_sequence, 2);
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+    }
+
+    #[test]
+    fn missing_journal_and_old_bindings_fail_without_modifying_main() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        drop(tree);
+        let before = fs::read(&main.path).unwrap();
+        fs::remove_file(journal_path(&log.path)).unwrap();
+        assert!(matches!(
+            WalTree::open(&main.path, &log.path, 4, START),
+            Err(WalTreeError::Journal(FilePageError::Io(error))) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert_eq!(fs::read(&main.path).unwrap(), before);
+
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut pager = FilePager::create(&main.path, 5).unwrap();
+        pager
+            .allocate(&encode_generation_header(START, b"PNWT").unwrap())
+            .unwrap();
+        BTree::create(&mut pager).unwrap();
+        pager.sync().unwrap();
+        drop(pager);
+        drop(WalFile::create(&log.path, START).unwrap());
+        let before = fs::read(&main.path).unwrap();
+        assert!(matches!(
+            WalTree::open(&main.path, &log.path, 4, START),
+            Err(WalTreeError::Page(FilePageError::Storage(
+                Error::Corruption("tree and WAL binding mismatch")
+            )))
+        ));
+        assert_eq!(fs::read(&main.path).unwrap(), before);
+    }
+
+    #[test]
     fn failed_staging_leaves_the_log_and_tree_usable() {
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let mut tree = WalTree::create(&main.path, &log.path, 1, START).unwrap();
         let value = [7; MAX_VALUE_SIZE];
         for key in 0..3 {
@@ -701,7 +888,7 @@ mod tests {
     #[test]
     fn publication_error_reports_the_logged_commit_and_stops_reads() {
         let main = TempFile::new();
-        let log = TempFile::new();
+        let log = temp_log();
         let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
         let value = [7; MAX_VALUE_SIZE];
         for key in 0..3 {
@@ -711,7 +898,8 @@ mod tests {
         let error = tree.commit_with(
             4,
             |tree, staged| tree.insert(staged, &[3], &value),
-            WalFile::append,
+            WalFile::append_with_boundary,
+            RecoveryJournal::advance,
             |pager, prepared| {
                 let mut frames = prepared.frames();
                 assert_eq!(frames.len(), 3);

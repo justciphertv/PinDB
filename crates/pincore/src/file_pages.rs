@@ -341,6 +341,7 @@ pub(crate) mod tests {
     pub(crate) struct TempFile {
         directory: PathBuf,
         pub(crate) path: PathBuf,
+        extra_paths: Vec<PathBuf>,
     }
 
     impl TempFile {
@@ -353,7 +354,11 @@ pub(crate) mod tests {
                 match fs::create_dir(&directory) {
                     Ok(()) => {
                         let path = directory.join("pages.pin");
-                        return Self { directory, path };
+                        return Self {
+                            directory,
+                            path,
+                            extra_paths: Vec::new(),
+                        };
                     }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("could not create test directory: {error}"),
@@ -362,9 +367,18 @@ pub(crate) mod tests {
         }
     }
 
+    impl TempFile {
+        pub(crate) fn track_extra(&mut self, path: PathBuf) {
+            self.extra_paths.push(path);
+        }
+    }
+
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
+            for path in &self.extra_paths {
+                let _ = fs::remove_file(path);
+            }
             let _ = fs::remove_dir(&self.directory);
         }
     }

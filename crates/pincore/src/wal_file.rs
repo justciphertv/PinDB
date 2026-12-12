@@ -48,6 +48,19 @@ pub(crate) enum WalRecord<'bytes> {
     Checkpoint(WalCheckpoint),
 }
 
+impl WalRecord<'_> {
+    pub(crate) fn commit_boundary(&self) -> Option<RecoveryBoundary> {
+        match self {
+            Self::Batch { batch, end } => Some(RecoveryBoundary {
+                wal_end: *end,
+                commit_lsn: batch.commit_lsn(),
+                commit_sequence: batch.metadata().commit_sequence,
+            }),
+            Self::Checkpoint(_) => None,
+        }
+    }
+}
+
 /// Identity and initial position supplied from outside the WAL file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalStart {
@@ -157,7 +170,7 @@ impl WalFile {
     /// Validates the expected generation and every batch before permitting
     /// appends. An incomplete tail is reported without modifying the file.
     pub fn open(path: impl AsRef<Path>, expected: WalStart) -> Result<Self, WalFileError> {
-        Self::open_with(path, expected, |_| Ok(()))
+        Self::open_with(path, expected, None, |_| Ok(()))
     }
 
     /// Opens the WAL only if it includes the exact independently recorded
@@ -167,29 +180,14 @@ impl WalFile {
         expected: WalStart,
         boundary: RecoveryBoundary,
     ) -> Result<Self, WalFileError> {
-        let mut found = false;
-        let file = Self::open_with(path, expected, |record| {
-            if let WalRecord::Batch { batch, end } = record
-                && end == boundary.wal_end
-                && batch.commit_lsn() == boundary.commit_lsn
-                && batch.metadata().commit_sequence == boundary.commit_sequence
-            {
-                found = true;
-            }
-            Ok::<(), WalFileError>(())
-        })?;
-        if !found {
-            return Err(
-                Error::Corruption("WAL does not contain the recorded recovery boundary").into(),
-            );
-        }
-        Ok(file)
+        Self::open_with(path, expected, Some(boundary), |_| Ok(()))
     }
 
     pub(crate) fn open_with<E: From<WalFileError>>(
         path: impl AsRef<Path>,
         expected: WalStart,
-        visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
+        boundary: Option<RecoveryBoundary>,
+        mut visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut file = File::options()
             .read(true)
@@ -197,8 +195,25 @@ impl WalFile {
             .open(path)
             .map_err(WalFileError::from)?;
         lock(&file)?;
-        let state = WalState::scan(&mut file, expected, visit)?;
+        let mut found = boundary.is_none();
+        let state = WalState::scan(&mut file, expected, |record| {
+            found |= record.commit_boundary() == boundary;
+            visit(record)
+        })?;
+        if !found {
+            return Err(WalFileError::Format(Error::Corruption(
+                "WAL does not contain the recorded recovery boundary",
+            ))
+            .into());
+        }
         Ok(Self { file, state })
+    }
+
+    /// A process can see bytes from a failed sync. Make the validated log
+    /// durable before recovery adopts its newest batch in the journal.
+    pub(crate) fn sync_for_recovery(&self) -> Result<(), WalFileError> {
+        self.file.sync_all()?;
+        Ok(())
     }
 
     /// Visits the replay suffix after the full log was checked under this lock.
