@@ -73,6 +73,10 @@ impl FilePager {
         })
     }
 
+    pub(crate) fn physical_slots(&self) -> u64 {
+        self.store.page_count()
+    }
+
     pub fn allocated_pages(&self) -> usize {
         self.allocator.live_pages
     }

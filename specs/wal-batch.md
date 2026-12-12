@@ -29,7 +29,7 @@ The marker contains four bytes of magic `PNWC` and a four-byte CRC32C over the e
 
 A compatible prefix that ends before the full marker reports incomplete. Fully present headers and frames must validate even when later bytes are missing. Any available marker bytes must match the calculated marker prefix. An invalid field, checksum, or marker returns an error.
 
-Incompleteness describes the byte stream. The recovery protocol must establish a trusted durable boundary before it can discard any suffix. A valid marker alone says nothing about sync or acknowledgment. Page-LSN-aware replay and checkpointing are pending.
+Incompleteness describes the byte stream. The recovery protocol must establish a trusted durable boundary before it can discard any suffix. A valid marker alone says nothing about sync or acknowledgment. Page-LSN-aware replay is pending.
 
 ## WAL generation file
 
@@ -70,4 +70,25 @@ A WAL-backed tree stores a binding page at ID 1, generation 1. Its payload uses 
 
 Recovery holds both exclusive locks. It checks both headers against the expected identity, epoch and initial position. Before any replay writes, it validates the complete log, rejects frames targeting the binding page, checks the page budget and confirms that the frame sequence covers a dense final file extent. An incomplete WAL record or an uncovered partial page tail causes open to fail with the original bytes intact.
 
-Recovery then replays the entire retained log in order, replacing torn images or completing a torn append where the log supplies the full image. It syncs the main file, rebuilds page allocation and validates the complete tree before serving it. An interruption during replay can be retried from the beginning. The current rollout requires the full original log. A valid older WAL prefix with the same binding can be indistinguishable from complete history, so detecting that rollback requires a separately persisted recovery boundary. Checkpointing, page-LSN-based replay and WAL recycling remain pending.
+Recovery then replays batches after the latest checkpoint in order, or all batches if there is no checkpoint. It replaces torn images and completes torn appends using full images from those batches. It syncs the main file, rebuilds page allocation and validates the complete tree before serving it. An interruption during replay can be retried from the beginning. Recovery still validates the full original log, including all checkpoint records. A valid older WAL prefix with the same binding can be indistinguishable from complete history, so detecting that rollback requires a separately persisted recovery boundary. Page-LSN-based replay and WAL recycling remain pending.
+
+## Checkpoint record
+
+A checkpoint is a 64-byte record between batches. It covers the preceding committed position and does not consume an LSN or commit sequence.
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 4 | Magic `PNWK` |
+| 4 | 2 | Version, currently 1 |
+| 6 | 2 | Reserved, zero |
+| 8 | 16 | Database identity |
+| 24 | 8 | WAL epoch |
+| 32 | 8 | Covered commit marker LSN |
+| 40 | 8 | Covered commit sequence |
+| 48 | 8 | Physical page count at the checkpoint, including the binding page |
+| 56 | 4 | Reserved, zero |
+| 60 | 4 | CRC32C of bytes 0 through 59 |
+
+The writer holds both locks and syncs the tree file before appending and syncing the checkpoint. A checkpoint before the first commit emits no record. Requesting a checkpoint again at the same position returns the existing checkpoint. A checkpoint transfer or sync failure makes the handle unusable and leaves the outcome uncertain. Recovery may use a complete checkpoint found after an ambiguous sync because the main-file sync preceded the checkpoint write.
+
+Recovery checks that each checkpoint names the preceding committed position and the physical extent derived from the log. The last checkpoint defines where applying page images begins. The main file must contain at least its complete slots. Replaying the suffix depends on the synced checkpointed pages remaining intact. Validation still checks every slot in the recovered main file. WAL truncation and durable detection of a rolled-back file or log require a separate protocol.

@@ -13,7 +13,9 @@ use crate::{
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::PageRef,
     wal::{BatchMetadata, MAX_BATCH_PAGES, PageFrame},
-    wal_file::{WalFile, WalFileError, WalStart, encode_generation_header},
+    wal_file::{
+        WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart, encode_generation_header,
+    },
 };
 
 const BINDING_ID: u64 = 1;
@@ -102,7 +104,7 @@ impl WalTree {
     }
 
     /// Checks both files against the expected identity and initial position,
-    /// validates the entire WAL, then applies it from the beginning.
+    /// validates the entire WAL, then applies batches after the last checkpoint.
     pub fn open(
         main_path: impl AsRef<Path>,
         wal_path: impl AsRef<Path>,
@@ -128,12 +130,33 @@ impl WalTree {
             physical_slots: original_slots,
             capacity: capacity as u64,
         };
-        let mut wal = WalFile::open_with(wal_path, expected, |batch| {
-            for frame in batch.frames() {
-                extent.include(frame.id)?;
+        let mut wal = WalFile::open_with(wal_path, expected, |record| {
+            match record {
+                WalRecord::Batch(batch) => {
+                    for frame in batch.frames() {
+                        extent.include(frame.id)?;
+                    }
+                }
+                WalRecord::Checkpoint(checkpoint) => {
+                    if checkpoint.page_count != extent.logical_slots {
+                        return Err(FilePageError::Storage(Error::Corruption(
+                            "WAL checkpoint disagrees with tree extent",
+                        ))
+                        .into());
+                    }
+                }
             }
             Ok::<(), WalTreeError>(())
         })?;
+        if wal
+            .last_checkpoint()
+            .is_some_and(|checkpoint| original_slots < checkpoint.page_count)
+        {
+            return Err(FilePageError::Storage(Error::Corruption(
+                "tree file is shorter than its checkpoint",
+            ))
+            .into());
+        }
         if extent.physical_slots != extent.logical_slots
             || (partial_tail && extent.physical_slots == original_slots)
         {
@@ -180,6 +203,23 @@ impl WalTree {
 
     pub fn validate(&self) -> Result<TreeStats, WalTreeError> {
         Ok(self.tree.validate(&self.pager)?)
+    }
+
+    /// Syncs the tree and records the latest published commit as a recovery point.
+    pub fn checkpoint(&mut self) -> Result<Option<WalCheckpoint>, WalTreeError> {
+        self.pager.sync()?;
+        match self.wal.checkpoint(self.pager.physical_slots()) {
+            Ok(checkpoint) => Ok(checkpoint),
+            Err(error) => {
+                if matches!(
+                    error,
+                    WalFileError::CheckpointUnknown(_) | WalFileError::NeedsReopen
+                ) {
+                    self.pager.require_reopen();
+                }
+                Err(error.into())
+            }
+        }
     }
 
     pub fn insert(
@@ -338,6 +378,100 @@ mod tests {
             4 * crate::format::PAGE_SIZE as u64
         );
         assert_eq!(tree.wal.next_position().unwrap().commit_sequence, 13);
+    }
+
+    #[test]
+    fn checkpoint_skips_covered_batches_and_replays_later_commits() {
+        let main = TempFile::new();
+        let log = TempFile::new();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(tree.checkpoint().unwrap(), None);
+        tree.insert(1, b"a", b"one").unwrap();
+        let first = tree.checkpoint().unwrap().unwrap();
+        tree.insert(2, b"b", b"two").unwrap();
+        let second = tree.checkpoint().unwrap().unwrap();
+        assert_eq!(first.commit_sequence, 1);
+        assert_eq!(second.commit_sequence, 2);
+        assert_eq!(second.page_count, 2);
+        assert_eq!(tree.checkpoint().unwrap(), Some(second));
+
+        let error = tree.commit_with(
+            3,
+            |tree, stage| tree.insert(stage, b"c", b"three"),
+            WalFile::append,
+            |_, _| {
+                Err(FilePageError::Io(io::Error::other(
+                    "interrupted publication",
+                )))
+            },
+        );
+        assert!(matches!(error, Err(WalTreeError::RecoveryRequired { .. })));
+        drop(tree);
+
+        let mut recovered = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(
+            recovered.get(b"a").unwrap().as_deref(),
+            Some(b"one".as_slice())
+        );
+        assert_eq!(
+            recovered.get(b"b").unwrap().as_deref(),
+            Some(b"two".as_slice())
+        );
+        assert_eq!(
+            recovered.get(b"c").unwrap().as_deref(),
+            Some(b"three".as_slice())
+        );
+        let mut replayed = Vec::new();
+        recovered
+            .wal
+            .visit_batches(START, |batch| {
+                replayed.push(batch.metadata().transaction_id);
+                Ok::<(), WalTreeError>(())
+            })
+            .unwrap();
+        assert_eq!(replayed, [3]);
+        assert_eq!(recovered.insert(4, b"d", b"four").unwrap(), None);
+    }
+
+    #[test]
+    fn recovery_rejects_a_checkpoint_with_an_incorrect_extent() {
+        let main = TempFile::new();
+        let log = TempFile::new();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        tree.insert(1, b"a", b"one").unwrap();
+        tree.wal.checkpoint(3).unwrap();
+        drop(tree);
+
+        let before = fs::read(&main.path).unwrap();
+        assert!(matches!(
+            WalTree::open(&main.path, &log.path, 8, START),
+            Err(WalTreeError::Page(FilePageError::Storage(
+                Error::Corruption("WAL checkpoint disagrees with tree extent")
+            )))
+        ));
+        assert_eq!(fs::read(&main.path).unwrap(), before);
+    }
+
+    #[test]
+    fn recovery_rejects_a_tree_missing_checkpointed_slots() {
+        let main = TempFile::new();
+        let log = TempFile::new();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        tree.insert(1, b"a", b"one").unwrap();
+        tree.checkpoint().unwrap();
+        drop(tree);
+
+        let file = fs::OpenOptions::new().write(true).open(&main.path).unwrap();
+        file.set_len(crate::format::PAGE_SIZE as u64).unwrap();
+        drop(file);
+        let before = fs::read(&main.path).unwrap();
+        assert!(matches!(
+            WalTree::open(&main.path, &log.path, 8, START),
+            Err(WalTreeError::Page(FilePageError::Storage(
+                Error::Corruption("tree file is shorter than its checkpoint")
+            )))
+        ));
+        assert_eq!(fs::read(&main.path).unwrap(), before);
     }
 
     #[test]

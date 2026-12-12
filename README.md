@@ -12,7 +12,7 @@ The memory pager can free and reuse page slots. Reuse increments the allocation 
 
 A standalone file page store reads and writes checksummed pages under an exclusive lock. It supports reopening a page file and detects partial tails and corrupt page images. The standalone file pager records free slots on disk and rebuilds its free list on reopen. It verifies page generations before reading or reusing a slot. The B+ tree can use either pager. A dedicated tree file stores its root in the first slot and validates the entire tree on reopen.
 
-The prototype WAL appends and syncs bounded batches of full-page images under an exclusive lock. Reopen checks batch integrity and sequence order against the expected generation. Tree mutations can also stage page changes in memory and produce ordered WAL frames. A newly created WAL-backed tree syncs its log before applying staged pages, then syncs the tree file. Reopening a bound WAL-backed pair validates the retained log, replays committed batches and verifies the restored tree. Checkpointing and WAL recycling are pending.
+The prototype WAL appends and syncs bounded batches of full-page images under an exclusive lock. Reopen checks batch integrity and sequence order against the expected generation. Tree mutations can also stage page changes in memory and produce ordered WAL frames. A newly created WAL-backed tree syncs its log before applying staged pages, then syncs the tree file. Reopening a bound WAL-backed pair validates the retained log, replays committed batches after the latest checkpoint, and verifies the restored tree. The WAL is retained in full. WAL recycling is pending.
 
 ```sh
 cargo test --workspace --locked --offline
