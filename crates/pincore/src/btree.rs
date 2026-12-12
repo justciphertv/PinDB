@@ -628,8 +628,8 @@ impl DeleteEdits {
 }
 
 /// Tries the right sibling, then the left. A merge consumes the right page
-/// and its separator. A unary non-root parent must itself merge before
-/// either change can be published.
+/// and its separator. A unary non-root parent must merge or borrow a child
+/// before either change can be published.
 fn plan_merge(
     pager: &MemoryPager,
     path: &mut Vec<(PageRef, Node)>,
@@ -672,6 +672,18 @@ fn plan_merge(
             record_key(parent.record(separator)),
         )?
         else {
+            if !node.is_leaf()
+                && node.area.is_empty()
+                && let Some((borrower, donor)) =
+                    borrow_child(node, sibling, is_left, &mut parent, separator, right_page)?
+            {
+                edits.writes.extend([
+                    (parent_page, parent),
+                    (page, borrower),
+                    (sibling_page, donor),
+                ]);
+                return Ok(true);
+            }
             continue;
         };
 
@@ -693,6 +705,54 @@ fn plan_merge(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Rotates a child through the parent to repair a unary interior node. The
+/// donor retains at least two children, and the parent must fit the new key.
+fn borrow_child(
+    borrower: &Node,
+    mut donor: Node,
+    borrower_is_left: bool,
+    parent: &mut Node,
+    separator: usize,
+    right_page: PageRef,
+) -> Result<Option<(Node, Node)>> {
+    let old_key = record_key(parent.record(separator));
+    let donor_count = donor.area.len();
+    if donor_count < 2 {
+        return Ok(None);
+    }
+    let donor_slot = if borrower_is_left { 0 } else { donor_count - 1 };
+    let promoted = donor.area.get(donor_slot)?;
+    let new_key = record_key(promoted);
+    if new_key == old_key {
+        return Ok(None);
+    }
+
+    let child = child_ref(promoted)?;
+    let (leftmost, moved_child) = if borrower_is_left {
+        (borrower.leftmost()?, donor.leftmost()?)
+    } else {
+        (child, borrower.leftmost()?)
+    };
+    let repaired = Node::with_records(
+        borrower.level,
+        Some(leftmost),
+        &[interior_record(old_key, moved_child)],
+    )?;
+    match parent
+        .area
+        .update(separator, &interior_record(new_key, right_page))
+    {
+        Ok(()) => {}
+        Err(Error::PageFull) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    if borrower_is_left {
+        donor.link = Some(child);
+    }
+    donor.area.delete(donor_slot)?;
+    Ok(Some((repaired, donor)))
 }
 
 fn merge_nodes(
@@ -1059,6 +1119,121 @@ mod tests {
             Some(&value[..])
         );
         assert_eq!(pager.allocated_pages(), 3);
+    }
+
+    #[test]
+    fn full_interior_sibling_can_lend_in_either_direction() {
+        for boundary in [2, 8] {
+            let mut pager = MemoryPager::new(13).unwrap();
+            let tree = BTree::create(&mut pager).unwrap();
+            let key = |index: u8| [index; MAX_KEY_SIZE];
+            let mut leaves = Vec::new();
+            let mut next = None;
+            for index in (0..10).rev() {
+                let leaf = Node::with_records(0, next, &[leaf_record(&key(index), b"v")]).unwrap();
+                let page = pager.allocate(&leaf.encode()).unwrap();
+                leaves.push(page);
+                next = Some(page);
+            }
+            leaves.reverse();
+
+            let mut parents = Vec::new();
+            for (start, end) in [(0, boundary), (boundary, 10)] {
+                let records: Vec<_> = (start + 1..end)
+                    .map(|index| interior_record(&key(index as u8), leaves[index]))
+                    .collect();
+                let parent = Node::with_records(1, Some(leaves[start]), &records).unwrap();
+                parents.push(pager.allocate(&parent.encode()).unwrap());
+            }
+            let root = Node::with_records(
+                2,
+                Some(parents[0]),
+                &[interior_record(&key(boundary as u8), parents[1])],
+            )
+            .unwrap();
+            pager.write(tree.root(), &root.encode()).unwrap();
+            assert_eq!(tree.validate(&pager).unwrap().leaf_pages, 10);
+            assert_eq!(pager.free_pages(), 0);
+
+            let deleted = if boundary == 2 { 0 } else { 9 };
+            assert_eq!(
+                tree.delete(&mut pager, &key(deleted)).unwrap(),
+                Some(b"v".to_vec())
+            );
+
+            let stats = tree.validate(&pager).unwrap();
+            assert_eq!(stats.leaf_pages, 9);
+            assert_eq!(stats.interior_pages, 3);
+            assert_eq!(stats.entries, 9);
+            assert_eq!(pager.free_pages(), 1);
+            let expected: Vec<_> = (0..10)
+                .filter(|&index| index != deleted)
+                .map(|index| (key(index).to_vec(), b"v".to_vec()))
+                .collect();
+            assert_eq!(scan(tree, &pager, Unbounded, Unbounded), expected);
+        }
+    }
+
+    #[test]
+    fn borrowing_defers_when_the_replacement_separator_overflows() {
+        let mut pager = MemoryPager::new(2).unwrap();
+        let left_page = pager.allocate(b"left").unwrap();
+        let right_page = pager.allocate(b"right").unwrap();
+        let borrower = Node::new(1, Some(left_page)).unwrap();
+        let donor = Node::with_records(
+            1,
+            Some(right_page),
+            &[
+                interior_record(&[b'c'; MAX_KEY_SIZE], left_page),
+                interior_record(&[b'd'; MAX_KEY_SIZE], right_page),
+            ],
+        )
+        .unwrap();
+        let records: Vec<_> = std::iter::once(interior_record(b"b", right_page))
+            .chain((b'e'..=b'k').map(|prefix| interior_record(&[prefix; MAX_KEY_SIZE], right_page)))
+            .collect();
+        let mut parent = Node::with_records(2, Some(left_page), &records).unwrap();
+        assert!(parent.area.free_space() < MAX_KEY_SIZE - 1);
+        let before = parent.encode();
+
+        assert!(
+            borrow_child(&borrower, donor, true, &mut parent, 0, right_page)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(parent.encode(), before);
+    }
+
+    #[test]
+    fn leaf_merge_accounts_for_every_byte_and_slot() {
+        let mut pager = MemoryPager::new(1).unwrap();
+        let right_page = pager.allocate(b"right").unwrap();
+        let value = [0; MAX_VALUE_SIZE];
+        let left = Node::with_records(
+            0,
+            Some(right_page),
+            &[leaf_record(b"a", &value), leaf_record(b"b", &value)],
+        )
+        .unwrap();
+        let record_overhead = KEY_LENGTH_SIZE + 1 + SLOT_SIZE;
+        let remainder = NODE_CAPACITY - 3 * (MAX_VALUE_SIZE + record_overhead) - record_overhead;
+        for extra in [0, 1] {
+            let right = Node::with_records(
+                0,
+                None,
+                &[
+                    leaf_record(b"c", &value),
+                    leaf_record(b"d", &value[..remainder + extra]),
+                ],
+            )
+            .unwrap();
+            let merged = merge_nodes(&left, &right, right_page, b"c").unwrap();
+            if extra == 0 {
+                assert_eq!(merged.unwrap().area.free_space(), 0);
+            } else {
+                assert!(merged.is_none());
+            }
+        }
     }
 
     #[test]
