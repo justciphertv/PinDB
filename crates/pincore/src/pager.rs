@@ -18,6 +18,16 @@ impl PageRef {
     pub fn id(self) -> PageId {
         self.id
     }
+
+    pub fn generation(self) -> PageGeneration {
+        self.generation
+    }
+
+    /// Rebuilds a reference persisted inside another page of the same pager.
+    /// Reads still verify the identity and generation against the page image.
+    pub(crate) fn from_parts(id: PageId, generation: PageGeneration) -> Self {
+        Self { id, generation }
+    }
 }
 
 /// Reserves a fixed number of page images upfront. Pages are allocated in order
@@ -34,6 +44,16 @@ impl MemoryPager {
             .try_reserve_exact(max_pages)
             .map_err(|_| Error::LimitExceeded)?;
         Ok(Self { pages, max_pages })
+    }
+
+    /// Number of pages allocated so far.
+    pub fn allocated_pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Number of pages that can still be allocated.
+    pub fn free_pages(&self) -> usize {
+        self.max_pages - self.pages.len()
     }
 
     pub fn allocate(&mut self, payload: &[u8]) -> Result<PageRef> {
@@ -80,6 +100,8 @@ mod tests {
         let first = pager.allocate(b"first").unwrap();
         let second = pager.allocate(b"second").unwrap();
 
+        assert_eq!(pager.allocated_pages(), 2);
+        assert_eq!(pager.free_pages(), 0);
         assert_eq!(first.id().get(), 1);
         assert_eq!(second.id().get(), 2);
         assert_eq!(pager.read(first).unwrap(), b"first");

@@ -48,6 +48,10 @@ pub enum Error {
     UnsupportedFormat(u16),
     PageNotFound(PageId),
     LimitExceeded,
+    /// A record does not fit in the free space of a page, even after compaction.
+    PageFull,
+    /// A slot index is outside the slot directory of a page.
+    SlotOutOfRange(usize),
 }
 
 impl fmt::Display for Error {
@@ -59,6 +63,8 @@ impl fmt::Display for Error {
             }
             Self::PageNotFound(id) => write!(formatter, "page {} does not exist", id.get()),
             Self::LimitExceeded => formatter.write_str("storage resource limit exceeded"),
+            Self::PageFull => formatter.write_str("record does not fit in page"),
+            Self::SlotOutOfRange(slot) => write!(formatter, "slot {slot} is out of range"),
         }
     }
 }

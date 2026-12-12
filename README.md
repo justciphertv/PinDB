@@ -6,7 +6,9 @@ PinDB is a from-scratch embedded SQL database under development by Hive Foundry 
 
 The first storage increment provides typed storage identifiers, structured errors, a checksummed 8 KiB page codec, and a bounded memory pager. The workspace has two internal crates. `pindb-types` owns shared types, and `pincore` owns physical storage primitives and depends on `pindb-types`. Both use the Rust standard library and have no external dependencies.
 
-Today the pager holds opaque payloads in memory until it is dropped. File-backed storage, durability, transactions, SQL, and the public database API are planned milestones.
+The second increment adds slotted pages and a paged B+ tree in `pincore`. A slotted page stores variable-length records with a validated slot directory, free-space accounting and compaction. The B+ tree stores byte-string keys up to 1,024 bytes and values up to 2,048 bytes. It supports point lookups, upserts, deletes and ordered range scans with inclusive, exclusive or open bounds. Nodes split and the root grows in place. A structural validator checks every reachable page. Seeded randomized tests compare the tree with `std::collections::BTreeMap`.
+
+Deletion does not yet merge or redistribute nodes or shrink the root, so emptied leaves stay in the tree. Scans and lookups remain correct. Pages are not reclaimed because the pager cannot free them yet. Today the pager holds payloads in memory until it is dropped. Overflow values, file-backed storage, durability, transactions, SQL, and the public database API are planned milestones.
 
 ```sh
 cargo test --workspace --locked --offline
@@ -21,6 +23,7 @@ The repository pins Rust 1.98.1 and the workspace currently requires Rust 1.98. 
 - [Master engineering specification](pindb.md)
 - [Product ecosystem](product-eco.md)
 - [Prototype page layout](specs/prototype-page.md)
+- [Slotted page and B+ tree node layout](specs/btree-node.md)
 - [Storage foundation decision](docs/adr/0001-storage-foundation.md)
 
 PinDB core is available under the [Mozilla Public License 2.0](LICENSE).

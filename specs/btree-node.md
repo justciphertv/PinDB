@@ -1,0 +1,57 @@
+# Slotted page and B+ tree node layout
+
+This layout is an internal prototype carried inside the payload of a [prototype page](prototype-page.md). Multi-byte integers are little-endian. Offsets are zero-based and relative to the structure being described. Nothing here is a stable file format.
+
+## Slotted area
+
+A slotted area holds an ordered list of variable-length records in a fixed number of bytes, from 8 to 65,535. The slot directory grows up from the header and the record heap grows down from the end of the area.
+
+| Offset | Bytes | Field | Valid values |
+| ---: | ---: | --- | --- |
+| 0 | 2 | Slot count `n` | `8 + 4n` must not exceed the heap start |
+| 2 | 2 | Heap start | From the directory end through the area size |
+| 4 | 4 | Reserved | Zero |
+| 8 | `4n` | Slot directory | One entry per record, in logical order |
+
+Each slot entry is a 2-byte record offset followed by a 2-byte record length. A record lies at or after the heap start and ends at or before the area end. Records do not overlap. A zero-length record may share its offset with another record. Records can be stored in the heap in any order. Logical order comes from the directory.
+
+Every byte outside the header, the directory and the live records is zero. Deleting or shrinking a record zeroes the freed bytes, which remain as fragments inside the heap until compaction. The decoder rejects a directory that runs past the heap start, a heap start outside the area, out-of-bounds or overlapping records, nonzero reserved bytes and nonzero free space.
+
+- Free space is the area size minus the header, the directory and the live record bytes, which equals the contiguous gap plus the fragments.
+- An insert needs the record length plus 4 bytes of free space. When the contiguous gap between the directory and the heap is too small, the area compacts first.
+- Compaction rewrites the records against the end of the area in directory order and zeroes the rest.
+- An update that does not grow a record rewrites it in place. A larger record is relocated, and the old bytes count as free space for the size check.
+- A record that cannot fit returns `PageFull` and leaves the area unchanged. A slot index outside the directory returns `SlotOutOfRange`.
+
+## B+ tree node
+
+Each tree node fills one page payload of exactly 8,160 bytes. The payload is a 24-byte node header followed by an 8,136-byte slotted area.
+
+| Offset | Bytes | Field | Valid values |
+| ---: | ---: | --- | --- |
+| 0 | 1 | Kind | `1` for a leaf, `2` for an interior node |
+| 1 | 1 | Reserved | Zero |
+| 2 | 2 | Level | `0` for leaves and nonzero for interior nodes |
+| 4 | 4 | Reserved | Zero |
+| 8 | 8 | Link page identifier | See below |
+| 16 | 8 | Link allocation generation | See below |
+| 24 | 8,136 | Slotted area | Node records in strictly ascending key order |
+
+A link is a page reference. Identifier and generation are either both nonzero or both zero, meaning no link. In a leaf, the link is the right sibling, and the rightmost leaf has no link. In an interior node, the link is the leftmost child and must be present.
+
+Records compare keys as unsigned bytes in lexicographic order. Every record starts with a 2-byte key length of at most 1,024, followed by the key.
+
+- A leaf record continues with the value, which takes the rest of the record and is at most 2,048 bytes.
+- An interior record continues with a 16-byte child reference, an 8-byte identifier and an 8-byte generation, both nonzero. An interior node has at least one record.
+
+In an interior node with leftmost child `c0` and records `(k1, c1)` through `(kn, cn)`, `c0` holds keys below `k1` and `ci` holds keys greater than or equal to `ki` and below `k(i+1)`, or below the parent's upper bound for `cn`. A child's level is exactly one less than its parent's, so every leaf is at the same depth.
+
+## Tree operations
+
+- The maximum key and value sizes ensure that two maximum leaf records, or three maximum interior records with their slots, fit in one node. An overflowing node can therefore always split into two halves that fit. Compile-time assertions check this bound.
+- A split chooses the point that minimizes the larger half. A leaf split copies the first key of the right half into the parent and links the left leaf to the new right leaf. An interior split moves the middle record up. The record's child becomes the new right node's leftmost child.
+- The root page never moves. When the root splits, its two halves move to new pages and the root becomes an interior node one level higher.
+- Before splitting, an insert checks that the pager can supply one page per tree level plus one. Otherwise it returns `LimitExceeded` without changing the tree.
+- Deletion removes the leaf record only. Nodes are not merged or redistributed and the root does not shrink, so leaves may be empty. Separators and sibling links remain valid. Range scans skip empty leaves.
+- Range scans descend to the lower bound, then follow sibling links. Each scan visits at most as many leaves as the pager has allocated, and it reports corruption when sibling keys are out of order.
+- The validator decodes every reachable page. It checks key order, separator bounds, levels, single reachability and the sibling chain. It reports the height, page counts and entry count.
