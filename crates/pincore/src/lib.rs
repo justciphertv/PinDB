@@ -8,6 +8,7 @@ pub mod file_pager;
 pub mod file_pages;
 pub mod format;
 pub mod pager;
+pub mod recovery_boundary;
 pub mod slotted;
 pub mod wal;
 pub mod wal_file;

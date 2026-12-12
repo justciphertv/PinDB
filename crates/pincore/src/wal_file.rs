@@ -14,6 +14,7 @@ use pindb_types::Error;
 
 use crate::{
     format::crc32c,
+    recovery_boundary::RecoveryBoundary,
     wal::{
         BatchMetadata, BatchRead, DecodedBatch, HEADER_SIZE as BATCH_HEADER_SIZE, PageFrame,
         WalIdentity, decode_batch, decode_batch_header, encode_batch,
@@ -22,7 +23,7 @@ use crate::{
 
 const FILE_MAGIC: &[u8; 4] = b"PNWL";
 const FILE_VERSION: u16 = 1;
-const FILE_HEADER_SIZE: usize = 52;
+pub(crate) const FILE_HEADER_SIZE: usize = 52;
 const CHECKPOINT_MAGIC: &[u8; 4] = b"PNWK";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +41,10 @@ pub struct WalCheckpoint {
 }
 
 pub(crate) enum WalRecord<'bytes> {
-    Batch(DecodedBatch<'bytes>),
+    Batch {
+        batch: DecodedBatch<'bytes>,
+        end: u64,
+    },
     Checkpoint(WalCheckpoint),
 }
 
@@ -156,6 +160,32 @@ impl WalFile {
         Self::open_with(path, expected, |_| Ok(()))
     }
 
+    /// Opens the WAL only if it includes the exact independently recorded
+    /// commit boundary. The caller supplies the boundary for this generation.
+    pub fn open_with_boundary(
+        path: impl AsRef<Path>,
+        expected: WalStart,
+        boundary: RecoveryBoundary,
+    ) -> Result<Self, WalFileError> {
+        let mut found = false;
+        let file = Self::open_with(path, expected, |record| {
+            if let WalRecord::Batch { batch, end } = record
+                && end == boundary.wal_end
+                && batch.commit_lsn() == boundary.commit_lsn
+                && batch.metadata().commit_sequence == boundary.commit_sequence
+            {
+                found = true;
+            }
+            Ok::<(), WalFileError>(())
+        })?;
+        if !found {
+            return Err(
+                Error::Corruption("WAL does not contain the recorded recovery boundary").into(),
+            );
+        }
+        Ok(file)
+    }
+
     pub(crate) fn open_with<E: From<WalFileError>>(
         path: impl AsRef<Path>,
         expected: WalStart,
@@ -187,7 +217,7 @@ impl WalFile {
             .seek(SeekFrom::Start(state.end))
             .map_err(WalFileError::from)?;
         state.scan_records(&mut self.file, |record| match record {
-            WalRecord::Batch(batch) => visit(batch),
+            WalRecord::Batch { batch, .. } => visit(batch),
             WalRecord::Checkpoint(_) => Ok(()),
         })?;
         Ok(())
@@ -225,6 +255,21 @@ impl WalFile {
             .append(&mut self.file, transaction_id, pages, |file| {
                 file.sync_all()
             })
+    }
+
+    /// Appends and syncs one batch, returning the boundary for the recovery journal.
+    pub fn append_with_boundary(
+        &mut self,
+        transaction_id: u64,
+        pages: &[PageFrame<'_>],
+    ) -> Result<(BatchMetadata, RecoveryBoundary), WalFileError> {
+        let metadata = self.append(transaction_id, pages)?;
+        let boundary = RecoveryBoundary {
+            wal_end: self.state.end,
+            commit_lsn: metadata.first_lsn + pages.len() as u64,
+            commit_sequence: metadata.commit_sequence,
+        };
+        Ok((metadata, boundary))
     }
 }
 
@@ -335,7 +380,7 @@ impl WalState {
                 return Err(WalFileError::IncompleteTail { offset: self.end }.into());
             };
             self.record_commit(batch.commit_lsn(), position.commit_sequence);
-            visit(WalRecord::Batch(batch))?;
+            visit(WalRecord::Batch { batch, end })?;
             self.end = end;
         }
     }

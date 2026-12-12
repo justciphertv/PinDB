@@ -92,3 +92,13 @@ A checkpoint is a 64-byte record between batches. It covers the preceding commit
 The writer holds both locks and syncs the tree file before appending and syncing the checkpoint. A checkpoint before the first commit emits no record. Requesting a checkpoint again at the same position returns the existing checkpoint. A checkpoint transfer or sync failure makes the handle unusable and leaves the outcome uncertain. Recovery may use a complete checkpoint found after an ambiguous sync because the main-file sync preceded the checkpoint write.
 
 Recovery checks that each checkpoint names the preceding committed position and the physical extent derived from the log. The last checkpoint defines where applying page images begins. The main file must contain at least its complete slots. Replaying the suffix depends on the synced checkpointed pages remaining intact. Validation still checks every slot in the recovered main file. WAL truncation and durable detection of a rolled-back file or log require a separate protocol.
+
+## Standalone recovery-boundary journal
+
+The journal is a separate, exclusively locked file with three 8,192-byte slots. Slot 1 holds a checksummed binding page at generation 1. Its payload uses the WAL generation header layout with magic `PNWR`. Slots 2 and 3 alternate as the boundary advances. Each checksummed record includes the same binding, the WAL byte offset immediately after a complete batch, the batch's commit marker LSN, and its commit sequence. Generation 1 records an empty boundary in slot 2. The other slot starts blank.
+
+An advance writes the next generation to the inactive slot and syncs the journal before making it current. Reopen chooses the newest valid record. When both slots are valid, their generations must be consecutive and their positions must advance. A torn write confined to the inactive slot leaves the preceding valid copy available. Checksums detect accidental corruption. This protocol assumes a synced slot remains readable and does not detect rollback of the journal itself or repair damage to both slots.
+
+`WalFile::append_with_boundary` returns the exact boundary after a successful WAL sync. `RecoveryJournal::advance` records that boundary. `WalFile::open_with_boundary` checks that the exact batch still exists in the expected WAL generation before returning the handle. This detects an older valid WAL prefix when the journal still records a later batch. The WAL is fully validated and left intact on failure.
+
+The primitives are available independently. The tree commit and recovery paths still use the original two-file protocol. Integrating the journal, ensuring durable publication of its filename, and recycling WAL generations are pending.

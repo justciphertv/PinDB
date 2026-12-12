@@ -137,7 +137,7 @@ impl WalTree {
         };
         let mut wal = WalFile::open_with(wal_path, expected, |record| {
             match record {
-                WalRecord::Batch(batch) => {
+                WalRecord::Batch { batch, .. } => {
                     for frame in batch.frames() {
                         extent.include(frame.id)?;
                     }
