@@ -15,9 +15,10 @@ use std::{
 
 use pindb_types::{Error, PageGeneration, PageId};
 
-use crate::format::{PAGE_SIZE, decode_page, encode_page};
+use crate::format::{PAGE_SIZE, PageImage, decode_page, encode_page};
 
 const FILE_PAGE_SIZE: u64 = PAGE_SIZE as u64;
+pub(crate) const MAX_FILE_PAGES: u64 = i64::MAX as u64 / FILE_PAGE_SIZE;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -128,6 +129,24 @@ impl FilePageStore {
         self.state.write(&mut self.file, id, generation, payload)
     }
 
+    pub(crate) fn ensure_open(&self) -> Result<(), FilePageError> {
+        self.state.ensure_open()
+    }
+
+    pub(crate) fn read_image(&mut self, id: PageId) -> Result<PageImage, FilePageError> {
+        self.state.read_image(&mut self.file, id)
+    }
+
+    /// Writes an allocator transition whose old slot and new image have
+    /// already been checked by the caller.
+    pub(crate) fn write_image(
+        &mut self,
+        id: PageId,
+        image: &PageImage,
+    ) -> Result<(), FilePageError> {
+        self.state.write_image(&mut self.file, id, image)
+    }
+
     /// Requests synchronization of file content and metadata.
     pub fn sync(&mut self) -> Result<(), FilePageError> {
         self.state.sync(|| self.file.sync_all())
@@ -168,18 +187,19 @@ impl PageFileState {
         id: PageId,
         generation: PageGeneration,
     ) -> Result<Vec<u8>, FilePageError> {
-        self.ensure_open()?;
-        if id.get() > self.page_count {
-            return Err(Error::PageNotFound(id).into());
-        }
-        let image = Self::read_image(file, id)?;
+        let image = self.read_image(file, id)?;
         Ok(decode_page(&image, id, generation)?.payload.to_vec())
     }
 
     fn read_image(
+        &self,
         file: &mut (impl Read + Seek),
         id: PageId,
-    ) -> Result<[u8; PAGE_SIZE], FilePageError> {
+    ) -> Result<PageImage, FilePageError> {
+        self.ensure_open()?;
+        if id.get() > self.page_count {
+            return Err(Error::PageNotFound(id).into());
+        }
         let mut image = [0; PAGE_SIZE];
         file.seek(SeekFrom::Start(page_offset(id)?))?;
         match file.read_exact(&mut image) {
@@ -199,22 +219,34 @@ impl PageFileState {
         payload: &[u8],
     ) -> Result<(), FilePageError> {
         self.ensure_open()?;
+        self.write_offset(id)?;
+        let image = encode_page(id, generation, payload)?;
+        if id.get() <= self.page_count {
+            decode_page(&self.read_image(file, id)?, id, generation)?;
+        }
+        self.write_image(file, id, &image)
+    }
+
+    fn write_image(
+        &mut self,
+        file: &mut (impl Write + Seek),
+        id: PageId,
+        image: &PageImage,
+    ) -> Result<(), FilePageError> {
+        self.ensure_open()?;
+        let offset = self.write_offset(id)?;
+        file.seek(SeekFrom::Start(offset))?;
+        self.record_write_result(file.write_all(image))?;
+        self.page_count = self.page_count.max(id.get());
+        Ok(())
+    }
+
+    fn write_offset(&self, id: PageId) -> Result<u64, FilePageError> {
         let offset = page_offset(id)?;
-        let appending = id.get() == self.page_count + 1;
-        if !appending && id.get() > self.page_count {
+        if id.get() > self.page_count + 1 {
             return Err(Error::PageNotFound(id).into());
         }
-        let image = encode_page(id, generation, payload)?;
-        if !appending {
-            decode_page(&Self::read_image(file, id)?, id, generation)?;
-        }
-
-        file.seek(SeekFrom::Start(offset))?;
-        self.record_write_result(file.write_all(&image))?;
-        if appending {
-            self.page_count = id.get();
-        }
-        Ok(())
+        Ok(offset)
     }
 
     fn sync(&mut self, sync: impl FnOnce() -> io::Result<()>) -> Result<(), FilePageError> {
@@ -241,7 +273,7 @@ fn page_offset(id: PageId) -> Result<u64, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         fs,
@@ -250,13 +282,13 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    struct TempFile {
+    pub(crate) struct TempFile {
         directory: PathBuf,
-        path: PathBuf,
+        pub(crate) path: PathBuf,
     }
 
     impl TempFile {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             loop {
                 let serial = NEXT.fetch_add(1, Ordering::Relaxed);

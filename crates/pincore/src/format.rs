@@ -13,6 +13,7 @@ pub const MAX_PAYLOAD_SIZE: usize = PAGE_SIZE - HEADER_SIZE;
 const MAGIC: &[u8; 4] = b"PINP";
 const VERSION: u16 = 1;
 const DATA_PAGE: u8 = 1;
+const FREE_PAGE: u8 = 2;
 
 pub type PageImage = [u8; PAGE_SIZE];
 
@@ -21,7 +22,26 @@ pub struct DecodedPage<'image> {
     pub payload: &'image [u8],
 }
 
+pub(crate) struct DecodedSlot<'image> {
+    pub generation: PageGeneration,
+    /// A free slot has no payload. An empty live page has an empty slice.
+    pub payload: Option<&'image [u8]>,
+}
+
 pub fn encode_page(id: PageId, generation: PageGeneration, payload: &[u8]) -> Result<PageImage> {
+    encode_slot(id, generation, DATA_PAGE, payload)
+}
+
+pub(crate) fn encode_free_slot(id: PageId, generation: PageGeneration) -> Result<PageImage> {
+    encode_slot(id, generation, FREE_PAGE, &[])
+}
+
+fn encode_slot(
+    id: PageId,
+    generation: PageGeneration,
+    kind: u8,
+    payload: &[u8],
+) -> Result<PageImage> {
     if payload.len() > MAX_PAYLOAD_SIZE {
         return Err(Error::LimitExceeded);
     }
@@ -29,7 +49,7 @@ pub fn encode_page(id: PageId, generation: PageGeneration, payload: &[u8]) -> Re
     let mut image = [0; PAGE_SIZE];
     image[..4].copy_from_slice(MAGIC);
     image[4..6].copy_from_slice(&VERSION.to_le_bytes());
-    image[6] = DATA_PAGE;
+    image[6] = kind;
     image[8..16].copy_from_slice(&id.get().to_le_bytes());
     image[16..24].copy_from_slice(&generation.get().to_le_bytes());
     image[24..CHECKSUM_OFFSET].copy_from_slice(&length.to_le_bytes());
@@ -44,6 +64,17 @@ pub fn decode_page(
     expected_id: PageId,
     expected_generation: PageGeneration,
 ) -> Result<DecodedPage<'_>> {
+    let slot = decode_slot(bytes, expected_id)?;
+    let payload = slot
+        .payload
+        .ok_or(Error::Corruption("expected live page"))?;
+    if slot.generation != expected_generation {
+        return Err(Error::Corruption("unexpected allocation generation"));
+    }
+    Ok(DecodedPage { payload })
+}
+
+pub(crate) fn decode_slot(bytes: &[u8], expected_id: PageId) -> Result<DecodedSlot<'_>> {
     let image = <&PageImage>::try_from(bytes).map_err(|_| Error::Corruption("wrong page size"))?;
     if &image[..4] != MAGIC {
         return Err(Error::Corruption("invalid page magic"));
@@ -56,26 +87,28 @@ pub fn decode_page(
     if page_checksum(image) != checksum {
         return Err(Error::Corruption("page checksum mismatch"));
     }
-    if image[6] != DATA_PAGE || image[7] != 0 {
+    if !matches!(image[6], DATA_PAGE | FREE_PAGE) || image[7] != 0 {
         return Err(Error::Corruption("invalid page kind or flags"));
     }
     if u64::from_le_bytes(read_field(image, 8)?) != expected_id.get() {
         return Err(Error::Corruption("unexpected page identifier"));
     }
-    if u64::from_le_bytes(read_field(image, 16)?) != expected_generation.get() {
-        return Err(Error::Corruption("unexpected allocation generation"));
-    }
+    let generation = PageGeneration::new(u64::from_le_bytes(read_field(image, 16)?))
+        .ok_or(Error::Corruption("zero allocation generation"))?;
     let length = u32::from_le_bytes(read_field(image, 24)?);
     let length =
         usize::try_from(length).map_err(|_| Error::Corruption("invalid payload length"))?;
-    if length > MAX_PAYLOAD_SIZE {
+    if length > MAX_PAYLOAD_SIZE || (image[6] == FREE_PAGE && length != 0) {
         return Err(Error::Corruption("invalid payload length"));
     }
     let (payload, padding) = image[HEADER_SIZE..].split_at(length);
     if padding.iter().any(|&byte| byte != 0) {
         return Err(Error::Corruption("nonzero page padding"));
     }
-    Ok(DecodedPage { payload })
+    Ok(DecodedSlot {
+        generation,
+        payload: (image[6] == DATA_PAGE).then_some(payload),
+    })
 }
 
 fn read_field<const WIDTH: usize>(image: &PageImage, offset: usize) -> Result<[u8; WIDTH]> {
@@ -106,6 +139,28 @@ fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use pindb_types::PageId;
+
+    #[test]
+    fn free_slots_require_empty_payload_and_a_nonzero_generation() {
+        let id = PageId::new(1).unwrap();
+        let generation = PageGeneration::INITIAL;
+        let image = encode_free_slot(id, generation).unwrap();
+        let slot = decode_slot(&image, id).unwrap();
+        assert_eq!(slot.generation, generation);
+        assert_eq!(slot.payload, None);
+        assert!(decode_page(&image, id, generation).is_err());
+
+        for offset in [16, 24, HEADER_SIZE] {
+            let mut malformed = image;
+            malformed[offset] ^= 1;
+            let checksum = page_checksum(&malformed);
+            malformed[CHECKSUM_OFFSET..HEADER_SIZE].copy_from_slice(&checksum.to_le_bytes());
+            assert!(matches!(
+                decode_slot(&malformed, id),
+                Err(Error::Corruption(_))
+            ));
+        }
+    }
 
     #[test]
     fn page_round_trips_with_pinned_geometry() {
