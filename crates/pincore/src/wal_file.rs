@@ -191,19 +191,30 @@ impl WalFile {
         })
     }
 
-    pub(crate) fn open_with<E: From<WalFileError>>(
+    fn open_with<E: From<WalFileError>>(
         path: impl AsRef<Path>,
+        expected: WalStart,
+        boundary: Option<RecoveryBoundary>,
+        tail: TailPolicy,
+        visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let file = Self::lock_existing(path)?;
+        Self::inspect_locked(file, expected, boundary, tail, visit)
+    }
+
+    pub(crate) fn lock_existing(path: impl AsRef<Path>) -> Result<File, WalFileError> {
+        let file = File::options().read(true).write(true).open(path)?;
+        lock(&file)?;
+        Ok(file)
+    }
+
+    pub(crate) fn inspect_locked<E: From<WalFileError>>(
+        mut file: File,
         expected: WalStart,
         boundary: Option<RecoveryBoundary>,
         tail: TailPolicy,
         mut visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(WalFileError::from)?;
-        lock(&file)?;
         let mut found = boundary.is_none();
         let state = WalState::scan(&mut file, expected, tail, |record| {
             found |= record.commit_boundary() == boundary;
@@ -216,6 +227,39 @@ impl WalFile {
             .into());
         }
         Ok(Self { file, state })
+    }
+
+    /// Reserves the alternate WAL name and lock for the lifetime of the tree.
+    pub(crate) fn create_standby(path: impl AsRef<Path>) -> Result<File, WalFileError> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        lock(&file)?;
+        file.sync_all()?;
+        Ok(file)
+    }
+
+    pub(crate) fn prepare_successor(file: &mut File, start: WalStart) -> Result<(), WalFileError> {
+        let header = encode_file_header(start)?;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// The journal has durably selected the successor. Both locks stay held.
+    pub(crate) fn switch_to(&mut self, standby: &mut File, start: WalStart) {
+        std::mem::swap(&mut self.file, standby);
+        self.state = WalState::new(start);
+    }
+
+    pub(crate) fn retire(file: &File) -> Result<(), WalFileError> {
+        file.set_len(0)?;
+        file.sync_all()?;
+        Ok(())
     }
 
     /// Called only after recovery checks the complete prefix and the tree extent.

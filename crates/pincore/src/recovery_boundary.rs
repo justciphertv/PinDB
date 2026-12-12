@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-//! An independent, two-slot journal for a WAL generation's recovery boundary.
+//! An independent, two-slot journal for the active WAL and its recovery boundary.
 //!
 //! The caller syncs the WAL before advancing this journal. On recovery it
 //! must verify the stored offset and position against the same complete batch.
@@ -11,14 +11,16 @@ use std::path::Path;
 use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
-    file_pages::{FilePageError, FilePageStore},
+    file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     format::{PAGE_SIZE, PageImage, decode_slot, encode_page},
-    wal_file::{FILE_HEADER_SIZE, WalStart, encode_generation_header},
+    wal::WalIdentity,
+    wal_file::{FILE_HEADER_SIZE, WalPosition, WalStart, encode_generation_header},
 };
 
 const JOURNAL_MAGIC: &[u8; 4] = b"PNWR";
 const SLOT_COUNT: u64 = 3;
 const POSITION_SIZE: usize = 24;
+const GENERATION_SIZE: usize = 32;
 
 /// Identifies the end of a complete commit batch in the bound WAL generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,9 +37,26 @@ pub struct RecoveryJournal {
     active: Record,
 }
 
+/// The selected generation starts from the tree extent synced at rotation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ActiveGeneration {
+    pub(crate) start: WalStart,
+    pub(crate) base_slots: u64,
+}
+
+impl ActiveGeneration {
+    fn original(start: WalStart) -> Self {
+        Self {
+            start,
+            base_slots: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Record {
     generation: PageGeneration,
+    active: ActiveGeneration,
     boundary: Option<RecoveryBoundary>,
 }
 
@@ -60,6 +79,7 @@ impl RecoveryJournal {
             start,
             active: Record {
                 generation,
+                active: ActiveGeneration::original(start),
                 boundary: None,
             },
         })
@@ -94,7 +114,7 @@ impl RecoveryJournal {
     /// batch. If the journal write or sync fails, reopen to determine its state.
     pub fn advance(&mut self, boundary: RecoveryBoundary) -> Result<(), FilePageError> {
         let previous = self.current()?;
-        validate_boundary(self.start, boundary)?;
+        validate_boundary(self.active.active.start, boundary)?;
         if previous == Some(boundary) {
             // A previous opener may have observed a complete update after an
             // ambiguous sync. Sync it before acknowledging the same boundary.
@@ -103,12 +123,44 @@ impl RecoveryJournal {
         if previous.is_some_and(|previous| !follows(boundary, previous)) {
             return Err(Error::Corruption("recovery boundary regressed").into());
         }
+        self.publish(self.active.active, Some(boundary))
+    }
+
+    pub(crate) fn active_generation(&self) -> Result<ActiveGeneration, FilePageError> {
+        self.store.ensure_open()?;
+        Ok(self.active.active)
+    }
+
+    pub(crate) fn sync_selected(&mut self) -> Result<(), FilePageError> {
+        self.store.sync()
+    }
+
+    /// The caller has synced the checkpointed tree and the successor header.
+    pub(crate) fn activate(&mut self, active: ActiveGeneration) -> Result<(), FilePageError> {
+        self.store.ensure_open()?;
+        validate_generation(self.start, active)?;
+        if !is_successor(self.active, active) {
+            return Err(Error::Corruption("invalid recovery journal generation switch").into());
+        }
+        self.publish(active, None)
+    }
+
+    fn publish(
+        &mut self,
+        active: ActiveGeneration,
+        boundary: Option<RecoveryBoundary>,
+    ) -> Result<(), FilePageError> {
         let generation = self
             .active
             .generation
             .checked_next()
             .ok_or(Error::LimitExceeded)?;
-        let image = encode_record(self.start, generation, Some(boundary))?;
+        let record = Record {
+            generation,
+            active,
+            boundary,
+        };
+        let image = encode_generation_record(self.start, record)?;
         let result = self
             .store
             .write_image(slot_for(generation), &image)
@@ -117,10 +169,7 @@ impl RecoveryJournal {
             self.store.require_reopen();
             return Err(error);
         }
-        self.active = Record {
-            generation,
-            boundary: Some(boundary),
-        };
+        self.active = record;
         Ok(())
     }
 }
@@ -134,16 +183,54 @@ fn encode_record(
     generation: PageGeneration,
     boundary: Option<RecoveryBoundary>,
 ) -> Result<PageImage, Error> {
-    let mut payload = [0; FILE_HEADER_SIZE + POSITION_SIZE];
-    let (binding, position) = payload.split_at_mut(FILE_HEADER_SIZE);
-    binding.copy_from_slice(&encode_generation_header(start, JOURNAL_MAGIC)?);
-    if let Some(boundary) = boundary {
-        validate_boundary(start, boundary)?;
+    encode_generation_record(
+        start,
+        Record {
+            generation,
+            active: ActiveGeneration::original(start),
+            boundary,
+        },
+    )
+}
+
+fn encode_generation_record(start: WalStart, record: Record) -> Result<PageImage, Error> {
+    let mut payload = [0; FILE_HEADER_SIZE + POSITION_SIZE + GENERATION_SIZE];
+    payload[..FILE_HEADER_SIZE].copy_from_slice(&encode_generation_header(start, JOURNAL_MAGIC)?);
+    let position_end = FILE_HEADER_SIZE + POSITION_SIZE;
+    let position = &mut payload[FILE_HEADER_SIZE..position_end];
+    if let Some(boundary) = record.boundary {
+        validate_boundary(record.active.start, boundary)?;
         position[..8].copy_from_slice(&boundary.wal_end.to_le_bytes());
         position[8..16].copy_from_slice(&boundary.commit_lsn.to_le_bytes());
         position[16..].copy_from_slice(&boundary.commit_sequence.to_le_bytes());
     }
-    encode_page(slot_for(generation), generation, &payload)
+    // The original generation keeps the old journal representation. The
+    // extension is present only after the first durable generation switch.
+    let len = if record.active == ActiveGeneration::original(start) {
+        position_end
+    } else {
+        let active = record.active;
+        let fields = [
+            active.start.identity.epoch,
+            active.start.position.first_lsn,
+            active.start.position.commit_sequence,
+            active.base_slots,
+        ];
+        for (output, value) in payload[position_end..]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(fields)
+        {
+            *output = value.to_le_bytes();
+        }
+        payload.len()
+    };
+    encode_page(
+        slot_for(record.generation),
+        record.generation,
+        &payload[..len],
+    )
 }
 
 fn read_record(
@@ -160,33 +247,96 @@ fn read_record(
     let payload = slot
         .payload
         .ok_or(Error::Corruption("free recovery journal slot"))?;
-    if slot_for(slot.generation) != id || payload.len() != FILE_HEADER_SIZE + POSITION_SIZE {
+    let position_end = FILE_HEADER_SIZE + POSITION_SIZE;
+    if slot_for(slot.generation) != id
+        || !(payload.len() == position_end || payload.len() == position_end + GENERATION_SIZE)
+    {
         return Err(Error::Corruption("invalid recovery journal record layout").into());
     }
-    let (binding, position) = payload.split_at(FILE_HEADER_SIZE);
+    let (binding, rest) = payload.split_at(FILE_HEADER_SIZE);
     if binding != expected {
         return Err(Error::Corruption("recovery journal slot binding mismatch").into());
     }
-    let boundary = if slot.generation == PageGeneration::INITIAL {
-        if position != [0; POSITION_SIZE] {
-            return Err(Error::Corruption("initial recovery boundary must be empty").into());
+    let (position, generation) = rest.split_at(POSITION_SIZE);
+    let active = if generation.is_empty() {
+        ActiveGeneration::original(start)
+    } else {
+        let [epoch, lsn, sequence, base] = read_fields::<4>(generation);
+        ActiveGeneration {
+            start: WalStart {
+                identity: WalIdentity {
+                    epoch,
+                    ..start.identity
+                },
+                position: WalPosition {
+                    first_lsn: lsn,
+                    commit_sequence: sequence,
+                },
+            },
+            base_slots: base,
+        }
+    };
+    validate_generation(start, active)?;
+    let [wal_end, commit_lsn, commit_sequence] = read_fields::<3>(position);
+    let boundary = if [wal_end, commit_lsn, commit_sequence] == [0; 3] {
+        if active == ActiveGeneration::original(start) && slot.generation != PageGeneration::INITIAL
+        {
+            return Err(
+                Error::Corruption("empty recovery boundary outside initial generation").into(),
+            );
         }
         None
     } else {
-        let [end, lsn, sequence] = <&[[u8; 8]; 3]>::try_from(position.as_chunks::<8>().0)
-            .expect("fixed recovery boundary fields");
+        if slot.generation == PageGeneration::INITIAL {
+            return Err(Error::Corruption("initial recovery boundary must be empty").into());
+        }
         let boundary = RecoveryBoundary {
-            wal_end: u64::from_le_bytes(*end),
-            commit_lsn: u64::from_le_bytes(*lsn),
-            commit_sequence: u64::from_le_bytes(*sequence),
+            wal_end,
+            commit_lsn,
+            commit_sequence,
         };
-        validate_boundary(start, boundary)?;
+        validate_boundary(active.start, boundary)?;
         Some(boundary)
     };
+    if slot.generation == PageGeneration::INITIAL && active != ActiveGeneration::original(start) {
+        return Err(Error::Corruption("initial journal slot names a successor").into());
+    }
     Ok(Some(Record {
         generation: slot.generation,
+        active,
         boundary,
     }))
+}
+
+fn read_fields<const COUNT: usize>(bytes: &[u8]) -> [u64; COUNT] {
+    let fields =
+        <&[[u8; 8]; COUNT]>::try_from(bytes.as_chunks::<8>().0).expect("fixed journal fields");
+    fields.map(u64::from_le_bytes)
+}
+
+fn validate_generation(original: WalStart, active: ActiveGeneration) -> Result<(), Error> {
+    if active == ActiveGeneration::original(original) {
+        return Ok(());
+    }
+    active.start.validate()?;
+    if active.start.identity.database_id != original.identity.database_id
+        || active.start.identity.epoch <= original.identity.epoch
+        || active.start.position.first_lsn <= original.position.first_lsn
+        || active.start.position.commit_sequence <= original.position.commit_sequence
+        || !(2..=MAX_FILE_PAGES).contains(&active.base_slots)
+    {
+        return Err(Error::Corruption("invalid active WAL generation"));
+    }
+    Ok(())
+}
+
+fn is_successor(older: Record, newer: ActiveGeneration) -> bool {
+    older.boundary.is_some_and(|last| {
+        older.active.start.identity.epoch.checked_add(1) == Some(newer.start.identity.epoch)
+            && last.commit_lsn.checked_add(1) == Some(newer.start.position.first_lsn)
+            && last.commit_sequence.checked_add(1) == Some(newer.start.position.commit_sequence)
+            && newer.base_slots >= older.active.base_slots.max(2)
+    })
 }
 
 fn choose_record(left: Option<Record>, right: Option<Record>) -> Result<Record, Error> {
@@ -199,9 +349,13 @@ fn choose_record(left: Option<Record>, right: Option<Record>) -> Result<Record, 
             } else {
                 (right, left)
             };
-            let valid_order = newer
-                .boundary
-                .is_some_and(|newer| older.boundary.is_none_or(|older| follows(newer, older)));
+            let valid_order = if newer.active == older.active {
+                newer
+                    .boundary
+                    .is_some_and(|newer| older.boundary.is_none_or(|older| follows(newer, older)))
+            } else {
+                newer.boundary.is_none() && is_successor(older, newer.active)
+            };
             if older.generation.checked_next() != Some(newer.generation) || !valid_order {
                 return Err(Error::Corruption("recovery journal slots disagree"));
             }
@@ -230,9 +384,7 @@ fn follows(newer: RecoveryBoundary, older: RecoveryBoundary) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        file_pages::tests::TempFile, format::PAGE_SIZE, wal::WalIdentity, wal_file::WalPosition,
-    };
+    use crate::{file_pages::tests::TempFile, format::PAGE_SIZE};
     use std::{
         fs,
         io::{Seek, SeekFrom, Write},

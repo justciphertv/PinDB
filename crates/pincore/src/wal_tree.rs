@@ -8,7 +8,9 @@
 //! Recovery checks the recorded boundary before applying the logged bytes.
 
 use std::{
-    fmt, io,
+    fmt,
+    fs::File,
+    io,
     ops::Bound,
     path::{Path, PathBuf},
 };
@@ -20,7 +22,7 @@ use crate::{
     file_pager::{FilePager, PreparedStage, StagedPager},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::PageRef,
-    recovery_boundary::{RecoveryBoundary, RecoveryJournal},
+    recovery_boundary::{ActiveGeneration, RecoveryBoundary, RecoveryJournal},
     wal::{BatchMetadata, MAX_BATCH_PAGES, PageFrame},
     wal_file::{
         TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
@@ -30,7 +32,8 @@ use crate::{
 
 const BINDING_ID: u64 = 1;
 const ROOT_ID: u64 = 2;
-const BINDING_MAGIC: &[u8; 4] = b"PNWJ";
+const BINDING_MAGIC: &[u8; 4] = b"PNWG";
+const LEGACY_BINDING_MAGIC: &[u8; 4] = b"PNWJ";
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -38,6 +41,7 @@ pub enum WalTreeError {
     Page(FilePageError),
     Wal(WalFileError),
     Journal(FilePageError),
+    RotationUnavailable,
     /// The batch is synced but the recovery boundary update failed.
     BoundaryUpdateFailed {
         commit: BatchMetadata,
@@ -56,6 +60,9 @@ impl fmt::Display for WalTreeError {
             Self::Page(error) => error.fmt(formatter),
             Self::Wal(error) => error.fmt(formatter),
             Self::Journal(error) => write!(formatter, "recovery journal: {error}"),
+            Self::RotationUnavailable => {
+                formatter.write_str("this tree format does not reserve an alternate WAL")
+            }
             Self::BoundaryUpdateFailed { commit, source } => write!(
                 formatter,
                 "WAL commit {} requires recovery after a journal update failure ({source})",
@@ -78,6 +85,7 @@ impl std::error::Error for WalTreeError {
             | Self::BoundaryUpdateFailed { source: error, .. }
             | Self::RecoveryRequired { source: error, .. } => Some(error),
             Self::Wal(error) => Some(error),
+            Self::RotationUnavailable => None,
         }
     }
 }
@@ -94,17 +102,18 @@ impl From<WalFileError> for WalTreeError {
     }
 }
 
-/// Owns one tree, its write-ahead log and an independent recovery journal.
+/// Owns one tree, its WAL files and an independent recovery journal.
 /// Reopen validates the bound files before applying any logged changes.
 pub struct WalTree {
     tree: BTree,
     pager: FilePager,
     wal: WalFile,
     journal: RecoveryJournal,
+    standby: Option<File>,
 }
 
 impl WalTree {
-    /// Creates and syncs the tree, WAL and recovery journal.
+    /// Creates and syncs the tree, both WAL files and the recovery journal.
     /// If creation fails, any files already initialized may remain.
     pub fn create(
         main_path: impl AsRef<Path>,
@@ -116,10 +125,14 @@ impl WalTree {
         let capacity = file_capacity(max_pages)?;
         let wal_path = wal_path.as_ref();
         let boundary_path = journal_path(wal_path);
-        if main_path.as_ref() == wal_path || main_path.as_ref() == boundary_path {
+        let alternate_path = alternate_wal_path(wal_path);
+        if main_path.as_ref() == wal_path
+            || main_path.as_ref() == boundary_path
+            || main_path.as_ref() == alternate_path
+        {
             return Err(FilePageError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "tree, WAL and recovery journal paths must differ",
+                "tree, WAL and journal paths must differ",
             ))
             .into());
         }
@@ -130,15 +143,17 @@ impl WalTree {
         let journal =
             RecoveryJournal::create(boundary_path, start).map_err(WalTreeError::Journal)?;
         let wal = WalFile::create(wal_path, start)?;
+        let standby = Some(WalFile::create_standby(alternate_path)?);
         Ok(Self {
             tree,
             pager,
             wal,
             journal,
+            standby,
         })
     }
 
-    /// Checks all three files against the expected identity and initial position,
+    /// Checks the bound files against the expected identity and initial position,
     /// validates the entire WAL, then applies batches after the last checkpoint.
     pub fn open(
         main_path: impl AsRef<Path>,
@@ -177,7 +192,14 @@ impl WalTree {
             encode_generation_header(expected, BINDING_MAGIC).map_err(WalFileError::from)?;
         let capacity = file_capacity(max_pages)?;
         let (mut store, partial_tail) = FilePageStore::open_for_replay(main_path)?;
-        if store.read(PageId::new(BINDING_ID).unwrap(), PageGeneration::INITIAL)? != binding {
+        let stored_binding =
+            store.read(PageId::new(BINDING_ID).unwrap(), PageGeneration::INITIAL)?;
+        let rotation_enabled = stored_binding == binding;
+        if !rotation_enabled
+            && stored_binding
+                != encode_generation_header(expected, LEGACY_BINDING_MAGIC)
+                    .map_err(WalFileError::from)?
+        {
             return Err(
                 FilePageError::Storage(Error::Corruption("tree and WAL binding mismatch")).into(),
             );
@@ -187,38 +209,59 @@ impl WalTree {
         if original_slots > capacity as u64 {
             return Err(FilePageError::Storage(Error::LimitExceeded).into());
         }
-        // Check the entire history before replay can overwrite any page.
-        let mut extent = ReplayExtent {
-            logical_slots: ROOT_ID,
-            physical_slots: original_slots,
-            capacity: capacity as u64,
-        };
         let wal_path = wal_path.as_ref();
         let mut journal = RecoveryJournal::open(journal_path(wal_path), expected)
             .map_err(WalTreeError::Journal)?;
         let recorded = journal.current().map_err(WalTreeError::Journal)?;
+        let active = journal.active_generation().map_err(WalTreeError::Journal)?;
+        if (!rotation_enabled && active.start != expected) || original_slots < active.base_slots {
+            return Err(FilePageError::Storage(Error::Corruption(
+                "tree file is incompatible with the active WAL generation",
+            ))
+            .into());
+        }
+
+        let primary = WalFile::lock_existing(wal_path)?;
+        let (active_file, standby) = if rotation_enabled {
+            let alternate = WalFile::lock_existing(alternate_wal_path(wal_path))?;
+            if (active.start.identity.epoch - expected.identity.epoch).is_multiple_of(2) {
+                (primary, Some(alternate))
+            } else {
+                (alternate, Some(primary))
+            }
+        } else {
+            (primary, None)
+        };
+
+        // Check the entire active generation before replay can overwrite any page.
+        let mut extent = ReplayExtent {
+            logical_slots: ROOT_ID.max(active.base_slots),
+            physical_slots: original_slots,
+            capacity: capacity as u64,
+        };
         let mut latest = None;
-        let mut wal = WalFile::open_with(wal_path, expected, recorded, tail, |record| {
-            if let Some(boundary) = record.commit_boundary() {
-                latest = Some(boundary);
-            }
-            match record {
-                WalRecord::Batch { batch, .. } => {
-                    for frame in batch.frames() {
-                        extent.include(frame.id)?;
+        let mut wal =
+            WalFile::inspect_locked(active_file, active.start, recorded, tail, |record| {
+                if let Some(boundary) = record.commit_boundary() {
+                    latest = Some(boundary);
+                }
+                match record {
+                    WalRecord::Batch { batch, .. } => {
+                        for frame in batch.frames() {
+                            extent.include(frame.id)?;
+                        }
+                    }
+                    WalRecord::Checkpoint(checkpoint) => {
+                        if checkpoint.page_count != extent.logical_slots {
+                            return Err(FilePageError::Storage(Error::Corruption(
+                                "WAL checkpoint disagrees with tree extent",
+                            ))
+                            .into());
+                        }
                     }
                 }
-                WalRecord::Checkpoint(checkpoint) => {
-                    if checkpoint.page_count != extent.logical_slots {
-                        return Err(FilePageError::Storage(Error::Corruption(
-                            "WAL checkpoint disagrees with tree extent",
-                        ))
-                        .into());
-                    }
-                }
-            }
-            Ok::<(), WalTreeError>(())
-        })?;
+                Ok::<(), WalTreeError>(())
+            })?;
         // Replay starts after the checkpoint, so it cannot supply a missing
         // slot that was already covered by that checkpoint.
         if wal
@@ -248,11 +291,15 @@ impl WalTree {
         if let Some(boundary) = latest {
             wal.sync_for_recovery()?;
             journal.advance(boundary).map_err(WalTreeError::Journal)?;
+        } else {
+            // A complete activation seen after an uncertain sync must be
+            // made durable even when its successor WAL is still empty.
+            journal.sync_selected().map_err(WalTreeError::Journal)?;
         }
 
         // Redo writes full images at fixed offsets. It can replace a torn
         // previous image without decoding it first.
-        wal.visit_batches(expected, |batch| {
+        wal.visit_batches(active.start, |batch| {
             for frame in batch.frames() {
                 store.write_image(frame.id, frame.image)?;
             }
@@ -277,6 +324,7 @@ impl WalTree {
             pager,
             wal,
             journal,
+            standby,
         })
     }
 
@@ -313,6 +361,59 @@ impl WalTree {
                 Err(error.into())
             }
         }
+    }
+
+    /// Checkpoints the current tree and switches to a fresh WAL generation.
+    /// Returns None when the active generation has no committed batch.
+    pub fn rotate_wal(&mut self) -> Result<Option<WalStart>, WalTreeError> {
+        if self.standby.is_none() {
+            return Err(WalTreeError::RotationUnavailable);
+        }
+        let Some(checkpoint) = self.checkpoint()? else {
+            return Ok(None);
+        };
+        let current = self
+            .journal
+            .active_generation()
+            .map_err(WalTreeError::Journal)?;
+        let epoch = current
+            .start
+            .identity
+            .epoch
+            .checked_add(1)
+            .ok_or(WalFileError::Format(Error::LimitExceeded))?;
+        let position = self
+            .wal
+            .next_position()
+            .ok_or(WalFileError::Format(Error::LimitExceeded))?;
+        let start = WalStart {
+            identity: crate::wal::WalIdentity {
+                epoch,
+                ..current.start.identity
+            },
+            position,
+        };
+
+        let standby = self
+            .standby
+            .as_mut()
+            .expect("rotation requires the alternate WAL lock");
+        WalFile::prepare_successor(standby, start)?;
+        if let Err(error) = self.journal.activate(ActiveGeneration {
+            start,
+            base_slots: checkpoint.page_count,
+        }) {
+            // The new selection could be present after an uncertain sync.
+            // Retain both generations until reopen validates the journal.
+            self.pager.require_reopen();
+            return Err(WalTreeError::Journal(error));
+        }
+        self.wal.switch_to(standby, start);
+        if let Err(error) = WalFile::retire(standby) {
+            self.pager.require_reopen();
+            return Err(error.into());
+        }
+        Ok(Some(start))
     }
 
     pub fn insert(
@@ -400,6 +501,12 @@ impl WalTree {
     }
 }
 
+fn alternate_wal_path(wal_path: &Path) -> PathBuf {
+    let mut name = wal_path.as_os_str().to_os_string();
+    name.push(".alternate");
+    PathBuf::from(name)
+}
+
 fn journal_path(wal_path: &Path) -> PathBuf {
     let mut name = wal_path.as_os_str().to_os_string();
     name.push(".boundary");
@@ -451,6 +558,7 @@ mod tests {
         let mut file = TempFile::new();
         let journal = journal_path(&file.path);
         file.track_extra(journal);
+        file.track_extra(alternate_wal_path(&file.path));
         file
     }
 
@@ -464,6 +572,139 @@ mod tests {
             commit_sequence: 1,
         },
     };
+
+    #[test]
+    fn rotation_reclaims_the_retired_log_and_preserves_the_tree() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(tree.rotate_wal().unwrap(), None);
+        let value = [7; MAX_VALUE_SIZE];
+        for index in 0..4 {
+            tree.insert(u64::from(index) + 1, &[index], &value).unwrap();
+        }
+        let next = tree.wal.next_position().unwrap();
+        let successor = tree.rotate_wal().unwrap().unwrap();
+        assert_eq!(successor.position, next);
+        assert_eq!(successor.identity.epoch, START.identity.epoch + 1);
+        drop(tree);
+
+        assert_eq!(fs::metadata(&log.path).unwrap().len(), 0);
+        let mut tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(tree.validate().unwrap().height, 2);
+        assert_eq!(tree.get(&[3]).unwrap().as_deref(), Some(&value[..]));
+        assert_eq!(tree.wal.next_position(), Some(next));
+        tree.delete(5, &[3]).unwrap();
+        let second = tree.rotate_wal().unwrap().unwrap();
+        assert_eq!(second.identity.epoch, START.identity.epoch + 2);
+        drop(tree);
+
+        let tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(tree.get(&[3]).unwrap(), None);
+        assert_eq!(tree.validate().unwrap().entries, 3);
+        assert_eq!(tree.wal.next_position(), Some(second.position));
+    }
+
+    #[test]
+    fn interruption_at_either_side_of_rotation_reopens_the_selected_wal() {
+        for activated in [false, true] {
+            let main = TempFile::new();
+            let log = temp_log();
+            let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+            tree.insert(1, b"key", b"previous").unwrap();
+            let checkpoint = tree.checkpoint().unwrap().unwrap();
+            let start = WalStart {
+                identity: WalIdentity {
+                    epoch: START.identity.epoch + 1,
+                    ..START.identity
+                },
+                position: tree.wal.next_position().unwrap(),
+            };
+            WalFile::prepare_successor(tree.standby.as_mut().unwrap(), start).unwrap();
+            if activated {
+                tree.journal
+                    .activate(ActiveGeneration {
+                        start,
+                        base_slots: checkpoint.page_count,
+                    })
+                    .unwrap();
+            }
+            // Model a crash before either activation or retirement. The old
+            // WAL is intact even when the successor has already been selected.
+            drop(tree);
+            assert!(fs::metadata(&log.path).unwrap().len() > 0);
+
+            let mut tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+            let selected = tree.journal.active_generation().unwrap();
+            assert_eq!(selected.start, if activated { start } else { START });
+            assert_eq!(
+                tree.get(b"key").unwrap().as_deref(),
+                Some(b"previous".as_slice())
+            );
+            assert_eq!(tree.wal.next_position(), Some(start.position));
+            tree.insert(2, b"key", b"next").unwrap();
+            drop(tree);
+            let tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+            assert_eq!(
+                tree.get(b"key").unwrap().as_deref(),
+                Some(b"next".as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn one_wal_trees_can_continue_writing() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut pager = FilePager::create(&main.path, 5).unwrap();
+        pager
+            .allocate(&encode_generation_header(START, LEGACY_BINDING_MAGIC).unwrap())
+            .unwrap();
+        BTree::create(&mut pager).unwrap();
+        pager.sync().unwrap();
+        drop(pager);
+        drop(RecoveryJournal::create(journal_path(&log.path), START).unwrap());
+        drop(WalFile::create(&log.path, START).unwrap());
+
+        let mut tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        assert!(matches!(
+            tree.rotate_wal(),
+            Err(WalTreeError::RotationUnavailable)
+        ));
+        drop(tree);
+        assert!(!alternate_wal_path(&log.path).exists());
+        let tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+    }
+
+    #[test]
+    fn empty_successor_requires_every_slot_of_its_checkpointed_base() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        for index in 0..4 {
+            tree.insert(u64::from(index) + 1, &[index], &[7; MAX_VALUE_SIZE])
+                .unwrap();
+        }
+        tree.rotate_wal().unwrap().unwrap();
+        drop(tree);
+
+        let file = fs::OpenOptions::new().write(true).open(&main.path).unwrap();
+        file.set_len(2 * crate::format::PAGE_SIZE as u64).unwrap();
+        drop(file);
+        let before = fs::read(&main.path).unwrap();
+        assert!(matches!(
+            WalTree::open(&main.path, &log.path, 8, START),
+            Err(WalTreeError::Page(FilePageError::Storage(
+                Error::Corruption(_)
+            )))
+        ));
+        assert_eq!(fs::read(&main.path).unwrap(), before);
+    }
 
     #[test]
     fn tail_repair_keeps_complete_batches_beyond_the_journal() {
