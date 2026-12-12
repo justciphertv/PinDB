@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Synchronous I/O for a dense file of checksummed prototype pages.
+//!
+//! The file handle holds an exclusive lock and owns the seek cursor. Callers
+//! supply page IDs and generations. The byte layout has no database metadata.
+
+use std::{
+    fmt,
+    fs::{File, TryLockError},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+use pindb_types::{Error, PageGeneration, PageId};
+
+use crate::format::{PAGE_SIZE, decode_page, encode_page};
+
+const FILE_PAGE_SIZE: u64 = PAGE_SIZE as u64;
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FilePageError {
+    Io(io::Error),
+    Storage(Error),
+    Busy,
+    NeedsReopen,
+}
+
+impl fmt::Display for FilePageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "page file I/O failed: {error}"),
+            Self::Storage(error) => error.fmt(formatter),
+            Self::Busy => formatter.write_str("page file is locked by another handle"),
+            Self::NeedsReopen => {
+                formatter.write_str("page file must be reopened after a failed write or sync")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FilePageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Storage(error) => Some(error),
+            Self::Busy | Self::NeedsReopen => None,
+        }
+    }
+}
+
+impl From<io::Error> for FilePageError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<Error> for FilePageError {
+    fn from(error: Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// A file of consecutive page images, accessed through a single locked handle.
+pub struct FilePageStore {
+    file: File,
+    state: PageFileState,
+}
+
+impl FilePageStore {
+    /// Creates and locks a new empty file. An existing path is never truncated.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, FilePageError> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Self::lock(file)
+    }
+
+    /// Locks an existing regular file and checks its length. Each page is
+    /// validated when read or overwritten.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, FilePageError> {
+        let file = File::options().read(true).write(true).open(path)?;
+        Self::lock(file)
+    }
+
+    fn lock(file: File) -> Result<Self, FilePageError> {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(FilePageError::Busy),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page store needs a regular file",
+            )
+            .into());
+        }
+        let state = PageFileState::new(metadata.len())?;
+        Ok(Self { file, state })
+    }
+
+    /// Counts slots in the aligned file at open plus complete appends.
+    pub fn page_count(&self) -> u64 {
+        self.state.page_count
+    }
+
+    pub fn read(
+        &mut self,
+        id: PageId,
+        generation: PageGeneration,
+    ) -> Result<Vec<u8>, FilePageError> {
+        self.state.read(&mut self.file, id, generation)
+    }
+
+    /// Overwrites a validated slot or appends the next consecutive slot.
+    pub fn write(
+        &mut self,
+        id: PageId,
+        generation: PageGeneration,
+        payload: &[u8],
+    ) -> Result<(), FilePageError> {
+        self.state.write(&mut self.file, id, generation, payload)
+    }
+
+    /// Requests synchronization of file content and metadata.
+    pub fn sync(&mut self) -> Result<(), FilePageError> {
+        self.state.sync(|| self.file.sync_all())
+    }
+}
+
+/// Operations over an exclusive cursor. Tests can supply a deterministic file
+/// that produces short transfers and errors through the same code paths.
+struct PageFileState {
+    page_count: u64,
+    needs_reopen: bool,
+}
+
+impl PageFileState {
+    fn new(length: u64) -> Result<Self, FilePageError> {
+        if !length.is_multiple_of(FILE_PAGE_SIZE) {
+            return Err(Error::Corruption("page file has a partial tail").into());
+        }
+        if length > i64::MAX as u64 {
+            return Err(Error::LimitExceeded.into());
+        }
+        Ok(Self {
+            page_count: length / FILE_PAGE_SIZE,
+            needs_reopen: false,
+        })
+    }
+
+    fn ensure_open(&self) -> Result<(), FilePageError> {
+        if self.needs_reopen {
+            return Err(FilePageError::NeedsReopen);
+        }
+        Ok(())
+    }
+
+    fn read(
+        &self,
+        file: &mut (impl Read + Seek),
+        id: PageId,
+        generation: PageGeneration,
+    ) -> Result<Vec<u8>, FilePageError> {
+        self.ensure_open()?;
+        if id.get() > self.page_count {
+            return Err(Error::PageNotFound(id).into());
+        }
+        let image = Self::read_image(file, id)?;
+        Ok(decode_page(&image, id, generation)?.payload.to_vec())
+    }
+
+    fn read_image(
+        file: &mut (impl Read + Seek),
+        id: PageId,
+    ) -> Result<[u8; PAGE_SIZE], FilePageError> {
+        let mut image = [0; PAGE_SIZE];
+        file.seek(SeekFrom::Start(page_offset(id)?))?;
+        match file.read_exact(&mut image) {
+            Ok(()) => Ok(image),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(Error::Corruption("truncated page image").into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write(
+        &mut self,
+        file: &mut (impl Read + Write + Seek),
+        id: PageId,
+        generation: PageGeneration,
+        payload: &[u8],
+    ) -> Result<(), FilePageError> {
+        self.ensure_open()?;
+        let offset = page_offset(id)?;
+        let appending = id.get() == self.page_count + 1;
+        if !appending && id.get() > self.page_count {
+            return Err(Error::PageNotFound(id).into());
+        }
+        let image = encode_page(id, generation, payload)?;
+        if !appending {
+            decode_page(&Self::read_image(file, id)?, id, generation)?;
+        }
+
+        file.seek(SeekFrom::Start(offset))?;
+        self.record_write_result(file.write_all(&image))?;
+        if appending {
+            self.page_count = id.get();
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self, sync: impl FnOnce() -> io::Result<()>) -> Result<(), FilePageError> {
+        self.ensure_open()?;
+        self.record_write_result(sync())
+    }
+
+    fn record_write_result(&mut self, result: io::Result<()>) -> Result<(), FilePageError> {
+        if let Err(error) = result {
+            self.needs_reopen = true;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
+fn page_offset(id: PageId) -> Result<u64, Error> {
+    let end = id
+        .get()
+        .checked_mul(FILE_PAGE_SIZE)
+        .filter(|&end| end <= i64::MAX as u64)
+        .ok_or(Error::LimitExceeded)?;
+    Ok(end - FILE_PAGE_SIZE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        io::Cursor,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct TempFile {
+        directory: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+                let directory = std::env::temp_dir()
+                    .join(format!("pindb-file-pages-{}-{serial}", std::process::id()));
+                match fs::create_dir(&directory) {
+                    Ok(()) => {
+                        let path = directory.join("pages.pin");
+                        return Self { directory, path };
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => panic!("could not create test directory: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_dir(&self.directory);
+        }
+    }
+
+    const GEN: PageGeneration = PageGeneration::INITIAL;
+
+    fn id(value: u64) -> PageId {
+        PageId::new(value).unwrap()
+    }
+
+    #[test]
+    fn file_is_exclusively_locked_and_pages_reopen_at_stable_offsets() {
+        let temp = TempFile::new();
+        let mut store = FilePageStore::create(&temp.path).unwrap();
+        assert_eq!(store.page_count(), 0);
+        assert!(matches!(
+            FilePageStore::open(&temp.path),
+            Err(FilePageError::Busy)
+        ));
+        assert!(matches!(
+            FilePageStore::create(&temp.path),
+            Err(FilePageError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists
+        ));
+
+        assert!(matches!(
+            store.write(id(2), GEN, b"gap"),
+            Err(FilePageError::Storage(Error::PageNotFound(page))) if page == id(2)
+        ));
+        store.write(id(1), GEN, b"one").unwrap();
+        store.write(id(2), GEN, b"two").unwrap();
+        assert_eq!(store.page_count(), 2);
+        assert!(
+            store
+                .write(id(1), GEN.checked_next().unwrap(), b"wrong generation")
+                .is_err()
+        );
+        store.write(id(1), GEN, b"updated").unwrap();
+        store.sync().unwrap();
+        drop(store);
+
+        let mut store = FilePageStore::open(&temp.path).unwrap();
+        assert_eq!(store.page_count(), 2);
+        assert_eq!(store.read(id(2), GEN).unwrap(), b"two");
+        assert_eq!(store.read(id(1), GEN).unwrap(), b"updated");
+    }
+
+    #[test]
+    fn lock_excludes_a_separate_process() {
+        const LOCK_PATH: &str = "PINDB_TEST_FILE_LOCK_PATH";
+        if let Some(path) = std::env::var_os(LOCK_PATH) {
+            assert!(matches!(
+                FilePageStore::open(path),
+                Err(FilePageError::Busy)
+            ));
+            return;
+        }
+
+        let temp = TempFile::new();
+        let store = FilePageStore::create(&temp.path).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file_pages::tests::lock_excludes_a_separate_process",
+            ])
+            .env(LOCK_PATH, &temp.path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        drop(store);
+    }
+
+    #[test]
+    fn reopening_detects_a_torn_overwrite_even_when_length_is_aligned() {
+        let mut state = PageFileState::new(0).unwrap();
+        let mut io = FaultIo::new(37);
+        let original = [7; crate::format::MAX_PAYLOAD_SIZE];
+        let replacement = [9; crate::format::MAX_PAYLOAD_SIZE];
+        state.write(&mut io, id(1), GEN, &original).unwrap();
+        state.write(&mut io, id(2), GEN, b"neighbor").unwrap();
+        io.write_budget = Some(513);
+
+        assert!(matches!(
+            state.write(&mut io, id(1), GEN, &replacement),
+            Err(FilePageError::Io(error)) if error.kind() == io::ErrorKind::WriteZero
+        ));
+        assert!(matches!(
+            state.read(&mut io, id(2), GEN),
+            Err(FilePageError::NeedsReopen)
+        ));
+        let reopened = PageFileState::new(io.bytes.get_ref().len() as u64).unwrap();
+        assert_eq!(reopened.page_count, 2);
+        assert!(matches!(
+            reopened.read(&mut io, id(1), GEN),
+            Err(FilePageError::Storage(Error::Corruption(_)))
+        ));
+        assert_eq!(reopened.read(&mut io, id(2), GEN).unwrap(), b"neighbor");
+    }
+
+    #[test]
+    fn truncated_files_and_checksum_failures_are_reported() {
+        let temp = TempFile::new();
+        fs::write(&temp.path, [0]).unwrap();
+        assert!(matches!(
+            FilePageStore::open(&temp.path),
+            Err(FilePageError::Storage(Error::Corruption(_)))
+        ));
+
+        let mut image = encode_page(id(1), GEN, b"original").unwrap();
+        image[64] ^= 1;
+        fs::write(&temp.path, image).unwrap();
+        let mut store = FilePageStore::open(&temp.path).unwrap();
+        assert!(matches!(
+            store.read(id(1), GEN),
+            Err(FilePageError::Storage(Error::Corruption(_)))
+        ));
+        assert!(matches!(
+            store.write(id(1), GEN, b"replacement"),
+            Err(FilePageError::Storage(Error::Corruption(_)))
+        ));
+        drop(store);
+        assert_eq!(fs::read(&temp.path).unwrap(), image);
+    }
+
+    #[test]
+    fn failed_append_does_not_publish_a_page_and_requires_reopen() {
+        let mut state = PageFileState::new(0).unwrap();
+        let mut io = FaultIo::new(13);
+        io.write_budget = Some(513);
+        assert!(matches!(
+            state.write(&mut io, id(1), GEN, b"page"),
+            Err(FilePageError::Io(error)) if error.kind() == io::ErrorKind::WriteZero
+        ));
+        assert_eq!(state.page_count, 0);
+        assert_eq!(io.bytes.get_ref().len(), 513);
+        assert!(matches!(
+            state.write(&mut io, id(1), GEN, b"retry"),
+            Err(FilePageError::NeedsReopen)
+        ));
+        assert!(PageFileState::new(513).is_err());
+    }
+
+    #[test]
+    fn short_and_interrupted_transfers_are_retried_and_sync_errors_stop_access() {
+        let mut state = PageFileState::new(0).unwrap();
+        let mut io = FaultIo::new(17);
+        io.interrupt_write = true;
+        state.write(&mut io, id(1), GEN, b"page").unwrap();
+        io.interrupt_read = true;
+        assert_eq!(state.read(&mut io, id(1), GEN).unwrap(), b"page");
+
+        assert!(matches!(
+            state.sync(|| Err(io::Error::other("injected sync failure"))),
+            Err(FilePageError::Io(_))
+        ));
+        assert!(matches!(
+            state.read(&mut io, id(1), GEN),
+            Err(FilePageError::NeedsReopen)
+        ));
+        assert!(matches!(
+            state.sync(|| panic!("stopped handle called sync")),
+            Err(FilePageError::NeedsReopen)
+        ));
+    }
+
+    struct FaultIo {
+        bytes: Cursor<Vec<u8>>,
+        chunk_size: usize,
+        write_budget: Option<usize>,
+        interrupt_read: bool,
+        interrupt_write: bool,
+    }
+
+    impl FaultIo {
+        fn new(chunk_size: usize) -> Self {
+            Self {
+                bytes: Cursor::new(Vec::new()),
+                chunk_size,
+                write_budget: None,
+                interrupt_read: false,
+                interrupt_write: false,
+            }
+        }
+    }
+
+    impl Seek for FaultIo {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(position)
+        }
+    }
+
+    impl Read for FaultIo {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt_read) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = output.len().min(self.chunk_size);
+            self.bytes.read(&mut output[..count])
+        }
+    }
+
+    impl Write for FaultIo {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt_write) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = input
+                .len()
+                .min(self.chunk_size)
+                .min(self.write_budget.unwrap_or(usize::MAX));
+            let written = self.bytes.write(&input[..count])?;
+            if let Some(budget) = &mut self.write_budget {
+                *budget -= written;
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}

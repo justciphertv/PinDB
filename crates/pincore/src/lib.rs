@@ -4,6 +4,7 @@
 //! Internal storage primitives for the PinDB prototype.
 
 pub mod btree;
+pub mod file_pages;
 pub mod format;
 pub mod pager;
 pub mod slotted;

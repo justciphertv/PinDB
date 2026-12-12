@@ -8,7 +8,9 @@ The first storage increment provides typed storage identifiers, structured error
 
 The second increment adds slotted pages and a paged B+ tree in `pincore`. A slotted page stores variable-length records with a validated slot directory, free-space accounting and compaction. The B+ tree stores byte-string keys up to 1,024 bytes and values up to 2,048 bytes. It supports point lookups, upserts, deletes and ordered range scans with inclusive, exclusive or open bounds. Nodes split and the root grows in place. A structural validator checks every reachable page. Seeded randomized tests compare the tree with `std::collections::BTreeMap`.
 
-The memory pager can free and reuse page slots. Reuse increments the allocation generation so old references cannot access the new contents. B+ tree deletion merges siblings when the combined records fit and the parent can remain valid. It frees merged pages for reuse and shrinks the root in place. Deleting the last record returns the tree to one empty root page. A full interior sibling can lend a child to repair a parent after a merge when the replacement separator fits. Overflow values, file-backed storage, durability, transactions, SQL, and the public database API are planned milestones.
+The memory pager can free and reuse page slots. Reuse increments the allocation generation so old references cannot access the new contents. B+ tree deletion merges siblings when the combined records fit and the parent can remain valid. It frees merged pages for reuse and shrinks the root in place. Deleting the last record returns the tree to one empty root page. A full interior sibling can lend a child to repair a parent after a merge when the replacement separator fits. Overflow values, durable transactions, SQL, and the public database API are planned milestones.
+
+A standalone file page store reads and writes checksummed pages under an exclusive lock. It supports reopening a page file and detects partial tails and corrupt page images. The B+ tree uses the memory pager. File-backed tree allocation, WAL and crash recovery are pending.
 
 ```sh
 cargo test --workspace --locked --offline
