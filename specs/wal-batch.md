@@ -29,4 +29,23 @@ The marker contains four bytes of magic `PNWC` and a four-byte CRC32C over the e
 
 A compatible prefix that ends before the full marker reports incomplete. Fully present headers and frames must validate even when later bytes are missing. Any available marker bytes must match the calculated marker prefix. An invalid field, checksum, or marker returns an error.
 
-Incompleteness describes the byte stream. The recovery protocol must establish a trusted durable boundary before it can discard any suffix. A valid marker alone says nothing about sync or acknowledgment. Generation headers, ordering across batches, WAL file I/O, page-LSN-aware replay and checkpointing are separate from this prototype codec.
+Incompleteness describes the byte stream. The recovery protocol must establish a trusted durable boundary before it can discard any suffix. A valid marker alone says nothing about sync or acknowledgment. Page-LSN-aware replay and checkpointing are pending.
+
+## WAL generation file
+
+A file starts with a 52-byte generation header followed by consecutive batches. All integers are little-endian.
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 4 | Magic `PNWL` |
+| 4 | 2 | Version, currently 1 |
+| 6 | 2 | Reserved, zero |
+| 8 | 16 | Database identity |
+| 24 | 8 | WAL epoch |
+| 32 | 8 | Initial LSN |
+| 40 | 8 | Initial commit sequence |
+| 48 | 4 | CRC32C of bytes 0 through 47 |
+
+The caller supplies the expected identity, epoch, and initial position. The opener holds an exclusive file lock, verifies the header against those values, and scans one bounded batch at a time. The initial batch must start at the supplied position. Each later batch starts one LSN after the previous commit marker and uses the next commit sequence. An exhausted counter prevents further appends. An incomplete record, malformed record, or out-of-order batch causes open to fail and leaves the file intact.
+
+Append returns success after writing the complete batch and syncing the file. A transfer or sync error returns `CommitUnknown` and stops further appends until reopen. A complete batch found after reopen may have reached disk before the error, so its presence does not prove a successful acknowledgment. The generation header and batches do not detect loss of a whole suffix at a valid batch boundary. Durable publication of a newly created filename, a trusted recovery boundary, and integration with main-file writeback remain separate work.

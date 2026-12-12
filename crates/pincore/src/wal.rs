@@ -13,7 +13,7 @@ use crate::format::{PAGE_SIZE, PageImage, crc32c, decode_slot};
 const BATCH_MAGIC: &[u8; 4] = b"PNWB";
 const COMMIT_MAGIC: &[u8; 4] = b"PNWC";
 const VERSION: u16 = 1;
-const HEADER_SIZE: usize = 64;
+pub(crate) const HEADER_SIZE: usize = 64;
 const HEADER_CRC_OFFSET: usize = 60;
 const FRAME_SIZE: usize = 8 + PAGE_SIZE;
 const COMMIT_SIZE: usize = 8;
@@ -121,6 +121,33 @@ pub fn decode_batch(bytes: &[u8], expected: WalIdentity) -> Result<BatchRead<'_>
     let Some(header) = bytes.first_chunk::<HEADER_SIZE>() else {
         return Ok(BatchRead::Incomplete);
     };
+    let (metadata, length) = decode_batch_header(header, expected)?;
+    let marker_start = length - COMMIT_SIZE;
+    let frames = &bytes[HEADER_SIZE..bytes.len().min(marker_start)];
+    let mut previous = None;
+    for frame in frames.as_chunks::<FRAME_SIZE>().0 {
+        validate_frame(parse_frame(frame)?, &mut previous)?;
+    }
+    if bytes.len() < marker_start {
+        return Ok(BatchRead::Incomplete);
+    }
+    let marker = &bytes[marker_start..bytes.len().min(marker_start + COMMIT_SIZE)];
+    if !commit_marker(&bytes[..marker_start]).starts_with(marker) {
+        return Err(Error::Corruption("WAL commit marker mismatch"));
+    }
+    if marker.len() < COMMIT_SIZE {
+        return Ok(BatchRead::Incomplete);
+    }
+    Ok(BatchRead::Complete(DecodedBatch { metadata, frames }))
+}
+
+pub(crate) fn decode_batch_header(
+    header: &[u8; HEADER_SIZE],
+    expected: WalIdentity,
+) -> Result<(BatchMetadata, usize)> {
+    if &header[..4] != BATCH_MAGIC {
+        return Err(Error::Corruption("invalid WAL batch magic"));
+    }
     let version = u16::from_le_bytes(field(header, 4));
     if version != VERSION {
         return Err(Error::UnsupportedFormat(version));
@@ -147,24 +174,7 @@ pub fn decode_batch(bytes: &[u8], expected: WalIdentity) -> Result<BatchRead<'_>
     let count = usize::try_from(u32::from_le_bytes(field(header, 56)))
         .map_err(|_| Error::Corruption("invalid WAL page count"))?;
     validate_metadata(metadata, count)?;
-
-    let marker_start = batch_len(count) - COMMIT_SIZE;
-    let frames = &bytes[HEADER_SIZE..bytes.len().min(marker_start)];
-    let mut previous = None;
-    for frame in frames.as_chunks::<FRAME_SIZE>().0 {
-        validate_frame(parse_frame(frame)?, &mut previous)?;
-    }
-    if bytes.len() < marker_start {
-        return Ok(BatchRead::Incomplete);
-    }
-    let marker = &bytes[marker_start..bytes.len().min(marker_start + COMMIT_SIZE)];
-    if !commit_marker(&bytes[..marker_start]).starts_with(marker) {
-        return Err(Error::Corruption("WAL commit marker mismatch"));
-    }
-    if marker.len() < COMMIT_SIZE {
-        return Ok(BatchRead::Incomplete);
-    }
-    Ok(BatchRead::Complete(DecodedBatch { metadata, frames }))
+    Ok((metadata, batch_len(count)))
 }
 
 fn validate_metadata(metadata: BatchMetadata, count: usize) -> Result<()> {
