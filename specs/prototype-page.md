@@ -16,4 +16,4 @@ A page image is exactly 8,192 bytes. Multi-byte integers are little-endian. Offs
 
 CRC32C uses the reflected Castagnoli polynomial, an all-ones initial value, and an all-ones final XOR. The checksum detects accidental corruption. The decoder checks the magic and layout revision before interpreting revision-specific fields.
 
-This is an internal prototype layout. Allocation generations are initialized to one and page IDs are never reused within a pager. Page LSNs, database identity, file offsets, and authentication will be specified as persistence and encryption are implemented. The stable file format requires a separate specification and compatibility fixtures.
+This is an internal prototype layout. Each slot starts at allocation generation one. The memory pager increments the generation whenever it reuses a freed slot and retires slots freed at the maximum generation. Page LSNs, database identity, file offsets, and authentication will be specified as persistence and encryption are implemented. The stable file format requires a separate specification and compatibility fixtures.

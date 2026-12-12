@@ -25,7 +25,7 @@ impl PageId {
 }
 
 /// A nonzero allocation generation, independent of modifications to a page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageGeneration(NonZeroU64);
 
 impl PageGeneration {
@@ -38,6 +38,11 @@ impl PageGeneration {
     pub const fn get(self) -> u64 {
         self.0.get()
     }
+
+    /// The generation after this one, or `None` when the counter is exhausted.
+    pub fn checked_next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
 }
 
 /// Structured errors shared by the prototype storage components.
@@ -47,6 +52,8 @@ pub enum Error {
     Corruption(&'static str),
     UnsupportedFormat(u16),
     PageNotFound(PageId),
+    /// A reference names an earlier allocation of a page that has been reused.
+    StalePage(PageId),
     LimitExceeded,
     /// A record does not fit in the free space of a page, even after compaction.
     PageFull,
@@ -62,6 +69,7 @@ impl fmt::Display for Error {
                 write!(formatter, "unsupported storage format {version}")
             }
             Self::PageNotFound(id) => write!(formatter, "page {} does not exist", id.get()),
+            Self::StalePage(id) => write!(formatter, "reference to page {} is stale", id.get()),
             Self::LimitExceeded => formatter.write_str("storage resource limit exceeded"),
             Self::PageFull => formatter.write_str("record does not fit in page"),
             Self::SlotOutOfRange(slot) => write!(formatter, "slot {slot} is out of range"),
@@ -75,7 +83,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests {
-    use super::PageId;
+    use super::{PageGeneration, PageId};
 
     #[test]
     fn page_ids_reject_zero_and_map_to_dense_indices() {
@@ -86,5 +94,14 @@ mod tests {
             PageId::new(u64::MAX).unwrap().index(),
             usize::try_from(u64::MAX - 1).ok()
         );
+    }
+
+    #[test]
+    fn generations_advance_until_exhausted() {
+        let first = PageGeneration::INITIAL;
+        assert_eq!(first.get(), 1);
+        assert_eq!(first.checked_next().unwrap().get(), 2);
+        let last = PageGeneration::new(u64::MAX).unwrap();
+        assert_eq!(last.checked_next(), None);
     }
 }

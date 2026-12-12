@@ -8,7 +8,7 @@ The first storage increment provides typed storage identifiers, structured error
 
 The second increment adds slotted pages and a paged B+ tree in `pincore`. A slotted page stores variable-length records with a validated slot directory, free-space accounting and compaction. The B+ tree stores byte-string keys up to 1,024 bytes and values up to 2,048 bytes. It supports point lookups, upserts, deletes and ordered range scans with inclusive, exclusive or open bounds. Nodes split and the root grows in place. A structural validator checks every reachable page. Seeded randomized tests compare the tree with `std::collections::BTreeMap`.
 
-Deletion does not yet merge or redistribute nodes or shrink the root, so emptied leaves stay in the tree. Scans and lookups remain correct. Pages are not reclaimed because the pager cannot free them yet. Today the pager holds payloads in memory until it is dropped. Overflow values, file-backed storage, durability, transactions, SQL, and the public database API are planned milestones.
+The memory pager can free and reuse page slots. Reuse increments the allocation generation so old references cannot access the new contents. B+ tree deletion removes records while retaining the tree's pages. Node merging, redistribution and root shrink are pending. Overflow values, file-backed storage, durability, transactions, SQL, and the public database API are planned milestones.
 
 ```sh
 cargo test --workspace --locked --offline
@@ -25,5 +25,6 @@ The repository pins Rust 1.98.1 and the workspace currently requires Rust 1.98. 
 - [Prototype page layout](specs/prototype-page.md)
 - [Slotted page and B+ tree node layout](specs/btree-node.md)
 - [Storage foundation decision](docs/adr/0001-storage-foundation.md)
+- [Page reclamation decision](docs/adr/0002-page-reclamation.md)
 
 PinDB core is available under the [Mozilla Public License 2.0](LICENSE).

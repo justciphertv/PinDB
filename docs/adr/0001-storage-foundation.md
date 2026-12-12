@@ -6,7 +6,7 @@ Status: implemented for the memory prototype.
 
 Use a Cargo workspace. Start with shared types in `pindb-types` and physical storage in `pincore`. Add query, security, and application-facing crates when their first working interfaces can be tested. Keep the initial prototype dependency-free and forbid unsafe code in both crates.
 
-Use fixed 8 KiB page images, one-based nonzero identifiers, and a separate allocation generation. Store opaque bytes behind a versioned header and a CRC32C checksum. Encode fields explicitly in little-endian order and zero unused bytes. Reserve pager capacity once with a fallible allocation. Allocate identifiers in order and keep allocations for the pager's lifetime. References are scoped to their issuing pager.
+Use fixed 8 KiB page images, one-based nonzero identifiers, and a separate allocation generation. Store opaque bytes behind a versioned header and a CRC32C checksum. Encode fields explicitly in little-endian order and zero unused bytes. Reserve pager capacity once with a fallible allocation. Allocate identifiers in order. [ADR 0002](0002-page-reclamation.md) adds reuse of freed identifiers. References are scoped to their issuing pager.
 
 ## Alternatives
 

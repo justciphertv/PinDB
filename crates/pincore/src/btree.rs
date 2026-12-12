@@ -855,6 +855,34 @@ mod tests {
     }
 
     #[test]
+    fn root_split_uses_reclaimed_slots() {
+        let mut pager = MemoryPager::new(3).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let first = pager.allocate(b"temporary").unwrap();
+        let second = pager.allocate(b"temporary").unwrap();
+        pager.free(first).unwrap();
+        pager.free(second).unwrap();
+
+        let value = [7; MAX_VALUE_SIZE];
+        for index in 0..4 {
+            tree.insert(&mut pager, &key(index), &value).unwrap();
+        }
+
+        let stats = tree.validate(&pager).unwrap();
+        assert_eq!(stats.entries, 4);
+        assert_eq!(pager.allocated_pages(), 3);
+        assert_eq!(pager.free_pages(), 0);
+        assert_eq!(pager.read(first), Err(Error::StalePage(first.id())));
+        assert_eq!(pager.read(second), Err(Error::StalePage(second.id())));
+        for index in 0..4 {
+            assert_eq!(
+                tree.get(&pager, &key(index)).unwrap().as_deref(),
+                Some(&value[..])
+            );
+        }
+    }
+
+    #[test]
     fn pager_exhaustion_fails_before_modifying_the_tree() {
         let mut pager = MemoryPager::new(6).unwrap();
         let tree = BTree::create(&mut pager).unwrap();
