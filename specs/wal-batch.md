@@ -60,7 +60,9 @@ Any failing tree mutation invalidates the entire stage and prevents export. Drop
 
 A writer locks and creates the tree, recovery journal, primary WAL, and alternate WAL in that order. The journal and alternate WAL paths append `.boundary` and `.alternate` to the complete WAL path. All files are synced before the writer accepts mutations. The names are created independently. An error can leave initialized files behind, and file sync does not guarantee durable creation of the directory entries.
 
-For each insert or delete, the writer stages the change and prepares one final image per affected slot. A no-op generates no log record. The writer appends and syncs the WAL batch, records its boundary in the synced journal, then writes and syncs the tree file. It installs the staged allocator state and acknowledges success after those steps.
+For an insert, delete, or ordered batch, the writer stages the changes and prepares one final image per affected slot. A stage with no page images generates no log record. The writer appends and syncs the WAL batch, records its boundary in the synced journal, then writes and syncs the tree file. It installs the staged allocator state and acknowledges success after those steps.
+
+`WalTree::write_batch` applies its operations in order against one private stage. Each result reports the previous value as seen by that operation, including earlier operations in the same batch. A staging error discards the entire batch. The 1,024-page frame limit applies to the distinct slots changed across the batch. A nonempty page image set commits under one transaction ID and one commit sequence using the same log format as a single-key write.
 
 An ambiguous WAL append or sync failure leaves the tree file untouched and makes the writer unusable. A journal update failure leaves the tree untouched, reports the synced commit metadata, and makes the writer unusable. A failure writing or syncing the tree after durable boundary publication reports `RecoveryRequired` with the logged commit metadata and makes the writer unusable. The retained log contains the images needed for recovery.
 

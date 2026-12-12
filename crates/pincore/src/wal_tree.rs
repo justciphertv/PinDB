@@ -102,6 +102,14 @@ impl From<WalFileError> for WalTreeError {
     }
 }
 
+/// One key mutation in an ordered WAL-backed write batch.
+pub enum WalMutation<'a> {
+    /// Inserts or replaces the value for this key.
+    Insert { key: &'a [u8], value: &'a [u8] },
+    /// Removes the key if it exists.
+    Delete { key: &'a [u8] },
+}
+
 /// Owns one tree, its WAL files and an independent recovery journal.
 /// Reopen validates the bound files before applying any logged changes.
 pub struct WalTree {
@@ -464,6 +472,40 @@ impl WalTree {
         )
     }
 
+    /// Applies mutations in order as a single commit and returns the previous
+    /// value for each operation, including changes made earlier in the batch.
+    ///
+    /// A staging error discards the entire batch. A batch that stages no page
+    /// changes emits no WAL record. If a durable write fails, the same recovery
+    /// rules apply as for an individual insert or delete.
+    pub fn write_batch(
+        &mut self,
+        transaction_id: u64,
+        mutations: &[WalMutation<'_>],
+    ) -> Result<Vec<Option<Vec<u8>>>, WalTreeError> {
+        self.commit_with(
+            transaction_id,
+            |tree, stage| {
+                let mut previous_values = Vec::new();
+                previous_values
+                    .try_reserve_exact(mutations.len())
+                    .map_err(|_| FilePageError::Storage(Error::LimitExceeded))?;
+                // All operations share one staged view. WAL and tree files
+                // are written only after every operation has succeeded.
+                for mutation in mutations {
+                    previous_values.push(match mutation {
+                        WalMutation::Insert { key, value } => tree.insert(stage, key, value)?,
+                        WalMutation::Delete { key } => tree.delete(stage, key)?,
+                    });
+                }
+                Ok(previous_values)
+            },
+            WalFile::append_with_boundary,
+            RecoveryJournal::advance,
+            FilePager::publish,
+        )
+    }
+
     fn commit_with<T>(
         &mut self,
         transaction_id: u64,
@@ -594,6 +636,137 @@ mod tests {
             commit_sequence: 1,
         },
     };
+
+    #[test]
+    fn write_batch_commits_in_order_and_replays_a_split_as_one_commit() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        let value = [9; MAX_VALUE_SIZE];
+        tree.insert(1, b"a", &value).unwrap();
+        tree.checkpoint().unwrap().unwrap();
+        drop(tree);
+        let before = fs::read(&main.path).unwrap();
+        let mut tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        let position = tree.wal.next_position().unwrap();
+
+        let previous = tree
+            .write_batch(
+                2,
+                &[
+                    WalMutation::Insert {
+                        key: b"b",
+                        value: b"short",
+                    },
+                    WalMutation::Insert {
+                        key: b"b",
+                        value: &value,
+                    },
+                    WalMutation::Delete { key: b"a" },
+                    WalMutation::Insert {
+                        key: b"c",
+                        value: &value,
+                    },
+                    WalMutation::Insert {
+                        key: b"d",
+                        value: &value,
+                    },
+                    WalMutation::Insert {
+                        key: b"e",
+                        value: &value,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            previous,
+            [
+                None,
+                Some(b"short".to_vec()),
+                Some(value.to_vec()),
+                None,
+                None,
+                None
+            ]
+        );
+        let next = tree.wal.next_position().unwrap();
+        assert_eq!(next.commit_sequence, position.commit_sequence + 1);
+        assert_eq!(tree.validate().unwrap().height, 2);
+        drop(tree);
+
+        // The batch reached the WAL and journal while the main file still
+        // held the pre-batch tree. Normal open must redo the entire split.
+        fs::write(&main.path, before).unwrap();
+        let tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(tree.wal.next_position(), Some(next));
+        assert_eq!(tree.get(b"a").unwrap(), None);
+        for key in [b"b", b"c", b"d", b"e"] {
+            assert_eq!(tree.get(key).unwrap().as_deref(), Some(value.as_slice()));
+        }
+        assert_eq!(tree.validate().unwrap().entries, 4);
+    }
+
+    #[test]
+    fn write_batch_discards_a_staged_split_when_a_later_operation_fails() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        let value = [8; MAX_VALUE_SIZE];
+        for (id, key) in [(1, b"a"), (2, b"b"), (3, b"c")] {
+            tree.insert(id, key, &value).unwrap();
+        }
+        let journal = journal_path(&log.path);
+        let paths = [&main.path, &log.path, &journal];
+        drop(tree);
+        let before = paths.map(|path| fs::read(path).unwrap());
+        let mut tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        let next = tree.wal.next_position();
+
+        let invalid = [0; MAX_VALUE_SIZE + 1];
+        assert!(
+            tree.write_batch(
+                4,
+                &[
+                    WalMutation::Insert {
+                        key: b"d",
+                        value: &value
+                    },
+                    WalMutation::Insert {
+                        key: b"e",
+                        value: &invalid
+                    },
+                ],
+            )
+            .is_err()
+        );
+        assert_eq!(tree.wal.next_position(), next);
+        assert_eq!(tree.get(b"d").unwrap(), None);
+        assert_eq!(tree.validate().unwrap().height, 1);
+        drop(tree);
+        assert_eq!(paths.map(|path| fs::read(path).unwrap()), before);
+
+        let mut tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        tree.insert(4, b"d", &value).unwrap();
+        assert_eq!(tree.validate().unwrap().height, 2);
+    }
+
+    #[test]
+    fn write_batch_without_page_changes_does_not_advance_the_wal() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        let next = tree.wal.next_position();
+
+        assert!(tree.write_batch(1, &[]).unwrap().is_empty());
+        assert_eq!(
+            tree.write_batch(1, &[WalMutation::Delete { key: b"absent" }])
+                .unwrap(),
+            [None]
+        );
+        assert!(tree.write_batch(0, &[]).is_err());
+        assert_eq!(tree.wal.next_position(), next);
+        assert!(tree.checkpoint().unwrap().is_none());
+    }
 
     #[test]
     fn rotation_reclaims_the_retired_log_and_preserves_the_tree() {
