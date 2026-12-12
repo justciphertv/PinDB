@@ -120,6 +120,37 @@ pub struct WalTree {
     standby: Option<File>,
 }
 
+/// The private view used by a scoped WAL-backed write transaction.
+///
+/// Point reads and range scans include changes made earlier in the same
+/// transaction. A range borrows the view until the iterator is dropped.
+pub struct WalWriteTransaction<'stage, 'file> {
+    tree: BTree,
+    stage: &'stage mut StagedPager<'file>,
+}
+
+impl<'file> WalWriteTransaction<'_, 'file> {
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, WalTreeError> {
+        Ok(self.tree.get(self.stage, key)?)
+    }
+
+    pub fn range(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<Range<'_, StagedPager<'file>>, WalTreeError> {
+        Ok(self.tree.range(self.stage, lower, upper)?)
+    }
+
+    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>, WalTreeError> {
+        Ok(self.tree.insert(self.stage, key, value)?)
+    }
+
+    pub fn delete(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, WalTreeError> {
+        Ok(self.tree.delete(self.stage, key)?)
+    }
+}
+
 impl WalTree {
     /// Creates and syncs the tree, both WAL files and the recovery journal.
     /// If creation fails, any files already initialized may remain.
@@ -506,6 +537,47 @@ impl WalTree {
         )
     }
 
+    /// Runs against a private staged view with exclusive access to this tree.
+    ///
+    /// Return Ok(Some(value)) to commit and return the value after publication.
+    /// Return Ok(None) to roll back, or Err(error) to roll back with an error.
+    /// A failed mutation prevents a commit even if the callback catches it.
+    /// Commit I/O failures follow the same recovery rules as write_batch.
+    pub fn write_transaction<T>(
+        &mut self,
+        transaction_id: u64,
+        action: impl FnOnce(&mut WalWriteTransaction<'_, '_>) -> Result<Option<T>, WalTreeError>,
+    ) -> Result<Option<T>, WalTreeError> {
+        let tree = self.tree;
+        let mut stage = self.write_stage(transaction_id)?;
+        let mut transaction = WalWriteTransaction {
+            tree,
+            stage: &mut stage,
+        };
+        let Some(result) = action(&mut transaction)? else {
+            // No files have been written. Dropping the stage rolls back both
+            // its page images and its provisional allocation changes.
+            return Ok(None);
+        };
+        let prepared = stage.prepare()?;
+        self.publish_stage(
+            transaction_id,
+            prepared,
+            WalFile::append_with_boundary,
+            RecoveryJournal::advance,
+            FilePager::publish,
+        )?;
+        Ok(Some(result))
+    }
+
+    fn write_stage(&mut self, transaction_id: u64) -> Result<StagedPager<'_>, WalTreeError> {
+        let stage = self.pager.stage(MAX_BATCH_PAGES)?;
+        if transaction_id == 0 {
+            return Err(WalFileError::Format(Error::Corruption("zero WAL transaction ID")).into());
+        }
+        Ok(stage)
+    }
+
     fn commit_with<T>(
         &mut self,
         transaction_id: u64,
@@ -518,15 +590,29 @@ impl WalTree {
         advance: impl FnOnce(&mut RecoveryJournal, RecoveryBoundary) -> Result<(), FilePageError>,
         publish: impl FnOnce(&mut FilePager, PreparedStage) -> Result<(), FilePageError>,
     ) -> Result<T, WalTreeError> {
-        let mut stage = self.pager.stage(MAX_BATCH_PAGES)?;
-        if transaction_id == 0 {
-            return Err(WalFileError::Format(Error::Corruption("zero WAL transaction ID")).into());
-        }
-        let result = mutate(self.tree, &mut stage)?;
+        let tree = self.tree;
+        let mut stage = self.write_stage(transaction_id)?;
+        let result = mutate(tree, &mut stage)?;
         let prepared = stage.prepare()?;
+        self.publish_stage(transaction_id, prepared, append, advance, publish)?;
+        Ok(result)
+    }
+
+    fn publish_stage(
+        &mut self,
+        transaction_id: u64,
+        prepared: PreparedStage,
+        append: impl FnOnce(
+            &mut WalFile,
+            u64,
+            &[PageFrame<'_>],
+        ) -> Result<(BatchMetadata, RecoveryBoundary), WalFileError>,
+        advance: impl FnOnce(&mut RecoveryJournal, RecoveryBoundary) -> Result<(), FilePageError>,
+        publish: impl FnOnce(&mut FilePager, PreparedStage) -> Result<(), FilePageError>,
+    ) -> Result<(), WalTreeError> {
         let frames = prepared.frames();
         if frames.len() == 0 {
-            return Ok(result);
+            return Ok(());
         }
         let mut images = Vec::new();
         images
@@ -558,7 +644,7 @@ impl WalTree {
             self.pager.require_reopen();
             return Err(WalTreeError::RecoveryRequired { commit, source });
         }
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -636,6 +722,117 @@ mod tests {
             commit_sequence: 1,
         },
     };
+
+    #[test]
+    fn write_transaction_can_read_staged_changes_before_committing() {
+        use Bound::{Included, Unbounded};
+
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        tree.insert(1, b"a", b"old").unwrap();
+        tree.insert(2, b"c", b"untouched").unwrap();
+        let position = tree.wal.next_position().unwrap();
+
+        let result = tree
+            .write_transaction(3, |tx| {
+                assert_eq!(tx.get(b"a")?.as_deref(), Some(b"old".as_slice()));
+                tx.delete(b"a")?;
+                tx.insert(b"b", b"staged")?;
+                assert_eq!(tx.get(b"a")?, None);
+
+                let rows = tx
+                    .range(Included(b"a"), Unbounded)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(
+                    rows,
+                    [
+                        (b"b".to_vec(), b"staged".to_vec()),
+                        (b"c".to_vec(), b"untouched".to_vec()),
+                    ]
+                );
+                tx.insert(b"b", b"committed")?;
+                Ok(Some(rows.len()))
+            })
+            .unwrap();
+        assert_eq!(result, Some(2));
+        assert_eq!(
+            tree.wal.next_position().unwrap().commit_sequence,
+            position.commit_sequence + 1
+        );
+        drop(tree);
+
+        let tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(tree.get(b"a").unwrap(), None);
+        assert_eq!(
+            tree.get(b"b").unwrap().as_deref(),
+            Some(b"committed".as_slice())
+        );
+        assert_eq!(tree.validate().unwrap().entries, 2);
+    }
+
+    #[test]
+    fn write_transaction_rollback_discards_staged_changes() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        tree.insert(1, b"key", b"original").unwrap();
+        let previous = tree.wal.next_position();
+
+        let result: Option<()> = tree
+            .write_transaction(2, |tx| {
+                tx.insert(b"key", b"temporary")?;
+                assert_eq!(tx.get(b"key")?.as_deref(), Some(b"temporary".as_slice()));
+                Ok(None)
+            })
+            .unwrap();
+        assert_eq!(result, None);
+        let rejected: Result<Option<()>, _> = tree.write_transaction(2, |tx| {
+            tx.delete(b"key")?;
+            Err(WalTreeError::Page(FilePageError::Io(io::Error::other(
+                "callback rejected the change",
+            ))))
+        });
+        assert!(matches!(
+            rejected,
+            Err(WalTreeError::Page(FilePageError::Io(_)))
+        ));
+        assert_eq!(tree.wal.next_position(), previous);
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"original".as_slice())
+        );
+        drop(tree);
+
+        let tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"original".as_slice())
+        );
+    }
+
+    #[test]
+    fn write_transaction_cannot_commit_after_a_caught_mutation_error() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        let previous = tree.wal.next_position();
+
+        let result = tree.write_transaction(1, |tx| {
+            tx.insert(b"first", b"staged")?;
+            assert!(tx.insert(b"second", &[0; MAX_VALUE_SIZE + 1]).is_err());
+            Ok(Some(()))
+        });
+        assert!(matches!(
+            result,
+            Err(WalTreeError::Page(FilePageError::StageFailed))
+        ));
+        assert_eq!(tree.wal.next_position(), previous);
+        assert_eq!(tree.get(b"first").unwrap(), None);
+
+        tree.insert(1, b"next", b"committed").unwrap();
+        assert_eq!(tree.validate().unwrap().entries, 1);
+    }
 
     #[test]
     fn write_batch_commits_in_order_and_replays_a_split_as_one_commit() {
