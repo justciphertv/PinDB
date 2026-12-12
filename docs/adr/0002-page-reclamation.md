@@ -12,4 +12,4 @@ Page references remain scoped to their issuing pager. A reference to a prior gen
 
 ## Ownership
 
-The caller must remove all live links to a page before freeing it. B+ tree deletes currently remove records and retain their pages. The page encoding is unchanged. A future file allocator needs recovery rules for persisting allocation state and determining when a freed slot can be reused.
+The caller must remove all live links to a page before freeing it. B+ tree merges publish the updated parent and sibling links before freeing removed pages. The page encoding is unchanged. A future file allocator needs recovery rules for persisting allocation state and determining when a freed slot can be reused.

@@ -100,6 +100,11 @@ fn check_structure(tree: BTree, pager: &MemoryPager, model: &Model, context: &st
         .validate(pager)
         .unwrap_or_else(|error| panic!("{context}: {error}"));
     assert_eq!(stats.entries, model.len(), "{context}");
+    assert_eq!(
+        stats.leaf_pages + stats.interior_pages,
+        pager.allocated_pages(),
+        "{context}: all live pages must be reachable"
+    );
     stats.height
 }
 
@@ -142,7 +147,7 @@ fn run_model(seed: u64, steps: usize) {
                 );
             }
         }
-        // Validate after every split, and periodically otherwise; validating
+        // Validate after every page count change, and periodically otherwise; validating
         // after every operation is equivalent but slow in debug builds.
         if pager.allocated_pages() != pages_before || step % VALIDATE_EVERY == 0 {
             max_height = max_height.max(check_structure(tree, &pager, &model, &context));
@@ -159,7 +164,7 @@ fn run_model(seed: u64, steps: usize) {
         expected_range(&model, Unbounded, Unbounded)
     );
     assert!(
-        max_height >= 3,
+        max_height >= 2,
         "seed {seed:#x} only reached height {max_height}"
     );
 }
@@ -207,4 +212,67 @@ fn ascending_and_descending_loads_then_full_deletion() {
     check_structure(tree, &pager, &model, "after deletion");
     assert!(scan(tree, &pager, Unbounded, Unbounded).is_empty());
     assert_eq!(tree.get(&pager, &key(17)).unwrap(), None);
+}
+
+#[test]
+fn repeated_deep_deletion_reclaims_pages_under_a_fixed_budget() {
+    let capacity = 160;
+    let mut pager = MemoryPager::new(capacity).unwrap();
+    let tree = BTree::create(&mut pager).unwrap();
+    let root = tree.root();
+    let mut model = Model::new();
+    let value = vec![7; MAX_VALUE_SIZE];
+    let key = |index: u16| {
+        let mut key = vec![
+            0;
+            if index.is_multiple_of(8) {
+                20
+            } else {
+                MAX_KEY_SIZE
+            }
+        ];
+        key[..2].copy_from_slice(&index.to_be_bytes());
+        key
+    };
+
+    for cycle in 0..3 {
+        for index in 0..120 {
+            let index = (index * 47 + cycle * 23) % 120;
+            let key = key(index);
+            assert_eq!(
+                tree.insert(&mut pager, &key, &value).unwrap(),
+                model.insert(key, value.clone())
+            );
+        }
+        assert!(check_structure(tree, &pager, &model, "after refill") >= 3);
+        assert_eq!(
+            scan(tree, &pager, Unbounded, Unbounded),
+            expected_range(&model, Unbounded, Unbounded)
+        );
+        let full_pages = pager.allocated_pages();
+        assert!(full_pages * 3 > capacity);
+
+        for index in 0..120 {
+            let index = (index * 73 + cycle * 17) % 120;
+            let key = key(index);
+            let pages_before = pager.allocated_pages();
+            assert_eq!(tree.delete(&mut pager, &key).unwrap(), model.remove(&key));
+            if pager.allocated_pages() != pages_before || index.is_multiple_of(11) {
+                check_structure(tree, &pager, &model, "during deletion");
+            }
+            if model.len() == 30 {
+                assert!(pager.allocated_pages() < full_pages);
+                assert_eq!(
+                    scan(tree, &pager, Included(&key), Unbounded),
+                    expected_range(&model, Included(&key), Unbounded)
+                );
+            }
+        }
+
+        assert_eq!(tree.root(), root);
+        assert_eq!(check_structure(tree, &pager, &model, "after drain"), 1);
+        assert_eq!(pager.allocated_pages(), 1);
+        assert_eq!(pager.free_pages(), capacity - 1);
+        assert!(scan(tree, &pager, Unbounded, Unbounded).is_empty());
+    }
 }

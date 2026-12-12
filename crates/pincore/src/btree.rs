@@ -7,12 +7,12 @@
 //! order and link to their right sibling. Interior nodes hold a leftmost child
 //! and `(separator, child)` records; a child holds keys greater than or equal
 //! to its separator and less than the next separator. The root page never
-//! moves: when it splits, its contents move into two new pages. Deletion does
-//! not merge or redistribute nodes, so leaves may become empty; separators and
-//! sibling links stay valid. The node layout is specified in
+//! moves: splits and merges can change its height in place. Deletion merges
+//! adjacent siblings when their records fit and the parent can be kept valid.
+//! The node layout is specified in
 //! `specs/btree-node.md`.
 
-use std::{cmp::Ordering, collections::HashSet, ops::Bound};
+use std::{cmp::Ordering, collections::BTreeMap, ops::Bound};
 
 use pindb_types::{Error, PageGeneration, PageId, Result};
 
@@ -154,19 +154,53 @@ impl BTree {
         Ok(previous)
     }
 
-    /// Removes a key and returns its value. Nodes are never merged.
+    /// Removes a key and returns its value, reclaiming pages through sibling
+    /// merges and shrinking the root in place when possible.
     pub fn delete(self, pager: &mut MemoryPager, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let (page, mut leaf) = self
-            .descend(pager, Some(key))?
-            .pop()
-            .ok_or(Error::Corruption("empty tree path"))?;
+        let mut path = self.descend(pager, Some(key))?;
+        let (page, mut leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let Ok(slot) = leaf.search(key) else {
             return Ok(None);
         };
         let previous = leaf_value(leaf.record(slot)).to_vec();
         leaf.area.delete(slot)?;
-        pager.write(page, &leaf.encode())?;
+
+        let mut edits = DeleteEdits::default();
+        let merged = plan_merge(pager, &mut path, key, page, &leaf, &mut edits)?;
+        let root_is_leaf = page == self.root
+            || edits
+                .writes
+                .iter()
+                .any(|(page, node)| *page == self.root && node.is_leaf());
+        if !root_is_leaf && leaf.area.is_empty() && self.has_only_entry(pager, key)? {
+            // Earlier deletions can leave empty branches that the local
+            // cascade cannot reach. Validate them before releasing them.
+            let inspection = self.inspect(pager)?;
+            if inspection.stats.entries != 1 {
+                return Err(Error::Corruption("tree and leaf chain disagree"));
+            }
+            edits = DeleteEdits {
+                writes: vec![(self.root, Node::new(0, None)?)],
+                frees: inspection
+                    .visited
+                    .into_values()
+                    .filter(|&page| page != self.root)
+                    .collect(),
+            };
+        } else if !merged {
+            edits.writes.push((page, leaf));
+        }
+        edits.apply(pager)?;
         Ok(Some(previous))
+    }
+
+    fn has_only_entry(self, pager: &MemoryPager, key: &[u8]) -> Result<bool> {
+        let mut entries = self.range(pager, Bound::Unbounded, Bound::Unbounded)?;
+        Ok(entries
+            .next()
+            .transpose()?
+            .is_some_and(|(first, _)| first == key)
+            && entries.next().transpose()?.is_none())
     }
 
     /// Scans entries in key order between two bounds. Inverted or empty bounds
@@ -218,6 +252,10 @@ impl BTree {
     /// depth, no page is reachable twice, and the sibling chain links the
     /// leaves in key order.
     pub fn validate(self, pager: &MemoryPager) -> Result<TreeStats> {
+        Ok(self.inspect(pager)?.stats)
+    }
+
+    fn inspect(self, pager: &MemoryPager) -> Result<Validation<'_>> {
         let root = read_node(pager, self.root)?;
         if usize::from(root.level) >= pager.allocated_pages() {
             return Err(Error::Corruption("tree height exceeds page count"));
@@ -227,7 +265,7 @@ impl BTree {
         }
         let mut validation = Validation {
             pager,
-            visited: HashSet::new(),
+            visited: BTreeMap::new(),
             leaves: Vec::new(),
             stats: TreeStats {
                 height: usize::from(root.level) + 1,
@@ -246,7 +284,7 @@ impl BTree {
         if !links.eq(successors.chain([None])) {
             return Err(Error::Corruption("leaf sibling chain out of order"));
         }
-        Ok(validation.stats)
+        Ok(validation)
     }
 
     /// Reads the nodes from the root to the leaf that would hold `key`, or to
@@ -383,7 +421,7 @@ impl Iterator for Range<'_> {
 
 struct Validation<'pager> {
     pager: &'pager MemoryPager,
-    visited: HashSet<PageId>,
+    visited: BTreeMap<PageId, PageRef>,
     leaves: Vec<(PageRef, Option<PageRef>)>,
     stats: TreeStats,
 }
@@ -397,7 +435,7 @@ impl Validation<'_> {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Result<()> {
-        if !self.visited.insert(page.id()) {
+        if self.visited.insert(page.id(), page).is_some() {
             return Err(Error::Corruption("page reachable twice"));
         }
         for record in node.area.iter() {
@@ -554,12 +592,158 @@ impl Node {
     }
 
     fn child_for(&self, key: &[u8]) -> Result<PageRef> {
-        match self.search(key) {
-            Ok(slot) => child_ref(self.record(slot)),
-            Err(0) => self.leftmost(),
-            Err(slot) => child_ref(self.record(slot - 1)),
+        self.child_at(self.child_index(key))
+    }
+
+    fn child_index(&self, key: &[u8]) -> usize {
+        self.search(key).map_or_else(|slot| slot, |slot| slot + 1)
+    }
+
+    fn child_at(&self, index: usize) -> Result<PageRef> {
+        match index.checked_sub(1) {
+            Some(slot) => child_ref(self.area.get(slot)?),
+            None => self.leftmost(),
         }
     }
+}
+
+#[derive(Default)]
+struct DeleteEdits {
+    writes: Vec<(PageRef, Node)>,
+    frees: Vec<PageRef>,
+}
+
+impl DeleteEdits {
+    fn apply(self, pager: &mut MemoryPager) -> Result<()> {
+        // All touched pages were read while planning, and encoding fits a
+        // fixed page. Publish links before returning any slots to the pager.
+        for (page, node) in self.writes {
+            pager.write(page, &node.encode())?;
+        }
+        for page in self.frees {
+            pager.free(page)?;
+        }
+        Ok(())
+    }
+}
+
+/// Tries the right sibling, then the left. A merge consumes the right page
+/// and its separator. A unary non-root parent must itself merge before
+/// either change can be published.
+fn plan_merge(
+    pager: &MemoryPager,
+    path: &mut Vec<(PageRef, Node)>,
+    key: &[u8],
+    page: PageRef,
+    node: &Node,
+    edits: &mut DeleteEdits,
+) -> Result<bool> {
+    let Some((parent_page, mut parent)) = path.pop() else {
+        return Ok(false);
+    };
+    let index = parent.child_index(key);
+    let separators = [
+        Some(index).filter(|&slot| slot < parent.area.len()),
+        index.checked_sub(1),
+    ];
+    for separator in separators.into_iter().flatten() {
+        let left_page = parent.child_at(separator)?;
+        let right_page = parent.child_at(separator + 1)?;
+        let (is_left, sibling_page) = if left_page == page {
+            (true, right_page)
+        } else if right_page == page {
+            (false, left_page)
+        } else {
+            return Err(Error::Corruption("parent does not reference child"));
+        };
+        if sibling_page.id() == page.id() {
+            return Err(Error::Corruption("siblings share a page"));
+        }
+        let sibling = read_node(pager, sibling_page)?;
+        let (left, right) = if is_left {
+            (node, &sibling)
+        } else {
+            (&sibling, node)
+        };
+        let Some(merged) = merge_nodes(
+            left,
+            right,
+            right_page,
+            record_key(parent.record(separator)),
+        )?
+        else {
+            continue;
+        };
+
+        parent.area.delete(separator)?;
+        let unary = parent.area.is_empty();
+        if unary && path.is_empty() {
+            edits.writes.push((parent_page, merged));
+            edits.frees.extend([left_page, right_page]);
+            return Ok(true);
+        }
+        if !plan_merge(pager, path, key, parent_page, &parent, edits)? {
+            if unary {
+                return Ok(false);
+            }
+            edits.writes.push((parent_page, parent));
+        }
+        edits.writes.push((left_page, merged));
+        edits.frees.push(right_page);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn merge_nodes(
+    left: &Node,
+    right: &Node,
+    right_page: PageRef,
+    separator: &[u8],
+) -> Result<Option<Node>> {
+    if left.level != right.level {
+        return Err(Error::Corruption("sibling level mismatch"));
+    }
+    let (link, middle) = if left.is_leaf() {
+        if left.link != Some(right_page) {
+            return Err(Error::Corruption("leaf sibling link disagrees with parent"));
+        }
+        (right.link, None)
+    } else {
+        (
+            left.link,
+            Some(interior_record(separator, right.leftmost()?)),
+        )
+    };
+    let left_last = left
+        .area
+        .len()
+        .checked_sub(1)
+        .map(|slot| record_key(left.record(slot)));
+    let right_first = right.area.iter().next().map(record_key);
+    if left_last.is_some_and(|key| key >= separator)
+        || right_first.is_some_and(|key| key < separator)
+    {
+        return Err(Error::Corruption("sibling keys outside separator bounds"));
+    }
+
+    let middle_cost = middle.as_ref().map_or(0, |record| record.len() + SLOT_SIZE);
+    let right_cost = NODE_CAPACITY - right.area.free_space();
+    if middle_cost + right_cost > left.area.free_space()
+        || (middle.is_some() && right_first == Some(separator))
+    {
+        return Ok(None);
+    }
+    let mut merged = Node::new(left.level, link)?;
+    for record in left
+        .area
+        .iter()
+        .chain(middle.as_deref())
+        .chain(right.area.iter())
+    {
+        merged.area.push(record)?;
+    }
+    Ok(Some(merged))
 }
 
 fn read_node(pager: &MemoryPager, page: PageRef) -> Result<Node> {
@@ -852,6 +1036,64 @@ mod tests {
         tree.insert(&mut pager, &key(75), b"back").unwrap();
         assert_eq!(tree.get(&pager, &key(75)).unwrap(), Some(b"back".to_vec()));
         assert_eq!(tree.validate(&pager).unwrap().entries, 41);
+    }
+
+    #[test]
+    fn delete_with_a_corrupt_sibling_leaves_the_record_intact() {
+        let mut pager = MemoryPager::new(3).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let value = [7; MAX_VALUE_SIZE];
+        for index in 0..4 {
+            tree.insert(&mut pager, &key(index), &value).unwrap();
+        }
+        let root = read_node(&pager, tree.root()).unwrap();
+        let right = root.child_at(1).unwrap();
+        pager.write(right, b"invalid node").unwrap();
+
+        assert!(matches!(
+            tree.delete(&mut pager, &key(0)),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(
+            tree.get(&pager, &key(0)).unwrap().as_deref(),
+            Some(&value[..])
+        );
+        assert_eq!(pager.allocated_pages(), 3);
+    }
+
+    #[test]
+    fn last_delete_reclaims_preexisting_empty_leaves() {
+        let mut pager = MemoryPager::new(5).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let other = pager.allocate(b"unrelated page").unwrap();
+        let right = pager
+            .allocate(&Node::new(0, None).unwrap().encode())
+            .unwrap();
+        let middle = pager
+            .allocate(&Node::new(0, Some(right)).unwrap().encode())
+            .unwrap();
+        let left_node =
+            Node::with_records(0, Some(middle), &[leaf_record(b"a", b"value")]).unwrap();
+        let left = pager.allocate(&left_node.encode()).unwrap();
+        let root = Node::with_records(
+            1,
+            Some(left),
+            &[interior_record(b"b", middle), interior_record(b"c", right)],
+        )
+        .unwrap();
+        pager.write(tree.root(), &root.encode()).unwrap();
+        assert_eq!(tree.validate(&pager).unwrap().entries, 1);
+
+        assert_eq!(
+            tree.delete(&mut pager, b"a").unwrap(),
+            Some(b"value".to_vec())
+        );
+        assert_eq!(tree.validate(&pager).unwrap().height, 1);
+        assert_eq!(pager.allocated_pages(), 2);
+        assert_eq!(pager.read(other).unwrap(), b"unrelated page");
+        for page in [left, middle, right] {
+            assert_eq!(pager.read(page), Err(Error::PageNotFound(page.id())));
+        }
     }
 
     #[test]
