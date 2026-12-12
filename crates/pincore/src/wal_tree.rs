@@ -365,11 +365,21 @@ impl WalTree {
 
     /// Checkpoints the current tree and switches to a fresh WAL generation.
     /// Returns None when the active generation has no committed batch.
+    /// An empty successor still allows retrying retirement of the old file.
     pub fn rotate_wal(&mut self) -> Result<Option<WalStart>, WalTreeError> {
         if self.standby.is_none() {
             return Err(WalTreeError::RotationUnavailable);
         }
         let Some(checkpoint) = self.checkpoint()? else {
+            let selected = self
+                .journal
+                .active_generation()
+                .map_err(WalTreeError::Journal)?;
+            if selected.base_slots != 0 {
+                // Recovery has already synced this selection. A prior rotation
+                // may have stopped before clearing the now-inactive file.
+                self.retire_standby()?;
+            }
             return Ok(None);
         };
         let current = self
@@ -409,11 +419,20 @@ impl WalTree {
             return Err(WalTreeError::Journal(error));
         }
         self.wal.switch_to(standby, start);
+        self.retire_standby()?;
+        Ok(Some(start))
+    }
+
+    fn retire_standby(&mut self) -> Result<(), WalTreeError> {
+        let standby = self
+            .standby
+            .as_ref()
+            .expect("rotation holds both WAL locks");
         if let Err(error) = WalFile::retire(standby) {
             self.pager.require_reopen();
             return Err(error.into());
         }
-        Ok(Some(start))
+        Ok(())
     }
 
     pub fn insert(
@@ -545,6 +564,9 @@ impl ReplayExtent {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod crash_matrix;
 
 #[cfg(test)]
 mod tests {
@@ -679,6 +701,43 @@ mod tests {
             tree.get(b"key").unwrap().as_deref(),
             Some(b"value".as_slice())
         );
+    }
+
+    #[test]
+    fn retry_rotation_finishes_interrupted_retirement_without_another_commit() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        let checkpoint = tree.checkpoint().unwrap().unwrap();
+        let successor = WalStart {
+            identity: WalIdentity {
+                epoch: START.identity.epoch + 1,
+                ..START.identity
+            },
+            position: tree.wal.next_position().unwrap(),
+        };
+        WalFile::prepare_successor(tree.standby.as_mut().unwrap(), successor).unwrap();
+        tree.journal
+            .activate(ActiveGeneration {
+                start: successor,
+                base_slots: checkpoint.page_count,
+            })
+            .unwrap();
+        drop(tree);
+        assert!(fs::metadata(&log.path).unwrap().len() > 0);
+
+        let mut tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        assert_eq!(tree.rotate_wal().unwrap(), None);
+        assert_eq!(tree.journal.active_generation().unwrap().start, successor);
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+        drop(tree);
+        assert_eq!(fs::metadata(&log.path).unwrap().len(), 0);
+        let tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        assert_eq!(tree.wal.next_position(), Some(successor.position));
     }
 
     #[test]

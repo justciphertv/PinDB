@@ -113,8 +113,14 @@ The WAL is truncated at the last validated record boundary and synced before rec
 
 ## WAL generation rotation
 
-`WalTree::rotate_wal` takes a checkpoint with the writer held exclusively. A generation with no commits has nothing to rotate. The successor uses the same database identity, the next epoch, and the next LSN and commit sequence. Relative to the original epoch, even generations use the primary file and odd generations use the alternate file. Both names and locks already exist.
+`WalTree::rotate_wal` takes a checkpoint with the writer held exclusively. An empty generation stays active. If it is a successor, the call also finishes any interrupted retirement of the previous WAL. The successor uses the same database identity, the next epoch, and the next LSN and commit sequence. Relative to the original epoch, even generations use the primary file and odd generations use the alternate file. Both names and locks already exist.
 
 Rotation writes and syncs the successor header in the inactive file. It then syncs a journal record selecting the successor and recording the physical extent covered by the checkpoint. After the journal update succeeds, the writer switches handles and truncates and syncs the retired file. A crash before activation leaves the old WAL authoritative. A crash after activation selects the successor even if retirement did not finish. An uncertain journal update leaves both files intact. Reopen syncs the selected journal state before returning a writer, including when the selected WAL is empty.
 
 The journal record for a rotated generation appends four little-endian u64 fields after the original payload. They store the active epoch, first LSN, first commit sequence, and checkpointed physical slot count, including the binding page. The original generation retains the old record layout. A generation switch resets the per-WAL boundary to empty while preserving LSN and commit sequence continuity. Recovery requires every checkpointed slot to remain present before replay can add slots in the active generation.
+
+## Deterministic crash tests
+
+The crash tests capture file images from synced operations and reconstruct interrupted writes at selected byte offsets. They cover WAL appends, recovery journal updates, tree page publication during splits and page reuse, and both directions of WAL rotation. Each recoverable image is opened twice and checked against an ordered reference map and the tree validator. The tests also verify that recovery rejects a missing acknowledged WAL prefix or a torn active WAL header without changing any files.
+
+The tests model selected prefix writes and preserve earlier synced bytes. Filesystem reordering, loss of previously synced bytes, and creation of directory entries are outside this model.

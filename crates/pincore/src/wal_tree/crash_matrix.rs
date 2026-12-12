@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Builds crash images from real synced runs. Each cut substitutes the bytes
+//! that could be visible after an interrupted write, then uses normal reopen.
+
+use std::{collections::BTreeMap, fs, ops::Bound::Unbounded};
+
+use super::*;
+use crate::{
+    btree::MAX_VALUE_SIZE, file_pages::tests::TempFile, format::PAGE_SIZE, wal::WalIdentity,
+    wal_file::WalPosition,
+};
+
+const START: WalStart = WalStart {
+    identity: WalIdentity {
+        database_id: [21; 16],
+        epoch: 7,
+    },
+    position: WalPosition {
+        first_lsn: 11,
+        commit_sequence: 9,
+    },
+};
+const CAPACITY: usize = 12;
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+struct Files {
+    tree: TempFile,
+    wal: TempFile,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Images {
+    tree: Vec<u8>,
+    wal: Vec<u8>,
+    journal: Vec<u8>,
+    alternate: Vec<u8>,
+}
+
+impl Files {
+    fn new() -> Self {
+        let mut wal = TempFile::new();
+        wal.track_extra(journal_path(&wal.path));
+        wal.track_extra(alternate_wal_path(&wal.path));
+        Self {
+            tree: TempFile::new(),
+            wal,
+        }
+    }
+
+    fn create(&self) -> WalTree {
+        WalTree::create(&self.tree.path, &self.wal.path, CAPACITY, START).unwrap()
+    }
+
+    fn open(&self, repair: bool) -> Result<WalTree, WalTreeError> {
+        if repair {
+            WalTree::open_repairing_tail(&self.tree.path, &self.wal.path, CAPACITY, START)
+        } else {
+            WalTree::open(&self.tree.path, &self.wal.path, CAPACITY, START)
+        }
+    }
+
+    fn capture(&self) -> Images {
+        Images {
+            tree: fs::read(&self.tree.path).unwrap(),
+            wal: fs::read(&self.wal.path).unwrap(),
+            journal: fs::read(journal_path(&self.wal.path)).unwrap(),
+            alternate: fs::read(alternate_wal_path(&self.wal.path)).unwrap(),
+        }
+    }
+
+    fn restore(&self, images: &Images) {
+        fs::write(&self.tree.path, &images.tree).unwrap();
+        fs::write(&self.wal.path, &images.wal).unwrap();
+        fs::write(journal_path(&self.wal.path), &images.journal).unwrap();
+        fs::write(alternate_wal_path(&self.wal.path), &images.alternate).unwrap();
+    }
+}
+
+fn assert_visible(tree: &WalTree, model: &Model, case: &str) {
+    let entries = tree
+        .range(Unbounded, Unbounded)
+        .unwrap()
+        .collect::<Result<Model, _>>()
+        .unwrap();
+    assert_eq!(entries, *model, "{case}");
+    assert_eq!(tree.validate().unwrap().entries, model.len(), "{case}");
+}
+
+fn assert_repeatable(files: &Files, expected: &Model, case: &str, repair: bool) {
+    let tree = files
+        .open(repair)
+        .unwrap_or_else(|error| panic!("{case}: {error}"));
+    assert_visible(&tree, expected, case);
+    drop(tree);
+    let tree = files
+        .open(false)
+        .unwrap_or_else(|error| panic!("{case} on second open: {error}"));
+    assert_visible(&tree, expected, case);
+}
+
+fn written_prefix(old: &[u8], new: &[u8], offset: usize, count: usize) -> Vec<u8> {
+    let end = offset + count;
+    let mut observed = old.to_vec();
+    observed.resize(observed.len().max(end), 0);
+    observed[offset..end].copy_from_slice(&new[offset..end]);
+    observed
+}
+
+fn torn_journal(old: &[u8], new: &[u8], count: usize) -> Vec<u8> {
+    // The writer updates exactly one of the two aligned journal slots.
+    let changed: Vec<_> = (1..3)
+        .filter(|slot| {
+            let offset = slot * PAGE_SIZE;
+            old[offset..offset + PAGE_SIZE] != new[offset..offset + PAGE_SIZE]
+        })
+        .collect();
+    assert_eq!(changed.len(), 1);
+    written_prefix(old, new, changed[0] * PAGE_SIZE, count)
+}
+
+#[test]
+fn acknowledged_commits_survive_torn_split_reclaim_and_reuse() {
+    let source = Files::new();
+    let restored = Files::new();
+    let mut writer = source.create();
+    let value = [7; MAX_VALUE_SIZE];
+    let mut model = Model::new();
+    for index in 0..3 {
+        writer
+            .insert(u64::from(index) + 1, &[index], &value)
+            .unwrap();
+        model.insert(vec![index], value.to_vec());
+    }
+    drop(writer);
+
+    for (step, insert, name) in [
+        (4, true, "split"),
+        (5, false, "reclaim"),
+        (6, true, "reuse"),
+    ] {
+        let before = source.capture();
+        let acknowledged = model.clone();
+        let mut writer = source.open(false).unwrap();
+        if insert {
+            writer.insert(step, &[3], &value).unwrap();
+            model.insert(vec![3], value.to_vec());
+        } else {
+            writer.delete(step, &[3]).unwrap();
+            model.remove([3].as_slice());
+        }
+        drop(writer);
+        let after = source.capture();
+        let added = after.wal.len() - before.wal.len();
+
+        for cut in [1, 6, 64, PAGE_SIZE, added - 1] {
+            let images = Images {
+                wal: after.wal[..before.wal.len() + cut].to_vec(),
+                ..before.clone()
+            };
+            restored.restore(&images);
+            assert!(matches!(
+                restored.open(false),
+                Err(WalTreeError::Wal(WalFileError::IncompleteTail { .. }))
+            ));
+            assert!(
+                restored.capture() == images,
+                "{name}, strict open at {cut} changed data"
+            );
+            assert_repeatable(
+                &restored,
+                &acknowledged,
+                &format!("{name}, torn WAL at {cut}"),
+                true,
+            );
+            assert_eq!(restored.capture().wal, before.wal);
+        }
+
+        for cut in [0, 48, 96, PAGE_SIZE] {
+            restored.restore(&Images {
+                wal: after.wal.clone(),
+                journal: torn_journal(&before.journal, &after.journal, cut),
+                ..before.clone()
+            });
+            assert_repeatable(
+                &restored,
+                &model,
+                &format!("{name}, journal write at {cut}"),
+                false,
+            );
+            assert_eq!(restored.capture().tree, after.tree);
+        }
+
+        let write_len = after.tree.len() - PAGE_SIZE;
+        for cut in [
+            1,
+            PAGE_SIZE - 1,
+            PAGE_SIZE,
+            PAGE_SIZE + 31,
+            write_len - 1,
+            write_len,
+        ] {
+            // These three mutations write consecutive images beginning at
+            // the root. Cut inside an overwrite or inside a newly added slot.
+            restored.restore(&Images {
+                tree: written_prefix(&before.tree, &after.tree, PAGE_SIZE, cut),
+                ..after.clone()
+            });
+            assert_repeatable(
+                &restored,
+                &model,
+                &format!("{name}, publication at {cut}"),
+                false,
+            );
+            assert_eq!(restored.capture().tree, after.tree);
+        }
+
+        let missing_acknowledged = Images {
+            wal: before.wal,
+            ..after
+        };
+        restored.restore(&missing_acknowledged);
+        assert!(
+            restored.open(true).is_err(),
+            "{name}, acknowledged WAL rollback was accepted"
+        );
+        assert!(
+            restored.capture() == missing_acknowledged,
+            "{name}, failed preflight changed data"
+        );
+    }
+}
+
+#[test]
+fn rotation_survives_torn_headers_selectors_and_retirement_in_both_directions() {
+    let source = Files::new();
+    let restored = Files::new();
+    let mut writer = source.create();
+    let mut model = Model::new();
+    for turn in 0..2 {
+        let key = [turn];
+        writer.insert(u64::from(turn) + 1, &key, b"value").unwrap();
+        model.insert(key.to_vec(), b"value".to_vec());
+        writer.checkpoint().unwrap().unwrap();
+        drop(writer);
+        let before = source.capture();
+        writer = source.open(false).unwrap();
+        let successor = writer.rotate_wal().unwrap().unwrap();
+        drop(writer);
+        let after = source.capture();
+        let mut prepared = before.clone();
+        let next_log = if turn == 0 {
+            &after.alternate
+        } else {
+            &after.wal
+        };
+        let standby = if turn == 0 {
+            &mut prepared.alternate
+        } else {
+            &mut prepared.wal
+        };
+        *standby = next_log[..17].to_vec();
+        restored.restore(&prepared);
+        assert_repeatable(&restored, &model, "torn unselected successor header", false);
+
+        let standby = if turn == 0 {
+            &mut prepared.alternate
+        } else {
+            &mut prepared.wal
+        };
+        *standby = next_log.clone();
+        for cut in [0, 48, 96, PAGE_SIZE] {
+            let mut candidate = prepared.clone();
+            candidate.journal = torn_journal(&before.journal, &after.journal, cut);
+            restored.restore(&candidate);
+            assert_repeatable(
+                &restored,
+                &model,
+                &format!("rotation {turn}, selector at {cut}"),
+                false,
+            );
+        }
+
+        prepared.journal.clone_from(&after.journal);
+        let retired = if turn == 0 {
+            &mut prepared.wal
+        } else {
+            &mut prepared.alternate
+        };
+        retired.truncate(13);
+        restored.restore(&prepared);
+        assert_repeatable(
+            &restored,
+            &model,
+            "partial retirement after activation",
+            false,
+        );
+
+        let mut recovered = restored.open(false).unwrap();
+        assert_eq!(recovered.wal.next_position(), Some(successor.position));
+        recovered.insert(10, b"after recovery", b"visible").unwrap();
+        drop(recovered);
+        let mut resumed = model.clone();
+        resumed.insert(b"after recovery".to_vec(), b"visible".to_vec());
+        assert_repeatable(
+            &restored,
+            &resumed,
+            "subsequent commit after rotation recovery",
+            false,
+        );
+
+        let mut missing_active = after.clone();
+        let active = if turn == 0 {
+            &mut missing_active.alternate
+        } else {
+            &mut missing_active.wal
+        };
+        active.truncate(17);
+        restored.restore(&missing_active);
+        assert!(
+            restored.open(true).is_err(),
+            "repair accepted a torn active generation header"
+        );
+        assert!(
+            restored.capture() == missing_active,
+            "failed activation preflight changed data"
+        );
+        writer = source.open(false).unwrap();
+    }
+}
