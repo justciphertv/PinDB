@@ -15,8 +15,8 @@ use pindb_types::Error;
 use crate::{
     format::crc32c,
     wal::{
-        BatchMetadata, BatchRead, HEADER_SIZE as BATCH_HEADER_SIZE, PageFrame, WalIdentity,
-        decode_batch, decode_batch_header, encode_batch,
+        BatchMetadata, BatchRead, DecodedBatch, HEADER_SIZE as BATCH_HEADER_SIZE, PageFrame,
+        WalIdentity, decode_batch, decode_batch_header, encode_batch,
     },
 };
 
@@ -133,10 +133,34 @@ impl WalFile {
     /// Validates the expected generation and every batch before permitting
     /// appends. An incomplete tail is reported without modifying the file.
     pub fn open(path: impl AsRef<Path>, expected: WalStart) -> Result<Self, WalFileError> {
-        let mut file = File::options().read(true).write(true).open(path)?;
+        Self::open_with(path, expected, |_| Ok(()))
+    }
+
+    pub(crate) fn open_with<E: From<WalFileError>>(
+        path: impl AsRef<Path>,
+        expected: WalStart,
+        visit: impl FnMut(DecodedBatch<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(WalFileError::from)?;
         lock(&file)?;
-        let state = WalState::scan(&mut file, expected)?;
+        let state = WalState::scan(&mut file, expected, visit)?;
         Ok(Self { file, state })
+    }
+
+    pub(crate) fn visit_batches<E: From<WalFileError>>(
+        &mut self,
+        expected: WalStart,
+        visit: impl FnMut(DecodedBatch<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(WalFileError::from)?;
+        WalState::scan(&mut self.file, expected, visit)?;
+        Ok(())
     }
 
     /// The next position when the writer is usable and the sequence can advance.
@@ -190,48 +214,62 @@ impl WalState {
         }
     }
 
-    fn scan(source: &mut impl Read, expected: WalStart) -> Result<Self, WalFileError> {
-        let expected_header = encode_file_header(expected)?;
+    fn scan<E: From<WalFileError>>(
+        source: &mut impl Read,
+        expected: WalStart,
+        mut visit: impl FnMut(DecodedBatch<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let expected_header = encode_file_header(expected).map_err(WalFileError::from)?;
         let mut header = [0; FILE_HEADER_SIZE];
-        if read_up_to(source, &mut header)? != header.len() {
-            return Err(WalFileError::IncompleteTail { offset: 0 });
+        if read_up_to(source, &mut header).map_err(WalFileError::from)? != header.len() {
+            return Err(WalFileError::IncompleteTail { offset: 0 }.into());
         }
         if header != expected_header {
-            return Err(Error::Corruption("WAL generation header mismatch").into());
+            return Err(
+                WalFileError::Format(Error::Corruption("WAL generation header mismatch")).into(),
+            );
         }
 
         let mut state = Self::new(expected);
         let mut bytes = Vec::new();
         loop {
             let mut header = [0; BATCH_HEADER_SIZE];
-            let read = read_up_to(source, &mut header)?;
+            let read = read_up_to(source, &mut header).map_err(WalFileError::from)?;
             if read == 0 {
                 return Ok(state);
             }
             if read < header.len() {
-                decode_batch(&header[..read], state.identity)?;
-                return Err(WalFileError::IncompleteTail { offset: state.end });
+                decode_batch(&header[..read], state.identity).map_err(WalFileError::from)?;
+                return Err(WalFileError::IncompleteTail { offset: state.end }.into());
             }
-            let (metadata, length) = decode_batch_header(&header, state.identity)?;
+            let (metadata, length) =
+                decode_batch_header(&header, state.identity).map_err(WalFileError::from)?;
             let position = WalPosition {
                 first_lsn: metadata.first_lsn,
                 commit_sequence: metadata.commit_sequence,
             };
             if state.next != Some(position) {
-                return Err(Error::Corruption("WAL batch position is out of order").into());
+                return Err(WalFileError::Format(Error::Corruption(
+                    "WAL batch position is out of order",
+                ))
+                .into());
             }
 
-            let end = file_end(state.end, length)?;
+            let end = file_end(state.end, length).map_err(WalFileError::from)?;
             bytes
                 .try_reserve_exact(length.saturating_sub(bytes.len()))
-                .map_err(|_| Error::LimitExceeded)?;
+                .map_err(|_| WalFileError::Format(Error::LimitExceeded))?;
             bytes.resize(length, 0);
             bytes[..header.len()].copy_from_slice(&header);
-            let read = header.len() + read_up_to(source, &mut bytes[header.len()..])?;
-            let BatchRead::Complete(batch) = decode_batch(&bytes[..read], state.identity)? else {
-                return Err(WalFileError::IncompleteTail { offset: state.end });
+            let read = header.len()
+                + read_up_to(source, &mut bytes[header.len()..]).map_err(WalFileError::from)?;
+            let BatchRead::Complete(batch) =
+                decode_batch(&bytes[..read], state.identity).map_err(WalFileError::from)?
+            else {
+                return Err(WalFileError::IncompleteTail { offset: state.end }.into());
             };
             state.next = following_position(batch.commit_lsn(), position.commit_sequence);
+            visit(batch)?;
             state.end = end;
         }
     }
@@ -272,9 +310,16 @@ impl WalState {
 }
 
 fn encode_file_header(start: WalStart) -> Result<[u8; FILE_HEADER_SIZE], Error> {
+    encode_generation_header(start, FILE_MAGIC)
+}
+
+pub(crate) fn encode_generation_header(
+    start: WalStart,
+    magic: &[u8; 4],
+) -> Result<[u8; FILE_HEADER_SIZE], Error> {
     start.validate()?;
     let mut header = [0; FILE_HEADER_SIZE];
-    header[..4].copy_from_slice(FILE_MAGIC);
+    header[..4].copy_from_slice(magic);
     header[4..6].copy_from_slice(&FILE_VERSION.to_le_bytes());
     header[8..24].copy_from_slice(&start.identity.database_id);
     header[24..32].copy_from_slice(&start.identity.epoch.to_le_bytes());
@@ -477,7 +522,7 @@ mod tests {
         );
         file.bytes.set_position(0);
         assert!(matches!(
-            WalState::scan(&mut file.bytes, START),
+            WalState::scan(&mut file.bytes, START, |_| Ok::<_, WalFileError>(())),
             Err(WalFileError::IncompleteTail { offset }) if offset == FILE_HEADER_SIZE as u64
         ));
     }
@@ -527,7 +572,7 @@ mod tests {
             Err(WalFileError::NeedsReopen)
         ));
         file.set_position(0);
-        let reopened = WalState::scan(&mut file, START).unwrap();
+        let reopened = WalState::scan(&mut file, START, |_| Ok::<_, WalFileError>(())).unwrap();
         assert_eq!(
             reopened.next,
             Some(WalPosition {

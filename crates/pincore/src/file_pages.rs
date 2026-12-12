@@ -93,7 +93,29 @@ impl FilePageStore {
         Self::lock(file)
     }
 
+    /// A failed publication can leave a partial next slot. The recovery
+    /// caller must prove that a logged image can replace it before writing.
+    pub(crate) fn open_for_replay(path: impl AsRef<Path>) -> Result<(Self, bool), FilePageError> {
+        let file = File::options().read(true).write(true).open(path)?;
+        let length = Self::lock_length(&file)?;
+        let tail = length % FILE_PAGE_SIZE;
+        Ok((Self::from_locked(file, length - tail)?, tail != 0))
+    }
+
     fn lock(file: File) -> Result<Self, FilePageError> {
+        let length = Self::lock_length(&file)?;
+        Self::from_locked(file, length)
+    }
+
+    fn from_locked(file: File, length: u64) -> Result<Self, FilePageError> {
+        let state = PageFileState::new(length)?;
+        Ok(Self {
+            file: Mutex::new(file),
+            state,
+        })
+    }
+
+    fn lock_length(file: &File) -> Result<u64, FilePageError> {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(FilePageError::Busy),
@@ -107,11 +129,7 @@ impl FilePageStore {
             )
             .into());
         }
-        let state = PageFileState::new(metadata.len())?;
-        Ok(Self {
-            file: Mutex::new(file),
-            state,
-        })
+        Ok(metadata.len())
     }
 
     /// Counts slots in the aligned file at open plus complete appends.

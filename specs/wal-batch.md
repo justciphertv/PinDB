@@ -62,4 +62,12 @@ A writer creates a new tree and WAL pair under exclusive locks. It syncs the ini
 
 For each insert or delete, the writer stages the change and prepares one final image per affected slot. A no-op generates no log record. The writer appends and syncs the WAL batch, writes the images to the tree file, syncs the tree file, and then installs the staged allocator state and acknowledges success.
 
-An ambiguous WAL append or sync failure leaves the tree file untouched and makes the writer unusable. A failure writing or syncing the tree after successful WAL sync reports `RecoveryRequired` with the logged commit metadata and makes the writer unusable. The retained log contains the images needed for recovery. Replaying those records, binding a reopened pair together, and recycling its WAL are pending.
+An ambiguous WAL append or sync failure leaves the tree file untouched and makes the writer unusable. A failure writing or syncing the tree after successful WAL sync reports `RecoveryRequired` with the logged commit metadata and makes the writer unusable. The retained log contains the images needed for recovery.
+
+## Prototype recovery
+
+A WAL-backed tree stores a binding page at ID 1, generation 1. Its payload uses the WAL generation header layout with magic `PNWT` in place of `PNWL`. The tree root is fixed at ID 2, generation 1. The page budget counts tree slots separately from the binding page. The caller must supply a unique database identity when creating each independent pair. Earlier prototype files without this binding are rejected by the WAL-backed opener.
+
+Recovery holds both exclusive locks. It checks both headers against the expected identity, epoch and initial position. Before any replay writes, it validates the complete log, rejects frames targeting the binding page, checks the page budget and confirms that the frame sequence covers a dense final file extent. An incomplete WAL record or an uncovered partial page tail causes open to fail with the original bytes intact.
+
+Recovery then replays the entire retained log in order, replacing torn images or completing a torn append where the log supplies the full image. It syncs the main file, rebuilds page allocation and validates the complete tree before serving it. An interruption during replay can be retried from the beginning. The current rollout requires the full original log. A valid older WAL prefix with the same binding can be indistinguishable from complete history, so detecting that rollback requires a separately persisted recovery boundary. Checkpointing, page-LSN-based replay and WAL recycling remain pending.

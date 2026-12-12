@@ -44,7 +44,13 @@ impl FilePager {
     /// Checks all slots and rebuilds the free list. Reopened reusable slots
     /// are consumed from highest to lowest identifier.
     pub fn open(path: impl AsRef<Path>, max_pages: usize) -> Result<Self, FilePageError> {
-        let store = FilePageStore::open(path)?;
+        Self::from_store(FilePageStore::open(path)?, max_pages)
+    }
+
+    pub(crate) fn from_store(
+        store: FilePageStore,
+        max_pages: usize,
+    ) -> Result<Self, FilePageError> {
         let mut free_slots = reserve_free_list(max_pages, store.page_count())?;
         let mut live_pages = 0;
         for raw_id in 1..=store.page_count() {
