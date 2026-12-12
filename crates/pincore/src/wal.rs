@@ -94,22 +94,63 @@ pub fn encode_batch(metadata: BatchMetadata, frames: &[PageFrame<'_>]) -> Result
     bytes
         .try_reserve_exact(batch_len(frames.len()))
         .map_err(|_| Error::LimitExceeded)?;
-    bytes.extend_from_slice(BATCH_MAGIC);
-    bytes.extend_from_slice(&VERSION.to_le_bytes());
-    bytes.extend_from_slice(&[0; 2]);
-    bytes.extend_from_slice(&metadata.identity.database_id);
-    bytes.extend_from_slice(&metadata.identity.epoch.to_le_bytes());
-    bytes.extend_from_slice(&metadata.transaction_id.to_le_bytes());
-    bytes.extend_from_slice(&metadata.commit_sequence.to_le_bytes());
-    bytes.extend_from_slice(&metadata.first_lsn.to_le_bytes());
-    bytes.extend_from_slice(&(frames.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
+    bytes.extend_from_slice(&encode_batch_header(metadata, frames.len()));
     for frame in frames {
         bytes.extend_from_slice(&frame.id.get().to_le_bytes());
         bytes.extend_from_slice(frame.image);
     }
     bytes.extend_from_slice(&commit_marker(&bytes));
     Ok(bytes)
+}
+
+fn encode_batch_header(metadata: BatchMetadata, count: usize) -> [u8; HEADER_SIZE] {
+    let mut header = [0; HEADER_SIZE];
+    header[..4].copy_from_slice(BATCH_MAGIC);
+    header[4..6].copy_from_slice(&VERSION.to_le_bytes());
+    header[8..24].copy_from_slice(&metadata.identity.database_id);
+    header[24..32].copy_from_slice(&metadata.identity.epoch.to_le_bytes());
+    header[32..40].copy_from_slice(&metadata.transaction_id.to_le_bytes());
+    header[40..48].copy_from_slice(&metadata.commit_sequence.to_le_bytes());
+    header[48..56].copy_from_slice(&metadata.first_lsn.to_le_bytes());
+    header[56..60].copy_from_slice(&(count as u32).to_le_bytes());
+    let checksum = crc32c(&header[..HEADER_CRC_OFFSET]);
+    header[HEADER_CRC_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+    header
+}
+
+/// Checks that the available bytes can begin a batch at the next position.
+/// Unknown transaction-ID and count bytes are completed with the smallest
+/// nonzero values consistent with the supplied little-endian prefix.
+pub(crate) fn validate_batch_header_prefix(
+    prefix: &[u8],
+    identity: WalIdentity,
+    first_lsn: u64,
+    commit_sequence: u64,
+) -> Result<()> {
+    let known_id = &prefix[32.min(prefix.len())..40.min(prefix.len())];
+    let mut transaction_id = [0; 8];
+    transaction_id[..known_id.len()].copy_from_slice(known_id);
+    if transaction_id == [0; 8] && known_id.len() < transaction_id.len() {
+        transaction_id[known_id.len()] = 1;
+    }
+    let known_count = &prefix[56.min(prefix.len())..60.min(prefix.len())];
+    let mut count = [0; 4];
+    count[..known_count.len()].copy_from_slice(known_count);
+    let count = match u32::from_le_bytes(count) {
+        0 if known_count.len() < count.len() => 1_u32 << (known_count.len() * 8),
+        count => count,
+    } as usize;
+    let metadata = BatchMetadata {
+        identity,
+        transaction_id: u64::from_le_bytes(transaction_id),
+        first_lsn,
+        commit_sequence,
+    };
+    validate_metadata(metadata, count)?;
+    if !encode_batch_header(metadata, count).starts_with(prefix) {
+        return Err(Error::Corruption("invalid WAL batch header prefix"));
+    }
+    Ok(())
 }
 
 /// Validates the first batch in the input. Bytes after its marker belong to
@@ -125,8 +166,12 @@ pub fn decode_batch(bytes: &[u8], expected: WalIdentity) -> Result<BatchRead<'_>
     let marker_start = length - COMMIT_SIZE;
     let frames = &bytes[HEADER_SIZE..bytes.len().min(marker_start)];
     let mut previous = None;
-    for frame in frames.as_chunks::<FRAME_SIZE>().0 {
+    let (complete, partial) = frames.as_chunks::<FRAME_SIZE>();
+    for frame in complete {
         validate_frame(parse_frame(frame)?, &mut previous)?;
+    }
+    if let Some(id) = partial.first_chunk::<8>() {
+        validate_frame_order(parse_frame_id(id)?, previous)?;
     }
     if bytes.len() < marker_start {
         return Ok(BatchRead::Incomplete);
@@ -199,18 +244,27 @@ fn parse_frame(bytes: &[u8]) -> Result<PageFrame<'_>> {
     let (id, image) = bytes
         .split_first_chunk::<8>()
         .ok_or(Error::Corruption("truncated WAL frame"))?;
-    let id = PageId::new(u64::from_le_bytes(*id)).ok_or(Error::Corruption("zero WAL page ID"))?;
+    let id = parse_frame_id(id)?;
     let image = <&PageImage>::try_from(image)
         .map_err(|_| Error::Corruption("invalid WAL page image length"))?;
     Ok(PageFrame { id, image })
 }
 
-fn validate_frame(frame: PageFrame<'_>, previous: &mut Option<PageId>) -> Result<()> {
-    if previous.is_some_and(|id| id >= frame.id) {
+fn parse_frame_id(bytes: &[u8; 8]) -> Result<PageId> {
+    PageId::new(u64::from_le_bytes(*bytes)).ok_or(Error::Corruption("zero WAL page ID"))
+}
+
+fn validate_frame_order(id: PageId, previous: Option<PageId>) -> Result<()> {
+    if previous.is_some_and(|previous| previous >= id) {
         return Err(Error::Corruption(
             "WAL page IDs must be strictly increasing",
         ));
     }
+    Ok(())
+}
+
+fn validate_frame(frame: PageFrame<'_>, previous: &mut Option<PageId>) -> Result<()> {
+    validate_frame_order(frame.id, *previous)?;
     decode_slot(frame.image, frame.id)?;
     *previous = Some(frame.id);
     Ok(())
@@ -396,6 +450,12 @@ mod tests {
                 Err(Error::Corruption("invalid WAL page count"))
             ));
         }
+        let mut partial_frame = bytes[..HEADER_SIZE + 8].to_vec();
+        partial_frame[HEADER_SIZE..].fill(0);
+        assert!(matches!(
+            decode_batch(&partial_frame, IDENTITY),
+            Err(Error::Corruption("zero WAL page ID"))
+        ));
         let mut bad_frame = bytes[..HEADER_SIZE + FRAME_SIZE].to_vec();
         bad_frame[HEADER_SIZE + FRAME_SIZE - 1] ^= 1;
         assert!(matches!(

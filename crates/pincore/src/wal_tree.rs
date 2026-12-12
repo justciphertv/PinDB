@@ -23,7 +23,8 @@ use crate::{
     recovery_boundary::{RecoveryBoundary, RecoveryJournal},
     wal::{BatchMetadata, MAX_BATCH_PAGES, PageFrame},
     wal_file::{
-        WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart, encode_generation_header,
+        TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
+        encode_generation_header,
     },
 };
 
@@ -145,6 +146,33 @@ impl WalTree {
         max_pages: usize,
         expected: WalStart,
     ) -> Result<Self, WalTreeError> {
+        Self::open_inner(main_path, wal_path, max_pages, expected, TailPolicy::Reject)
+    }
+
+    /// Repairs a compatible incomplete final WAL record, then opens the tree.
+    /// Every complete record and the journaled commit must validate first.
+    pub fn open_repairing_tail(
+        main_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        max_pages: usize,
+        expected: WalStart,
+    ) -> Result<Self, WalTreeError> {
+        Self::open_inner(
+            main_path,
+            wal_path,
+            max_pages,
+            expected,
+            TailPolicy::Inspect,
+        )
+    }
+
+    fn open_inner(
+        main_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        max_pages: usize,
+        expected: WalStart,
+        tail: TailPolicy,
+    ) -> Result<Self, WalTreeError> {
         let binding =
             encode_generation_header(expected, BINDING_MAGIC).map_err(WalFileError::from)?;
         let capacity = file_capacity(max_pages)?;
@@ -170,7 +198,7 @@ impl WalTree {
             .map_err(WalTreeError::Journal)?;
         let recorded = journal.current().map_err(WalTreeError::Journal)?;
         let mut latest = None;
-        let mut wal = WalFile::open_with(wal_path, expected, recorded, |record| {
+        let mut wal = WalFile::open_with(wal_path, expected, recorded, tail, |record| {
             if let Some(boundary) = record.commit_boundary() {
                 latest = Some(boundary);
             }
@@ -210,6 +238,10 @@ impl WalTree {
             ))
             .into());
         }
+
+        // Only the opt-in scanner can return an incomplete tail. The checked
+        // prefix, journal, and tree extent above establish the cut point.
+        wal.trim_inspected_tail()?;
 
         // A newer complete batch may have survived an ambiguous commit.
         // Secure its WAL bytes and journal position before replay can expose it.
@@ -432,6 +464,104 @@ mod tests {
             commit_sequence: 1,
         },
     };
+
+    #[test]
+    fn tail_repair_keeps_complete_batches_beyond_the_journal() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(1, b"key", b"first").unwrap();
+        tree.checkpoint().unwrap();
+        let failed = tree.commit_with(
+            2,
+            |tree, stage| tree.insert(stage, b"key", b"second"),
+            WalFile::append_with_boundary,
+            |_, _| {
+                Err(FilePageError::Io(io::Error::other(
+                    "injected journal failure",
+                )))
+            },
+            |_, _| panic!("publication ran after a journal failure"),
+        );
+        assert!(matches!(
+            failed,
+            Err(WalTreeError::BoundaryUpdateFailed { .. })
+        ));
+        drop(tree);
+
+        let complete = fs::read(&log.path).unwrap();
+        let mut torn = complete.clone();
+        torn.extend_from_slice(b"PNW");
+        fs::write(&log.path, &torn).unwrap();
+        assert!(matches!(
+            WalTree::open(&main.path, &log.path, 4, START),
+            Err(WalTreeError::Wal(WalFileError::IncompleteTail { .. }))
+        ));
+        assert_eq!(fs::read(&log.path).unwrap(), torn);
+
+        let tree = WalTree::open_repairing_tail(&main.path, &log.path, 4, START).unwrap();
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+        assert_eq!(tree.journal.current().unwrap().unwrap().commit_sequence, 2);
+        drop(tree);
+        assert_eq!(fs::read(&log.path).unwrap(), complete);
+
+        let mut tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(3, b"key", b"third").unwrap();
+    }
+
+    #[test]
+    fn repair_refuses_an_incomplete_acknowledged_commit() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        drop(tree);
+
+        let mut severed = fs::read(&log.path).unwrap();
+        severed.pop();
+        fs::write(&log.path, &severed).unwrap();
+        let before = fs::read(&main.path).unwrap();
+        assert!(matches!(
+            WalTree::open_repairing_tail(&main.path, &log.path, 4, START),
+            Err(WalTreeError::Wal(WalFileError::Format(Error::Corruption(
+                "WAL does not contain the recorded recovery boundary"
+            ))))
+        ));
+        assert_eq!(fs::read(&log.path).unwrap(), severed);
+        assert_eq!(fs::read(&main.path).unwrap(), before);
+    }
+
+    #[test]
+    fn repair_keeps_the_log_when_the_tree_extent_cannot_be_recovered() {
+        use std::io::Write;
+
+        let main = TempFile::new();
+        let log = temp_log();
+        drop(WalTree::create(&main.path, &log.path, 4, START).unwrap());
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&main.path)
+            .unwrap();
+        file.write_all(b"unlogged tree bytes").unwrap();
+        drop(file);
+        let mut file = fs::OpenOptions::new().append(true).open(&log.path).unwrap();
+        file.write_all(b"PNW").unwrap();
+        drop(file);
+        let main_before = fs::read(&main.path).unwrap();
+        let log_before = fs::read(&log.path).unwrap();
+
+        assert!(matches!(
+            WalTree::open_repairing_tail(&main.path, &log.path, 4, START),
+            Err(WalTreeError::Page(FilePageError::Storage(
+                Error::Corruption("WAL does not cover tree file extent")
+            )))
+        ));
+        assert_eq!(fs::read(&main.path).unwrap(), main_before);
+        assert_eq!(fs::read(&log.path).unwrap(), log_before);
+    }
 
     #[test]
     fn tree_open_rejects_rollback_to_an_older_complete_log() {

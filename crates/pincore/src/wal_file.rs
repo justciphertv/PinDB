@@ -17,7 +17,7 @@ use crate::{
     recovery_boundary::RecoveryBoundary,
     wal::{
         BatchMetadata, BatchRead, DecodedBatch, HEADER_SIZE as BATCH_HEADER_SIZE, PageFrame,
-        WalIdentity, decode_batch, decode_batch_header, encode_batch,
+        WalIdentity, decode_batch, decode_batch_header, encode_batch, validate_batch_header_prefix,
     },
 };
 
@@ -144,6 +144,12 @@ impl From<Error> for WalFileError {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TailPolicy {
+    Reject,
+    Inspect,
+}
+
 pub struct WalFile {
     file: File,
     state: WalState,
@@ -170,7 +176,7 @@ impl WalFile {
     /// Validates the expected generation and every batch before permitting
     /// appends. An incomplete tail is reported without modifying the file.
     pub fn open(path: impl AsRef<Path>, expected: WalStart) -> Result<Self, WalFileError> {
-        Self::open_with(path, expected, None, |_| Ok(()))
+        Self::open_with(path, expected, None, TailPolicy::Reject, |_| Ok(()))
     }
 
     /// Opens the WAL only if it includes the exact independently recorded
@@ -180,13 +186,16 @@ impl WalFile {
         expected: WalStart,
         boundary: RecoveryBoundary,
     ) -> Result<Self, WalFileError> {
-        Self::open_with(path, expected, Some(boundary), |_| Ok(()))
+        Self::open_with(path, expected, Some(boundary), TailPolicy::Reject, |_| {
+            Ok(())
+        })
     }
 
     pub(crate) fn open_with<E: From<WalFileError>>(
         path: impl AsRef<Path>,
         expected: WalStart,
         boundary: Option<RecoveryBoundary>,
+        tail: TailPolicy,
         mut visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut file = File::options()
@@ -196,7 +205,7 @@ impl WalFile {
             .map_err(WalFileError::from)?;
         lock(&file)?;
         let mut found = boundary.is_none();
-        let state = WalState::scan(&mut file, expected, |record| {
+        let state = WalState::scan(&mut file, expected, tail, |record| {
             found |= record.commit_boundary() == boundary;
             visit(record)
         })?;
@@ -207,6 +216,22 @@ impl WalFile {
             .into());
         }
         Ok(Self { file, state })
+    }
+
+    /// Called only after recovery checks the complete prefix and the tree extent.
+    pub(crate) fn trim_inspected_tail(&mut self) -> Result<(), WalFileError> {
+        if self.state.incomplete_tail {
+            let result = self
+                .file
+                .set_len(self.state.end)
+                .and_then(|()| self.file.sync_all());
+            if let Err(error) = result {
+                self.state.needs_reopen = true;
+                return Err(error.into());
+            }
+            self.state.incomplete_tail = false;
+        }
+        Ok(())
     }
 
     /// A process can see bytes from a failed sync. Make the validated log
@@ -231,7 +256,7 @@ impl WalFile {
         self.file
             .seek(SeekFrom::Start(state.end))
             .map_err(WalFileError::from)?;
-        state.scan_records(&mut self.file, |record| match record {
+        state.scan_records(&mut self.file, TailPolicy::Reject, |record| match record {
             WalRecord::Batch { batch, .. } => visit(batch),
             WalRecord::Checkpoint(_) => Ok(()),
         })?;
@@ -253,7 +278,7 @@ impl WalFile {
 
     /// The next position when the writer is usable and the sequence can advance.
     pub fn next_position(&self) -> Option<WalPosition> {
-        if self.state.needs_reopen {
+        if self.state.needs_reopen || self.state.incomplete_tail {
             None
         } else {
             self.state.next
@@ -307,6 +332,7 @@ struct WalState {
     checkpoint: Option<(WalCheckpoint, u64)>,
     end: u64,
     needs_reopen: bool,
+    incomplete_tail: bool,
 }
 
 impl WalState {
@@ -318,12 +344,14 @@ impl WalState {
             checkpoint: None,
             end: FILE_HEADER_SIZE as u64,
             needs_reopen: false,
+            incomplete_tail: false,
         }
     }
 
     fn scan<E: From<WalFileError>>(
         source: &mut impl Read,
         expected: WalStart,
+        tail: TailPolicy,
         visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let expected_header = encode_file_header(expected).map_err(WalFileError::from)?;
@@ -337,12 +365,13 @@ impl WalState {
             );
         }
 
-        Self::new(expected).scan_records(source, visit)
+        Self::new(expected).scan_records(source, tail, visit)
     }
 
     fn scan_records<E: From<WalFileError>>(
         mut self,
         source: &mut impl Read,
+        tail: TailPolicy,
         mut visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut bytes = Vec::new();
@@ -355,10 +384,14 @@ impl WalState {
             // A short record can be the result of an interrupted append.
             // Leave the bytes intact for a recovery policy with a trusted boundary.
             if read < header.len() {
-                if !CHECKPOINT_MAGIC.starts_with(&header[..read.min(CHECKPOINT_MAGIC.len())]) {
+                if matches!(tail, TailPolicy::Inspect) {
+                    self.validate_short_header(&header[..read])
+                        .map_err(WalFileError::from)?;
+                } else if !CHECKPOINT_MAGIC.starts_with(&header[..read.min(CHECKPOINT_MAGIC.len())])
+                {
                     decode_batch(&header[..read], self.identity).map_err(WalFileError::from)?;
                 }
-                return Err(WalFileError::IncompleteTail { offset: self.end }.into());
+                return self.stop_at_tail(tail).map_err(E::from);
             }
             if &header[..4] == CHECKPOINT_MAGIC {
                 let checkpoint = decode_checkpoint(&header, self.identity, self.last_commit)
@@ -392,12 +425,58 @@ impl WalState {
             let BatchRead::Complete(batch) =
                 decode_batch(&bytes[..read], self.identity).map_err(WalFileError::from)?
             else {
-                return Err(WalFileError::IncompleteTail { offset: self.end }.into());
+                return self.stop_at_tail(tail).map_err(E::from);
             };
             self.record_commit(batch.commit_lsn(), position.commit_sequence);
             visit(WalRecord::Batch { batch, end })?;
             self.end = end;
         }
+    }
+
+    fn stop_at_tail(mut self, policy: TailPolicy) -> Result<Self, WalFileError> {
+        match policy {
+            TailPolicy::Reject => Err(WalFileError::IncompleteTail { offset: self.end }),
+            TailPolicy::Inspect => {
+                self.incomplete_tail = true;
+                Ok(self)
+            }
+        }
+    }
+
+    fn validate_short_header(&self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() < 4 {
+            decode_batch(bytes, self.identity)?;
+        } else if &bytes[..4] == CHECKPOINT_MAGIC {
+            let (commit_lsn, commit_sequence) = self
+                .last_commit
+                .ok_or(Error::Corruption("WAL checkpoint precedes its commit"))?;
+            let known_count = &bytes[48.min(bytes.len())..56.min(bytes.len())];
+            let mut page_count = [0; 8];
+            page_count[..known_count.len()].copy_from_slice(known_count);
+            if page_count == [0; 8] && known_count.len() < page_count.len() {
+                page_count[known_count.len()] = 1;
+            }
+            let page_count = u64::from_le_bytes(page_count);
+            let checkpoint = WalCheckpoint {
+                commit_lsn,
+                commit_sequence,
+                page_count,
+            };
+            if page_count == 0 || !encode_checkpoint(self.identity, checkpoint).starts_with(bytes) {
+                return Err(Error::Corruption("invalid WAL checkpoint prefix"));
+            }
+        } else {
+            let next = self
+                .next
+                .ok_or(Error::Corruption("WAL batch position is exhausted"))?;
+            validate_batch_header_prefix(
+                bytes,
+                self.identity,
+                next.first_lsn,
+                next.commit_sequence,
+            )?;
+        }
+        Ok(())
     }
 
     fn append<T: Write + Seek>(
@@ -407,7 +486,7 @@ impl WalState {
         pages: &[PageFrame<'_>],
         sync: impl FnOnce(&mut T) -> io::Result<()>,
     ) -> Result<BatchMetadata, WalFileError> {
-        if self.needs_reopen {
+        if self.needs_reopen || self.incomplete_tail {
             return Err(WalFileError::NeedsReopen);
         }
         let position = self.next.ok_or(Error::LimitExceeded)?;
@@ -433,7 +512,7 @@ impl WalState {
         page_count: u64,
         sync: impl FnOnce(&mut T) -> io::Result<()>,
     ) -> Result<Option<WalCheckpoint>, WalFileError> {
-        if self.needs_reopen {
+        if self.needs_reopen || self.incomplete_tail {
             return Err(WalFileError::NeedsReopen);
         }
         let Some((commit_lsn, commit_sequence)) = self.last_commit else {
@@ -729,7 +808,7 @@ mod tests {
         );
         file.bytes.set_position(0);
         assert!(matches!(
-            WalState::scan(&mut file.bytes, START, |_| Ok::<_, WalFileError>(())),
+            WalState::scan(&mut file.bytes, START, TailPolicy::Reject, |_| Ok::<_, WalFileError>(())),
             Err(WalFileError::IncompleteTail { offset }) if offset == FILE_HEADER_SIZE as u64
         ));
     }
@@ -794,29 +873,71 @@ mod tests {
         for length in 1..BATCH_HEADER_SIZE {
             let mut truncated = Cursor::new(&bytes[..marker_start + length]);
             assert!(matches!(
-                WalState::scan(&mut truncated, START, |_| Ok::<_, WalFileError>(())),
+                WalState::scan(&mut truncated, START, TailPolicy::Reject, |_| Ok::<_, WalFileError>(())),
                 Err(WalFileError::IncompleteTail { offset }) if offset == marker_start as u64
             ));
         }
         let mut corrupt = bytes.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(matches!(
-            WalState::scan(&mut Cursor::new(corrupt), START, |_| Ok::<_, WalFileError>(
-                ()
-            )),
+            WalState::scan(
+                &mut Cursor::new(corrupt),
+                START,
+                TailPolicy::Reject,
+                |_| Ok::<_, WalFileError>(())
+            ),
             Err(WalFileError::Format(Error::Corruption(
                 "invalid WAL checkpoint record"
             )))
         ));
 
-        let reopened = WalState::scan(
-            &mut Cursor::new(bytes),
-            START,
-            |_| Ok::<_, WalFileError>(()),
-        )
+        let reopened = WalState::scan(&mut Cursor::new(bytes), START, TailPolicy::Reject, |_| {
+            Ok::<_, WalFileError>(())
+        })
         .unwrap();
         assert!(reopened.checkpoint.is_some());
         assert_eq!(reopened.next, next);
+    }
+
+    #[test]
+    fn inspect_accepts_valid_prefixes_and_rejects_known_header_corruption() {
+        let (id, image) = image();
+        let pages = [PageFrame { id, image: &image }];
+        let mut file = Cursor::new(encode_file_header(START).unwrap().to_vec());
+        let mut state = WalState::new(START);
+        state.append(&mut file, 1, &pages, |_| Ok(())).unwrap();
+        let batch_end = file.get_ref().len();
+        state.checkpoint(&mut file, 2, |_| Ok(())).unwrap();
+        let bytes = file.into_inner();
+
+        for (start, end) in [(FILE_HEADER_SIZE, batch_end), (batch_end, bytes.len())] {
+            for cut in start + 1..end {
+                let mut input = Cursor::new(&bytes[..cut]);
+                let scanned = WalState::scan(&mut input, START, TailPolicy::Inspect, |_| {
+                    Ok::<_, WalFileError>(())
+                })
+                .unwrap_or_else(|error| panic!("valid cut at byte {cut}: {error}"));
+                assert!(scanned.incomplete_tail);
+                assert_eq!(scanned.end, start as u64);
+            }
+            for field in [4, 6, 8, 24, 40, 60] {
+                let offset = start + field;
+                let mut bad = bytes[..=offset].to_vec();
+                bad[offset] ^= 1;
+                assert!(
+                    matches!(
+                        WalState::scan(
+                            &mut Cursor::new(bad),
+                            START,
+                            TailPolicy::Inspect,
+                            |_| Ok::<_, WalFileError>(())
+                        ),
+                        Err(WalFileError::Format(Error::Corruption(_)))
+                    ),
+                    "known field at byte {offset}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -838,7 +959,10 @@ mod tests {
             Err(WalFileError::NeedsReopen)
         ));
         file.set_position(0);
-        let reopened = WalState::scan(&mut file, START, |_| Ok::<_, WalFileError>(())).unwrap();
+        let reopened = WalState::scan(&mut file, START, TailPolicy::Reject, |_| {
+            Ok::<_, WalFileError>(())
+        })
+        .unwrap();
         assert_eq!(
             reopened.next,
             Some(WalPosition {
