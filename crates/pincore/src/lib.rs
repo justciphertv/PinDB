@@ -11,3 +11,4 @@ pub mod pager;
 pub mod slotted;
 pub mod wal;
 pub mod wal_file;
+pub mod wal_tree;

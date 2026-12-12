@@ -37,6 +37,21 @@ pub struct WalStart {
     pub position: WalPosition,
 }
 
+impl WalStart {
+    pub(crate) fn validate(self) -> Result<(), Error> {
+        if self.identity.database_id == [0; 16]
+            || self.identity.epoch == 0
+            || self.position.first_lsn == 0
+            || self.position.commit_sequence == 0
+        {
+            return Err(Error::Corruption(
+                "zero WAL generation identity or position",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum WalFileError {
@@ -257,15 +272,7 @@ impl WalState {
 }
 
 fn encode_file_header(start: WalStart) -> Result<[u8; FILE_HEADER_SIZE], Error> {
-    if start.identity.database_id == [0; 16]
-        || start.identity.epoch == 0
-        || start.position.first_lsn == 0
-        || start.position.commit_sequence == 0
-    {
-        return Err(Error::Corruption(
-            "zero WAL generation identity or position",
-        ));
-    }
+    start.validate()?;
     let mut header = [0; FILE_HEADER_SIZE];
     header[..4].copy_from_slice(FILE_MAGIC);
     header[4..6].copy_from_slice(&FILE_VERSION.to_le_bytes());

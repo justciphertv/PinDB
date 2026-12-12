@@ -124,6 +124,26 @@ impl FilePager {
         })
     }
 
+    pub(crate) fn require_reopen(&mut self) {
+        self.store.require_reopen();
+    }
+
+    /// Publishes changes prepared against this exclusively held pager.
+    /// The coordinator must have synced their WAL batch first.
+    pub(crate) fn publish(&mut self, stage: PreparedStage) -> Result<(), FilePageError> {
+        for frame in stage.frames() {
+            self.store.write_image(frame.id, frame.image)?;
+        }
+        self.store.sync()?;
+
+        // Keep the full-capacity allocation reserved by the file pager and
+        // transfer the staged allocator's exact free-list order.
+        self.allocator.free_slots.clear();
+        self.allocator.free_slots.extend(stage.allocator.free_slots);
+        self.allocator.live_pages = stage.allocator.live_pages;
+        Ok(())
+    }
+
     pub fn sync(&mut self) -> Result<(), FilePageError> {
         self.store.sync()
     }
@@ -182,12 +202,35 @@ impl StagedPager<'_> {
     /// order. An empty set has no WAL batch.
     pub fn frames(&self) -> Result<impl ExactSizeIterator<Item = PageFrame<'_>>, FilePageError> {
         self.store.ensure_open()?;
-        Ok(self
-            .store
-            .images
-            .iter()
-            .map(|(id, image)| PageFrame { id: *id, image }))
+        Ok(page_frames(&self.store.images))
     }
+
+    pub(crate) fn prepare(self) -> Result<PreparedStage, FilePageError> {
+        self.store.ensure_open()?;
+        Ok(PreparedStage {
+            images: self.store.images,
+            allocator: self.allocator,
+        })
+    }
+}
+
+pub(crate) struct PreparedStage {
+    images: Vec<(PageId, Box<PageImage>)>,
+    allocator: SlotAllocator,
+}
+
+impl PreparedStage {
+    pub(crate) fn frames(&self) -> impl ExactSizeIterator<Item = PageFrame<'_>> {
+        page_frames(&self.images)
+    }
+}
+
+fn page_frames(
+    images: &[(PageId, Box<PageImage>)],
+) -> impl ExactSizeIterator<Item = PageFrame<'_>> {
+    images
+        .iter()
+        .map(|(id, image)| PageFrame { id: *id, image })
 }
 
 impl TreePager for StagedPager<'_> {
