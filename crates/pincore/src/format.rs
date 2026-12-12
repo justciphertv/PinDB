@@ -123,6 +123,10 @@ fn page_checksum(image: &PageImage) -> u32 {
     !update_crc(crc, &image[HEADER_SIZE..])
 }
 
+pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
+    !update_crc(u32::MAX, bytes)
+}
+
 fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
     // Reflected CRC32C (Castagnoli) polynomial.
     for &byte in bytes {

@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Plain prototype WAL framing for ordered batches of full page images.
+//!
+//! A valid commit marker binds the batch contents. Determining whether a
+//! batch reached durable storage belongs to the log writer and recovery.
+
+use pindb_types::{Error, PageId, Result};
+
+use crate::format::{PAGE_SIZE, PageImage, crc32c, decode_slot};
+
+const BATCH_MAGIC: &[u8; 4] = b"PNWB";
+const COMMIT_MAGIC: &[u8; 4] = b"PNWC";
+const VERSION: u16 = 1;
+const HEADER_SIZE: usize = 64;
+const HEADER_CRC_OFFSET: usize = 60;
+const FRAME_SIZE: usize = 8 + PAGE_SIZE;
+const COMMIT_SIZE: usize = 8;
+pub const MAX_BATCH_PAGES: usize = 1024;
+
+/// Identifies the database and WAL generation expected by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalIdentity {
+    pub database_id: [u8; 16],
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchMetadata {
+    pub identity: WalIdentity,
+    pub transaction_id: u64,
+    pub commit_sequence: u64,
+    pub first_lsn: u64,
+}
+
+/// A full after-image, including the page generation and allocation state.
+#[derive(Debug, Clone, Copy)]
+pub struct PageFrame<'bytes> {
+    pub id: PageId,
+    pub image: &'bytes PageImage,
+}
+
+#[derive(Debug)]
+pub enum BatchRead<'bytes> {
+    /// The input ends before a complete batch can be verified.
+    Incomplete,
+    Complete(DecodedBatch<'bytes>),
+}
+
+#[derive(Debug)]
+pub struct DecodedBatch<'bytes> {
+    metadata: BatchMetadata,
+    frames: &'bytes [u8],
+}
+
+impl DecodedBatch<'_> {
+    pub fn metadata(&self) -> BatchMetadata {
+        self.metadata
+    }
+
+    /// The marker uses the LSN immediately after the final page frame.
+    pub fn commit_lsn(&self) -> u64 {
+        self.metadata.first_lsn + (self.frames.len() / FRAME_SIZE) as u64
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        HEADER_SIZE + self.frames.len() + COMMIT_SIZE
+    }
+
+    /// Frames are in page-ID order. A frame's LSN is the first LSN plus its
+    /// zero-based index.
+    pub fn frames(&self) -> impl ExactSizeIterator<Item = PageFrame<'_>> {
+        self.frames
+            .as_chunks::<FRAME_SIZE>()
+            .0
+            .iter()
+            .map(|frame| parse_frame(frame).expect("batch frames were validated during decoding"))
+    }
+}
+
+/// Encodes 1 through MAX_BATCH_PAGES unique after-images in ascending ID order.
+pub fn encode_batch(metadata: BatchMetadata, frames: &[PageFrame<'_>]) -> Result<Vec<u8>> {
+    if frames.len() > MAX_BATCH_PAGES {
+        return Err(Error::LimitExceeded);
+    }
+    validate_metadata(metadata, frames.len())?;
+    let mut previous = None;
+    for &frame in frames {
+        validate_frame(frame, &mut previous)?;
+    }
+
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(batch_len(frames.len()))
+        .map_err(|_| Error::LimitExceeded)?;
+    bytes.extend_from_slice(BATCH_MAGIC);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&[0; 2]);
+    bytes.extend_from_slice(&metadata.identity.database_id);
+    bytes.extend_from_slice(&metadata.identity.epoch.to_le_bytes());
+    bytes.extend_from_slice(&metadata.transaction_id.to_le_bytes());
+    bytes.extend_from_slice(&metadata.commit_sequence.to_le_bytes());
+    bytes.extend_from_slice(&metadata.first_lsn.to_le_bytes());
+    bytes.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
+    for frame in frames {
+        bytes.extend_from_slice(&frame.id.get().to_le_bytes());
+        bytes.extend_from_slice(frame.image);
+    }
+    bytes.extend_from_slice(&commit_marker(&bytes));
+    Ok(bytes)
+}
+
+/// Validates the first batch in the input. Bytes after its marker belong to
+/// the caller. Incompleteness does not authorize discarding a log suffix.
+pub fn decode_batch(bytes: &[u8], expected: WalIdentity) -> Result<BatchRead<'_>> {
+    if !BATCH_MAGIC.starts_with(&bytes[..bytes.len().min(BATCH_MAGIC.len())]) {
+        return Err(Error::Corruption("invalid WAL batch magic"));
+    }
+    let Some(header) = bytes.first_chunk::<HEADER_SIZE>() else {
+        return Ok(BatchRead::Incomplete);
+    };
+    let version = u16::from_le_bytes(field(header, 4));
+    if version != VERSION {
+        return Err(Error::UnsupportedFormat(version));
+    }
+    if crc32c(&header[..HEADER_CRC_OFFSET]) != u32::from_le_bytes(field(header, HEADER_CRC_OFFSET))
+    {
+        return Err(Error::Corruption("WAL header checksum mismatch"));
+    }
+    if header[6..8] != [0; 2] {
+        return Err(Error::Corruption("nonzero WAL header flags"));
+    }
+    let metadata = BatchMetadata {
+        identity: WalIdentity {
+            database_id: field(header, 8),
+            epoch: u64::from_le_bytes(field(header, 24)),
+        },
+        transaction_id: u64::from_le_bytes(field(header, 32)),
+        commit_sequence: u64::from_le_bytes(field(header, 40)),
+        first_lsn: u64::from_le_bytes(field(header, 48)),
+    };
+    if metadata.identity != expected {
+        return Err(Error::Corruption("WAL database identity or epoch mismatch"));
+    }
+    let count = usize::try_from(u32::from_le_bytes(field(header, 56)))
+        .map_err(|_| Error::Corruption("invalid WAL page count"))?;
+    validate_metadata(metadata, count)?;
+
+    let marker_start = batch_len(count) - COMMIT_SIZE;
+    let frames = &bytes[HEADER_SIZE..bytes.len().min(marker_start)];
+    let mut previous = None;
+    for frame in frames.as_chunks::<FRAME_SIZE>().0 {
+        validate_frame(parse_frame(frame)?, &mut previous)?;
+    }
+    if bytes.len() < marker_start {
+        return Ok(BatchRead::Incomplete);
+    }
+    let marker = &bytes[marker_start..bytes.len().min(marker_start + COMMIT_SIZE)];
+    if !commit_marker(&bytes[..marker_start]).starts_with(marker) {
+        return Err(Error::Corruption("WAL commit marker mismatch"));
+    }
+    if marker.len() < COMMIT_SIZE {
+        return Ok(BatchRead::Incomplete);
+    }
+    Ok(BatchRead::Complete(DecodedBatch { metadata, frames }))
+}
+
+fn validate_metadata(metadata: BatchMetadata, count: usize) -> Result<()> {
+    if count == 0 || count > MAX_BATCH_PAGES {
+        return Err(Error::Corruption("invalid WAL page count"));
+    }
+    if metadata.identity.database_id == [0; 16]
+        || metadata.identity.epoch == 0
+        || metadata.transaction_id == 0
+        || metadata.commit_sequence == 0
+        || metadata.first_lsn == 0
+    {
+        return Err(Error::Corruption("zero WAL identity or sequence field"));
+    }
+    if metadata.first_lsn.checked_add(count as u64).is_none() {
+        return Err(Error::Corruption("WAL LSN range overflow"));
+    }
+    Ok(())
+}
+
+fn parse_frame(bytes: &[u8]) -> Result<PageFrame<'_>> {
+    let (id, image) = bytes
+        .split_first_chunk::<8>()
+        .ok_or(Error::Corruption("truncated WAL frame"))?;
+    let id = PageId::new(u64::from_le_bytes(*id)).ok_or(Error::Corruption("zero WAL page ID"))?;
+    let image = <&PageImage>::try_from(image)
+        .map_err(|_| Error::Corruption("invalid WAL page image length"))?;
+    Ok(PageFrame { id, image })
+}
+
+fn validate_frame(frame: PageFrame<'_>, previous: &mut Option<PageId>) -> Result<()> {
+    if previous.is_some_and(|id| id >= frame.id) {
+        return Err(Error::Corruption(
+            "WAL page IDs must be strictly increasing",
+        ));
+    }
+    decode_slot(frame.image, frame.id)?;
+    *previous = Some(frame.id);
+    Ok(())
+}
+
+// The caller has already bounded the count, so both products and offsets fit.
+fn batch_len(count: usize) -> usize {
+    HEADER_SIZE + count * FRAME_SIZE + COMMIT_SIZE
+}
+
+fn commit_marker(bytes: &[u8]) -> [u8; COMMIT_SIZE] {
+    let mut marker = [0; COMMIT_SIZE];
+    marker[..4].copy_from_slice(COMMIT_MAGIC);
+    marker[4..].copy_from_slice(&crc32c(bytes).to_le_bytes());
+    marker
+}
+
+fn field<const WIDTH: usize>(header: &[u8; HEADER_SIZE], offset: usize) -> [u8; WIDTH] {
+    header[offset..offset + WIDTH]
+        .try_into()
+        .expect("fixed WAL header field")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{encode_free_slot, encode_page};
+    use pindb_types::PageGeneration;
+
+    const IDENTITY: WalIdentity = WalIdentity {
+        database_id: [7; 16],
+        epoch: 3,
+    };
+    const METADATA: BatchMetadata = BatchMetadata {
+        identity: IDENTITY,
+        transaction_id: 11,
+        commit_sequence: 19,
+        first_lsn: 100,
+    };
+
+    fn id(value: u64) -> PageId {
+        PageId::new(value).unwrap()
+    }
+
+    #[test]
+    fn committed_batched_images_round_trip_and_leave_following_bytes() {
+        let live = encode_page(id(2), PageGeneration::INITIAL, b"").unwrap();
+        let free = encode_free_slot(id(5), PageGeneration::new(4).unwrap()).unwrap();
+        let frames = [
+            PageFrame {
+                id: id(2),
+                image: &live,
+            },
+            PageFrame {
+                id: id(5),
+                image: &free,
+            },
+        ];
+        let mut bytes = encode_batch(METADATA, &frames).unwrap();
+        let length = bytes.len();
+        bytes.extend_from_within(..);
+        let BatchRead::Complete(batch) = decode_batch(&bytes, IDENTITY).unwrap() else {
+            panic!("missing committed batch");
+        };
+        assert_eq!(batch.metadata(), METADATA);
+        assert_eq!(batch.encoded_len(), length);
+        assert_eq!(batch.commit_lsn(), 102);
+        let actual = batch
+            .frames()
+            .map(|frame| (frame.id, frame.image.as_slice()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, [(id(2), live.as_slice()), (id(5), free.as_slice())]);
+        assert!(matches!(
+            decode_batch(&bytes[length..], IDENTITY),
+            Ok(BatchRead::Complete(_))
+        ));
+    }
+
+    #[test]
+    fn every_proper_prefix_of_a_valid_batch_is_incomplete() {
+        let live = encode_page(id(2), PageGeneration::INITIAL, b"data").unwrap();
+        let bytes = encode_batch(
+            METADATA,
+            &[PageFrame {
+                id: id(2),
+                image: &live,
+            }],
+        )
+        .unwrap();
+        for length in 0..bytes.len() {
+            assert!(
+                matches!(
+                    decode_batch(&bytes[..length], IDENTITY),
+                    Ok(BatchRead::Incomplete)
+                ),
+                "valid prefix at length {length}"
+            );
+        }
+        assert!(matches!(
+            decode_batch(&bytes, IDENTITY),
+            Ok(BatchRead::Complete(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_complete_records_are_corruption() {
+        let live = encode_page(id(2), PageGeneration::INITIAL, b"data").unwrap();
+        let bytes = encode_batch(
+            METADATA,
+            &[PageFrame {
+                id: id(2),
+                image: &live,
+            }],
+        )
+        .unwrap();
+        for offset in [
+            0,
+            15,
+            40,
+            56,
+            HEADER_SIZE,
+            HEADER_SIZE + 32,
+            bytes.len() - 8,
+            bytes.len() - 1,
+        ] {
+            let mut bad = bytes.clone();
+            bad[offset] ^= 1;
+            assert!(
+                matches!(decode_batch(&bad, IDENTITY), Err(Error::Corruption(_))),
+                "offset {offset}"
+            );
+        }
+        assert!(matches!(
+            decode_batch(
+                &bytes,
+                WalIdentity {
+                    epoch: 4,
+                    ..IDENTITY
+                }
+            ),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn commit_marker_rejects_a_different_valid_image_for_the_same_slot() {
+        let original = encode_page(id(2), PageGeneration::INITIAL, b"original").unwrap();
+        let swapped = encode_page(id(2), PageGeneration::INITIAL, b"swapped").unwrap();
+        let mut bytes = encode_batch(
+            METADATA,
+            &[PageFrame {
+                id: id(2),
+                image: &original,
+            }],
+        )
+        .unwrap();
+        let start = HEADER_SIZE + 8;
+        bytes[start..start + PAGE_SIZE].copy_from_slice(&swapped);
+        assert!(matches!(
+            decode_batch(&bytes, IDENTITY),
+            Err(Error::Corruption("WAL commit marker mismatch"))
+        ));
+    }
+
+    #[test]
+    fn malformed_complete_headers_and_frames_fail_even_at_the_tail() {
+        let live = encode_page(id(2), PageGeneration::INITIAL, b"data").unwrap();
+        let bytes = encode_batch(
+            METADATA,
+            &[PageFrame {
+                id: id(2),
+                image: &live,
+            }],
+        )
+        .unwrap();
+        for count in [0, MAX_BATCH_PAGES as u32 + 1, u32::MAX] {
+            let mut header = *bytes.first_chunk::<HEADER_SIZE>().unwrap();
+            header[56..60].copy_from_slice(&count.to_le_bytes());
+            let crc = crc32c(&header[..HEADER_CRC_OFFSET]);
+            header[HEADER_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+            assert!(matches!(
+                decode_batch(&header, IDENTITY),
+                Err(Error::Corruption("invalid WAL page count"))
+            ));
+        }
+        let mut bad_frame = bytes[..HEADER_SIZE + FRAME_SIZE].to_vec();
+        bad_frame[HEADER_SIZE + FRAME_SIZE - 1] ^= 1;
+        assert!(matches!(
+            decode_batch(&bad_frame, IDENTITY),
+            Err(Error::Corruption("page checksum mismatch"))
+        ));
+    }
+
+    #[test]
+    fn encoder_rejects_invalid_order_identity_and_lsn_range() {
+        let a = encode_page(id(2), PageGeneration::INITIAL, b"a").unwrap();
+        let b = encode_page(id(3), PageGeneration::INITIAL, b"b").unwrap();
+        let two = PageFrame {
+            id: id(2),
+            image: &a,
+        };
+        let three = PageFrame {
+            id: id(3),
+            image: &b,
+        };
+        assert!(encode_batch(METADATA, &[]).is_err());
+        assert!(encode_batch(METADATA, &[two, two]).is_err());
+        assert!(encode_batch(METADATA, &[three, two]).is_err());
+        assert!(
+            encode_batch(
+                METADATA,
+                &[PageFrame {
+                    id: id(2),
+                    image: &b
+                }]
+            )
+            .is_err()
+        );
+        assert!(
+            encode_batch(
+                BatchMetadata {
+                    first_lsn: u64::MAX,
+                    ..METADATA
+                },
+                &[two]
+            )
+            .is_err()
+        );
+        let invalid = WalIdentity {
+            database_id: [0; 16],
+            ..IDENTITY
+        };
+        assert!(
+            encode_batch(
+                BatchMetadata {
+                    identity: invalid,
+                    ..METADATA
+                },
+                &[two]
+            )
+            .is_err()
+        );
+    }
+}

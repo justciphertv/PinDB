@@ -9,3 +9,4 @@ pub mod file_pages;
 pub mod format;
 pub mod pager;
 pub mod slotted;
+pub mod wal;

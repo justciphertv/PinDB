@@ -10,7 +10,9 @@ The second increment adds slotted pages and a paged B+ tree in `pincore`. A slot
 
 The memory pager can free and reuse page slots. Reuse increments the allocation generation so old references cannot access the new contents. B+ tree deletion merges siblings when the combined records fit and the parent can remain valid. It frees merged pages for reuse and shrinks the root in place. Deleting the last record returns the tree to one empty root page. A full interior sibling can lend a child to repair a parent after a merge when the replacement separator fits. Overflow values, durable transactions, SQL, and the public database API are planned milestones.
 
-A standalone file page store reads and writes checksummed pages under an exclusive lock. It supports reopening a page file and detects partial tails and corrupt page images. The standalone file pager records free slots on disk and rebuilds its free list on reopen. It verifies page generations before reading or reusing a slot. The B+ tree can use either pager. A dedicated tree file stores its root in the first slot and validates the entire tree on reopen. WAL and crash recovery are pending.
+A standalone file page store reads and writes checksummed pages under an exclusive lock. It supports reopening a page file and detects partial tails and corrupt page images. The standalone file pager records free slots on disk and rebuilds its free list on reopen. It verifies page generations before reading or reusing a slot. The B+ tree can use either pager. A dedicated tree file stores its root in the first slot and validates the entire tree on reopen.
+
+The prototype WAL codec validates bounded batches of full-page images and their commit markers. Writing those batches to disk and replaying them during recovery are pending.
 
 ```sh
 cargo test --workspace --locked --offline
@@ -25,6 +27,7 @@ The repository pins Rust 1.98.1 and the workspace currently requires Rust 1.98. 
 - [Master engineering specification](pindb.md)
 - [Product ecosystem](product-eco.md)
 - [Prototype page layout](specs/prototype-page.md)
+- [Prototype WAL batch layout](specs/wal-batch.md)
 - [Slotted page and B+ tree node layout](specs/btree-node.md)
 - [Storage foundation decision](docs/adr/0001-storage-foundation.md)
 - [Page reclamation decision](docs/adr/0002-page-reclamation.md)
