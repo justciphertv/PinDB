@@ -12,6 +12,8 @@ use std::{
     ops::Bound::{Excluded, Included, Unbounded},
     path::PathBuf,
     process,
+    sync::Barrier,
+    thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,7 +22,8 @@ use pincore::{
     pager::MemoryPager,
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
-    wal_tree::{WalCommitSyncTimings, WalMutation, WalTree, WalTreeError},
+    wal_queue::{WalCommitQueue, WalCommitQueueError, WalOwnedMutation},
+    wal_tree::{MAX_GROUP_COMMITS, WalCommitSyncTimings, WalMutation, WalTree, WalTreeError},
 };
 use pindb_types::Result;
 
@@ -138,18 +141,21 @@ fn time_trial<Q, E>(
         operation(query)?;
         latencies.push(start.elapsed().as_nanos());
     }
-    let elapsed_ns = trial_start.elapsed().as_nanos();
+    Ok(finish_trial(trial_start.elapsed().as_nanos(), latencies))
+}
+
+fn finish_trial(elapsed_ns: u128, mut latencies: Vec<u128>) -> Trial {
     let (slowest_index, _) = latencies
         .iter()
         .enumerate()
         .max_by_key(|(_, latency)| *latency)
         .expect("nonempty workload");
     latencies.sort_unstable();
-    Ok(Trial {
+    Trial {
         elapsed_ns,
         slowest_index,
         latencies,
-    })
+    }
 }
 
 fn percentile(sorted: &[u128], percent: usize) -> u128 {
@@ -431,14 +437,110 @@ fn run_writes(
     Ok(())
 }
 
+fn time_concurrent_requests(
+    queue: &WalCommitQueue,
+    writers: usize,
+    requests: Vec<(u64, WalOwnedMutation)>,
+) -> std::result::Result<Trial, WalCommitQueueError> {
+    let operations = requests.len();
+    let per_writer = operations / writers;
+    let ready = Barrier::new(writers + 1);
+    let mut requests = requests.into_iter();
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(writers);
+        for _ in 0..writers {
+            let work: Vec<_> = requests
+                .by_ref()
+                .take(per_writer)
+                .map(|(id, mutation)| (id, vec![mutation]))
+                .collect();
+            let ready = &ready;
+            handles.push(scope.spawn(move || {
+                let mut latencies = Vec::with_capacity(work.len());
+                ready.wait();
+                for (id, mutations) in work {
+                    let start = Instant::now();
+                    black_box(queue.write_batch(id, mutations)?);
+                    latencies.push(start.elapsed().as_nanos());
+                }
+                Ok::<_, WalCommitQueueError>(latencies)
+            }));
+        }
+        let trial_start = Instant::now();
+        ready.wait();
+        let mut latencies = Vec::with_capacity(operations);
+        for handle in handles {
+            latencies.extend(handle.join().expect("benchmark producer")?);
+        }
+        Ok(finish_trial(trial_start.elapsed().as_nanos(), latencies))
+    })
+}
+
+fn run_queue(mut config: Config) -> std::result::Result<(), Box<dyn Error>> {
+    // Give each producer the same number of requests at every width.
+    config.updates = config.updates.next_multiple_of(8);
+    let keys = update_keys(config);
+
+    let files = ScratchDatabase::new()?;
+    let (mut tree, mut next_id) = seed_wal(&files, config.rows)?;
+    let widths = [1, 2, 8];
+    for trial in 1..=config.trials {
+        // Rotate the execution order so short-lived host stalls do not
+        // consistently affect the same producer count.
+        for offset in 0..widths.len() {
+            let writers = widths[(trial - 1 + offset) % widths.len()];
+            let workload = format!("writers_{writers}");
+            let marker = (trial - 1) * widths.len() + offset + 1;
+            let requests = keys
+                .iter()
+                .enumerate()
+                .map(|(index, &key)| {
+                    (
+                        next_id + index as u64,
+                        WalOwnedMutation::Insert {
+                            key: key.to_vec(),
+                            value: update_value(marker, key).to_vec(),
+                        },
+                    )
+                })
+                .collect();
+            let (queue, worker) = WalCommitQueue::start(tree, MAX_GROUP_COMMITS)?;
+            let results = time_concurrent_requests(&queue, writers, requests);
+            drop(worker.shutdown()?);
+            let results = results?;
+            next_id += keys.len() as u64;
+
+            tree = WalTree::open(&files.tree, &files.wal, config.rows as usize, files.start)?;
+            for &key in &keys {
+                let expected = update_value(marker, key);
+                assert_eq!(tree.get(&key)?.as_deref(), Some(expected.as_slice()));
+            }
+            assert_eq!(
+                tree.checkpoint()?.expect("queued commits").commit_sequence,
+                next_id - 1
+            );
+            tree.rotate_wal()?.expect("queued commits");
+            print_trial("wal_queue", &workload, trial, config.rows, &results, None);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> std::result::Result<(), Box<dyn Error>> {
     let mut smoke = false;
-    let mut wal = false;
+    enum Mode {
+        Wal,
+        Queue,
+    }
+
+    let mut mode = None;
     for flag in env::args_os().skip(1) {
         match flag.to_str() {
             Some("--smoke") if !smoke => smoke = true,
-            Some("--wal") if !wal => wal = true,
-            _ => return Err("usage: pinbench [--smoke] [--wal]".into()),
+            Some("--wal") if mode.is_none() => mode = Some(Mode::Wal),
+            Some("--queue") if mode.is_none() => mode = Some(Mode::Queue),
+            _ => return Err("usage: pinbench [--smoke] [--wal|--queue]".into()),
         }
     }
     let config = if smoke { SMOKE } else { BASELINE };
@@ -448,10 +550,10 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         "key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,",
         "slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns"
     ));
-    if wal {
-        run_wal(config, &queries)?;
-    } else {
-        run_memory(config, &queries)?;
+    match mode {
+        Some(Mode::Wal) => run_wal(config, &queries)?,
+        Some(Mode::Queue) => run_queue(config)?,
+        None => run_memory(config, &queries)?,
     }
     Ok(())
 }

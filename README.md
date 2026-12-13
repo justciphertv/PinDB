@@ -44,7 +44,15 @@ The file-backed run warms reads before timing them. The operating system can ser
 
 Write latency is measured per commit. Use `key_updates * 1e9 / elapsed_ns` to compare equivalent work across batch sizes. The sync timing columns report time spent inside each file's sync calls, both as trial totals and for the single slowest commit in that trial. Those three columns describe the same commit, so they can be compared with its `max_ns`. The tree sync columns are zero because checkpoint syncs are outside the timed commit. Regular writes do not collect these timings. Record the temporary directory's filesystem and storage device with saved results.
 
-Pass `-- --smoke` for the memory smoke run or `-- --wal --smoke` for the file-backed smoke run. CI checks both without timing thresholds.
+Run the automatic commit queue with one, two, and eight submitting threads.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline -- --queue > pinbench-queue.csv
+```
+
+Each producer waits for its preceding write before submitting another. Each trial issues the same 104 single-key transactions. The benchmark times request latency through acknowledgment and checks the persisted values and commit sequence after each trial. It rotates the writer-count order between trials and excludes worker startup, recovery checks, and checkpoints from the timed interval.
+
+Pass `--smoke` after the argument separator to run the small fixture for any mode. CI checks all three modes without timing thresholds.
 
 ## Design
 

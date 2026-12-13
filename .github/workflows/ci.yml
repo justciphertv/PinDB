@@ -27,3 +27,5 @@ jobs:
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --smoke
       - name: Smoke-test PinBench WAL reads and writes
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --wal --smoke
+      - name: Smoke-test PinBench commit queue
+        run: cargo run --release -p pincore --example pinbench --locked --offline -- --queue --smoke

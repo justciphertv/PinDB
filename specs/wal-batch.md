@@ -78,6 +78,14 @@ The writer appends the records together, syncs the WAL once, then syncs the inde
 
 A failed or interrupted group may leave a complete prefix of transactions on disk without acknowledgment. Recovery can replay that prefix as it would for individually appended transactions. Repair can trim an incomplete final record only if the surviving complete prefix contains the journaled boundary. A group provides separate recovery records. To require that several mutations recover as one transaction, submit them in one `write_batch` call.
 
+## Automatic commit queue
+
+`WalCommitQueue::start` transfers exclusive use of the tree to one worker. Producers submit owned batches in admission order. The queue has a fixed pending capacity and rejects submissions when full. Each request is limited to 1,024 mutations and the tree's key and value size limits.
+
+The worker blocks for the first request and drains up to 15 more already pending requests. It adds no delay to fill an idle group. A group rejected before WAL I/O is retried one request at a time in FIFO order. Once a group enters the append and publication path, the worker reports any error to every group member, closes admission, and rejects accepted requests it has yet to attempt. A vanished reply leaves an accepted request's outcome unknown. Dropping a receipt leaves the request running.
+
+`WalCommitWorker::shutdown` closes admission on every producer, drains accepted work, joins the worker, and returns the tree. Dropping the worker owner also closes admission. The caller must reopen a tree that requires recovery before resuming writes.
+
 ## Read snapshots
 
 `WalTree::read_snapshot(max_entries)` scans the committed tree under a shared borrow, which keeps mutations and rotation out of the capture. The full scan must succeed and fit within the entry limit. Each captured entry is subject to the tree's key and value size limits. The snapshot owns its entries and serves byte-ordered point and range reads without further file access. It can outlive the tree handle and does not pin pages or retain WAL generations. Capture copies the full data set into memory, so its cost scales with the number and size of the stored entries.

@@ -12,4 +12,5 @@ pub mod recovery_boundary;
 pub mod slotted;
 pub mod wal;
 pub mod wal_file;
+pub mod wal_queue;
 pub mod wal_tree;

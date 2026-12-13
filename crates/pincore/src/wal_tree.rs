@@ -26,7 +26,7 @@ use crate::{
     recovery_boundary::{ActiveGeneration, RecoveryBoundary, RecoveryJournal},
     wal::{BatchMetadata, MAX_BATCH_PAGES, PageFrame},
     wal_file::{
-        TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
+        PreparedWalGroup, TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
         encode_generation_header,
     },
 };
@@ -142,6 +142,11 @@ pub struct WalWriteBatch<'a> {
 
 /// The previous value, if any, returned for each mutation in one batch.
 pub type WalBatchResults = Vec<Option<Vec<u8>>>;
+
+pub(crate) enum GroupWriteError {
+    Prepare(WalTreeError),
+    Commit(WalTreeError),
+}
 
 /// Owns one tree, its WAL files and an independent recovery journal.
 /// Reopen validates the bound files before applying any logged changes.
@@ -682,6 +687,39 @@ impl WalTree {
         &mut self,
         batches: &[WalWriteBatch<'_>],
     ) -> Result<Vec<WalBatchResults>, WalTreeError> {
+        self.write_group_classified(batches)
+            .map_err(|error| match error {
+                GroupWriteError::Prepare(error) | GroupWriteError::Commit(error) => error,
+            })
+    }
+
+    pub(crate) fn write_group_classified(
+        &mut self,
+        batches: &[WalWriteBatch<'_>],
+    ) -> Result<Vec<WalBatchResults>, GroupWriteError> {
+        let (group, prepared, results) = self
+            .prepare_group(batches)
+            .map_err(GroupWriteError::Prepare)?;
+        let appended = self.wal.append_group(group);
+        if let Some(commit) = self
+            .require_append(appended)
+            .map_err(GroupWriteError::Commit)?
+        {
+            self.publish_committed(
+                commit,
+                prepared,
+                RecoveryJournal::advance,
+                FilePager::publish,
+            )
+            .map_err(GroupWriteError::Commit)?;
+        }
+        Ok(results)
+    }
+
+    fn prepare_group(
+        &mut self,
+        batches: &[WalWriteBatch<'_>],
+    ) -> Result<(PreparedWalGroup, PreparedStage, Vec<WalBatchResults>), WalTreeError> {
         if batches.len() > MAX_GROUP_COMMITS {
             return Err(FilePageError::Storage(Error::LimitExceeded).into());
         }
@@ -698,17 +736,7 @@ impl WalTree {
             group.push(batch.transaction_id, &frames)?;
             stage = next;
         }
-        let prepared = stage.prepare()?;
-        let appended = self.wal.append_group(group);
-        if let Some(commit) = self.require_append(appended)? {
-            self.publish_committed(
-                commit,
-                prepared,
-                RecoveryJournal::advance,
-                FilePager::publish,
-            )?;
-        }
-        Ok(results)
+        Ok((group, stage.prepare()?, results))
     }
 
     /// Writes a batch and measures only its actual file sync calls.
