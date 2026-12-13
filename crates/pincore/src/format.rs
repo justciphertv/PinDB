@@ -127,14 +127,56 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     !update_crc(u32::MAX, bytes)
 }
 
-fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
-    // Reflected CRC32C (Castagnoli) polynomial.
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+
+const fn crc_tables() -> [[u32; 256]; 8] {
+    const REFLECTED_CASTAGNOLI: u32 = 0x82f6_3b78;
+    let mut tables = [[0; 256]; 8];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+            crc = (crc >> 1) ^ (REFLECTED_CASTAGNOLI & mask);
+            bit += 1;
         }
+        tables[0][byte] = crc;
+        byte += 1;
+    }
+
+    // Each successive table advances the preceding contribution by one
+    // zero byte so a block can combine eight contributions independently.
+    let mut table = 1;
+    while table < tables.len() {
+        let mut byte = 0;
+        while byte < 256 {
+            let previous = tables[table - 1][byte];
+            tables[table][byte] = (previous >> 8) ^ tables[0][previous as u8 as usize];
+            byte += 1;
+        }
+        table += 1;
+    }
+    tables
+}
+
+fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &[a, b, c, d, e, f, g, h] in chunks {
+        // The first four bytes absorb the previous accumulator. Earlier
+        // bytes in the block pass through more zero-byte steps.
+        let [low, mid_low, mid_high, high] = crc.to_le_bytes();
+        crc = CRC_TABLES[7][usize::from(a ^ low)]
+            ^ CRC_TABLES[6][usize::from(b ^ mid_low)]
+            ^ CRC_TABLES[5][usize::from(c ^ mid_high)]
+            ^ CRC_TABLES[4][usize::from(d ^ high)]
+            ^ CRC_TABLES[3][usize::from(e)]
+            ^ CRC_TABLES[2][usize::from(f)]
+            ^ CRC_TABLES[1][usize::from(g)]
+            ^ CRC_TABLES[0][usize::from(h)];
+    }
+    for &byte in tail {
+        crc = (crc >> 8) ^ CRC_TABLES[0][usize::from(crc as u8 ^ byte)];
     }
     crc
 }
@@ -143,6 +185,42 @@ fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use pindb_types::PageId;
+
+    #[test]
+    fn crc32c_matches_bitwise_reference_across_chunks_and_split_updates() {
+        fn reference(mut crc: u32, bytes: &[u8]) -> u32 {
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 0 {
+                        crc >> 1
+                    } else {
+                        (crc >> 1) ^ 0x82f6_3b78
+                    };
+                }
+            }
+            crc
+        }
+
+        let mut state = 0x5e38_cbf1_u32;
+        let data: [u8; PAGE_SIZE + 8] = std::array::from_fn(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        });
+        for length in [0, 1, 7, 8, 9, 15, 16, 17, 28, 31, 32, 33, 64, PAGE_SIZE] {
+            for offset in 0..8 {
+                let input = &data[offset..offset + length];
+                for initial in [0, u32::MAX, 0x1234_5678] {
+                    let expected = reference(initial, input);
+                    assert_eq!(update_crc(initial, input), expected);
+                    for split in [0, 1, 7, 8, length / 2, length] {
+                        let (start, end) = input.split_at(split.min(length));
+                        assert_eq!(update_crc(update_crc(initial, start), end), expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn free_slots_require_empty_payload_and_a_nonzero_generation() {
