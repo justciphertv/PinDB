@@ -67,3 +67,16 @@ Use cache budgets 4, 8, 16, 32, 64, 128, 256 and 512 MiB for the one-million-row
 For the instrumented baseline, start from a disposable checkout of `0fae3a6`, apply `git apply --unidiff-zero /path/to/baseline-read-profile.patch`, then run the one-million-row workload with default cache settings. The probe writes phase totals to stderr. Keep the probe outside production timing runs. [Profile patch](../benchmarks/raw/phase-7-8/baseline-read-profile.patch)
 
 Set `PINBENCH_SQLITE_CACHE_KIB=131072` for the one-million-row standalone SQLite process and pass `--reads fresh.db 1000000` to the SQLite reference driver. Its cache pragma is approximate and PinCore budgets account for their own resident nodes and metadata. [Raw phase files](../benchmarks/raw/phase-7-8/)
+
+## Scan admission and commit phase reproduction
+
+PinBench compares normal and bypass scan admission in the same process. `--scan-rows` is the number of rows per cold scan. Both variants run the same interleaved point trace after resetting each trial's pool. Use the same disk and build across trials. The benchmark writes scan metrics to stdout.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline -- --scan-admission --rows 500000 --cache-mib 4 --scan-rows 100000 --trials 7 --seed-batch-rows 8192
+cargo run --release -p pincore --example pinbench --locked --offline -- --scan-admission --rows 100000 --cache-mib 4 --scan-rows 8192 --trials 7 --seed-batch-rows 8192
+cargo run --release -p pincore --example pinbench --locked --offline -- --queue --queue-profile 16 --trials 20
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --queue --queue-profile 16 --trials 20
+```
+
+Queue trial metrics go to stdout and the phase columns go to stderr. Capture them separately. Omit `--queue-profile 16` for the unprofiled queue with the same drain cap. Match group rows by producer count and trial. Within a trial the samples appear in worker processing order. A first transaction ID labels the group and does not imply contiguous transaction IDs. [Raw evidence](../benchmarks/raw/scan-commit-profiling/)

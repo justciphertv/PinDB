@@ -253,3 +253,21 @@ cargo test --workspace --all-targets --locked --offline --features windows-direc
 ```
 
 The SQLite harness used prepared `SELECT v FROM storage WHERE k = ?1`, `SELECT k,v FROM storage WHERE k >= ?1 AND k < ?2 ORDER BY k`, and `UPDATE storage SET v = ?2 WHERE k = ?1` statements on `storage(k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID`. Writes used `BEGIN IMMEDIATE` and `COMMIT` at the specified transaction size. New runs should record the library version, storage device, filesystem, and power settings with the CSVs.
+
+## Follow-up scan admission and commit profiling
+
+Baseline repository revision `12f7e05`. The follow-up engine and PinBench changes are in `75548c5`. The two policies below were measured in the same release binary on Windows x86-64 with data on the NTFS system drive. PinBench alternated policy order, resetting the pool and warming the first 1% of keys before each policy. A trial uses 24 waves of one cold scan followed by 512 hot point lookups. Sweeps start at evenly spaced offsets in the cold half and can overlap. Repeated scans start at the same offset. Each row reports the median of seven trials. The timed point and scan spans exclude fixture construction, warmup and cache counter collection.
+
+| Rows and pool | Workload | Point p99 normal / bypass | Point lookups/s normal / bypass | Scan rows/s normal / bypass | Evictions normal / bypass |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100K, 1 MiB | 32,768-row sweep | 8.40 / 0.60 µs | 1.70M / 2.91M | 10.19M / 10.49M | 8,257 / 24 |
+| 500K, 4 MiB | 100,000-row sweep | 8.90 / 1.10 µs | 0.81M / 2.07M | 9.30M / 9.70M | 24,605 / 12 |
+| 100K, 4 MiB | 8,192-row sweep | 0.40 / 0.40 µs | 2.86M / 3.05M | 21.02M / 10.90M | 72 / 2 |
+| 100K, 4 MiB | 8,192-row repeat | 0.40 / 0.40 µs | 3.08M / 3.09M | 49.84M / 11.82M | 0 / 0 |
+| 100K, 16 MiB | 8,192-row repeat | 0.40 / 0.40 µs | 3.07M / 3.06M | 51.60M / 11.82M | 0 / 0 |
+
+At 500K rows the over-capacity sweep improved hot lookup throughput 2.56× and cut lookup p99 by 87.6%. The same workload's median trial scan p99 rose from 12.42 to 14.61 ms even as aggregate scan throughput improved. The repeated 8,192-row range at 4 MiB lost about 76% of its row throughput with bypass. Short-range variants and the full per-trial data are archived. These trials interleave reads on one thread and use warm OS file data. They do not measure true concurrent scan traffic or physical disk reads. [Raw scan results](../benchmarks/raw/scan-commit-profiling/) · [Reproduction](benchmarking.md#scan-admission-and-commit-phase-reproduction)
+
+For durable eight-writer measurements, group samples correlate queue delay with WAL sync, journal persistence, and tree publication in the same run. Five of the six slowest buffered groups followed a worker stall in the preceding group. The direct run captured an isolated 25.95 ms journal write-through and repeated WAL sync stalls. The current data are subject to large host variation and do not establish whether the observer changes throughput. [Latency analysis](TRANSACTION_LATENCY_ANALYSIS.md#follow-up-per-commit-phases)
+
+Windows x86-64 passed 152 default tests, 153 direct-journal tests, 153 all-features tests, and two compile-fail doctests. Formatting and Clippy passed. The Linux x86-64 and macOS ARM64 all-target Clippy checks passed with warnings denied from the Windows host. Runtime testing in this pass was on Windows. [Validation evidence](../benchmarks/raw/scan-commit-profiling/)

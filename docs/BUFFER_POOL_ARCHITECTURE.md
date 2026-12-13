@@ -15,4 +15,10 @@ The configured budget covers estimated capacity for decoded buffers, cache entri
 
 At 4 MiB with four readers and a 100,000-row fixture, direct indexing led four-way placement in the mixed, hot/cold, and sequential workloads. The larger-budget runs tested the experimental four-way policy separately. [Capacity sweep and policy measurements](LARGE_DATABASE_PERFORMANCE.md)
 
-The measured workload did not justify a background prefetch queue, timed batching, or a second production eviction policy. A cache admission experiment that bypasses cold scan leaves can be evaluated before adding background prefetch. [Read-side decision](adr/0004-buffer-pool-and-positional-reads.md)
+The measured workload did not justify a background prefetch queue, timed batching, or a second production eviction policy. One-pass scans can now choose low-impact admission without changing the cache policy for other readers. [Read-side decision](adr/0004-buffer-pool-and-positional-reads.md)
+
+## One-pass scans
+
+Call `without_sibling_admission()` on a lending cursor before iteration to preserve resident pages during a one-pass scan. The initial seek follows the usual cache policy. Subsequent leaf links reuse resident images, including pages already loaded while waiting on the set guard. An uncached sibling is still read and validated, then retained only by the cursor. These misses contribute to ordinary cache-miss and leaf-load counters. They do not evict a resident entry. Concurrent scans of the same cold range can reread those pages.
+
+Normal admission remains the default for existing callers. This mode is per cursor, retains the same borrow and generation rules, and has no persistent setting. The scan benchmark shows where it helps and where repeated ranges benefit from admission. [Benchmarks](BENCHMARK_RESULTS.md#follow-up-scan-admission-and-commit-profiling)

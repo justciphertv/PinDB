@@ -31,3 +31,9 @@ Regression coverage includes scoped borrowing, cache eviction and invalidation, 
 | Phase benchmark and validation commit | Group cap and timing observer, scale and SQLite workload comparisons | Direct cap 16 reached 4,074 tx/s at 2.43 ms p99 in the observed round. The buffered tail remained variable. |
 
 The first 4 MiB sweep hit a full system drive. The repeated run used fresh scratch space. Four-way placement lost to direct mapping at equal 4 MiB budgets on the 100,000-row concurrent tests. The 256 and 512 MiB budgets did not improve the one-million-row hit rate above 128 MiB. Direct-journal compact p99 worsened in the controlled hot-page comparison despite lower WAL bytes. The earlier group-cap behavior remains the default. [Phase archive](../benchmarks/raw/phase-7-8/)
+
+## Scan admission and queue phase follow-up
+
+- Retain opt-in sibling admission bypass for known one-pass scans. The 500K-row sweep at 4 MiB delivered 2.56× hot point throughput, while a cache-resident repeated range favored normal admission by 4.22×. Default admission stays enabled.
+- Extend the existing queue observer with same-drain persistence timers. The buffered tail often carried a prior group's sync stall. The direct tail included both WAL sync and journal write-through stalls. Preserve the queue drain policy until arrival-rate experiments can separate batching effects from persistence variance.
+- This follow-up did not change the storage format or publication ordering. Random multipage write reduction and controlled device and scheduler telemetry remain separate work. [Follow-up data](BENCHMARK_RESULTS.md#follow-up-scan-admission-and-commit-profiling)

@@ -1,0 +1,3 @@
+    Checking pindb-types v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-phase-next-1797170193195\crates\pindb-types)
+    Checking pincore v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-phase-next-1797170193195\crates\pincore)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.11s
