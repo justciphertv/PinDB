@@ -32,9 +32,17 @@ cargo run --release -p pincore --example pinbench --locked --offline > pinbench.
 
 The benchmark inserts and validates 16,384 entries with 4-byte keys and 64-byte values before warmup. It then records seven trials. Each trial includes 20,000 point lookups split evenly between hits and misses, and 2,000 ordered scans of 32 entries each. The seed and query order are fixed. Timed lookups and scans include allocation and consumption of the results through the normal B+ tree API.
 
-CSV rows report elapsed time, operation count, and nearest-rank p50, p95, p99, and maximum operation latency. For range scans, an operation is one fully consumed scan. Calculate operations per second as `operations * 1e9 / elapsed_ns` and compare repeated trials on the same machine and build profile. Elapsed time includes per-operation clock sampling. Record the commit, `rustc -Vv`, OS, CPU, RAM, and power settings with saved results. The workload measures in-memory B+ tree reads. File I/O, WAL, SQL, and concurrent workloads require separate benchmarks.
+CSV rows report elapsed time, operation count, and nearest-rank p50, p95, p99, and maximum operation latency. For range scans, an operation is one fully consumed scan. Calculate operations per second as `operations * 1e9 / elapsed_ns` and compare repeated trials on the same machine and build profile. Elapsed time includes per-operation clock sampling. Record the commit, `rustc -Vv`, OS, CPU, RAM, and power settings with saved results. This mode measures in-memory B+ tree reads.
 
-Pass `-- --smoke` to run the small fixture used by CI, which checks execution and result correctness without a timing threshold.
+Run the same read workload against a WAL-backed tree in the system temporary directory.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline -- --wal > pinbench-wal.csv
+```
+
+The file-backed run warms reads before timing them. The operating system can serve those reads from its file cache. It then records seven trials of 100 single-key replacements. Each replacement returns after the WAL, recovery journal, and tree file syncs. Fixture setup, reopen checks, checkpoints, and WAL rotation take place outside the timed operations. After each write trial, the benchmark reopens the tree, verifies the updated values and commit sequence, and rotates the WAL for the next trial. Record the temporary directory's filesystem and storage device with saved results.
+
+Pass `-- --smoke` for the memory smoke run or `-- --wal --smoke` for the file-backed smoke run. CI checks both without timing thresholds.
 
 ## Design
 
