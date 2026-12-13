@@ -184,11 +184,17 @@ impl BTree {
         }
         let mut path = self.descend(pager, Some(key))?;
         let (page, mut leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
-        let record = leaf_record(key, value);
         let (slot, previous) = match leaf.search(key) {
-            Ok(slot) => (slot, Some(leaf_value(leaf.record(slot)).to_vec())),
+            Ok(slot) => {
+                let old_value = leaf_value(leaf.record(slot));
+                if value == old_value {
+                    return Ok(Some(old_value.to_vec()));
+                }
+                (slot, Some(old_value.to_vec()))
+            }
             Err(slot) => (slot, None),
         };
+        let record = leaf_record(key, value);
         let root = path.first().map_or(&leaf, |(_, root)| root);
         let entries = self
             .entry_count(pager, root)?
@@ -218,13 +224,14 @@ impl BTree {
         if pager.free_pages() < path.len() + 2 {
             return Err(Error::LimitExceeded.into());
         }
-        let mut records = leaf.records();
+        let mut records: Vec<_> = leaf.area.iter().collect();
+        let append = leaf.link.is_none() && slot == records.len();
         if previous.is_some() {
-            records[slot] = record;
+            records[slot] = &record;
         } else {
-            records.insert(slot, record);
+            records.insert(slot, &record);
         }
-        let mut split = self.split(pager, page, &leaf, records, entries)?;
+        let mut split = self.split(pager, page, &leaf, &records, entries, append)?;
         while let Some((separator, right)) = split {
             let (page, mut parent) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
             let slot = parent
@@ -238,9 +245,9 @@ impl BTree {
                     split = None;
                 }
                 Err(Error::PageFull) => {
-                    let mut records = parent.records();
-                    records.insert(slot, record);
-                    split = self.split(pager, page, &parent, records, entries)?;
+                    let mut records: Vec<_> = parent.area.iter().collect();
+                    records.insert(slot, &record);
+                    split = self.split(pager, page, &parent, &records, entries, false)?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -468,26 +475,34 @@ impl BTree {
         pager: &mut P,
         page: PageRef,
         node: &Node,
-        mut records: Vec<Vec<u8>>,
+        records: &[&[u8]],
         entries: u32,
+        append: bool,
     ) -> PagerResult<P, Option<(Vec<u8>, PageRef)>> {
-        let middle = split_point(&records, !node.is_leaf())?;
-        let mut right_records = records.split_off(middle);
-        let left_records = records;
-        let (separator, right_link) = if node.is_leaf() {
-            (record_key(&right_records[0]).to_vec(), node.link)
+        let middle = split_point(records, !node.is_leaf(), append)?;
+        let (left_records, right_records) = records.split_at(middle);
+        let (separator, right_link, right_records) = if node.is_leaf() {
+            (
+                record_key(right_records[0]).to_vec(),
+                node.link,
+                right_records,
+            )
         } else {
-            let promoted = right_records.remove(0);
-            (record_key(&promoted).to_vec(), Some(child_ref(&promoted)?))
+            let promoted = right_records[0];
+            (
+                record_key(promoted).to_vec(),
+                Some(child_ref(promoted)?),
+                &right_records[1..],
+            )
         };
-        let right = pager
-            .allocate(&Node::with_records(node.level, right_link, &right_records)?.encode())?;
+        let right =
+            pager.allocate(&Node::with_records(node.level, right_link, right_records)?.encode())?;
         let left_link = if node.is_leaf() {
             Some(right)
         } else {
             node.link
         };
-        let left = Node::with_records(node.level, left_link, &left_records)?.encode();
+        let left = Node::with_records(node.level, left_link, left_records)?.encode();
         if page != self.root {
             pager.write(page, &left)?;
             return Ok(Some((separator, right)));
@@ -749,10 +764,14 @@ impl Node {
         })
     }
 
-    fn with_records(level: u16, link: Option<PageRef>, records: &[Vec<u8>]) -> Result<Self> {
+    fn with_records(
+        level: u16,
+        link: Option<PageRef>,
+        records: &[impl AsRef<[u8]>],
+    ) -> Result<Self> {
         let mut node = Self::new(level, link)?;
         for record in records {
-            node.area.push(record)?;
+            node.area.push(record.as_ref())?;
         }
         Ok(node)
     }
@@ -823,10 +842,6 @@ impl Node {
 
     fn record(&self, slot: usize) -> &[u8] {
         self.area.get(slot).unwrap_or_default()
-    }
-
-    fn records(&self) -> Vec<Vec<u8>> {
-        self.area.iter().map(<[u8]>::to_vec).collect()
     }
 
     /// Binary search over keys: `Ok(slot)` on a match, otherwise the slot at
@@ -1077,14 +1092,16 @@ fn read_child<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
     Ok(child)
 }
 
-/// Picks where to split an overflowing record list so that both halves fit,
-/// minimizing the larger half. For interior nodes the record at the returned
-/// index is promoted to the parent and belongs to neither half.
-fn split_point(records: &[Vec<u8>], interior: bool) -> Result<usize> {
-    let cost = |record: &Vec<u8>| record.len() + SLOT_SIZE;
+/// Picks a split that fits both pages. Appends on the right edge can
+/// pack the left leaf to about 90%, with a balanced fallback when the record
+/// sizes leave no split near that fill. Interior nodes promote the middle record.
+fn split_point(records: &[&[u8]], interior: bool, append: bool) -> Result<usize> {
+    let cost = |record: &&[u8]| record.len() + SLOT_SIZE;
     let total: usize = records.iter().map(cost).sum();
     let mut left = 0;
     let mut best: Option<(usize, usize)> = None;
+    let mut dense = None;
+    let append_fill = NODE_CAPACITY * 7 / 8..=NODE_CAPACITY * 9 / 10;
     for (middle, record) in records.iter().enumerate() {
         let promoted = if interior { cost(record) } else { 0 };
         let right = total - left - promoted;
@@ -1092,12 +1109,19 @@ fn split_point(records: &[Vec<u8>], interior: bool) -> Result<usize> {
             && left <= NODE_CAPACITY
             && right <= NODE_CAPACITY
             && (!interior || middle + 1 < records.len());
-        if feasible && best.is_none_or(|(_, larger)| left.max(right) < larger) {
-            best = Some((middle, left.max(right)));
+        if feasible {
+            if append && append_fill.contains(&left) {
+                dense = Some(middle);
+            }
+            if best.is_none_or(|(_, larger)| left.max(right) < larger) {
+                best = Some((middle, left.max(right)));
+            }
         }
         left += cost(record);
     }
-    best.map(|(middle, _)| middle).ok_or(Error::PageFull)
+    dense
+        .or(best.map(|(middle, _)| middle))
+        .ok_or(Error::PageFull)
 }
 
 fn leaf_record(key: &[u8], value: &[u8]) -> Vec<u8> {

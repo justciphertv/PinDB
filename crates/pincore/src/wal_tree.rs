@@ -1076,6 +1076,53 @@ mod tests {
     };
 
     #[test]
+    fn ordered_inserts_pack_leaves_and_keep_recovery_compatible() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 64, START).unwrap();
+        let value = [1; 64];
+        for first in (0..1800u32).step_by(100) {
+            let keys: Vec<_> = (first..first + 100).map(u32::to_be_bytes).collect();
+            let mutations: Vec<_> = keys
+                .iter()
+                .map(|key| WalMutation::Insert { key, value: &value })
+                .collect();
+            tree.write_batch(u64::from(first / 100 + 1), &mutations)
+                .unwrap();
+        }
+        let shape = tree.validate().unwrap();
+        assert_eq!(shape.entries, 1800);
+        assert!(shape.leaf_pages <= 20, "{shape:?}");
+        tree.checkpoint().unwrap();
+        drop(tree);
+        let tree = WalTree::open(&main.path, &log.path, 64, START).unwrap();
+        assert_eq!(tree.validate().unwrap(), shape);
+        for (key, entry) in
+            (0..1800u32).zip(tree.range(Bound::Unbounded, Bound::Unbounded).unwrap())
+        {
+            assert_eq!(entry.unwrap(), (key.to_be_bytes().to_vec(), value.to_vec()));
+        }
+    }
+
+    #[test]
+    fn identical_upsert_does_not_advance_commit_sequence() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        let position = tree.wal.next_position();
+        assert_eq!(
+            tree.insert(2, b"key", b"value").unwrap(),
+            Some(b"value".to_vec())
+        );
+        assert_eq!(tree.wal.next_position(), position);
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+    }
+
+    #[test]
     fn borrowed_reads_follow_publication_and_snapshot_visibility() {
         let main = TempFile::new();
         let log = temp_log();
