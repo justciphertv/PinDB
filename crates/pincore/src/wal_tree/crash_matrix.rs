@@ -122,6 +122,59 @@ fn torn_journal(old: &[u8], new: &[u8], count: usize) -> Vec<u8> {
 }
 
 #[test]
+fn recovery_replays_all_acknowledged_changes_from_only_the_checkpointed_tree() {
+    let value = [8; MAX_VALUE_SIZE];
+    for rotate in [false, true] {
+        let source = Files::new();
+        let restored = Files::new();
+        let mut writer = source.create();
+        let mut model = Model::new();
+        for index in 0..3 {
+            writer
+                .insert(u64::from(index) + 1, &[index], &value)
+                .unwrap();
+            model.insert(vec![index], value.to_vec());
+        }
+
+        writer.checkpoint().unwrap().unwrap();
+        if rotate {
+            writer.rotate_wal().unwrap().unwrap();
+        }
+        drop(writer);
+        let checkpointed = source.capture();
+        let mut writer = source.open(false).unwrap();
+
+        writer.insert(4, &[3], &value).unwrap();
+        assert_eq!(writer.validate().unwrap().height, 2);
+        writer.delete(5, &[3]).unwrap();
+        assert_eq!(writer.validate().unwrap().height, 1);
+        writer.insert(6, &[4], &value).unwrap();
+        assert_eq!(writer.validate().unwrap().height, 2);
+        writer.insert(7, &[0], b"replacement").unwrap();
+        model.insert(vec![4], value.to_vec());
+        model.insert(vec![0], b"replacement".to_vec());
+        assert_visible(&writer, &model, "live state after acknowledged commits");
+        drop(writer);
+
+        let latest = source.capture();
+        assert!(latest.tree.len() > checkpointed.tree.len());
+        // Keep the synced log and journal and discard every main-file write
+        // since the checkpoint, including the extra slots from the split.
+        restored.restore(&Images {
+            tree: checkpointed.tree,
+            ..latest.clone()
+        });
+        assert_repeatable(
+            &restored,
+            &model,
+            "all post-checkpoint tree writes lost",
+            false,
+        );
+        assert_eq!(restored.capture().tree, latest.tree);
+    }
+}
+
+#[test]
 fn acknowledged_commits_survive_torn_split_reclaim_and_reuse() {
     let source = Files::new();
     let restored = Files::new();

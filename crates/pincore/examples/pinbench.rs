@@ -165,7 +165,11 @@ struct WriteSample {
 }
 
 fn sync_nanos(sample: &WalCommitSyncTimings) -> [u128; 3] {
-    [sample.wal, sample.journal, sample.tree].map(|time| time.expect("commit sync").as_nanos())
+    [
+        sample.wal.expect("WAL sync").as_nanos(),
+        sample.journal.expect("journal sync").as_nanos(),
+        sample.tree.unwrap_or_default().as_nanos(),
+    ]
 }
 
 fn print_trial(

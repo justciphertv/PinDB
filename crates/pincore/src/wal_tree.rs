@@ -118,6 +118,7 @@ impl From<WalFileError> for WalTreeError {
 pub struct WalCommitSyncTimings {
     pub wal: Option<Duration>,
     pub journal: Option<Duration>,
+    /// Ordinary commits defer the tree sync to checkpoint, so this is None.
     pub tree: Option<Duration>,
 }
 
@@ -676,9 +677,7 @@ impl WalTree {
             |journal, boundary| {
                 journal.advance_with_sync(boundary, |file| timed_sync(file, &mut timings.journal))
             },
-            |pager, prepared| {
-                pager.publish_with_sync(prepared, |file| timed_sync(file, &mut timings.tree))
-            },
+            FilePager::publish,
         )
     }
 
@@ -1356,7 +1355,9 @@ mod tests {
         assert_eq!(previous, [None, None]);
         assert!(timings.wal.is_some());
         assert!(timings.journal.is_some());
-        assert!(timings.tree.is_some());
+        // Acknowledgment needs the synced WAL and boundary. The tree file
+        // itself is flushed when checkpointed.
+        assert_eq!(timings.tree, None);
 
         assert!(
             tree.write_batch_profiled(2, &[], &mut timings)
