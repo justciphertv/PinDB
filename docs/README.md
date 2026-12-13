@@ -109,21 +109,21 @@ In the historical runs above, SQLite led point lookup throughput at one million 
   <img src="branding/architecture.svg" width="640" alt="Implemented PinCore paths. Writes enter a bounded queue and group commit stages B+ tree pages. Committed readers use a validated node cache. Both use slotted pages and generation-aware allocation. Commit syncs the WAL, records the journal boundary, then publishes pages. Checkpoint syncs the tree before WAL retirement.">
 </p>
 
-Concurrent readers share an immutable borrow of the committed tree. Publication requires exclusive access. Owned snapshots can outlive later writes and WAL rotation. The broader design calls for a SQL compiler and executor, query optimization, MVCC, and language bindings. [Architecture specification](pindb.md#4-system-architecture) · [Committed read cache decision](adr/0003-committed-read-cache.md)
+The shared database handle provides repeatable snapshots and private write transactions over PinCore. Concurrent readers resolve committed page versions while one writer stages and publishes durable groups. A snapshot can remain active through checkpointing and WAL rotation. The SQL compiler, executor, query optimization and language bindings remain in the roadmap. [Architecture specification](pindb.md#4-system-architecture) · [Committed read cache decision](adr/0003-committed-read-cache.md)
 
 ## Capabilities
 
 | Area | Status | Current scope |
 | --- | --- | --- |
 | Storage engine | Implemented | Memory and file pagers, slotted B+ tree pages, ordered scans, and generation-aware reuse. |
-| Transactions | Implemented | Atomic write batches, scoped write transactions, savepoints, and revision checks. |
-| Concurrency | Implemented | Concurrent submission to one commit worker, shared committed reads, and owned snapshots. |
+| Transactions | Implemented | Atomic write batches, write overlays, savepoints, rollback and first-committer-wins conflict detection. |
+| Concurrency | Implemented | Shared handles, versioned snapshots, one durable commit worker, and bounded history. |
 | Durability and recovery | Implemented | WAL, independent recovery journal, checkpointing, WAL rotation, and validated replay. |
 | Data integrity | Implemented | CRC32C, page identity and generation checks, and structural tree validation. |
 | Performance | Implemented | Bounded node cache, borrowed reads, group commit, and PinBench. |
 | Windows direct journal | Experimental | Opt-in aligned, unbuffered journal writes on Windows. |
 | SQL and query execution | Planned | Parser, planner, executor, and SQL conformance. |
-| Platform support | Unverified | Windows checks passed locally. The workflow defines Linux, macOS, and Windows jobs. The current engine revision’s full matrix remains pending. |
+| Platform support | Unverified | Windows runtime checks passed locally. Linux and macOS cross-target checks passed. Native runtime verification remains open on those platforms. |
 
 ## Reliability and validation
 
@@ -136,9 +136,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 ```
 
-The Phase 7–8 Windows run passed **150 default tests**, **151 direct-journal tests**, and **two compile-fail lifetime doctests**. The suite covers reference-map comparisons, transaction rollback and savepoints, torn-write recovery, corruption detection, stale page generations, and publication errors. Formatting and Clippy with warnings denied also passed. Modeled compact WAL tests cover torn tree images, truncated acknowledged WAL records, and interrupted checkpoints and rotation. [Verification evidence](BENCHMARK_RESULTS.md#phase-78-verification)
+The Phase 9 Windows run passed **164 default tests**, **165 direct-journal tests**, **165 all-features tests**, and **four compile-fail doctests**. It covers concurrent publication, long-lived snapshots, version reclamation, stale-key conflicts, and modeled recovery of a torn root with compact WAL. Formatting and Clippy with warnings denied also passed. [Validation evidence](BENCHMARK_RESULTS.md#phase-9-validation)
 
-The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 7–8 passed Linux x86-64 and macOS ARM64 compile checks and ran the runtime suite on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
+The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 9 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
 
 ## Development status
 
@@ -148,6 +148,7 @@ PinDB is in active development. PinCore is available for engineering evaluation.
 
 | Resource | Coverage |
 | --- | --- |
+| [Transaction API](TRANSACTION_API.md) · [Transaction isolation](TRANSACTION_ISOLATION.md) | Shared handles, versioned snapshots, write semantics and recovery outcomes. |
 | [Engineering specification](pindb.md) | Architecture, transaction design, release scope, and contributor standards. |
 | [Storage format](STORAGE_FORMAT.md) | Page encoding, WAL frames, recovery boundaries, and compatibility. |
 | [Benchmark report](BENCHMARK_RESULTS.md) · [Reproduction guide](benchmarking.md) | Measured results, reference workloads, caveats, and links to raw data. |
@@ -165,8 +166,8 @@ PinDB is in active development. PinCore is available for engineering evaluation.
 | Storage engine foundation | **Implemented.** Extend storage limits and preserve format compatibility. |
 | Scalable buffer pool | **In development.** Improve cache misses and evaluate larger working sets. |
 | Write amplification | **In development.** Measure random batches and checkpoint traffic. |
-| Concurrent read/write architecture | **Planned.** Establish publication and reclamation rules for overlapping reads and writes. |
-| Transaction isolation | **Planned.** Extend scoped transactions and snapshots toward MVCC. |
+| Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
+| Transaction isolation | **Implemented for key-value transactions.** Qualify snapshot isolation under sustained histories and integrate with future SQL operators. |
 | SQL execution and query optimization | **Planned.** Build parsing, planning, execution, and conformance coverage. |
 | Production qualification | **Unverified.** Expand recovery, compatibility, and platform validation. |
 | Developer ecosystem | **Planned.** Develop the public API, tooling, and language bindings. |

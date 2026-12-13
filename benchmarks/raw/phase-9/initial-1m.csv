@@ -1,0 +1,10 @@
+backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns
+snapshot,point_mixed,1,91731,1000000,64,20000,17978000,800,1200,1500,5400,,,,,,,,,2500
+snapshot,range_32,1,91731,1000000,64,2000,4046400,2000,2400,2700,4500,,,,,,,,,3900
+snapshot,point_mixed,2,91731,1000000,64,20000,17295800,800,1100,1300,22400,,,,,,,,,1900
+snapshot,range_32,2,91731,1000000,64,2000,5602200,2400,5000,8200,19900,,,,,,,,,11600
+snapshot,point_mixed,3,91731,1000000,64,20000,18112800,800,1200,1400,21100,,,,,,,,,2700
+snapshot,range_32,3,91731,1000000,64,2000,4047300,2000,2500,2700,4000,,,,,,,,,3700
+transactional,snapshot_acquire_release,1,91731,1000000,64,20000,2275100,100,100,100,2400,,,,,,,,,100
+transactional,snapshot_acquire_release,2,91731,1000000,64,20000,2271900,100,100,100,1800,,,,,,,,,100
+transactional,snapshot_acquire_release,3,91731,1000000,64,20000,2325200,100,100,100,1600,,,,,,,,,300

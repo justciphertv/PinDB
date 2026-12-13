@@ -1,0 +1,4 @@
+trial,write_percent,reads,writes,conflicts,retained_pages,history_bytes,cache_hits,cache_misses
+1,10,14746,1638,0,0,0,28673,819
+2,10,14746,1638,0,0,0,57507,1477
+3,10,14746,1638,0,0,0,86346,2130

@@ -1,0 +1,2 @@
+retained_pages,accounted_history_bytes,history_full,checkpoint_ns,historical_page_reads,retained_after_drop,explicit_gc_entries,reclaim_ns,bytes_after_gc,wal_bytes,reopen_ns
+488,4187040,true,5778600,2001,456,912,536800,0,1919156,24716400

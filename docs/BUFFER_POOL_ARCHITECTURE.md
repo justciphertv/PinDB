@@ -22,3 +22,9 @@ The measured workload did not justify a background prefetch queue, timed batchin
 Call `without_sibling_admission()` on a lending cursor before iteration to preserve resident pages during a one-pass scan. The initial seek follows the usual cache policy. Subsequent leaf links reuse resident images, including pages already loaded while waiting on the set guard. An uncached sibling is still read and validated, then retained only by the cursor. These misses contribute to ordinary cache-miss and leaf-load counters. They do not evict a resident entry. Concurrent scans of the same cold range can reread those pages.
 
 Normal admission remains the default for existing callers. This mode is per cursor, retains the same borrow and generation rules, and has no persistent setting. The scan benchmark shows where it helps and where repeated ranges benefit from admission. [Benchmarks](BENCHMARK_RESULTS.md#follow-up-scan-admission-and-commit-profiling)
+
+## Transactional version resolution
+
+Phase 9 shares the current-version node cache across `Database` readers. Each resolved page first checks the snapshot's boundary against the version directory. Historical readers share already validated decoded before-images. Unmodified pages can use the current cache. A snapshot lazily pins its decoded root. This avoids a registry lookup and reference-count increment on later root visits. Current cache entries are invalidated at physical publication. Existing transactions can retain their immutable images while that happens.
+
+Adaptive admission remains an explicit follow-up. Estimated row count is unavailable for arbitrary binary-key bounds, and Phase 7–8 showed a large regression when a fitting range bypassed admission. Shared cursors preserve the caller's per-scan choice and the default remains ordinary admission. [Version resolution](MVCC_ARCHITECTURE.md) · [Existing scan evidence](BENCHMARK_RESULTS.md#follow-up-scan-admission-and-commit-profiling)

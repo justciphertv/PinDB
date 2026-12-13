@@ -38,3 +38,7 @@ The default writer continues to emit revision-1 batches. A reader on this revisi
 | Limits | Maximum body length is 1,024 bytes including trailer. A compact record represents one live page at the anchor generation. It consumes the same LSN positions as its full-frame equivalent. |
 
 Each compact record requires a full frame in its checkpoint replay suffix as an anchor. The bounded anchor table is cleared at checkpoints and rotation. Deltas cannot create chains. First writes and out-of-policy updates use full revision-1 records. Older readers reject the new magic. [Wire design and downgrade procedure](WAL_ARCHITECTURE.md)
+
+## Phase 9 shared transactions
+
+The page, journal and WAL byte layouts are unchanged by the transaction manager. Page generations continue to identify allocation lifetimes. Existing WAL commit sequences supply the shared read visibility boundaries. Historical before-images and conflict metadata are scoped to active handles and require no migration or recovery. Earlier readers can still read the stable full-image format. The existing explicit compatibility restrictions on experimental compact WAL continue to apply. [Shared publication protocol](WAL_ARCHITECTURE.md#shared-transactional-publication)

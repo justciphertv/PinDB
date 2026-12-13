@@ -401,6 +401,10 @@ The WAL tree caches validated nodes by page ID and generation. It reserves one r
 
 ## 9. Transactions, MVCC and concurrency
 
+Phase 9 implements the shared PinCore key-value transaction foundation. The manager publishes one coherent group boundary, tracks active snapshots, resolves historical B+ tree pages, rebases logical writes, and validates committed write intents. Current implementation details and limits are specified in the linked documents below. The remainder of this section describes the broader relational design target.
+
+[Transaction architecture](TRANSACTION_ARCHITECTURE.md) · [Snapshot isolation contract](TRANSACTION_ISOLATION.md) · [Public transaction API](TRANSACTION_API.md)
+
 ### 9.1 ACID contract and isolation
 
 Default production isolation target is **snapshot isolation (SI)**, with first-committer-wins for conflicting updates. Each transaction sees a consistent committed snapshot plus its own writes; other transactions cannot see uncommitted state. SI prevents dirty reads and non-repeatable reads within the snapshot, but allows write skew across disjoint writes based on overlapping predicates. It is not serializability. A serializable mode requires a separate validated protocol, such as conservative read-set/range validation or SSI; until implemented, reject unsupported isolation requests.

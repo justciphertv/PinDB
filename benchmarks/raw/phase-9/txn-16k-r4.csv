@@ -1,0 +1,16 @@
+backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns
+snapshot,point_mixed,1,91731,16384,64,20000,3283800,500,700,800,5400,,,,,,,,,1300
+snapshot,range_32,1,91731,16384,64,2000,1123200,1200,1500,1800,22200,,,,,,,,,3500
+snapshot,point_mixed,2,91731,16384,64,20000,3313000,500,700,800,108800,,,,,,,,,1200
+snapshot,range_32,2,91731,16384,64,2000,1042800,1200,1500,1700,4100,,,,,,,,,3500
+snapshot,point_mixed,3,91731,16384,64,20000,3148900,500,700,700,5100,,,,,,,,,1100
+snapshot,range_32,3,91731,16384,64,2000,1104800,1200,2200,3100,6600,,,,,,,,,4400
+snapshot,point_mixed,4,91731,16384,64,20000,3452200,500,700,900,28300,,,,,,,,,1800
+snapshot,range_32,4,91731,16384,64,2000,1480900,1300,3000,4400,12100,,,,,,,,,6900
+snapshot,point_mixed,5,91731,16384,64,20000,3290400,500,700,900,5600,,,,,,,,,2300
+snapshot,range_32,5,91731,16384,64,2000,1393700,1700,2500,3300,9000,,,,,,,,,5400
+transactional,snapshot_acquire_release,1,91731,16384,64,20000,7970400,800,4700,7400,153300,,,,,,,,,20600
+transactional,snapshot_acquire_release,2,91731,16384,64,20000,8524400,900,4900,7600,89200,,,,,,,,,13800
+transactional,snapshot_acquire_release,3,91731,16384,64,20000,8771200,1000,5000,7600,112000,,,,,,,,,11900
+transactional,snapshot_acquire_release,4,91731,16384,64,20000,8905900,1000,4900,7400,68400,,,,,,,,,12400
+transactional,snapshot_acquire_release,5,91731,16384,64,20000,8332400,900,4700,7300,119400,,,,,,,,,11600

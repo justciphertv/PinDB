@@ -37,3 +37,11 @@ The first 4 MiB sweep hit a full system drive. The repeated run used fresh scrat
 - Retain opt-in sibling admission bypass for known one-pass scans. The 500K-row sweep at 4 MiB delivered 2.56× hot point throughput, while a cache-resident repeated range favored normal admission by 4.22×. Default admission stays enabled.
 - Extend the existing queue observer with same-drain persistence timers. The buffered tail often carried a prior group's sync stall. The direct tail included both WAL sync and journal write-through stalls. Preserve the queue drain policy until arrival-rate experiments can separate batching effects from persistence variance.
 - This follow-up did not change the storage format or publication ordering. Random multipage write reduction and controlled device and scheduler telemetry remain separate work. [Follow-up data](BENCHMARK_RESULTS.md#follow-up-scan-admission-and-commit-profiling)
+
+## Phase 9 transaction management
+
+- Established the local `4f7322d` baseline and preserved the Phase 7–8 branch.
+- Added the shared reader and commit manager with before-image versioning, queued first-committer-wins validation, and checkpoint barriers.
+- Measured an initial per-page version gate cost. Cached the resolved root per snapshot, then measured both the raw engine and transactional entry points again. The initial historical path decoded on every lookup. Retaining validated decoded nodes moved that work to the writer once per displaced page.
+- Reserved history before copying images and added explicit pressure errors. An oversized commit can proceed with temporarily paused admission only when it owns all current pins.
+- Exercised mixed ratios, matched SQLite WAL snapshots, long-lived history pressure, structural reuse, and ambiguous publication recovery. [Phase 9 evidence](BENCHMARK_RESULTS.md#phase-9-transactional-storage)

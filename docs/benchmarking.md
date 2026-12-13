@@ -80,3 +80,20 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 ```
 
 Queue trial metrics go to stdout and the phase columns go to stderr. Capture them separately. Omit `--queue-profile 16` for the unprofiled queue with the same drain cap. Match group rows by producer count and trial. Within a trial the samples appear in worker processing order. A first transaction ID labels the group and does not imply contiguous transaction IDs. [Raw evidence](../benchmarks/raw/scan-commit-profiling/)
+
+## Phase 9 transaction benchmarks
+
+Start from the repository root. Raw comparisons use `--wal --borrowed --reads-only` while the shared transaction workloads use `--transactions`. Set the same cache and fixture options for both. The read-only transaction benchmark holds a single committed view during the timed point and scan workload. The acquisition rows measure acquisition and release separately. The touch variant performs one prepared-key storage lookup during each transaction to make the comparison more useful for SQLite.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --trials 5 --readers 4
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --rows 1000000 --cache-mib 128 --cache-associative --trials 3 --seed-batch-rows 8192
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --readers 8 --transaction-mix 10 --trials 3
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --transactions --readers 8 --transaction-mix 100 --trials 9
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --transaction-scenarios
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --version-pressure
+```
+
+Set `--transaction-mix` to 1, 5, 10, 30 or 50 for the mixed matrix. The 100% write variant uses at most 104 writes per eight-producer trial. Mixed writes target distinct keys within each trial. The conflicting-update scenario includes one winning durable commit before each losing attempt. The retention case pins a pre-update snapshot, rotates partway through the run, stops at a configured 4 MiB history limit, then reclaims after releasing the snapshot. Stdout carries timings. Mode-specific counters go to stderr.
+
+Build the standalone comparator as described above and use `--snapshot-reads fresh.db 1000000` for prepared SQL in an explicit WAL read transaction. Set `PINBENCH_SQLITE_CACHE_KIB=131072` for the one-million-row case. SQLite deferred BEGIN acquires a snapshot at the first read, so its short acquisition test includes that first point operation. [Raw evidence](../benchmarks/raw/phase-9/)

@@ -1,0 +1,4 @@
+backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns
+transactional,mixed_1_pct_writes,1,91731,16384,64,16384,75151500,3400,28000,2230400,5326900,,,,,,,,,3506800
+transactional,mixed_1_pct_writes,2,91731,16384,64,16384,74399100,3100,27600,1956300,4417900,,,,,,,,,3639500
+transactional,mixed_1_pct_writes,3,91731,16384,64,16384,67991000,2200,19200,1422400,3937600,,,,,,,,,3285900

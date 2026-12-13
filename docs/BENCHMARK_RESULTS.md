@@ -271,3 +271,79 @@ At 500K rows the over-capacity sweep improved hot lookup throughput 2.56× and c
 For durable eight-writer measurements, group samples correlate queue delay with WAL sync, journal persistence, and tree publication in the same run. Five of the six slowest buffered groups followed a worker stall in the preceding group. The direct run captured an isolated 25.95 ms journal write-through and repeated WAL sync stalls. The current data are subject to large host variation and do not establish whether the observer changes throughput. [Latency analysis](TRANSACTION_LATENCY_ANALYSIS.md#follow-up-per-commit-phases)
 
 Windows x86-64 passed 152 default tests, 153 direct-journal tests, 153 all-features tests, and two compile-fail doctests. Formatting and Clippy passed. The Linux x86-64 and macOS ARM64 all-target Clippy checks passed with warnings denied from the Windows host. Runtime testing in this pass was on Windows. [Validation evidence](../benchmarks/raw/scan-commit-profiling/)
+
+## Phase 9 transactional storage
+
+The starting revision was `4f7322d`. The shared transaction manager landed in `de5eb83`, the bounded history and recovery checkpoint in `9068822`, and the final benchmark driver in `c43124a`. The Phase 7–8 branch remains at its original revision. Phase 9 keeps the same page, WAL and journal formats. [API](TRANSACTION_API.md) · [Isolation](TRANSACTION_ISOLATION.md) · [MVCC design](MVCC_ARCHITECTURE.md) · [Reproduction](benchmarking.md#phase-9-transaction-benchmarks)
+
+Runs used Windows x86-64 on a Core i9-9900K. The fixture through one million rows used the NTFS NVMe system volume. The ten-million-row fixture used the external NTFS test volume, with baseline and final seeding in separate invocations. The 30.4% lookup increase there is an observed difference across those runs. [Host configuration](../benchmarks/raw/phase-9/host.txt) The read trace alternates hits and misses with borrowed values and times 32-row scans. Each entry is a median of separate trials. The raw baseline calls the storage API directly. The transaction column holds one registered snapshot across the timed reads.
+
+| Rows and pool | Baseline lookup/s | Snapshot lookup/s | Snapshot p50 / p99 | Baseline / snapshot 32-row scans/s |
+| --- | ---: | ---: | ---: | ---: |
+| 16,384, default direct | 2,766,711 | 2,693,966 | 0.30 / 0.50 µs | 978,282 / 920,768 |
+| 100,000, 16 MiB direct | 2,078,440 | 2,077,491 | 0.40 / 0.70 µs | 746,826 / 780,032 |
+| 1 million, 128 MiB four-way | 1,312,551 | 1,256,621 | 0.70 / 1.20 µs | 517,076 / 506,855 |
+| 10 million, 128 MiB four-way | 86,053 | 112,257 | 10.30 / 24.10 µs | 59,104 / 80,408 |
+
+The small snapshot workload retained 97.4% of the initial raw rate. The final repeat retained 95.7% at one million rows and approximately 100% at 100K. Earlier runs retained 87.0% at one million rows and 51.4% at 100K. The identical build later reached 2.08M/s at 100K with the same dataset and budget. A final native raw-API control measured 2.17M/s at 100K and 1.06M/s at one million. These repeats demonstrate material run-to-run variation. The 90% objective was met in the final one-million-row repeat and missed in the earlier run. The one-million-row current node-cache counters reported 98.4% hits over construction-independent warmup, point and scan accesses, excluding roots already pinned by the transaction. The separate instrumented one-million-row process reached 84,672,512 bytes peak working set and consumed 20.92 s of process CPU over 28.79 s wall, including fixture construction. [Raw phase data](../benchmarks/raw/phase-9/)
+
+The 16K baseline–final–final–baseline raw repeat, with two runs per build, gave baseline and final medians of 2.29M/s and 2.56M/s for points and 811K/s and 766K/s for 32-row scans. Trial sets were variable. The initial transaction prototype hit 2.48M/s and 1.11M/s at 16K and one million rows. The current results use a lazily pinned decoded root and retained immutable historical nodes. The 100K 256-row scan check measured 118,253 scans/s at 14.2 µs p99.
+
+### Concurrent reads and transaction acquisition
+
+Small-fixture point and scan runs share one registered snapshot among the workers. The acquisition benchmark registers and drops a separate snapshot per operation. Snapshot-only acquisition and release measured 0.10 µs p50 at 16K and at one million rows. With 64 workers, acquisition p99 rose to 296.3 µs. The shared registry becomes a bottleneck under rapid transaction churn.
+
+| Reader threads | Snapshot points/s | Snapshot acquisition p99 |
+| ---: | ---: | ---: |
+| 1 | 2,693,966 | 0.20 µs |
+| 2 | 4,109,645 | 2.10 µs |
+| 4 | 6,534,666 | 8.10 µs |
+| 8 | 6,717,947 | 21.20 µs |
+| 16 | 6,286,145 | 44.70 µs |
+| 32 | 6,318,716 | 174.60 µs |
+| 64 | 5,254,999 | 296.30 µs |
+
+### Durable commits and mixed traffic
+
+The eight-producer shared writer reached 4,434 tx/s with 2.48 ms p99 with the optional Windows direct journal. The reproduced raw queue reached 3,865 tx/s and 2.64 ms p99. A later raw queue control reached 4,342 tx/s and 2.58 ms p99. Both queues submit independent transactions through one coordinator, with somewhat different write-key ordering. The historical direct figure was 4,074 tx/s at 2.43 ms p99. Buffered pair-insert and pair-delete scenarios measured 652 and 650 tx/s. A savepoint rollback with a no-op commit measured 54,807/s. The forced-conflict scenario measured 696 pairs/s and rejected every stale writer after allowing the winner to commit.
+
+Buffered mixed trials used eight callers and disjoint write keys within a trial. Each read starts its own transaction. The operation p99 combines read and write requests.
+
+| Read / write mix | Reads/s | Writes/s | Combined p99 |
+| --- | ---: | ---: | ---: |
+| 99 / 1 | 218,013 | 2,204 | 1.96 ms |
+| 95 / 5 | 46,195 | 2,431 | 3.35 ms |
+| 90 / 10 | 22,641 | 2,515 | 3.69 ms |
+| 70 / 30 | 5,441 | 2,332 | 5.39 ms |
+| 50 / 50 | 2,534 | 2,534 | 4.59 ms |
+
+The disjoint-key matrix saw no conflicts. A sustained 50/50 repeat completed 163,840 buffered writes and 163,840 read transactions over 80.39 seconds of measured work. The median trial delivered 5,061 combined operations/s and 4.65 ms p99. Rotation ran between trials and its time is outside those measured intervals.
+
+### History pressure and recovery
+
+A 4 MiB history budget held 488 page versions and 4,187,040 accounted bytes under repeated updates to one key while a long reader stayed open. The next write returned `HistoryFull` before appending WAL. The initial representation decoded historical pages on each lookup and measured 280,238 reads/s. Storing the validated decoded node once at capture yielded 3,790,751 reads/s in the replayed read trace. These are single-run pressure probes and their writer timings varied. The final run measured 460 buffered writes/s while pinned.
+
+Rotation during the pinned snapshot took 5.78 ms. The remaining WAL files occupied 1,919,156 bytes before close and reopening took 24.72 ms. Dropping the reader reclaimed 64 entries, including 32 pages. A bounded 912-entry explicit pass removed the rest. Together those reclamations took 0.54 ms and reduced accounted history to zero. Peak process working set was 9,543,680 bytes, including setup. The benchmark verifies that the pinned reader sees the original value and that reopen restores only the last durable state.
+
+### SQLite WAL snapshots
+
+SQLite 3.55.0 used 8 KiB pages, FULL synchronous durability, prepared statements, explicit read transactions and comparable cache settings. The one-million-row read stayed inside one SQLite read transaction. The PinCore comparison uses the initial qualification timings taken alongside the SQLite series. PinCore uses its key-value storage API. The read shape and ownership are matched while SQL evaluation costs remain part of SQLite timings.
+
+| Workload | PinCore shared API | SQLite prepared SQL |
+| --- | ---: | ---: |
+| 16K point lookups/s | 2,693,966 | 1,908,834 |
+| 1M point lookups/s | 1,124,328 | 908,798 |
+| 1M 32-row scans/s | 439,899 | 139,095 |
+| 1M acquire, touch one key and release p50 | 0.40 µs | 4.10 µs |
+
+SQLite independent writers measured 183 tx/s at eight writers. The application-managed SQLite queue measured 213 tx/s with one durable SQLite commit per request. SQLite millisecond stalls affected both runs. PinDB's shared coordinator can combine persistence barriers for separate transactions. These are different coordination mechanisms and the observed ratios are specific to this host and run.
+
+### Phase 9 validation
+
+Windows x86-64 passed 164 default tests, 165 direct-journal tests, 165 all-features tests, four compile-fail lifetime doctests and the transaction API example. Formatting and Clippy with warnings denied passed. The default and feature suites ran the existing crash matrix along with 12 shared-manager tests. The new tests cover simultaneous readers and writes, structural changes and reuse, byte lifetimes across writer reentry, snapshot acquisition after durable I/O but before publication, and reopen from a modeled torn root using compact WAL without historical memory.
+
+All-target Clippy passed for Linux x86-64, Linux ARM64 and macOS ARM64. Windows provided the native runtime results. The installed WSL2 distributions could not start because the Windows hypervisor was unavailable. The pinned stable Rust toolchain had no Miri component. Deterministic synchronization tests and threaded reference checks were used, with a separate formal model still outstanding. Physical power-loss qualification, controlled OS-cold runs, and a 100-million-row run remain unverified. [Validation and raw results](../benchmarks/raw/phase-9/)
+
+### Next phase
+
+Measure snapshot admission contention under independent short transactions, then reduce registry hot spots without holding a gate across user code. Qualify long-reader memory and checkpoint behavior on native Linux and macOS. Use the verified transaction boundary for catalog and secondary-index changes before introducing SQL execution.
