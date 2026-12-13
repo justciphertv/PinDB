@@ -549,3 +549,100 @@ fn borrowed_point_can_reenter_writer_without_invalidating_its_bytes() {
     .unwrap();
     assert_eq!(db.begin_read().unwrap().get(b"k").unwrap().unwrap(), b"new");
 }
+
+#[test]
+fn short_snapshot_registration_and_release_do_not_take_the_history_gate() {
+    use std::{thread, time::Duration};
+
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let history = db.shared.read.write().unwrap();
+    let (done, wait) = sync_channel(1);
+    let worker = {
+        let db = db.clone();
+        thread::spawn(move || {
+            let snapshot = db.begin_read().unwrap();
+            assert_eq!(snapshot.commit_sequence(), 0);
+            drop(snapshot);
+            done.send(()).unwrap();
+        })
+    };
+
+    let finished = wait.recv_timeout(Duration::from_secs(2));
+    drop(history);
+    worker.join().unwrap();
+    assert!(
+        finished.is_ok(),
+        "snapshot churn waited for the history gate"
+    );
+}
+
+#[test]
+fn concurrent_admission_enforces_the_exact_configured_limit() {
+    use std::sync::Barrier;
+
+    let (main, wal, start) = files();
+    let config = TransactionConfig {
+        max_active_transactions: 35,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 256, start, config).unwrap();
+    let ready = Barrier::new(49);
+    let release = Barrier::new(49);
+    std::thread::scope(|scope| {
+        for _ in 0..48 {
+            scope.spawn(|| {
+                let admission = db.begin_read();
+                ready.wait();
+                release.wait();
+                assert!(
+                    admission.is_ok() || matches!(admission, Err(DatabaseError::TransactionLimit))
+                );
+            });
+        }
+        ready.wait();
+        let active = db.stats();
+        let excess = db.begin_read();
+        release.wait();
+        assert_eq!(active.unwrap().active_readers, 35);
+        assert!(matches!(excess, Err(DatabaseError::TransactionLimit)));
+    });
+    assert_eq!(db.stats().unwrap().active_readers, 0);
+}
+
+#[test]
+fn old_snapshot_in_another_shard_blocks_reclamation() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig {
+        max_active_transactions: 3,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 256, start, config).unwrap();
+    let mut initial = db.begin_write().unwrap();
+    initial.put(b"key", b"old").unwrap();
+    initial.commit().unwrap();
+
+    // With a capacity of three, each shard holds at most one pin.
+    let first = db.begin_read().unwrap();
+    let second = db.begin_read().unwrap();
+    let mut write = db.begin_write().unwrap();
+    write.put(b"key", b"new").unwrap();
+    write.commit().unwrap();
+
+    drop(first);
+    assert_eq!(db.reclaim_versions(64).unwrap(), 0);
+    assert_eq!(second.get(b"key").unwrap().unwrap(), b"old");
+    drop(second);
+    assert_eq!(db.stats().unwrap().retained_pages, 0);
+    assert_eq!(
+        db.begin_read().unwrap().get(b"key").unwrap().unwrap(),
+        b"new"
+    );
+}

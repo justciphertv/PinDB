@@ -30,6 +30,9 @@ use crate::{
     wal_tree::{MAX_GROUP_COMMITS, WalMutation, WalTree, WalTreeError, WalWriteBatch},
 };
 
+mod pins;
+use pins::{Pin, Pins};
+
 const PAGE_CHARGE: usize = PAGE_SIZE + 192;
 const KEY_CHARGE: usize = 192;
 const GC_BUDGET: usize = 64;
@@ -212,19 +215,15 @@ impl Database {
             failed: AtomicBool::new(false),
             #[cfg(test)]
             publication_hook: std::sync::Mutex::new(None),
+            pins: Pins::new(config.max_active_transactions, sequence, pages),
             current: RwLock::new(History {
                 sequence,
-                pages,
                 cache,
-                active: BTreeMap::new(),
-                readers: 0,
-                writers: 0,
                 prior: BTreeMap::new(),
                 keys: BTreeMap::new(),
                 retired: VecDeque::new(),
                 bytes: 0,
                 pending_bytes: 0,
-                pause_admission: false,
                 reclaimed: 0,
             }),
         });
@@ -267,30 +266,14 @@ impl Database {
 
     fn begin(&self, write: bool) -> Result<ReadTransaction, DatabaseError> {
         let read = &self.shared.read;
-        let mut state = read.write()?;
-        if read.failed.load(Ordering::Acquire) {
-            return Err(DatabaseError::Closed);
-        }
-        if state.pause_admission {
-            return Err(DatabaseError::SnapshotBusy);
-        }
-        if state.readers + state.writers >= self.shared.config.max_active_transactions {
-            return Err(DatabaseError::TransactionLimit);
-        }
-        let (sequence, pages) = (state.sequence, state.pages);
-        *state.active.entry(sequence).or_default() += 1;
-        if write {
-            state.writers += 1;
-        } else {
-            state.readers += 1;
-        }
+        let pin = read.pins.enter(write, || {
+            !read.failed.load(Ordering::Acquire) && !read.current.is_poisoned()
+        })?;
         Ok(ReadTransaction {
             pager: SnapshotPager {
                 read: Arc::clone(read),
                 root: OnceLock::new(),
-                sequence,
-                pages,
-                write,
+                pin,
             },
             shared: Arc::clone(&self.shared),
         })
@@ -313,11 +296,12 @@ impl Database {
 
     pub fn stats(&self) -> Result<TransactionStats, DatabaseError> {
         let state = self.shared.read.read()?;
+        let active = self.shared.read.pins.stats()?;
         Ok(TransactionStats {
             commit_sequence: state.sequence,
-            active_readers: state.readers,
-            active_writers: state.writers,
-            oldest_snapshot: state.active.first_key_value().map(|(&key, _)| key),
+            active_readers: active.readers,
+            active_writers: active.writers,
+            oldest_snapshot: active.oldest,
             retained_pages: state.prior.len(),
             accounted_history_bytes: state.bytes + state.pending_bytes,
             reclaimed_entries: state.reclaimed,
@@ -328,7 +312,7 @@ impl Database {
 
     /// Reclaims at most the given number of eligible history entries.
     pub fn reclaim_versions(&self, limit: usize) -> Result<usize, DatabaseError> {
-        Ok(self.shared.read.write()?.reclaim(limit))
+        self.shared.read.reclaim(limit).map_err(Into::into)
     }
 
     /// Waits for the writer and releases the files when this is the sole handle.
@@ -373,6 +357,7 @@ struct ReadState {
     failed: AtomicBool,
     #[cfg(test)]
     publication_hook: std::sync::Mutex<Option<PublicationHook>>,
+    pins: Pins,
     current: RwLock<History>,
 }
 
@@ -384,21 +369,27 @@ impl ReadState {
     fn write(&self) -> Result<RwLockWriteGuard<'_, History>, FilePageError> {
         self.current.write().map_err(|_| FilePageError::NeedsReopen)
     }
+
+    fn reclaim(&self, limit: usize) -> Result<usize, FilePageError> {
+        self.reclaim_locked(&mut *self.write()?, limit)
+    }
+
+    fn reclaim_locked(&self, state: &mut History, limit: usize) -> Result<usize, FilePageError> {
+        if limit == 0 || state.retired.is_empty() {
+            return Ok(0);
+        }
+        Ok(state.reclaim(self.pins.oldest(state.sequence)?, limit))
+    }
 }
 
 struct History {
     sequence: u64,
-    pages: usize,
     cache: NodeCache,
-    active: BTreeMap<u64, usize>,
-    readers: usize,
-    writers: usize,
     prior: BTreeMap<(PageId, u64), RetainedNode>,
     keys: BTreeMap<Arc<[u8]>, u64>,
     retired: VecDeque<(u64, Retired)>,
     bytes: usize,
     pending_bytes: usize,
-    pause_admission: bool,
     reclaimed: u64,
 }
 
@@ -422,20 +413,6 @@ enum Retired {
 }
 
 impl History {
-    fn remove_pin(&mut self, sequence: u64, write: bool) {
-        let count = self.active.get_mut(&sequence).expect("registered snapshot");
-        *count -= 1;
-        if *count == 0 {
-            self.active.remove(&sequence);
-        }
-        if write {
-            self.writers -= 1;
-        } else {
-            self.readers -= 1;
-        }
-        self.reclaim(GC_BUDGET);
-    }
-
     fn prior(&self, page: PageRef, sequence: u64) -> Option<&RetainedNode> {
         if sequence == self.sequence {
             return None;
@@ -449,11 +426,7 @@ impl History {
             .map(|(_, image)| image)
     }
 
-    fn reclaim(&mut self, limit: usize) -> usize {
-        let oldest = self
-            .active
-            .first_key_value()
-            .map_or(self.sequence, |(&oldest, _)| oldest);
+    fn reclaim(&mut self, oldest: u64, limit: usize) -> usize {
         let mut removed = 0;
         while removed < limit && self.retired.front().is_some_and(|(end, _)| *end <= oldest) {
             let (end, entry) = self.retired.pop_front().expect("eligible history entry");
@@ -485,7 +458,7 @@ pub struct ReadTransaction {
 
 impl ReadTransaction {
     pub fn commit_sequence(&self) -> u64 {
-        self.pager.sequence
+        self.pager.pin.sequence
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DatabaseError> {
@@ -553,15 +526,14 @@ impl ReadCursor<'_> {
 struct SnapshotPager {
     read: Arc<ReadState>,
     root: OnceLock<Arc<Node>>,
-    sequence: u64,
-    pages: usize,
-    write: bool,
+    pin: Pin,
 }
 
 impl Drop for SnapshotPager {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.read.write() {
-            state.remove_pin(self.sequence, self.write);
+        // Never take the version gate while holding a registry shard.
+        if matches!(self.read.pins.leave(self.pin), Ok(true)) {
+            let _ = self.read.reclaim(GC_BUDGET);
         }
     }
 }
@@ -586,7 +558,7 @@ impl SnapshotPager {
         if self.read.failed.load(Ordering::Acquire) {
             return Err(FilePageError::NeedsReopen);
         }
-        if let Some(prior) = state.prior(page, self.sequence) {
+        if let Some(prior) = state.prior(page, self.pin.sequence) {
             self.read.historical_reads.fetch_add(1, Ordering::Relaxed);
             return Ok(Arc::clone(prior.node(page)?));
         }
@@ -642,7 +614,7 @@ impl TreePager for ImageReader<'_> {
 impl TreePager for SnapshotPager {
     type Error = FilePageError;
     fn allocated_pages(&self) -> usize {
-        self.pages
+        self.pin.pages
     }
     read_only_pager!();
 
@@ -655,7 +627,7 @@ impl TreePager for SnapshotPager {
         if self.read.failed.load(Ordering::Acquire) {
             return Err(FilePageError::NeedsReopen);
         }
-        if let Some(prior) = state.prior(page, self.sequence) {
+        if let Some(prior) = state.prior(page, self.pin.sequence) {
             return Ok(decode(&prior.node(page)?.encode())?);
         }
         ImageReader(&self.read.file).read_with(page, decode)
@@ -974,7 +946,7 @@ fn select_requests(read: &ReadState, group: &[WriteRequest]) -> Result<Vec<usize
                 || state
                     .keys
                     .get(key.as_slice())
-                    .is_some_and(|version| *version > request.snapshot.sequence)
+                    .is_some_and(|version| *version > request.snapshot.pin.sequence)
         });
         if !conflict {
             selected.push(index);
@@ -1047,7 +1019,7 @@ fn commit_group(
         });
     let worst_case =
         key_charge.and_then(|keys| page_count.checked_mul(PAGE_CHARGE)?.checked_add(keys));
-    let reservation = HistoryReservation::new(read, worst_case, limit, group.len())?;
+    let mut reservation = HistoryReservation::new(read, worst_case, limit, group.len())?;
 
     let mut before = Vec::new();
     let mut keys = Vec::new();
@@ -1109,9 +1081,12 @@ fn commit_group(
         }
         state.bytes += charge;
         state.pending_bytes = 0;
-        state.pause_admission = false;
         state.sequence = end;
-        state.pages = pager.allocated_pages();
+        if let Err(error) = read.pins.publish(end, pager.allocated_pages()) {
+            read.failed.store(true, Ordering::Release);
+            return Err(error);
+        }
+        reservation.armed = false;
         Ok(())
     });
 
@@ -1153,6 +1128,7 @@ fn commit_group(
 struct HistoryReservation<'a> {
     read: &'a ReadState,
     retain: bool,
+    armed: bool,
 }
 
 impl<'a> HistoryReservation<'a> {
@@ -1163,27 +1139,35 @@ impl<'a> HistoryReservation<'a> {
         group_pins: usize,
     ) -> Result<Self, DatabaseError> {
         let mut state = read.write()?;
-        state.reclaim(GC_BUDGET);
+        read.reclaim_locked(&mut state, GC_BUDGET)?;
         let mut retain = true;
         if let Some(bytes) = bytes.filter(|&charge| charge <= limit - state.bytes) {
             state.pending_bytes = bytes;
-        } else if state.readers + state.writers == group_pins {
+        } else if read.pins.pause_if_owned(group_pins)? {
             // Every existing pin belongs to a request owned by this worker.
             // Pause admission until the commit finishes or fails.
-            state.pause_admission = true;
             retain = false;
         } else {
             return Err(DatabaseError::HistoryFull);
         }
-        Ok(Self { read, retain })
+        Ok(Self {
+            read,
+            retain,
+            armed: true,
+        })
     }
 }
 
 impl Drop for HistoryReservation<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         if let Ok(mut state) = self.read.write() {
             state.pending_bytes = 0;
-            state.pause_admission = false;
+            if !self.retain && self.read.pins.resume().is_err() {
+                self.read.failed.store(true, Ordering::Release);
+            }
         }
     }
 }
