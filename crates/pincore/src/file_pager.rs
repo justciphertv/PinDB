@@ -6,7 +6,7 @@
 //! The allocator works over either the file or a private set of pending page
 //! images. Both paths use the same free-slot and generation checks.
 
-use std::{borrow::Cow, cmp::Ordering, path::Path};
+use std::{borrow::Cow, cmp::Ordering, fs::File, io, path::Path};
 
 use pindb_types::{Error, PageGeneration, PageId};
 
@@ -136,10 +136,18 @@ impl FilePager {
     /// Publishes changes prepared against this exclusively held pager.
     /// The coordinator must have synced their WAL batch first.
     pub(crate) fn publish(&mut self, stage: PreparedStage) -> Result<(), FilePageError> {
+        self.publish_with_sync(stage, File::sync_all)
+    }
+
+    pub(crate) fn publish_with_sync(
+        &mut self,
+        stage: PreparedStage,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), FilePageError> {
         for frame in stage.frames() {
             self.store.write_image(frame.id, frame.image)?;
         }
-        self.store.sync()?;
+        self.store.sync_with(sync)?;
 
         // Keep the full-capacity allocation reserved by the file pager and
         // transfer the staged allocator's exact free-list order.

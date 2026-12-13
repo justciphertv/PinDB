@@ -6,7 +6,7 @@
 //! The caller syncs the WAL before advancing this journal. On recovery it
 //! must verify the stored offset and position against the same complete batch.
 
-use std::path::Path;
+use std::{fs::File, io, path::Path};
 
 use pindb_types::{Error, PageGeneration, PageId};
 
@@ -123,17 +123,25 @@ impl RecoveryJournal {
     /// Syncs a newer boundary. The caller has already synced the matching WAL
     /// batch. If the journal write or sync fails, reopen to determine its state.
     pub fn advance(&mut self, boundary: RecoveryBoundary) -> Result<(), FilePageError> {
+        self.advance_with_sync(boundary, File::sync_all)
+    }
+
+    pub(crate) fn advance_with_sync(
+        &mut self,
+        boundary: RecoveryBoundary,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), FilePageError> {
         let previous = self.current()?;
         validate_boundary(self.active.active.start, boundary)?;
         if previous == Some(boundary) {
             // A previous opener may have observed a complete update after an
             // ambiguous sync. Sync it before acknowledging the same boundary.
-            return self.store.sync();
+            return self.store.sync_with(sync);
         }
         if previous.is_some_and(|previous| !follows(boundary, previous)) {
             return Err(Error::Corruption("recovery boundary regressed").into());
         }
-        self.publish(self.active.active, Some(boundary))
+        self.publish(self.active.active, Some(boundary), sync)
     }
 
     pub(crate) fn active_generation(&self) -> Result<ActiveGeneration, FilePageError> {
@@ -152,13 +160,14 @@ impl RecoveryJournal {
         if !is_successor(self.active, active) {
             return Err(Error::Corruption("invalid recovery journal generation switch").into());
         }
-        self.publish(active, None)
+        self.publish(active, None, File::sync_all)
     }
 
     fn publish(
         &mut self,
         active: ActiveGeneration,
         boundary: Option<RecoveryBoundary>,
+        sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<(), FilePageError> {
         let generation = self
             .active
@@ -174,7 +183,7 @@ impl RecoveryJournal {
         let result = self
             .store
             .write_image(slot_for(generation), &image)
-            .and_then(|()| self.store.sync());
+            .and_then(|()| self.store.sync_with(sync));
         if let Err(error) = result {
             self.store.require_reopen();
             return Err(error);

@@ -20,7 +20,7 @@ use pincore::{
     pager::MemoryPager,
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
-    wal_tree::{WalMutation, WalTree, WalTreeError},
+    wal_tree::{WalCommitSyncTimings, WalMutation, WalTree, WalTreeError},
 };
 use pindb_types::Result;
 
@@ -34,6 +34,7 @@ struct Config {
     lookups: usize,
     scans: usize,
     updates: usize,
+    batch_size: usize,
     trials: usize,
 }
 
@@ -42,6 +43,7 @@ const BASELINE: Config = Config {
     lookups: 20_000,
     scans: 2_000,
     updates: 100,
+    batch_size: 10,
     trials: 7,
 };
 
@@ -50,6 +52,7 @@ const SMOKE: Config = Config {
     lookups: 64,
     scans: 16,
     updates: 4,
+    batch_size: 2,
     trials: 1,
 };
 
@@ -120,6 +123,7 @@ fn verify_fixture<E>(
 
 struct Trial {
     elapsed_ns: u128,
+    slowest_index: usize,
     latencies: Vec<u128>,
 }
 
@@ -135,9 +139,15 @@ fn time_trial<Q, E>(
         latencies.push(start.elapsed().as_nanos());
     }
     let elapsed_ns = trial_start.elapsed().as_nanos();
+    let (slowest_index, _) = latencies
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, latency)| *latency)
+        .expect("nonempty workload");
     latencies.sort_unstable();
     Ok(Trial {
         elapsed_ns,
+        slowest_index,
         latencies,
     })
 }
@@ -147,9 +157,27 @@ fn percentile(sorted: &[u128], percent: usize) -> u128 {
     sorted[rank - 1]
 }
 
-fn print_trial(backend: &str, name: &str, trial: usize, rows: u32, sample: &Trial) {
+struct WriteSample {
+    keys: usize,
+    keys_per_commit: usize,
+    sync_total_ns: [u128; 3],
+    slowest_sync_ns: [u128; 3],
+}
+
+fn sync_nanos(sample: &WalCommitSyncTimings) -> [u128; 3] {
+    [sample.wal, sample.journal, sample.tree].map(|time| time.expect("commit sync").as_nanos())
+}
+
+fn print_trial(
+    backend: &str,
+    name: &str,
+    trial: usize,
+    rows: u32,
+    sample: &Trial,
+    writes: Option<WriteSample>,
+) {
     let latencies = &sample.latencies;
-    println!(
+    print!(
         "{backend},{name},{trial},{SEED},{rows},{VALUE_BYTES},{},{},{},{},{},{}",
         latencies.len(),
         sample.elapsed_ns,
@@ -158,6 +186,16 @@ fn print_trial(backend: &str, name: &str, trial: usize, rows: u32, sample: &Tria
         percentile(latencies, 99),
         latencies[latencies.len() - 1],
     );
+    if let Some(writes) = writes {
+        let [wal, journal, tree] = writes.sync_total_ns;
+        let [slow_wal, slow_journal, slow_tree] = writes.slowest_sync_ns;
+        println!(
+            ",{},{},{wal},{journal},{tree},{slow_wal},{slow_journal},{slow_tree}",
+            writes.keys, writes.keys_per_commit,
+        );
+    } else {
+        println!(",,,,,,,,");
+    }
 }
 
 fn run_reads<E>(
@@ -176,9 +214,9 @@ fn run_reads<E>(
     }
     for trial in 1..=config.trials {
         let points = time_trial(&queries.lookups, &mut lookup)?;
-        print_trial(backend, "point_mixed", trial, config.rows, &points);
+        print_trial(backend, "point_mixed", trial, config.rows, &points, None);
         let ranges = time_trial(&queries.scans, &mut scan)?;
-        print_trial(backend, "range_32", trial, config.rows, &ranges);
+        print_trial(backend, "range_32", trial, config.rows, &ranges, None);
     }
     Ok(())
 }
@@ -264,15 +302,17 @@ fn update_value(trial: usize, key: Key) -> [u8; VALUE_BYTES] {
     value
 }
 
-fn run_wal(config: Config, queries: &Workload) -> std::result::Result<(), Box<dyn Error>> {
-    let files = ScratchDatabase::new()?;
-    let capacity = config.rows as usize;
+fn seed_wal(
+    files: &ScratchDatabase,
+    rows: u32,
+) -> std::result::Result<(WalTree, u64), WalTreeError> {
+    let capacity = rows as usize;
     let mut tree = WalTree::create(&files.tree, &files.wal, capacity, files.start)?;
     let mut next_id = 1;
     // Seed in bounded batches to avoid timing setup syncs and limit each
     // batch's page images. Rotate once so no setup records remain active.
-    for first in (0..config.rows).step_by(256) {
-        let rows: Vec<_> = (first..(first + 256).min(config.rows))
+    for first in (0..rows).step_by(256) {
+        let rows: Vec<_> = (first..(first + 256).min(rows))
             .map(|row| {
                 let key = (row * 2).to_be_bytes();
                 (key, value_for(key))
@@ -286,9 +326,14 @@ fn run_wal(config: Config, queries: &Workload) -> std::result::Result<(), Box<dy
         next_id += 1;
     }
     assert_eq!(tree.validate()?.entries, capacity);
-    verify_fixture(config.rows, tree.range(Unbounded, Unbounded)?)?;
+    verify_fixture(rows, tree.range(Unbounded, Unbounded)?)?;
     tree.rotate_wal()?.expect("seed commits");
+    Ok((tree, next_id))
+}
 
+fn run_wal(config: Config, queries: &Workload) -> std::result::Result<(), Box<dyn Error>> {
+    let files = ScratchDatabase::new()?;
+    let (tree, next_id) = seed_wal(&files, config.rows)?;
     run_reads::<WalTreeError>(
         "wal",
         config,
@@ -305,32 +350,79 @@ fn run_wal(config: Config, queries: &Workload) -> std::result::Result<(), Box<dy
         },
     )?;
 
+    run_writes(&files, tree, next_id, config, 1)?;
+
+    let batched_files = ScratchDatabase::new()?;
+    let (tree, next_id) = seed_wal(&batched_files, config.rows)?;
+    run_writes(&batched_files, tree, next_id, config, config.batch_size)?;
+    Ok(())
+}
+
+fn run_writes(
+    files: &ScratchDatabase,
+    mut tree: WalTree,
+    mut next_id: u64,
+    config: Config,
+    batch_size: usize,
+) -> std::result::Result<(), WalTreeError> {
+    let workload = if batch_size == 1 {
+        "update_sync"
+    } else {
+        "update_batch"
+    };
     let keys = update_keys(config);
     for trial in 1..=config.trials {
         let updates: Vec<_> = keys
             .iter()
             .map(|&key| (key, update_value(trial, key)))
             .collect();
-        let results = time_trial(
-            &updates,
-            |(key, value)| -> std::result::Result<(), WalTreeError> {
-                black_box(tree.insert(next_id, black_box(key), black_box(value))?);
-                next_id += 1;
-                Ok(())
-            },
-        )?;
+        let mutations: Vec<_> = updates
+            .iter()
+            .map(|(key, value)| WalMutation::Insert { key, value })
+            .collect();
+        let batches: Vec<_> = mutations.chunks(batch_size).collect();
+        let mut syncs = Vec::with_capacity(batches.len());
+        let expected_sequence = next_id + batches.len() as u64 - 1;
+        let results = time_trial(&batches, |batch| -> std::result::Result<(), WalTreeError> {
+            let mut timings = WalCommitSyncTimings::default();
+            black_box(tree.write_batch_profiled(next_id, black_box(batch), &mut timings)?);
+            syncs.push(timings);
+            next_id += 1;
+            Ok(())
+        })?;
 
         // Reopen before checkpointing to validate the recovered values and
         // check that each timed operation produced one real WAL commit.
         drop(tree);
-        tree = WalTree::open(&files.tree, &files.wal, capacity, files.start)?;
+        tree = WalTree::open(&files.tree, &files.wal, config.rows as usize, files.start)?;
         for (key, value) in &updates {
             assert_eq!(tree.get(key)?.as_deref(), Some(value.as_slice()));
         }
         let checkpoint = tree.checkpoint()?.expect("timed commits");
-        assert_eq!(checkpoint.commit_sequence, next_id - 1);
+        assert_eq!(checkpoint.commit_sequence, expected_sequence);
         tree.rotate_wal()?.expect("timed commits");
-        print_trial("wal", "update_sync", trial, config.rows, &results);
+
+        // Keep the three durations from the same slowest commit together.
+        // Per-phase percentiles would not necessarily describe that commit.
+        let mut sync_total_ns = [0; 3];
+        for sync in &syncs {
+            for (total, nanos) in sync_total_ns.iter_mut().zip(sync_nanos(sync)) {
+                *total += nanos;
+            }
+        }
+        print_trial(
+            "wal",
+            workload,
+            trial,
+            config.rows,
+            &results,
+            Some(WriteSample {
+                keys: updates.len(),
+                keys_per_commit: batch_size,
+                sync_total_ns,
+                slowest_sync_ns: sync_nanos(&syncs[results.slowest_index]),
+            }),
+        );
     }
     Ok(())
 }
@@ -347,9 +439,11 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     }
     let config = if smoke { SMOKE } else { BASELINE };
     let queries = workload(config);
-    println!(
-        "backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns"
-    );
+    println!(concat!(
+        "backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,",
+        "key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,",
+        "slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns"
+    ));
     if wal {
         run_wal(config, &queries)?;
     } else {

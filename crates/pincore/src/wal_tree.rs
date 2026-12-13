@@ -13,6 +13,7 @@ use std::{
     io,
     ops::Bound,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use pindb_types::{Error, PageGeneration, PageId};
@@ -110,6 +111,14 @@ impl From<WalFileError> for WalTreeError {
     fn from(error: WalFileError) -> Self {
         Self::Wal(error)
     }
+}
+
+/// Elapsed time inside each file sync attempted by a profiled commit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WalCommitSyncTimings {
+    pub wal: Option<Duration>,
+    pub journal: Option<Duration>,
+    pub tree: Option<Duration>,
 }
 
 /// One key mutation in an ordered WAL-backed write batch.
@@ -638,24 +647,38 @@ impl WalTree {
     ) -> Result<Vec<Option<Vec<u8>>>, WalTreeError> {
         self.commit_with(
             transaction_id,
-            |tree, stage| {
-                let mut previous_values = Vec::new();
-                previous_values
-                    .try_reserve_exact(mutations.len())
-                    .map_err(|_| FilePageError::Storage(Error::LimitExceeded))?;
-                // All operations share one staged view. WAL and tree files
-                // are written only after every operation has succeeded.
-                for mutation in mutations {
-                    previous_values.push(match mutation {
-                        WalMutation::Insert { key, value } => tree.insert(stage, key, value)?,
-                        WalMutation::Delete { key } => tree.delete(stage, key)?,
-                    });
-                }
-                Ok(previous_values)
-            },
+            |tree, stage| stage_batch(tree, stage, mutations),
             WalFile::append_with_boundary,
             RecoveryJournal::advance,
             FilePager::publish,
+        )
+    }
+
+    /// Writes a batch and measures only its actual file sync calls.
+    ///
+    /// The timings are cleared at entry. Each attempted sync records its
+    /// duration, including on failure. A no-op performs no syncs.
+    pub fn write_batch_profiled(
+        &mut self,
+        transaction_id: u64,
+        mutations: &[WalMutation<'_>],
+        timings: &mut WalCommitSyncTimings,
+    ) -> Result<Vec<Option<Vec<u8>>>, WalTreeError> {
+        *timings = WalCommitSyncTimings::default();
+        self.commit_with(
+            transaction_id,
+            |tree, stage| stage_batch(tree, stage, mutations),
+            |wal, transaction_id, frames| {
+                wal.append_boundary_with_sync(transaction_id, frames, |file| {
+                    timed_sync(file, &mut timings.wal)
+                })
+            },
+            |journal, boundary| {
+                journal.advance_with_sync(boundary, |file| timed_sync(file, &mut timings.journal))
+            },
+            |pager, prepared| {
+                pager.publish_with_sync(prepared, |file| timed_sync(file, &mut timings.tree))
+            },
         )
     }
 
@@ -799,6 +822,33 @@ impl WalTree {
         }
         Ok(())
     }
+}
+
+fn stage_batch(
+    tree: BTree,
+    stage: &mut StagedPager<'_>,
+    mutations: &[WalMutation<'_>],
+) -> Result<Vec<Option<Vec<u8>>>, FilePageError> {
+    let mut previous_values = Vec::new();
+    previous_values
+        .try_reserve_exact(mutations.len())
+        .map_err(|_| FilePageError::Storage(Error::LimitExceeded))?;
+    // All operations share one staged view. Publication starts only after
+    // every operation has succeeded.
+    for mutation in mutations {
+        previous_values.push(match mutation {
+            WalMutation::Insert { key, value } => tree.insert(stage, key, value)?,
+            WalMutation::Delete { key } => tree.delete(stage, key)?,
+        });
+    }
+    Ok(previous_values)
+}
+
+fn timed_sync(file: &File, elapsed: &mut Option<Duration>) -> io::Result<()> {
+    let start = Instant::now();
+    let result = file.sync_all();
+    *elapsed = Some(start.elapsed());
+    result
 }
 
 fn alternate_wal_path(wal_path: &Path) -> PathBuf {
@@ -1278,6 +1328,54 @@ mod tests {
 
         tree.insert(1, b"next", b"committed").unwrap();
         assert_eq!(tree.validate().unwrap().entries, 1);
+    }
+
+    #[test]
+    fn batch_sync_profile_reports_published_commits_and_resets_for_no_op() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        let mut timings = WalCommitSyncTimings::default();
+
+        let previous = tree
+            .write_batch_profiled(
+                1,
+                &[
+                    WalMutation::Insert {
+                        key: b"a",
+                        value: b"first",
+                    },
+                    WalMutation::Insert {
+                        key: b"b",
+                        value: b"second",
+                    },
+                ],
+                &mut timings,
+            )
+            .unwrap();
+        assert_eq!(previous, [None, None]);
+        assert!(timings.wal.is_some());
+        assert!(timings.journal.is_some());
+        assert!(timings.tree.is_some());
+
+        assert!(
+            tree.write_batch_profiled(2, &[], &mut timings)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(timings, WalCommitSyncTimings::default());
+        assert_eq!(tree.checkpoint().unwrap().unwrap().commit_sequence, 1);
+        drop(tree);
+
+        let tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(
+            tree.get(b"a").unwrap().as_deref(),
+            Some(b"first".as_slice())
+        );
+        assert_eq!(
+            tree.get(b"b").unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
     }
 
     #[test]

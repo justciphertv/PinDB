@@ -347,7 +347,18 @@ impl WalFile {
         transaction_id: u64,
         pages: &[PageFrame<'_>],
     ) -> Result<(BatchMetadata, RecoveryBoundary), WalFileError> {
-        let metadata = self.append(transaction_id, pages)?;
+        self.append_boundary_with_sync(transaction_id, pages, File::sync_all)
+    }
+
+    pub(crate) fn append_boundary_with_sync(
+        &mut self,
+        transaction_id: u64,
+        pages: &[PageFrame<'_>],
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(BatchMetadata, RecoveryBoundary), WalFileError> {
+        let metadata = self
+            .state
+            .append(&mut self.file, transaction_id, pages, |file| sync(file))?;
         let boundary = RecoveryBoundary {
             wal_end: self.state.end,
             commit_lsn: metadata.first_lsn + pages.len() as u64,

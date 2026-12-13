@@ -40,7 +40,9 @@ Run the same read workload against a WAL-backed tree in the system temporary dir
 cargo run --release -p pincore --example pinbench --locked --offline -- --wal > pinbench-wal.csv
 ```
 
-The file-backed run warms reads before timing them. The operating system can serve those reads from its file cache. It then records seven trials of 100 single-key replacements. Each replacement returns after the WAL, recovery journal, and tree file syncs. Fixture setup, reopen checks, checkpoints, and WAL rotation take place outside the timed operations. After each write trial, the benchmark reopens the tree, verifies the updated values and commit sequence, and rotates the WAL for the next trial. Record the temporary directory's filesystem and storage device with saved results.
+The file-backed run warms reads before timing them. The operating system can serve those reads from its file cache. Two independently seeded trees then receive the same 100 replacements per trial. One commits each replacement individually, and the other commits ten replacements at a time as one atomic batch. Each commit returns after the WAL, recovery journal, and tree file syncs. Setup, reopen checks, checkpoints, and WAL rotation run outside the timed operations. After each write trial, PinBench reopens the tree and verifies the updated values and commit sequence.
+
+Write latency is measured per commit. Use `key_updates * 1e9 / elapsed_ns` to compare equivalent work across batch sizes. The sync timing columns report time spent inside each file's sync calls, both as trial totals and for the single slowest commit in that trial. Those three columns describe the same commit, so they can be compared with its `max_ns`. Regular writes do not collect these timings. Record the temporary directory's filesystem and storage device with saved results.
 
 Pass `-- --smoke` for the memory smoke run or `-- --wal --smoke` for the file-backed smoke run. CI checks both without timing thresholds.
 

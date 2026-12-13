@@ -198,11 +198,18 @@ impl FilePageStore {
 
     /// Requests synchronization of file content and metadata.
     pub fn sync(&mut self) -> Result<(), FilePageError> {
+        self.sync_with(File::sync_all)
+    }
+
+    pub(crate) fn sync_with(
+        &mut self,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), FilePageError> {
         let file = self
             .file
             .get_mut()
             .map_err(|_| FilePageError::NeedsReopen)?;
-        self.state.sync(|| file.sync_all())
+        self.state.sync(|| sync(file))
     }
 }
 
