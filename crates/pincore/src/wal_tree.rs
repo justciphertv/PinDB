@@ -44,6 +44,8 @@ pub enum WalTreeError {
     RotationUnavailable,
     /// The supplied snapshot revision does not match the committed tree.
     SnapshotConflict,
+    /// Savepoint scopes may be used sequentially, with one active at a time.
+    NestedSavepoint,
     /// The batch is synced but the recovery boundary update failed.
     BoundaryUpdateFailed {
         commit: BatchMetadata,
@@ -68,6 +70,9 @@ impl fmt::Display for WalTreeError {
             Self::SnapshotConflict => {
                 formatter.write_str("snapshot revision does not match the committed tree")
             }
+            Self::NestedSavepoint => {
+                formatter.write_str("a transaction savepoint is already active")
+            }
             Self::BoundaryUpdateFailed { commit, source } => write!(
                 formatter,
                 "WAL commit {} requires recovery after a journal update failure ({source})",
@@ -90,7 +95,7 @@ impl std::error::Error for WalTreeError {
             | Self::BoundaryUpdateFailed { source: error, .. }
             | Self::RecoveryRequired { source: error, .. } => Some(error),
             Self::Wal(error) => Some(error),
-            Self::RotationUnavailable | Self::SnapshotConflict => None,
+            Self::RotationUnavailable | Self::SnapshotConflict | Self::NestedSavepoint => None,
         }
     }
 }
@@ -194,9 +199,38 @@ impl WalReadSnapshot {
 pub struct WalWriteTransaction<'stage, 'file> {
     tree: BTree,
     stage: &'stage mut StagedPager<'file>,
+    inside_savepoint: bool,
 }
 
 impl<'file> WalWriteTransaction<'_, 'file> {
+    /// Runs a savepoint scope against a private copy of the staged changes.
+    ///
+    /// Return Ok(Some(value)) to keep its changes in the outer transaction.
+    /// Return Ok(None) or Err(error) to discard the savepoint's changes.
+    /// One savepoint can be active at a time. Only the outer transaction
+    /// can publish changes to the WAL.
+    pub fn with_savepoint<T>(
+        &mut self,
+        action: impl FnOnce(&mut WalWriteTransaction<'_, 'file>) -> Result<Option<T>, WalTreeError>,
+    ) -> Result<Option<T>, WalTreeError> {
+        if self.inside_savepoint {
+            return Err(WalTreeError::NestedSavepoint);
+        }
+        let mut candidate = self.stage.fork()?;
+        let result = action(&mut WalWriteTransaction {
+            tree: self.tree,
+            stage: &mut candidate,
+            inside_savepoint: true,
+        })?;
+        // Adopt the new state only after the callback returns and the stage
+        // validates. Errors and unwinding leave the outer stage untouched.
+        if result.is_some() {
+            candidate.ensure_open()?;
+            *self.stage = candidate;
+        }
+        Ok(result)
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, WalTreeError> {
         Ok(self.tree.get(self.stage, key)?)
     }
@@ -641,6 +675,7 @@ impl WalTree {
         let mut transaction = WalWriteTransaction {
             tree,
             stage: &mut stage,
+            inside_savepoint: false,
         };
         let Some(result) = action(&mut transaction)? else {
             // No files have been written. Dropping the stage rolls back both
@@ -1012,6 +1047,126 @@ mod tests {
         ));
         assert_eq!(snapshot.get(b""), Some(b"first".as_slice()));
         assert_eq!(snapshot.get(b"\xff"), Some(b"second".as_slice()));
+    }
+
+    #[test]
+    fn savepoint_discards_a_split_and_keeps_released_changes_in_one_commit() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        let value = [7; MAX_VALUE_SIZE];
+        let position = tree.wal.next_position().unwrap();
+
+        tree.write_transaction(1, |tx| {
+            for key in [b"a", b"b", b"c"] {
+                tx.insert(key, &value)?;
+            }
+            assert_eq!(
+                tx.with_savepoint::<()>(|branch| {
+                    branch.insert(b"d", &value)?;
+                    assert_eq!(branch.get(b"d")?.as_deref(), Some(value.as_slice()));
+                    Ok(None)
+                })?,
+                None
+            );
+            assert_eq!(tx.get(b"d")?, None);
+            assert_eq!(
+                tx.with_savepoint(|branch| {
+                    assert_eq!(branch.get(b"a")?.as_deref(), Some(value.as_slice()));
+                    branch.insert(b"b", b"kept")?;
+                    Ok(Some(17))
+                })?,
+                Some(17)
+            );
+            assert_eq!(tx.get(b"b")?.as_deref(), Some(b"kept".as_slice()));
+            Ok(Some(()))
+        })
+        .unwrap();
+        assert_eq!(
+            tree.wal.next_position().unwrap().commit_sequence,
+            position.commit_sequence + 1
+        );
+        assert_eq!(tree.pager.physical_slots(), ROOT_ID);
+        drop(tree);
+
+        let tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        assert_eq!(tree.get(b"d").unwrap(), None);
+        assert_eq!(tree.get(b"b").unwrap().as_deref(), Some(b"kept".as_slice()));
+        assert_eq!(tree.validate().unwrap().entries, 3);
+    }
+
+    #[test]
+    fn savepoint_discards_reuse_and_poison_from_a_failed_branch() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        let value = [8; MAX_VALUE_SIZE];
+        for (id, key) in [(1, b"a"), (2, b"b"), (3, b"c"), (4, b"d")] {
+            tree.insert(id, key, &value).unwrap();
+        }
+        let slots = tree.pager.physical_slots();
+
+        tree.write_transaction(5, |tx| {
+            let failed = tx.with_savepoint(|branch| {
+                branch.delete(b"d")?;
+                branch.insert(b"e", &value)?;
+                assert!(branch.insert(b"bad", &[0; MAX_VALUE_SIZE + 1]).is_err());
+                Ok(Some(()))
+            });
+            assert!(matches!(
+                failed,
+                Err(WalTreeError::Page(FilePageError::StageFailed))
+            ));
+            assert_eq!(tx.get(b"d")?.as_deref(), Some(value.as_slice()));
+            assert_eq!(tx.get(b"e")?, None);
+            tx.delete(b"d")?;
+            tx.insert(b"f", &value)?;
+            Ok(Some(()))
+        })
+        .unwrap();
+
+        assert_eq!(tree.pager.physical_slots(), slots);
+        drop(tree);
+        let tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        assert_eq!(tree.get(b"d").unwrap(), None);
+        assert_eq!(tree.get(b"e").unwrap(), None);
+        assert_eq!(tree.get(b"f").unwrap().as_deref(), Some(value.as_slice()));
+        assert_eq!(tree.validate().unwrap().entries, 4);
+    }
+
+    #[test]
+    fn savepoint_cannot_nest_and_discards_a_panicking_callback() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 4, START).unwrap();
+        tree.write_transaction(1, |tx| {
+            tx.insert(b"outer", b"kept")?;
+            let mut wrote_in_branch = false;
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                tx.with_savepoint::<()>(|branch| {
+                    assert!(matches!(
+                        branch.with_savepoint::<()>(|_| panic!("nested callback ran")),
+                        Err(WalTreeError::NestedSavepoint)
+                    ));
+                    branch.insert(b"inner", b"discarded")?;
+                    wrote_in_branch = true;
+                    panic!("injected callback panic");
+                })
+            }));
+            assert!(wrote_in_branch);
+            assert!(panic.is_err());
+            assert_eq!(tx.get(b"inner")?, None);
+            assert_eq!(tx.with_savepoint::<()>(|_| Ok(None))?, None);
+            Ok(Some(()))
+        })
+        .unwrap();
+        assert_eq!(
+            tree.get(b"outer").unwrap().as_deref(),
+            Some(b"kept".as_slice())
+        );
+        assert_eq!(tree.get(b"inner").unwrap(), None);
     }
 
     #[test]

@@ -112,17 +112,7 @@ impl FilePager {
         if !(1..=MAX_BATCH_PAGES).contains(&max_frames) {
             return Err(Error::LimitExceeded.into());
         }
-        // Each newly freed slot needs its own staged image, so the frame budget
-        // also bounds the number of entries this free list can gain.
-        let mut free_slots = Vec::new();
-        let free_capacity = self
-            .allocator
-            .max_pages
-            .min(self.allocator.free_slots.len().saturating_add(max_frames));
-        free_slots
-            .try_reserve_exact(free_capacity)
-            .map_err(|_| Error::LimitExceeded)?;
-        free_slots.extend_from_slice(&self.allocator.free_slots);
+
         Ok(StagedPager {
             store: StagedImages {
                 base: &self.store,
@@ -131,11 +121,7 @@ impl FilePager {
                 max_frames,
                 failed: false,
             },
-            allocator: SlotAllocator {
-                free_slots,
-                live_pages: self.allocator.live_pages,
-                max_pages: self.allocator.max_pages,
-            },
+            allocator: self.allocator.for_stage(max_frames)?,
         })
     }
 
@@ -217,6 +203,26 @@ pub struct StagedPager<'file> {
 }
 
 impl StagedPager<'_> {
+    pub(crate) fn ensure_open(&self) -> Result<(), FilePageError> {
+        self.store.ensure_open()
+    }
+
+    /// Copies all provisional state while leaving the original stage intact.
+    pub(crate) fn fork(&self) -> Result<Self, FilePageError> {
+        self.ensure_open()?;
+        let mut images = Vec::new();
+        images
+            .try_reserve_exact(self.store.images.len())
+            .map_err(|_| Error::LimitExceeded)?;
+        images.extend(self.store.images.iter().cloned());
+        Ok(Self {
+            store: StagedImages {
+                images,
+                ..self.store
+            },
+            allocator: self.allocator.for_stage(self.store.max_frames)?,
+        })
+    }
     /// Returns the final image for each changed slot in ascending page-ID
     /// order. An empty set has no WAL batch.
     pub fn frames(&self) -> Result<impl ExactSizeIterator<Item = PageFrame<'_>>, FilePageError> {
@@ -367,6 +373,23 @@ impl SlotImages for StagedImages<'_> {
 }
 
 impl SlotAllocator {
+    fn for_stage(&self, max_frames: usize) -> Result<Self, FilePageError> {
+        // Each newly freed slot needs its own staged image, so the frame budget
+        // also bounds the number of entries this free list can gain.
+        let mut free_slots = Vec::new();
+        let capacity = self
+            .max_pages
+            .min(self.free_slots.len().saturating_add(max_frames));
+        free_slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::LimitExceeded)?;
+        free_slots.extend_from_slice(&self.free_slots);
+        Ok(Self {
+            free_slots,
+            ..*self
+        })
+    }
+
     /// Counts unused or reusable slots, excluding retired slots.
     fn free_pages(&self, store: &impl SlotImages) -> usize {
         // Creation and reopen bound physical slots to max_pages.
