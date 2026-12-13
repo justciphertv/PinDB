@@ -15,9 +15,12 @@
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
-    ops::Bound,
+    ops::{Bound, Deref},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
 };
 
 use pindb_types::{Error, PageGeneration, PageId, Result};
@@ -137,12 +140,12 @@ impl BTree {
             .map(|slot| read(leaf_value(leaf.record(slot)))))
     }
 
-    fn read_leaf<P: TreePager>(
+    fn read_leaf<'cache, P: TreePager>(
         self,
         pager: &P,
-        cache: Option<&NodeCache>,
+        cache: Option<&'cache NodeCache>,
         key: Option<&[u8]>,
-    ) -> PagerResult<P, Arc<Node>> {
+    ) -> PagerResult<P, ReadNode<'cache>> {
         let mut node = load_read_node(pager, cache, self.root)?;
         while !node.is_leaf() {
             let child = match key {
@@ -536,7 +539,7 @@ impl<P: TreePager> Iterator for Range<'_, P> {
 pub struct Cursor<'pager, P: TreePager = MemoryPager> {
     pager: &'pager P,
     cache: Option<&'pager NodeCache>,
-    leaf: Arc<Node>,
+    leaf: ReadNode<'pager>,
     slot: usize,
     next_leaf: Option<PageRef>,
     upper: Bound<Vec<u8>>,
@@ -604,10 +607,14 @@ pub struct ReadCacheStats {
 }
 
 const READ_CACHE_SLOTS: usize = 512;
+const READ_CACHE_SHARDS: usize = 16;
 
-#[derive(Default)]
 pub(crate) struct NodeCache {
-    state: Mutex<CacheState>,
+    root_page: PageRef,
+    root: OnceLock<Node>,
+    root_hits: AtomicU64,
+    root_misses: AtomicU64,
+    shards: [Mutex<CacheState>; READ_CACHE_SHARDS],
 }
 
 #[derive(Default)]
@@ -617,27 +624,49 @@ struct CacheState {
 }
 
 impl NodeCache {
-    fn index(id: PageId) -> usize {
-        (id.get() % READ_CACHE_SLOTS as u64) as usize
+    pub(crate) fn new(root_page: PageRef) -> Self {
+        Self {
+            root_page,
+            root: OnceLock::new(),
+            root_hits: AtomicU64::new(0),
+            root_misses: AtomicU64::new(0),
+            shards: std::array::from_fn(|_| Mutex::default()),
+        }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn index(id: PageId) -> (usize, usize) {
+        let index = (id.get() % READ_CACHE_SLOTS as u64) as usize;
+        (index % READ_CACHE_SHARDS, index / READ_CACHE_SHARDS)
     }
 
     pub(crate) fn stats(&self) -> ReadCacheStats {
-        self.lock().stats
+        let mut stats = ReadCacheStats {
+            hits: self.root_hits.load(AtomicOrdering::Relaxed),
+            misses: self.root_misses.load(AtomicOrdering::Relaxed),
+            resident_pages: usize::from(self.root.get().is_some()),
+        };
+        for shard in &self.shards {
+            let active = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stats;
+            stats.hits += active.hits;
+            stats.misses += active.misses;
+            stats.resident_pages += active.resident_pages;
+        }
+        stats
     }
 
     pub(crate) fn invalidate(&mut self, ids: impl Iterator<Item = PageId>) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for id in ids {
-            let index = Self::index(id);
+            if id == self.root_page.id() {
+                self.root.take();
+                continue;
+            }
+            let (shard, index) = Self::index(id);
+            let state = self.shards[shard]
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(slot) = state.slots.get_mut(index)
                 && slot.as_ref().is_some_and(|(page, _)| page.id() == id)
             {
@@ -647,26 +676,49 @@ impl NodeCache {
         }
     }
 
-    fn load<P: TreePager>(&self, pager: &P, page: PageRef) -> PagerResult<P, Arc<Node>> {
-        let index = Self::index(page.id());
+    fn load<'cache, P: TreePager>(
+        &'cache self,
+        pager: &P,
+        page: PageRef,
+    ) -> PagerResult<P, ReadNode<'cache>> {
+        if page == self.root_page {
+            if let Some(root) = self.root.get() {
+                self.root_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(ReadNode::Root(root));
+            }
+            self.root_misses.fetch_add(1, AtomicOrdering::Relaxed);
+            let root = read_node(pager, page)?;
+            // Shared reads cannot race a commit. If two cache misses load the
+            // root, both observed and validated the same committed page.
+            let _ = self.root.set(root);
+            return Ok(ReadNode::Root(self.root.get().expect("root was cached")));
+        }
+
+        let (shard, index) = Self::index(page.id());
+        let lock = || {
+            self.shards[shard]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
         {
-            let mut state = self.lock();
+            let mut state = lock();
             if let Some(Some((cached, node))) = state.slots.get(index)
                 && *cached == page
             {
                 let node = Arc::clone(node);
                 state.stats.hits += 1;
-                return Ok(node);
+                return Ok(ReadNode::Shared(node));
             }
             state.stats.misses += 1;
         }
 
-        // Do I/O and validation without holding the cache lock. Concurrent
-        // misses can repeat the work, but both observe the committed image.
+        // Keep I/O and validation outside the shard lock.
         let node = Arc::new(read_node(pager, page)?);
-        let mut state = self.lock();
+        let mut state = lock();
         if state.slots.is_empty() {
-            state.slots.resize_with(READ_CACHE_SLOTS, || None);
+            state
+                .slots
+                .resize_with(READ_CACHE_SLOTS / READ_CACHE_SHARDS, || None);
         }
         if state.slots[index]
             .replace((page, Arc::clone(&node)))
@@ -674,18 +726,36 @@ impl NodeCache {
         {
             state.stats.resident_pages += 1;
         }
-        Ok(node)
+        Ok(ReadNode::Shared(node))
     }
 }
 
-fn load_read_node<P: TreePager>(
+enum ReadNode<'cache> {
+    Owned(Node),
+    Shared(Arc<Node>),
+    Root(&'cache Node),
+}
+
+impl Deref for ReadNode<'_> {
+    type Target = Node;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(node) => node,
+            Self::Shared(node) => node,
+            Self::Root(node) => node,
+        }
+    }
+}
+
+fn load_read_node<'cache, P: TreePager>(
     pager: &P,
-    cache: Option<&NodeCache>,
+    cache: Option<&'cache NodeCache>,
     page: PageRef,
-) -> PagerResult<P, Arc<Node>> {
+) -> PagerResult<P, ReadNode<'cache>> {
     match cache {
         Some(cache) => cache.load(pager, page),
-        None => read_node(pager, page).map(Arc::new),
+        None => read_node(pager, page).map(ReadNode::Owned),
     }
 }
 
@@ -1081,7 +1151,7 @@ fn merge_nodes(
 }
 
 fn read_node<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
-    Ok(Node::decode(pager.read(page)?.as_ref())?)
+    pager.read_with(page, Node::decode)
 }
 
 fn read_child<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
@@ -1473,6 +1543,23 @@ mod tests {
         let all = scan(tree, &pager, Unbounded, Unbounded);
         assert_eq!(all.len(), 300);
         assert!(all.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn cache_collision_keeps_the_root_resident() {
+        let mut pager = MemoryPager::new(READ_CACHE_SLOTS + 1).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let payload = Node::new(0, None).unwrap().encode();
+        let mut collision = tree.root();
+        for _ in 0..READ_CACHE_SLOTS {
+            collision = pager.allocate(&payload).unwrap();
+        }
+        let cache = NodeCache::new(tree.root());
+        cache.load(&pager, tree.root()).unwrap();
+        cache.load(&pager, collision).unwrap();
+        cache.load(&pager, tree.root()).unwrap();
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 2);
     }
 
     #[test]

@@ -45,6 +45,15 @@ pub trait TreePager {
     fn free_pages(&self) -> usize;
     fn allocate(&mut self, payload: &[u8]) -> std::result::Result<PageRef, Self::Error>;
     fn read(&self, page: PageRef) -> std::result::Result<Cow<'_, [u8]>, Self::Error>;
+    /// Processes a validated payload while it is borrowed from the backend.
+    fn read_with<T>(
+        &self,
+        page: PageRef,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> std::result::Result<T, Self::Error> {
+        Ok(decode(self.read(page)?.as_ref())?)
+    }
+
     fn write(&mut self, page: PageRef, payload: &[u8]) -> std::result::Result<(), Self::Error>;
     fn free(&mut self, page: PageRef) -> std::result::Result<(), Self::Error>;
 

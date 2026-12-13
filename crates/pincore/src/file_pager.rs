@@ -173,6 +173,14 @@ impl TreePager for FilePager {
         self.read(page).map(Cow::Owned)
     }
 
+    fn read_with<T>(
+        &self,
+        page: PageRef,
+        decode: impl FnOnce(&[u8]) -> pindb_types::Result<T>,
+    ) -> Result<T, Self::Error> {
+        self.store.read_with(page, decode)
+    }
+
     fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<(), Self::Error> {
         self.write(page, payload)
     }
@@ -298,6 +306,14 @@ impl TreePager for StagedPager<'_> {
         SlotAllocator::read(&self.store, page).map(Cow::Owned)
     }
 
+    fn read_with<T>(
+        &self,
+        page: PageRef,
+        decode: impl FnOnce(&[u8]) -> pindb_types::Result<T>,
+    ) -> Result<T, Self::Error> {
+        self.store.read_with(page, decode)
+    }
+
     fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<(), Self::Error> {
         SlotAllocator::write(&mut self.store, page, payload)
     }
@@ -323,6 +339,15 @@ trait SlotImages {
     fn page_count(&self) -> u64;
     fn ensure_open(&self) -> Result<(), FilePageError>;
     fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError>;
+
+    fn read_with<T>(
+        &self,
+        page: PageRef,
+        decode: impl FnOnce(&[u8]) -> pindb_types::Result<T>,
+    ) -> Result<T, FilePageError> {
+        let image = self.read_image(page.id())?;
+        Ok(decode(live_payload(&image, page)?)?)
+    }
     fn write_image(&mut self, id: PageId, image: &PageImage) -> Result<(), FilePageError>;
 }
 
@@ -369,6 +394,18 @@ impl SlotImages for StagedImages<'_> {
         match self.images.binary_search_by_key(&id, |(id, _)| *id) {
             Ok(index) => Ok(*self.images[index].1),
             Err(_) => self.base.read_image(id),
+        }
+    }
+
+    fn read_with<T>(
+        &self,
+        page: PageRef,
+        decode: impl FnOnce(&[u8]) -> pindb_types::Result<T>,
+    ) -> Result<T, FilePageError> {
+        self.ensure_open()?;
+        match self.images.binary_search_by_key(&page.id(), |(id, _)| *id) {
+            Ok(index) => Ok(decode(live_payload(&self.images[index].1, page)?)?),
+            Err(_) => self.base.read_with(page, decode),
         }
     }
 
@@ -459,8 +496,7 @@ impl SlotAllocator {
     }
 
     fn read(store: &impl SlotImages, page: PageRef) -> Result<Vec<u8>, FilePageError> {
-        let image = store.read_image(page.id())?;
-        Ok(live_payload(&image, page)?.to_vec())
+        store.read_with(page, |payload| Ok(payload.to_vec()))
     }
 
     fn write(
@@ -513,6 +549,30 @@ mod tests {
     use std::fs;
 
     use crate::{file_pages::tests::TempFile, format::MAX_PAYLOAD_SIZE};
+
+    #[test]
+    fn read_with_checks_generation_in_file_and_private_stage() {
+        let file = TempFile::new();
+        let mut pager = FilePager::create(&file.path, 4).unwrap();
+        let first = pager.allocate(b"initial").unwrap();
+        pager.free(first).unwrap();
+        let next = pager.allocate(b"reused").unwrap();
+        assert_eq!(first.id(), next.id());
+        assert!(matches!(
+            pager.read_with(first, |_| Ok(())),
+            Err(FilePageError::Storage(Error::StalePage(_)))
+        ));
+        assert_eq!(pager.read_with(next, |bytes| Ok(bytes.len())).unwrap(), 6);
+        let mut stage = pager.stage(4).unwrap();
+        stage.write(next, b"private").unwrap();
+        assert_eq!(stage.read_with(next, |bytes| Ok(bytes.len())).unwrap(), 7);
+        assert!(matches!(
+            stage.read_with(first, |_| Ok(())),
+            Err(FilePageError::Storage(Error::StalePage(_)))
+        ));
+        drop(stage);
+        assert_eq!(pager.read(next).unwrap(), b"reused");
+    }
 
     #[test]
     fn fork_shares_unchanged_images_and_isolates_writes() {

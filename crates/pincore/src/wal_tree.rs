@@ -316,7 +316,7 @@ impl WalTree {
         let standby = Some(WalFile::create_standby(alternate_path)?);
         Ok(Self {
             tree,
-            read_cache: NodeCache::default(),
+            read_cache: NodeCache::new(tree.root()),
             pager,
             wal,
             journal,
@@ -492,7 +492,7 @@ impl WalTree {
         }
         Ok(Self {
             tree,
-            read_cache: NodeCache::default(),
+            read_cache: NodeCache::new(tree.root()),
             pager,
             wal,
             journal,
