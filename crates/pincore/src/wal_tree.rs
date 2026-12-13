@@ -129,6 +129,20 @@ pub struct WalCommitSyncTimings {
     pub tree: Option<Duration>,
 }
 
+/// Timings for one queue commit attempt. A skipped phase is absent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WalCommitPhaseTimings {
+    /// Builds the staged pages and, for a group, assembles the WAL records.
+    pub staging: Duration,
+    /// Append through sync. For a single batch this also includes WAL encoding.
+    pub wal_append: Option<Duration>,
+    pub wal_sync: Option<Duration>,
+    /// Journal flush or direct write-through.
+    pub journal: Option<Duration>,
+    /// Writes the prepared tree images. Cache invalidation precedes this span.
+    pub publication: Option<Duration>,
+}
+
 /// One key mutation in an ordered WAL-backed write batch.
 pub enum WalMutation<'a> {
     /// Inserts or replaces the value for this key.
@@ -755,7 +769,7 @@ impl WalTree {
         &mut self,
         batches: &[WalWriteBatch<'_>],
     ) -> Result<Vec<WalBatchResults>, WalTreeError> {
-        self.write_group_classified(batches)
+        self.write_group_classified(batches, None)
             .map_err(|error| match error {
                 GroupWriteError::Prepare(error) | GroupWriteError::Commit(error) => error,
             })
@@ -764,24 +778,73 @@ impl WalTree {
     pub(crate) fn write_group_classified(
         &mut self,
         batches: &[WalWriteBatch<'_>],
+        timings: Option<&mut WalCommitPhaseTimings>,
     ) -> Result<Vec<WalBatchResults>, GroupWriteError> {
+        let stage_start = timings.as_ref().map(|_| Instant::now());
         let (group, prepared, results) = self
             .prepare_group(batches)
             .map_err(GroupWriteError::Prepare)?;
-        let appended = self.wal.append_group(group);
+        let mut timings = timings;
+        let appended = if let (Some(timings), Some(stage_start)) = (&mut timings, stage_start) {
+            timings.staging = stage_start.elapsed();
+            let append_start = Instant::now();
+            let result = self
+                .wal
+                .append_group_with_sync(group, |file| timed_sync(file, &mut timings.wal_sync));
+            if !matches!(result, Ok(None)) {
+                timings.wal_append = Some(append_start.elapsed());
+            }
+            result
+        } else {
+            self.wal.append_group_with_sync(group, File::sync_all)
+        };
         if let Some(commit) = self
             .require_append(appended)
             .map_err(GroupWriteError::Commit)?
         {
-            self.publish_committed(
-                commit,
-                prepared,
-                RecoveryJournal::advance,
-                FilePager::publish,
-            )
-            .map_err(GroupWriteError::Commit)?;
+            let publication = match timings {
+                Some(timings) => self.publish_committed(
+                    commit,
+                    prepared,
+                    |journal, boundary| journal.advance_profiled(boundary, &mut timings.journal),
+                    |pager, stage| record_phase(&mut timings.publication, || pager.publish(stage)),
+                ),
+                None => self.publish_committed(
+                    commit,
+                    prepared,
+                    RecoveryJournal::advance,
+                    FilePager::publish,
+                ),
+            };
+            publication.map_err(GroupWriteError::Commit)?;
         }
         Ok(results)
+    }
+
+    pub(crate) fn write_queued_batch_profiled(
+        &mut self,
+        transaction_id: u64,
+        mutations: &[WalMutation<'_>],
+        timings: &mut WalCommitPhaseTimings,
+    ) -> Result<WalBatchResults, WalTreeError> {
+        let started = Instant::now();
+        let mut staging = None;
+        let result = self.commit_with(
+            transaction_id,
+            |tree, stage| stage_batch(tree, stage, mutations),
+            |wal, id, frames| {
+                staging = Some(started.elapsed());
+                record_phase(&mut timings.wal_append, || {
+                    wal.append_boundary_with_sync(id, frames, |file| {
+                        timed_sync(file, &mut timings.wal_sync)
+                    })
+                })
+            },
+            |journal, boundary| journal.advance_profiled(boundary, &mut timings.journal),
+            |pager, stage| record_phase(&mut timings.publication, || pager.publish(stage)),
+        );
+        timings.staging = staging.unwrap_or_else(|| started.elapsed());
+        result
     }
 
     fn prepare_group(
@@ -1017,8 +1080,12 @@ fn stage_batch(
 }
 
 fn timed_sync(file: &File, elapsed: &mut Option<Duration>) -> io::Result<()> {
+    record_phase(elapsed, || file.sync_all())
+}
+
+fn record_phase<T>(elapsed: &mut Option<Duration>, run: impl FnOnce() -> T) -> T {
     let start = Instant::now();
-    let result = file.sync_all();
+    let result = run();
     *elapsed = Some(start.elapsed());
     result
 }

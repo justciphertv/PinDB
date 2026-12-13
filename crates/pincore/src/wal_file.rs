@@ -413,9 +413,10 @@ impl WalFile {
         })
     }
 
-    pub(crate) fn append_group(
+    pub(crate) fn append_group_with_sync(
         &mut self,
         group: PreparedWalGroup,
+        sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<Option<(BatchMetadata, RecoveryBoundary)>, WalFileError> {
         if self.state.needs_reopen || self.state.incomplete_tail {
             return Err(WalFileError::NeedsReopen);
@@ -429,7 +430,7 @@ impl WalFile {
         self.state.write_record(
             &mut self.file,
             &group.bytes,
-            |file| file.sync_all(),
+            |file| sync(file),
             WalFileError::CommitUnknown,
         )?;
         self.state.anchors = group.anchors;

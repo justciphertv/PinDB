@@ -18,8 +18,8 @@ use crate::{
     file_pages::FilePageError,
     wal_file::WalFileError,
     wal_tree::{
-        GroupWriteError, MAX_GROUP_COMMITS, WalBatchResults, WalMutation, WalTree, WalTreeError,
-        WalWriteBatch,
+        GroupWriteError, MAX_GROUP_COMMITS, WalBatchResults, WalCommitPhaseTimings, WalMutation,
+        WalTree, WalTreeError, WalWriteBatch,
     },
 };
 
@@ -108,6 +108,12 @@ pub struct WalQueueGroupSample {
     pub queued: Duration,
     pub formation: Duration,
     pub service: Duration,
+    pub first_transaction_id: u64,
+    /// Maximum time from enqueue entry to the end of worker service.
+    /// Producer wake-up and receipt delivery after the worker are excluded.
+    pub oldest_request: Duration,
+    /// Absent if preparation rejected a group and requests were retried separately.
+    pub commit: Option<WalCommitPhaseTimings>,
 }
 
 type GroupObserver = Arc<dyn Fn(WalQueueGroupSample) + Send + Sync>;
@@ -273,6 +279,7 @@ fn run_worker(
     mut write_group: impl FnMut(
         &mut WalTree,
         &[WalWriteBatch<'_>],
+        Option<&mut WalCommitPhaseTimings>,
     ) -> Result<Vec<WalBatchResults>, GroupWriteError>,
 ) -> WalTree {
     let mut pending = Vec::with_capacity(MAX_GROUP_COMMITS);
@@ -281,17 +288,17 @@ fn run_worker(
         pending.push(first);
         // Drain only what is already queued. A lone request commits now.
         pending.extend(receiver.try_iter().take(control.group_limit - 1));
-        let sample = started.map(|start| {
+        let mut sample = started.map(|start| {
             let formed = Instant::now();
-            let (admission, queued) = pending.iter().filter_map(|request| request.timing).fold(
-                (Duration::ZERO, Duration::ZERO),
-                |(admission, queued), (accepted, elapsed)| {
-                    (
-                        admission.max(elapsed),
-                        queued.max(formed.saturating_duration_since(accepted)),
-                    )
-                },
-            );
+            let mut admission = Duration::ZERO;
+            let mut queued = Duration::ZERO;
+            let mut oldest_request = Duration::ZERO;
+            for (accepted, elapsed) in pending.iter().filter_map(|request| request.timing) {
+                let wait = formed.saturating_duration_since(accepted);
+                admission = admission.max(elapsed);
+                queued = queued.max(wait);
+                oldest_request = oldest_request.max(elapsed + wait);
+            }
             (
                 formed,
                 WalQueueGroupSample {
@@ -300,12 +307,21 @@ fn run_worker(
                     queued,
                     formation: formed - start,
                     service: Duration::ZERO,
+                    first_transaction_id: pending[0].transaction_id,
+                    oldest_request,
+                    commit: Some(WalCommitPhaseTimings::default()),
                 },
             )
         });
-        let halted = resolve_requests(&mut tree, &mut pending, &mut write_group);
+        let halted = resolve_requests(
+            &mut tree,
+            &mut pending,
+            &mut write_group,
+            sample.as_mut().map(|(_, sample)| &mut sample.commit),
+        );
         if let (Some(observer), Some((formed, mut sample))) = (&control.observer, sample) {
             sample.service = formed.elapsed();
+            sample.oldest_request += sample.service;
             observer(sample);
         }
         if halted {
@@ -325,7 +341,9 @@ fn resolve_requests(
     write_group: impl FnOnce(
         &mut WalTree,
         &[WalWriteBatch<'_>],
+        Option<&mut WalCommitPhaseTimings>,
     ) -> Result<Vec<WalBatchResults>, GroupWriteError>,
+    mut timings: Option<&mut Option<WalCommitPhaseTimings>>,
 ) -> bool {
     if pending.len() > 1 {
         let borrowed: Vec<Vec<_>> = pending
@@ -346,7 +364,11 @@ fn resolve_requests(
                 mutations,
             })
             .collect();
-        match write_group(tree, &batches) {
+        match write_group(
+            tree,
+            &batches,
+            timings.as_mut().and_then(|phase| phase.as_mut()),
+        ) {
             Ok(results) => {
                 for (request, result) in pending.drain(..).zip(results) {
                     let _ = request.reply.send(Ok(result));
@@ -367,6 +389,9 @@ fn resolve_requests(
             Err(GroupWriteError::Prepare(_)) => {
                 // No I/O occurred. Re-stage each request in order so an
                 // invalid input or an aggregate frame limit cannot fail peers.
+                if let Some(sample) = timings.take() {
+                    *sample = None;
+                }
             }
         }
     }
@@ -382,18 +407,22 @@ fn resolve_requests(
             .iter()
             .map(WalOwnedMutation::borrowed)
             .collect();
-        let result = tree
-            .write_batch(request.transaction_id, &mutations)
-            .map_err(|error| {
-                halted = matches!(
-                    error,
-                    WalTreeError::Wal(WalFileError::CommitUnknown(_) | WalFileError::NeedsReopen)
-                        | WalTreeError::Page(FilePageError::NeedsReopen)
-                        | WalTreeError::BoundaryUpdateFailed { .. }
-                        | WalTreeError::RecoveryRequired { .. }
-                );
-                WalCommitQueueError::Commit(Arc::new(error))
-            });
+        let committed = match timings.as_mut().and_then(|phase| phase.as_mut()) {
+            Some(timing) => {
+                tree.write_queued_batch_profiled(request.transaction_id, &mutations, timing)
+            }
+            None => tree.write_batch(request.transaction_id, &mutations),
+        };
+        let result = committed.map_err(|error| {
+            halted = matches!(
+                error,
+                WalTreeError::Wal(WalFileError::CommitUnknown(_) | WalFileError::NeedsReopen)
+                    | WalTreeError::Page(FilePageError::NeedsReopen)
+                    | WalTreeError::BoundaryUpdateFailed { .. }
+                    | WalTreeError::RecoveryRequired { .. }
+            );
+            WalCommitQueueError::Commit(Arc::new(error))
+        });
         let _ = request.reply.send(result);
     }
     halted
@@ -456,13 +485,54 @@ mod tests {
             tree.get(b"key").unwrap().as_deref(),
             Some(b"second".as_slice())
         );
-        let requests: Vec<_> = samples
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| event.requests)
-            .collect();
+        let samples = samples.lock().unwrap();
+        let requests: Vec<_> = samples.iter().map(|event| event.requests).collect();
         assert_eq!(requests, [1, 1]);
+        for (sample, transaction_id) in samples.iter().zip([1, 2]) {
+            assert_eq!(sample.first_transaction_id, transaction_id);
+            let commit = sample.commit.unwrap();
+            assert!(commit.wal_sync.unwrap() <= commit.wal_append.unwrap());
+            assert!(commit.journal.is_some() && commit.publication.is_some());
+        }
+    }
+
+    #[test]
+    fn profiled_group_records_three_persistence_phases_and_skips_noops() {
+        let (main, wal) = files();
+        let tree = WalTree::create(&main.path, &wal.path, 8, START).unwrap();
+        let (mut queue, receiver) = WalCommitQueue::channel(4);
+        queue.group_limit = 2;
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&samples);
+        queue.observer = Some(Arc::new(move |sample| output.lock().unwrap().push(sample)));
+        let writes = [
+            queue.enqueue(1, put(b"first")).unwrap(),
+            queue.enqueue(2, put(b"second")).unwrap(),
+            queue.enqueue(3, Vec::new()).unwrap(),
+            queue.enqueue(4, Vec::new()).unwrap(),
+        ];
+        let worker = WalCommitWorker::spawn(tree, queue, receiver).unwrap();
+        drop(worker.shutdown().unwrap());
+        for receipt in writes {
+            receipt.wait().unwrap();
+        }
+        let samples = samples.lock().unwrap();
+        assert_eq!(samples.len(), 2);
+        let durable = samples[0].commit.unwrap();
+        let phases = durable.staging
+            + durable.wal_append.unwrap()
+            + durable.journal.unwrap()
+            + durable.publication.unwrap();
+        assert!(durable.wal_sync.unwrap() <= durable.wal_append.unwrap());
+        assert!(phases <= samples[0].service);
+        assert!(samples[0].oldest_request >= samples[0].service);
+        let noop = samples[1].commit.unwrap();
+        assert!(noop.wal_append.is_none());
+        assert!(noop.wal_sync.is_none());
+        assert!(noop.journal.is_none());
+        assert!(noop.publication.is_none());
+        assert_eq!(samples[0].first_transaction_id, 1);
+        assert_eq!(samples[1].first_transaction_id, 3);
     }
 
     #[test]
@@ -536,7 +606,7 @@ mod tests {
             .enqueue(MAX_GROUP_COMMITS as u64 + 1, put(b"never attempted"))
             .unwrap();
 
-        let tree = run_worker(tree, receiver, queue.clone(), |tree, group| {
+        let tree = run_worker(tree, receiver, queue.clone(), |tree, group, _| {
             assert_eq!(group.len(), MAX_GROUP_COMMITS);
             // Model a WAL failure after only the first complete record made
             // it to storage. No request has been acknowledged by the queue.

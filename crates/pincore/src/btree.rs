@@ -384,6 +384,7 @@ impl BTree {
         Ok(Cursor {
             pager,
             cache,
+            admit_siblings: true,
             next_leaf: leaf.link,
             leaf,
             slot,
@@ -539,6 +540,7 @@ impl<P: TreePager> Iterator for Range<'_, P> {
 pub struct Cursor<'pager, P: TreePager = MemoryPager> {
     pager: &'pager P,
     cache: Option<&'pager NodeCache>,
+    admit_siblings: bool,
     leaf: ReadNode<'pager>,
     slot: usize,
     next_leaf: Option<PageRef>,
@@ -548,6 +550,16 @@ pub struct Cursor<'pager, P: TreePager = MemoryPager> {
 }
 
 impl<P: TreePager> Cursor<'_, P> {
+    /// Reuses cached leaves while skipping admission for uncached sibling pages.
+    ///
+    /// Intended for one-pass scans. The initial tree traversal still uses normal
+    /// admission. Repeated scans can benefit from leaving admission enabled.
+    #[must_use]
+    pub fn without_sibling_admission(mut self) -> Self {
+        self.admit_siblings = false;
+        self
+    }
+
     /// Returns the next key and value without allocating or copying the row.
     pub fn next_entry(&mut self) -> PagerResult<P, Option<EntryRef<'_>>> {
         if self.finished || !self.advance_to_record()? {
@@ -577,7 +589,10 @@ impl<P: TreePager> Cursor<'_, P> {
                 .leaves_left
                 .checked_sub(1)
                 .ok_or(Error::Corruption("leaf sibling cycle"))?;
-            let leaf = load_read_node(self.pager, self.cache, page)?;
+            let leaf = match self.cache {
+                Some(cache) => cache.load_with_admission(self.pager, page, self.admit_siblings)?,
+                None => read_node(self.pager, page).map(ReadNode::Owned)?,
+            };
             if !leaf.is_leaf() {
                 return Err(Error::Corruption("sibling link to an interior node").into());
             }
@@ -789,6 +804,15 @@ impl NodeCache {
         pager: &P,
         page: PageRef,
     ) -> PagerResult<P, ReadNode<'cache>> {
+        self.load_with_admission(pager, page, true)
+    }
+
+    fn load_with_admission<'cache, P: TreePager>(
+        &'cache self,
+        pager: &P,
+        page: PageRef,
+        admit: bool,
+    ) -> PagerResult<P, ReadNode<'cache>> {
         if page == self.root_page {
             if let Some(root) = self.root.get() {
                 self.root_hits.fetch_add(1, AtomicOrdering::Relaxed);
@@ -846,6 +870,9 @@ impl NodeCache {
             state.stats.leaf_loads += 1;
         } else {
             state.stats.internal_loads += 1;
+        }
+        if !admit {
+            return Ok(ReadNode::Owned(node));
         }
         let entries = &state.slots[slots];
         let free = entries.iter().position(Option::is_none);
@@ -1784,6 +1811,52 @@ mod tests {
             cache.details().accounted_capacity_bytes
                 <= size_of::<NodeCache>() + 17 * CACHE_PAGE_CHARGE
         );
+    }
+
+    #[test]
+    fn streaming_scan_validates_rows_without_admitting_cold_siblings() {
+        let mut pager = MemoryPager::new(128).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let value = [7; 1024];
+        for index in 0..300 {
+            tree.insert(&mut pager, &key(index), &value).unwrap();
+        }
+        let cache = NodeCache::with_config(
+            tree.root(),
+            BufferPoolConfig {
+                memory_budget_bytes: size_of::<NodeCache>() + 17 * CACHE_PAGE_CHARGE,
+                policy: BufferPoolPolicy::Direct,
+            },
+        )
+        .unwrap();
+        let mut scan = tree
+            .scan_from(
+                &pager,
+                Some(&cache),
+                Bound::Included(&key(20)),
+                Bound::Excluded(&key(280)),
+            )
+            .unwrap()
+            .without_sibling_admission();
+        let before = cache.details();
+        for index in 20..280 {
+            assert_eq!(
+                scan.next_entry().unwrap(),
+                Some((key(index).as_slice(), value.as_slice()))
+            );
+        }
+        assert!(scan.next_entry().unwrap().is_none());
+        let after = cache.details();
+        assert_eq!(after.reads.resident_pages, before.reads.resident_pages);
+        assert_eq!(after.evictions, before.evictions);
+        assert!(after.leaf_loads > before.leaf_loads);
+        let before = cache.details().reads.hits;
+        assert!(
+            tree.with_value_from(&pager, Some(&cache), &key(20), |_| ())
+                .unwrap()
+                .is_some()
+        );
+        assert!(cache.details().reads.hits >= before + 2);
     }
 
     #[test]

@@ -463,6 +463,103 @@ fn seed_wal(
     Ok((tree, next_id))
 }
 
+fn run_scan_admission(config: Config) -> std::result::Result<(), Box<dyn Error>> {
+    const WAVES: u32 = 24;
+    const POINTS_PER_WAVE: usize = 512;
+    let cold_start = config.rows / 2;
+    let scan_rows = config.scan_rows;
+    if scan_rows > config.rows - cold_start {
+        return Err("--scan-admission requires a scan no longer than the cold half".into());
+    }
+    let hot = (config.rows / 100).max(1);
+    let mut seed = SEED;
+    let points: Vec<_> = (0..WAVES as usize * POINTS_PER_WAVE)
+        .map(|_| (next_random(&mut seed, hot) * 2).to_be_bytes())
+        .collect();
+    let files = ScratchDatabase::new()?;
+    let (mut tree, _) = seed_wal(&files, config)?;
+    let pool = config.buffer_pool.unwrap_or_default();
+    println!(
+        "workload,admission,trial,rows,scan_rows,capacity_pages,point_ops,point_ns,point_p99_ns,scan_ops,scan_ns,scan_p99_ns,point_hits,point_misses,evictions"
+    );
+    for trial in 1..=config.trials {
+        for repeated in [false, true] {
+            // Alternate policy order in otherwise identical runs.
+            for keep in [trial.is_multiple_of(2), !trial.is_multiple_of(2)] {
+                tree.configure_buffer_pool(pool)?;
+                let lookup = |key: &Key| -> std::result::Result<(), WalTreeError> {
+                    assert!(
+                        tree.with_value(key, |bytes| black_box(bytes.len()))?
+                            .is_some()
+                    );
+                    Ok(())
+                };
+                for key in &points[..POINTS_PER_WAVE] {
+                    lookup(key)?;
+                }
+                let before = tree.buffer_pool_stats();
+                let mut point_hits = 0;
+                let mut point_misses = 0;
+                let mut point_ns = 0;
+                let mut scan_ns = 0;
+                let mut point_latencies = Vec::with_capacity(points.len());
+                let mut scan_latencies = Vec::with_capacity(WAVES as usize);
+                for wave in 0..WAVES {
+                    let offset = if repeated {
+                        0
+                    } else {
+                        wave * (config.rows - cold_start - scan_rows) / (WAVES - 1)
+                    };
+                    let low = ((cold_start + offset) * 2).to_be_bytes();
+                    let high = ((cold_start + offset + scan_rows) * 2).to_be_bytes();
+                    let started = Instant::now();
+                    let mut cursor = tree.scan(Included(&low), Excluded(&high))?;
+                    if !keep {
+                        cursor = cursor.without_sibling_admission();
+                    }
+                    let mut rows = 0;
+                    while let Some((key, value)) = cursor.next_entry()? {
+                        black_box((key, value));
+                        rows += 1;
+                    }
+                    assert_eq!(rows, scan_rows);
+                    let elapsed = started.elapsed().as_nanos();
+                    scan_latencies.push(elapsed);
+                    scan_ns += elapsed;
+
+                    let point_before = tree.read_cache_stats();
+                    let started = Instant::now();
+                    let first = wave as usize * POINTS_PER_WAVE;
+                    for key in &points[first..first + POINTS_PER_WAVE] {
+                        let start = Instant::now();
+                        lookup(key)?;
+                        point_latencies.push(start.elapsed().as_nanos());
+                    }
+                    point_ns += started.elapsed().as_nanos();
+                    let point_after = tree.read_cache_stats();
+                    point_hits += point_after.hits - point_before.hits;
+                    point_misses += point_after.misses - point_before.misses;
+                }
+                let point = finish_trial(point_ns, point_latencies);
+                let scan = finish_trial(scan_ns, scan_latencies);
+                let after = tree.buffer_pool_stats();
+                let workload = if repeated { "repeated" } else { "sweep" };
+                let admission = if keep { "normal" } else { "bypass" };
+                println!(
+                    "{workload},{admission},{trial},{},{scan_rows},{},{},{point_ns},{},{WAVES},{scan_ns},{},{point_hits},{point_misses},{}",
+                    config.rows,
+                    before.capacity_pages,
+                    points.len(),
+                    percentile(&point.latencies, 99),
+                    percentile(&scan.latencies, 99),
+                    after.evictions - before.evictions,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_wal(
     config: Config,
     queries: &Workload,
@@ -704,6 +801,12 @@ fn time_concurrent_requests(
     })
 }
 
+fn csv_duration(duration: Option<std::time::Duration>) -> String {
+    duration
+        .map(|value| value.as_nanos().to_string())
+        .unwrap_or_default()
+}
+
 fn run_queue(mut config: Config) -> std::result::Result<(), Box<dyn Error>> {
     // Give each producer the same number of requests at every width.
     config.updates = config.updates.next_multiple_of(8);
@@ -713,7 +816,9 @@ fn run_queue(mut config: Config) -> std::result::Result<(), Box<dyn Error>> {
     let (mut tree, mut next_id) = seed_wal(&files, config)?;
     let widths = [1, 2, 8];
     if config.queue_profile_limit.is_some() {
-        eprintln!("trial,writers,requests,admission_max_ns,queue_max_ns,formation_ns,service_ns");
+        eprintln!(
+            "trial,writers,requests,admission_max_ns,queue_max_ns,formation_ns,service_ns,first_transaction_id,oldest_request_ns,staging_ns,wal_append_ns,wal_sync_ns,journal_ns,publication_ns"
+        );
     }
     for trial in 1..=config.trials {
         // Rotate the execution order so short-lived host stalls do not
@@ -750,12 +855,25 @@ fn run_queue(mut config: Config) -> std::result::Result<(), Box<dyn Error>> {
             drop(worker.shutdown()?);
             for sample in samples.lock().expect("profile samples").iter() {
                 eprintln!(
-                    "{trial},{writers},{},{},{},{},{}",
+                    "{trial},{writers},{},{},{},{},{},{},{},{}",
                     sample.requests,
                     sample.admission.as_nanos(),
                     sample.queued.as_nanos(),
                     sample.formation.as_nanos(),
-                    sample.service.as_nanos()
+                    sample.service.as_nanos(),
+                    sample.first_transaction_id,
+                    sample.oldest_request.as_nanos(),
+                    sample
+                        .commit
+                        .map(|commit| format!(
+                            "{},{},{},{},{}",
+                            commit.staging.as_nanos(),
+                            csv_duration(commit.wal_append),
+                            csv_duration(commit.wal_sync),
+                            csv_duration(commit.journal),
+                            csv_duration(commit.publication),
+                        ))
+                        .unwrap_or_else(|| ",,,,".to_owned()),
                 );
             }
             let results = results?;
@@ -979,6 +1097,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         Mixed,
         Checksum,
         DeltaCycle,
+        ScanAdmission,
     }
 
     let mut mode = None;
@@ -992,6 +1111,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             Some("--storage") if mode.is_none() => mode = Some(Mode::Storage),
             Some("--checksum") if mode.is_none() => mode = Some(Mode::Checksum),
             Some("--delta-cycle") if mode.is_none() => mode = Some(Mode::DeltaCycle),
+            Some("--scan-admission") if mode.is_none() => mode = Some(Mode::ScanAdmission),
             Some("--compact-wal") => compact_wal = true,
             Some("--borrowed") => borrowed = true,
             Some("--reads-only") => reads_only = true,
@@ -1044,8 +1164,8 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     }
     config.queue_profile_limit = queue_profile_limit;
     if cache_mib.is_some() || cache_policy != BufferPoolPolicy::Direct {
-        if !matches!(mode, Some(Mode::Wal)) {
-            return Err("cache settings require --wal".into());
+        if !matches!(mode, Some(Mode::Wal | Mode::ScanAdmission)) {
+            return Err("cache settings require --wal or --scan-admission".into());
         }
         let mut pool = BufferPoolConfig {
             policy: cache_policy,
@@ -1098,6 +1218,9 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     {
         return Err("row count must cover the update fixture".into());
     }
+    if matches!(mode, Some(Mode::ScanAdmission)) {
+        return run_scan_admission(config);
+    }
     let queries = workload(config);
     println!(concat!(
         "backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,",
@@ -1125,7 +1248,9 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 );
             }
         }
-        Some(Mode::Storage | Mode::DeltaCycle) => unreachable!("storage mode already handled"),
+        Some(Mode::Storage | Mode::DeltaCycle | Mode::ScanAdmission) => {
+            unreachable!("standalone mode already handled")
+        }
         None => run_memory(config, &queries)?,
     }
     Ok(())
