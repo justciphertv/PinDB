@@ -608,51 +608,157 @@ pub struct ReadCacheStats {
 
 const READ_CACHE_SLOTS: usize = 512;
 const READ_CACHE_SHARDS: usize = 16;
+// Includes the decoded bytes, allocation and reference-count bookkeeping,
+// the directory entry and a per-set loading lock. See the buffer-pool ADR.
+const CACHE_PAGE_CHARGE: usize =
+    AREA_SIZE + size_of::<Node>() + size_of::<Option<CacheEntry>>() + size_of::<Mutex<()>>() + 64;
+
+/// Placement policy for nonroot nodes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BufferPoolPolicy {
+    #[default]
+    Direct,
+    /// Four entries per set, FIFO within each class, with internal-node preference.
+    Associative,
+}
+
+/// Budget for resident decoded nodes and associated cache storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BufferPoolConfig {
+    pub memory_budget_bytes: usize,
+    pub policy: BufferPoolPolicy,
+}
+
+impl Default for BufferPoolConfig {
+    fn default() -> Self {
+        Self {
+            memory_budget_bytes: size_of::<NodeCache>()
+                + (READ_CACHE_SLOTS + 1) * CACHE_PAGE_CHARGE,
+            policy: BufferPoolPolicy::Direct,
+        }
+    }
+}
+
+/// Counters since the pool was configured. Coalesced reads are counted as misses.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BufferPoolStats {
+    pub reads: ReadCacheStats,
+    pub capacity_pages: usize,
+    pub accounted_capacity_bytes: usize,
+    pub collisions: u64,
+    pub evictions: u64,
+    pub coalesced_loads: u64,
+    pub pinned_bypasses: u64,
+    pub internal_loads: u64,
+    pub leaf_loads: u64,
+}
 
 pub(crate) struct NodeCache {
     root_page: PageRef,
     root: OnceLock<Node>,
+    root_loading: Mutex<()>,
     root_hits: AtomicU64,
     root_misses: AtomicU64,
-    shards: [Mutex<CacheState>; READ_CACHE_SHARDS],
+    root_coalesced: AtomicU64,
+    sets_per_shard: usize,
+    ways: usize,
+    shards: [CacheShard; READ_CACHE_SHARDS],
+}
+
+#[derive(Default)]
+struct CacheShard {
+    resident: Mutex<CacheState>,
+    loading: Vec<Mutex<()>>,
 }
 
 #[derive(Default)]
 struct CacheState {
-    slots: Vec<Option<(PageRef, Arc<Node>)>>,
-    stats: ReadCacheStats,
+    slots: Vec<Option<CacheEntry>>,
+    next_stamp: u64,
+    stats: BufferPoolStats,
+}
+
+struct CacheEntry {
+    page: PageRef,
+    node: Arc<Node>,
+    stamp: u64,
 }
 
 impl NodeCache {
     pub(crate) fn new(root_page: PageRef) -> Self {
-        Self {
+        Self::with_config(root_page, BufferPoolConfig::default()).expect("default pool capacity")
+    }
+
+    pub(crate) fn with_config(root_page: PageRef, config: BufferPoolConfig) -> Result<Self> {
+        let ways = match config.policy {
+            BufferPoolPolicy::Direct => 1,
+            BufferPoolPolicy::Associative => 4,
+        };
+        let available = config.memory_budget_bytes.saturating_sub(size_of::<Self>());
+        let sets_per_shard =
+            (available / CACHE_PAGE_CHARGE).saturating_sub(1) / (READ_CACHE_SHARDS * ways);
+        if sets_per_shard == 0 {
+            return Err(Error::LimitExceeded);
+        }
+        let mut shards: [_; READ_CACHE_SHARDS] = std::array::from_fn(|_| CacheShard::default());
+        for shard in &mut shards {
+            let state = shard.resident.get_mut().expect("new cache shard");
+            state
+                .slots
+                .try_reserve_exact(sets_per_shard * ways)
+                .map_err(|_| Error::LimitExceeded)?;
+            state.slots.resize_with(sets_per_shard * ways, || None);
+            shard
+                .loading
+                .try_reserve_exact(sets_per_shard)
+                .map_err(|_| Error::LimitExceeded)?;
+            shard.loading.resize_with(sets_per_shard, Mutex::default);
+        }
+        Ok(Self {
             root_page,
             root: OnceLock::new(),
+            root_loading: Mutex::default(),
             root_hits: AtomicU64::new(0),
             root_misses: AtomicU64::new(0),
-            shards: std::array::from_fn(|_| Mutex::default()),
-        }
+            root_coalesced: AtomicU64::new(0),
+            sets_per_shard,
+            ways,
+            shards,
+        })
     }
 
-    fn index(id: PageId) -> (usize, usize) {
-        let index = (id.get() % READ_CACHE_SLOTS as u64) as usize;
-        (index % READ_CACHE_SHARDS, index / READ_CACHE_SHARDS)
+    fn index(&self, id: PageId) -> (usize, usize) {
+        let raw = id.get();
+        let shard = (raw % READ_CACHE_SHARDS as u64) as usize;
+        let set = (raw / READ_CACHE_SHARDS as u64 % self.sets_per_shard as u64) as usize;
+        (shard, set)
     }
 
-    pub(crate) fn stats(&self) -> ReadCacheStats {
-        let mut stats = ReadCacheStats {
-            hits: self.root_hits.load(AtomicOrdering::Relaxed),
-            misses: self.root_misses.load(AtomicOrdering::Relaxed),
-            resident_pages: usize::from(self.root.get().is_some()),
+    pub(crate) fn details(&self) -> BufferPoolStats {
+        let capacity_pages = self.sets_per_shard * self.ways * READ_CACHE_SHARDS + 1;
+        let root = self.root.get();
+        let mut stats = BufferPoolStats {
+            reads: ReadCacheStats {
+                hits: self.root_hits.load(AtomicOrdering::Relaxed),
+                misses: self.root_misses.load(AtomicOrdering::Relaxed),
+                resident_pages: usize::from(root.is_some()),
+            },
+            capacity_pages,
+            accounted_capacity_bytes: size_of::<Self>() + capacity_pages * CACHE_PAGE_CHARGE,
+            coalesced_loads: self.root_coalesced.load(AtomicOrdering::Relaxed),
+            ..BufferPoolStats::default()
         };
         for shard in &self.shards {
-            let active = shard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .stats;
-            stats.hits += active.hits;
-            stats.misses += active.misses;
-            stats.resident_pages += active.resident_pages;
+            let active = lock_cache(&shard.resident).stats;
+            stats.reads.hits += active.reads.hits;
+            stats.reads.misses += active.reads.misses;
+            stats.reads.resident_pages += active.reads.resident_pages;
+            stats.collisions += active.collisions;
+            stats.evictions += active.evictions;
+            stats.pinned_bypasses += active.pinned_bypasses;
+            stats.coalesced_loads += active.coalesced_loads;
+            stats.internal_loads += active.internal_loads;
+            stats.leaf_loads += active.leaf_loads;
         }
         stats
     }
@@ -663,15 +769,17 @@ impl NodeCache {
                 self.root.take();
                 continue;
             }
-            let (shard, index) = Self::index(id);
+            let (shard, set) = self.index(id);
             let state = self.shards[shard]
+                .resident
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(slot) = state.slots.get_mut(index)
-                && slot.as_ref().is_some_and(|(page, _)| page.id() == id)
-            {
-                *slot = None;
-                state.stats.resident_pages -= 1;
+            let start = set * self.ways;
+            for slot in &mut state.slots[start..start + self.ways] {
+                if slot.as_ref().is_some_and(|entry| entry.page.id() == id) {
+                    *slot = None;
+                    state.stats.reads.resident_pages -= 1;
+                }
             }
         }
     }
@@ -687,47 +795,93 @@ impl NodeCache {
                 return Ok(ReadNode::Root(root));
             }
             self.root_misses.fetch_add(1, AtomicOrdering::Relaxed);
+            let _load = lock_cache(&self.root_loading);
+            if let Some(root) = self.root.get() {
+                self.root_coalesced.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(ReadNode::Root(root));
+            }
             let root = read_node(pager, page)?;
-            // Shared reads cannot race a commit. If two cache misses load the
-            // root, both observed and validated the same committed page.
-            let _ = self.root.set(root);
-            return Ok(ReadNode::Root(self.root.get().expect("root was cached")));
+            // This is the only loader holding the root mutex. A committed
+            // write cannot invalidate the root during a shared read.
+            return Ok(ReadNode::Root(self.root.get_or_init(|| root)));
         }
 
-        let (shard, index) = Self::index(page.id());
-        let lock = || {
-            self.shards[shard]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let (shard, set) = self.index(page.id());
+        let shard = &self.shards[shard];
+        let start = set * self.ways;
+        let slots = start..start + self.ways;
+        let lookup = |state: &CacheState| {
+            state.slots[slots.clone()]
+                .iter()
+                .flatten()
+                .find(|entry| entry.page == page)
+                .map(|entry| Arc::clone(&entry.node))
         };
         {
-            let mut state = lock();
-            if let Some(Some((cached, node))) = state.slots.get(index)
-                && *cached == page
-            {
-                let node = Arc::clone(node);
-                state.stats.hits += 1;
+            let mut state = lock_cache(&shard.resident);
+            if let Some(node) = lookup(&state) {
+                state.stats.reads.hits += 1;
                 return Ok(ReadNode::Shared(node));
             }
-            state.stats.misses += 1;
+            state.stats.reads.misses += 1;
+            if state.slots[slots.clone()].iter().all(Option::is_some) {
+                state.stats.collisions += 1;
+            }
         }
 
-        // Keep I/O and validation outside the shard lock.
-        let node = Arc::new(read_node(pager, page)?);
-        let mut state = lock();
-        if state.slots.is_empty() {
-            state
-                .slots
-                .resize_with(READ_CACHE_SLOTS / READ_CACHE_SHARDS, || None);
-        }
-        if state.slots[index]
-            .replace((page, Arc::clone(&node)))
-            .is_none()
+        // A set's load guard is released on errors and unwinding. Hits use
+        // only the short resident lock, which is never held during file I/O.
+        let _load = lock_cache(&shard.loading[set]);
         {
-            state.stats.resident_pages += 1;
+            let mut state = lock_cache(&shard.resident);
+            if let Some(node) = lookup(&state) {
+                state.stats.coalesced_loads += 1;
+                return Ok(ReadNode::Shared(node));
+            }
+        }
+        let node = read_node(pager, page)?;
+        let mut state = lock_cache(&shard.resident);
+        let is_leaf = node.is_leaf();
+        if is_leaf {
+            state.stats.leaf_loads += 1;
+        } else {
+            state.stats.internal_loads += 1;
+        }
+        let entries = &state.slots[slots];
+        let free = entries.iter().position(Option::is_none);
+        let victim = free.or_else(|| {
+            entries
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| entry.as_ref().map(|entry| (slot, entry)))
+                .filter(|(_, entry)| Arc::strong_count(&entry.node) == 1)
+                .min_by_key(|(_, entry)| (self.ways > 1 && !entry.node.is_leaf(), entry.stamp))
+                .map(|(slot, _)| slot)
+        });
+        let Some(victim) = victim else {
+            state.stats.pinned_bypasses += 1;
+            return Ok(ReadNode::Owned(node));
+        };
+        let node = Arc::new(node);
+        let stamp = state.next_stamp;
+        state.next_stamp = stamp.wrapping_add(1);
+        let old = state.slots[start + victim].replace(CacheEntry {
+            page,
+            node: Arc::clone(&node),
+            stamp,
+        });
+        if old.is_some() {
+            state.stats.evictions += 1;
+        } else {
+            state.stats.reads.resident_pages += 1;
         }
         Ok(ReadNode::Shared(node))
     }
+}
+
+fn lock_cache<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 enum ReadNode<'cache> {
@@ -1546,6 +1700,35 @@ mod tests {
     }
 
     #[test]
+    fn buffer_pool_respects_capacity_and_preserves_a_pinned_page() {
+        let mut pager = MemoryPager::new(40).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let payload = Node::new(0, None).unwrap().encode();
+        let pages: Vec<_> = (0..33).map(|_| pager.allocate(&payload).unwrap()).collect();
+        let cache = NodeCache::with_config(
+            tree.root(),
+            BufferPoolConfig {
+                memory_budget_bytes: size_of::<NodeCache>() + 17 * CACHE_PAGE_CHARGE,
+                policy: BufferPoolPolicy::Direct,
+            },
+        )
+        .unwrap();
+        let held = cache.load(&pager, pages[0]).unwrap();
+        let other = cache.load(&pager, pages[16]).unwrap();
+        assert!(other.is_leaf());
+        assert!(held.is_leaf());
+        assert_eq!(cache.details().pinned_bypasses, 1);
+        drop(held);
+        cache.load(&pager, pages[16]).unwrap();
+        assert_eq!(cache.details().evictions, 1);
+        assert_eq!(cache.details().reads.resident_pages, 1);
+        assert!(
+            cache.details().accounted_capacity_bytes
+                <= size_of::<NodeCache>() + 17 * CACHE_PAGE_CHARGE
+        );
+    }
+
+    #[test]
     fn cache_collision_keeps_the_root_resident() {
         let mut pager = MemoryPager::new(READ_CACHE_SLOTS + 1).unwrap();
         let tree = BTree::create(&mut pager).unwrap();
@@ -1558,8 +1741,8 @@ mod tests {
         cache.load(&pager, tree.root()).unwrap();
         cache.load(&pager, collision).unwrap();
         cache.load(&pager, tree.root()).unwrap();
-        assert_eq!(cache.stats().hits, 1);
-        assert_eq!(cache.stats().misses, 2);
+        assert_eq!(cache.details().reads.hits, 1);
+        assert_eq!(cache.details().reads.misses, 2);
     }
 
     #[test]

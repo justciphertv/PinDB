@@ -10,9 +10,10 @@ publish = false
 
 [features]
 windows-direct-journal = []
+force-portable-crc32c = []
 
 [dependencies]
 pindb-types = { path = "../pindb-types" }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"

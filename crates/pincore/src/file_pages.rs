@@ -74,7 +74,8 @@ impl From<Error> for FilePageError {
 
 /// A file of consecutive page images, accessed through a single locked handle.
 pub struct FilePageStore {
-    file: Mutex<File>,
+    file: File,
+    read_cursor: Mutex<()>,
     state: PageFileState,
     direct: bool,
 }
@@ -126,7 +127,8 @@ impl FilePageStore {
     fn from_locked(file: File, length: u64, direct: bool) -> Result<Self, FilePageError> {
         let state = PageFileState::new(length)?;
         Ok(Self {
-            file: Mutex::new(file),
+            file,
+            read_cursor: Mutex::new(()),
             state,
             direct,
         })
@@ -159,15 +161,8 @@ impl FilePageStore {
         id: PageId,
         generation: PageGeneration,
     ) -> Result<Vec<u8>, FilePageError> {
-        let mut file = self.file.lock().map_err(|_| FilePageError::NeedsReopen)?;
-        self.state.read(
-            &mut PageIo {
-                file: &mut file,
-                direct: self.direct,
-            },
-            id,
-            generation,
-        )
+        let image = self.read_image(id)?;
+        Ok(decode_page(&image, id, generation)?.payload.to_vec())
     }
 
     /// Overwrites a validated slot or appends the next consecutive slot.
@@ -177,10 +172,7 @@ impl FilePageStore {
         generation: PageGeneration,
         payload: &[u8],
     ) -> Result<(), FilePageError> {
-        let file = self
-            .file
-            .get_mut()
-            .map_err(|_| FilePageError::NeedsReopen)?;
+        let file = &self.file;
         self.state.write(
             &mut PageIo {
                 file,
@@ -205,10 +197,19 @@ impl FilePageStore {
     }
 
     pub(crate) fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
-        let mut file = self.file.lock().map_err(|_| FilePageError::NeedsReopen)?;
+        #[cfg(any(unix, windows))]
+        if !self.direct {
+            return self.state.read_image_with(id, |buffer, offset| {
+                read_page_at(&self.file, buffer, offset)
+            });
+        }
+        let _cursor = self
+            .read_cursor
+            .lock()
+            .map_err(|_| FilePageError::NeedsReopen)?;
         self.state.read_image(
             &mut PageIo {
-                file: &mut file,
+                file: &self.file,
                 direct: self.direct,
             },
             id,
@@ -222,10 +223,7 @@ impl FilePageStore {
         id: PageId,
         image: &PageImage,
     ) -> Result<(), FilePageError> {
-        let file = self
-            .file
-            .get_mut()
-            .map_err(|_| FilePageError::NeedsReopen)?;
+        let file = &self.file;
         self.state.write_image(
             &mut PageIo {
                 file,
@@ -238,12 +236,47 @@ impl FilePageStore {
 
     /// Requests synchronization of file content and metadata.
     pub fn sync(&mut self) -> Result<(), FilePageError> {
-        let file = self
-            .file
-            .get_mut()
-            .map_err(|_| FilePageError::NeedsReopen)?;
+        let file = &self.file;
         self.state.sync(|| file.sync_all())
     }
+}
+
+#[cfg(unix)]
+fn read_page_at(file: &File, buffer: &mut PageImage, offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_page_at(file: &File, buffer: &mut PageImage, offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    // seek_read uses an explicit offset. Its cursor side effect cannot race
+    // seek-based writes, which require exclusive access to the store.
+    read_exact_positioned(buffer, offset, |remaining, position| {
+        file.seek_read(remaining, position)
+    })
+}
+
+#[cfg(windows)]
+fn read_exact_positioned(
+    mut buffer: &mut [u8],
+    mut offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        match read(buffer, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => {
+                (_, buffer) = buffer.split_at_mut(count);
+                offset = offset
+                    .checked_add(count as u64)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 // Direct journal handles accept one aligned page per request. A short
@@ -252,7 +285,7 @@ impl FilePageStore {
 struct AlignedPage(PageImage);
 
 struct PageIo<'file> {
-    file: &'file mut File,
+    file: &'file File,
     direct: bool,
 }
 
@@ -341,6 +374,7 @@ impl PageFileState {
         Ok(())
     }
 
+    #[cfg(test)]
     fn read(
         &self,
         file: &mut (impl Read + Seek),
@@ -356,13 +390,23 @@ impl PageFileState {
         file: &mut (impl Read + Seek),
         id: PageId,
     ) -> Result<PageImage, FilePageError> {
+        self.read_image_with(id, |image, offset| {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(image)
+        })
+    }
+
+    fn read_image_with(
+        &self,
+        id: PageId,
+        read: impl FnOnce(&mut PageImage, u64) -> io::Result<()>,
+    ) -> Result<PageImage, FilePageError> {
         self.ensure_open()?;
         if id.get() > self.page_count {
             return Err(Error::PageNotFound(id).into());
         }
         let mut image = [0; PAGE_SIZE];
-        file.seek(SeekFrom::Start(page_offset(id)?))?;
-        match file.read_exact(&mut image) {
+        match read(&mut image, page_offset(id)?) {
             Ok(()) => Ok(image),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 Err(Error::Corruption("truncated page image").into())
@@ -435,6 +479,31 @@ fn page_offset(id: PageId) -> Result<u64, Error> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn positioned_reader_retries_short_and_interrupted_reads() {
+        let mut calls = Vec::new();
+        let mut buf = [0; 5];
+        read_exact_positioned(&mut buf, 40, |chunk, offset| {
+            calls.push(offset);
+            if calls.len() == 1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = chunk.len().min(2);
+            chunk[..count].fill(offset as u8);
+            Ok(count)
+        })
+        .unwrap();
+        assert_eq!(calls, [40, 40, 42, 44]);
+        assert_eq!(buf, [40, 40, 42, 42, 44]);
+        assert_eq!(
+            read_exact_positioned(&mut buf, 0, |_, _| Ok(0))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
     use super::*;
     use std::{
         fs,

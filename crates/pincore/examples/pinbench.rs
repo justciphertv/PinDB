@@ -18,7 +18,7 @@ use std::{
 };
 
 use pincore::{
-    btree::{BTree, Entry},
+    btree::{BTree, BufferPoolConfig, BufferPoolPolicy, Entry},
     pager::MemoryPager,
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
@@ -38,6 +38,7 @@ enum PointPattern {
     Hits,
     Misses,
     Sequential,
+    HotCold,
 }
 
 impl PointPattern {
@@ -47,6 +48,7 @@ impl PointPattern {
             Self::Hits => "point_hits",
             Self::Misses => "point_misses",
             Self::Sequential => "point_sequential",
+            Self::HotCold => "point_hot_cold",
         }
     }
 }
@@ -65,6 +67,7 @@ struct Config {
     random_inserts: bool,
     readers: usize,
     warmup: bool,
+    buffer_pool: Option<BufferPoolConfig>,
 }
 
 const BASELINE: Config = Config {
@@ -80,6 +83,7 @@ const BASELINE: Config = Config {
     random_inserts: false,
     readers: 1,
     warmup: true,
+    buffer_pool: None,
 };
 
 const SMOKE: Config = Config {
@@ -112,6 +116,14 @@ fn workload(config: Config) -> Workload {
                 PointPattern::Hits => draw(config.rows) * 2,
                 PointPattern::Misses => draw(config.rows) * 2 + 1,
                 PointPattern::Sequential => (index as u32 % config.rows) * 2,
+                PointPattern::HotCold => {
+                    let limit = if index % 10 == 0 {
+                        config.rows
+                    } else {
+                        (config.rows / 100).max(1)
+                    };
+                    draw(limit) * 2
+                }
             };
             key.to_be_bytes()
         })
@@ -461,7 +473,10 @@ fn run_wal(
         drop(tree);
         tree = WalTree::open(&files.tree, &files.wal, config.rows as usize, files.start)?;
     }
-    let before = tree.read_cache_stats();
+    if let Some(pool) = config.buffer_pool {
+        tree.configure_buffer_pool(pool)?;
+    }
+    let before = tree.buffer_pool_stats();
     run_reads::<WalTreeError>(
         if borrowed { "wal_borrowed" } else { "wal" },
         config,
@@ -491,12 +506,23 @@ fn run_wal(
             Ok(())
         },
     )?;
-    let after = tree.read_cache_stats();
+    let after = tree.buffer_pool_stats();
     eprintln!(
-        "read_cache_hits={},read_cache_misses={},resident_pages={}",
-        after.hits - before.hits,
-        after.misses - before.misses,
-        after.resident_pages
+        "hits,misses,resident_pages,capacity_pages,accounted_capacity_bytes,collisions,evictions,coalesced_loads,pinned_bypasses,internal_loads,leaf_loads"
+    );
+    eprintln!(
+        "{},{},{},{},{},{},{},{},{},{},{}",
+        after.reads.hits - before.reads.hits,
+        after.reads.misses - before.reads.misses,
+        after.reads.resident_pages,
+        after.capacity_pages,
+        after.accounted_capacity_bytes,
+        after.collisions - before.collisions,
+        after.evictions - before.evictions,
+        after.coalesced_loads - before.coalesced_loads,
+        after.pinned_bypasses - before.pinned_bypasses,
+        after.internal_loads - before.internal_loads,
+        after.leaf_loads - before.leaf_loads,
     );
     if reads_only {
         return Ok(());
@@ -867,11 +893,14 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let mut borrowed = false;
     let mut reads_only = false;
     let mut capture = None;
+    let mut cache_mib = None;
+    let mut cache_policy = BufferPoolPolicy::Direct;
     enum Mode {
         Wal,
         Queue,
         Storage,
         Mixed,
+        Checksum,
     }
 
     let mut mode = None;
@@ -883,6 +912,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             Some("--queue") if mode.is_none() => mode = Some(Mode::Queue),
             Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
             Some("--storage") if mode.is_none() => mode = Some(Mode::Storage),
+            Some("--checksum") if mode.is_none() => mode = Some(Mode::Checksum),
             Some("--borrowed") => borrowed = true,
             Some("--reads-only") => reads_only = true,
             Some("--random-inserts") => random_inserts = true,
@@ -897,15 +927,19 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             Some("--seed-batch-rows") => seed_batch_rows = numeric_argument(&mut args)?,
             Some("--scan-rows") => scan_rows = numeric_argument(&mut args)?,
             Some("--readers") => readers = numeric_argument(&mut args)? as usize,
+            Some("--cache-mib") => cache_mib = Some(numeric_argument(&mut args)? as usize),
+            Some("--cache-associative") => cache_policy = BufferPoolPolicy::Associative,
             Some("--point-pattern") => {
                 point_pattern = match args.next().as_deref().and_then(|arg| arg.to_str()) {
                     Some("mixed") => PointPattern::Mixed,
                     Some("hits") => PointPattern::Hits,
                     Some("misses") => PointPattern::Misses,
                     Some("sequential") => PointPattern::Sequential,
+                    Some("hot-cold") => PointPattern::HotCold,
                     _ => {
                         return Err(
-                            "--point-pattern needs mixed, hits, misses, or sequential".into()
+                            "--point-pattern needs mixed, hits, misses, sequential, or hot-cold"
+                                .into(),
                         );
                     }
                 };
@@ -922,6 +956,21 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     config.point_pattern = point_pattern;
     config.warmup = warmup;
     config.random_inserts = random_inserts;
+    if cache_mib.is_some() || cache_policy != BufferPoolPolicy::Direct {
+        if !matches!(mode, Some(Mode::Wal)) {
+            return Err("cache settings require --wal".into());
+        }
+        let mut pool = BufferPoolConfig {
+            policy: cache_policy,
+            ..BufferPoolConfig::default()
+        };
+        if let Some(mib) = cache_mib {
+            pool.memory_budget_bytes = mib
+                .checked_mul(1024 * 1024)
+                .ok_or("cache budget overflow")?;
+        }
+        config.buffer_pool = Some(pool);
+    }
     if !(1..=MAX_FIXTURE_ROWS).contains(&config.rows)
         || !(1..=config.rows).contains(&scan_rows)
         || config.trials == 0
@@ -966,6 +1015,23 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         Some(Mode::Wal) => run_wal(config, &queries, borrowed, reads_only)?,
         Some(Mode::Queue) => run_queue(config)?,
         Some(Mode::Mixed) => run_mixed(config, &queries)?,
+        Some(Mode::Checksum) => {
+            let bytes: [u8; 8193] = std::array::from_fn(|i| ((i * 73) ^ (i >> 4)) as u8);
+            for trial in 1..=config.trials {
+                let result = time_trial(&queries.lookups, |_| -> Result<()> {
+                    black_box(pincore::format::crc32c(black_box(&bytes[1..])));
+                    Ok(())
+                })?;
+                print_trial(
+                    "codec",
+                    "crc32c_8192_bytes",
+                    trial,
+                    config.rows,
+                    &result,
+                    None,
+                );
+            }
+        }
         Some(Mode::Storage) => unreachable!("storage mode already handled"),
         None => run_memory(config, &queries)?,
     }

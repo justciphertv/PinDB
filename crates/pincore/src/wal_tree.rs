@@ -19,7 +19,10 @@ use std::{
 use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
-    btree::{BTree, Cursor, Entry, NodeCache, Range, ReadCacheStats, TreeStats},
+    btree::{
+        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, NodeCache, Range, ReadCacheStats,
+        TreeStats,
+    },
     file_pager::{FilePager, PreparedStage, StagedPager},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::PageRef,
@@ -550,7 +553,19 @@ impl WalTree {
     }
 
     pub fn read_cache_stats(&self) -> ReadCacheStats {
-        self.read_cache.stats()
+        self.buffer_pool_stats().reads
+    }
+
+    /// Replaces the read pool under exclusive access. The tree and WAL are untouched.
+    pub fn configure_buffer_pool(&mut self, config: BufferPoolConfig) -> Result<(), WalTreeError> {
+        self.pager.ensure_open()?;
+        self.read_cache =
+            NodeCache::with_config(self.tree.root(), config).map_err(FilePageError::from)?;
+        Ok(())
+    }
+
+    pub fn buffer_pool_stats(&self) -> BufferPoolStats {
+        self.read_cache.details()
     }
 
     /// Captures all committed entries up to the caller's entry limit.

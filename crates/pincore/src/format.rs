@@ -123,7 +123,8 @@ fn page_checksum(image: &PageImage) -> u32 {
     !update_crc(crc, &image[HEADER_SIZE..])
 }
 
-pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
+/// Computes the CRC32C used by the page and WAL codecs.
+pub fn crc32c(bytes: &[u8]) -> u32 {
     !update_crc(u32::MAX, bytes)
 }
 
@@ -160,7 +161,25 @@ const fn crc_tables() -> [[u32; 256]; 16] {
     tables
 }
 
-fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
+#[cfg(all(
+    not(feature = "force-portable-crc32c"),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[allow(unsafe_code)]
+mod accelerated;
+
+fn update_crc(crc: u32, bytes: &[u8]) -> u32 {
+    #[cfg(all(
+        not(feature = "force-portable-crc32c"),
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(crc) = accelerated::update(crc, bytes) {
+        return crc;
+    }
+    update_crc_portable(crc, bytes)
+}
+
+fn update_crc_portable(mut crc: u32, bytes: &[u8]) -> u32 {
     let (chunks, tail) = bytes.as_chunks::<16>();
     for &block in chunks {
         // The first four bytes absorb the previous accumulator. Earlier
@@ -184,6 +203,23 @@ fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use pindb_types::PageId;
+
+    #[test]
+    fn runtime_crc_matches_portable_for_unaligned_incremental_input() {
+        let bytes: Vec<_> = (0..8196).map(|i| ((i * 73) ^ (i >> 4)) as u8).collect();
+        for offset in 0..8 {
+            for length in (0..129).chain([257, 511, 1024, 4093, 8188]) {
+                let data = &bytes[offset..offset + length];
+                for split in [0, length / 3, length] {
+                    let (prefix, suffix) = data.split_at(split);
+                    assert_eq!(
+                        update_crc(update_crc(0x89ab_cdef, prefix), suffix),
+                        update_crc_portable(0x89ab_cdef, data),
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn crc32c_matches_bitwise_reference_across_chunks_and_split_updates() {
