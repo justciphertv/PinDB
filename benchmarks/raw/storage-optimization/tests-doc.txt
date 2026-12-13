@@ -1,0 +1,11 @@
+
+running 2 tests
+test crates\pincore\src\wal_tree.rs - wal_tree::WalTree::scan (line 527) - compile fail ... ok
+test crates\pincore\src\wal_tree.rs - wal_tree::WalTree::with_value (line 509) - compile fail ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

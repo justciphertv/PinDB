@@ -1,0 +1,7 @@
+backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns
+wal_borrowed,point_mixed,1,91731,100000,64,20000,159989700,11700,20300,28700,591600,,,,,,,,,50100
+wal_borrowed,range_32,1,91731,100000,64,2000,23346700,13400,28100,43600,117800,,,,,,,,,57000
+wal_borrowed,point_mixed,2,91731,100000,64,20000,153659500,11600,18300,27200,100100,,,,,,,,,42300
+wal_borrowed,range_32,2,91731,100000,64,2000,20919200,12600,26000,38500,59700,,,,,,,,,48000
+wal_borrowed,point_mixed,3,91731,100000,64,20000,140926300,11200,15800,24100,506800,,,,,,,,,37000
+wal_borrowed,range_32,3,91731,100000,64,2000,21484300,12700,24800,31800,722700,,,,,,,,,52100

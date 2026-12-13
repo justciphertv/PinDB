@@ -1,0 +1,2 @@
+    Checking pincore v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-opt-e93856d25d784cdb872d9b8b0bd07335\crates\pincore)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.28s

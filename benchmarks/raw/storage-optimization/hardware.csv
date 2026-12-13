@@ -1,0 +1,18 @@
+property,value
+cpu,Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz
+logical_processors,16
+visible_memory_bytes,25707950080
+os,Windows 10.0.26200
+architecture,x86_64
+power_scheme,Balanced
+default_volume,C
+default_filesystem,NTFS
+default_disk,INTEL SSDPEKNW010T8
+default_bus,NVMe
+large_fixture_volume,D
+large_fixture_filesystem,NTFS
+large_fixture_disk,ST12000DM0007-2GR116
+large_fixture_bus,USB
+baseline_revision,16f84d0
+optimized_engine_revision,ac5abb2
+pinbench_revision,00efc33

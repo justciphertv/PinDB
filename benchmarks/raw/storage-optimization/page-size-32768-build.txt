@@ -1,0 +1,2 @@
+   Compiling pincore v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-opt-e93856d25d784cdb872d9b8b0bd07335\page-size-lab\crates\pincore)
+    Finished `release` profile [optimized] target(s) in 4.80s

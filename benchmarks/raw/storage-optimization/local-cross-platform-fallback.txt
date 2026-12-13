@@ -1,0 +1,1 @@
+Windows verification used the pinned MSVC toolchain. The Docker Desktop Linux pipe was unavailable. The existing Podman WSL VM could not start: Wsl/Service/CreateInstance/CreateVm/HCS/HCS_E_HYPERV_NOT_INSTALLED. No Linux or macOS tests were run locally.

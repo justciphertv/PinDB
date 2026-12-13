@@ -367,6 +367,10 @@ trait WriteView: ReadView {
 
 Logical operations must route through constraint and index maintenance code; internal maintenance APIs must be separately scoped. Physical page formats must not leak into PinQuery.
 
+### 7.6 Current PinCore prototype
+
+The implemented file format uses revision-1 8 KiB pages and generation-bearing references. Ordered appends that overflow the rightmost leaf can pack the completed left leaf near 90% occupancy. Other splits remain byte-balanced. Identical-value upserts leave the page and WAL revision untouched when they are the only mutation. [Storage format](STORAGE_FORMAT.md) · [Storage efficiency measurements](STORAGE_EFFICIENCY_ANALYSIS.md)
+
 ## 8. Memory, caching and I/O
 
 ### 8.1 Memory architecture
@@ -390,6 +394,10 @@ Candidate platform paths (not requirements for MVP): Linux `io_uring`, Windows o
 ### 8.4 Write and read optimization
 
 Batch adjacent reads, prefetch predictable scans, group commit flushes, coalesce committed page writes and control checkpoint scheduling. Avoid unnecessary data copies but preserve page ownership and cryptographic verification. No use of volatile drive cache or disabled flushes for the default durable mode. Expose I/O statistics and test write amplification across write-heavy and mixed workloads.
+
+### 8.5 Current committed read path
+
+The WAL tree caches validated nodes by page ID and generation. It reserves one root entry and 512 sharded data slots. A committed update invalidates its changed IDs. A point callback and leaf cursor provide borrowed access alongside the owned API. Concurrent readers can share an immutable WalTree borrow. Publication requires an exclusive borrow, and snapshots continue to own their data. [Read cache ADR](docs/adr/0003-committed-read-cache.md) · [Read performance measurements](READ_PERFORMANCE_ANALYSIS.md)
 
 ## 9. Transactions, MVCC and concurrency
 
@@ -747,6 +755,8 @@ Native Rust first; stable minimal C ABI next, then optional C++, Python, JavaScr
 Expose local metrics for query compile/execute latency, cache hits/misses, allocations, page I/O, WAL bytes, sync time, checkpoint progress, commits/conflicts, oldest snapshot and version retention. Instrumentation should be low-overhead and optionally sampled. PinStudio and PinBench consume structured metrics rather than parsing human log output.
 
 ## 17. Performance strategy and benchmarks
+
+The implemented prototype's measurements and reproducible PinBench workloads are tracked with the engine revisions. [Benchmark results](BENCHMARK_RESULTS.md) · [Optimization log](OPTIMIZATION_LOG.md)
 
 ### 17.1 Measurement rules
 

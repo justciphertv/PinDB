@@ -1,0 +1,10 @@
+   Compiling pindb-types v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-opt-e93856d25d784cdb872d9b8b0bd07335\page-size-lab\crates\pindb-types)
+   Compiling pincore v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-opt-e93856d25d784cdb872d9b8b0bd07335\page-size-lab\crates\pincore)
+error[E0080]: evaluation panicked: assertion failed: 2 * (MAX_LEAF_RECORD + SLOT_SIZE) <= NODE_CAPACITY
+  --> crates\pincore\src\btree.rs:62:15
+   |
+62 | const _: () = assert!(2 * (MAX_LEAF_RECORD + SLOT_SIZE) <= NODE_CAPACITY);
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `btree::_` failed here
+
+For more information about this error, try `rustc --explain E0080`.
+error: could not compile `pincore` (lib) due to 1 previous error

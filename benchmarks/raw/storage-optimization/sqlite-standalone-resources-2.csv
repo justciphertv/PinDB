@@ -1,0 +1,4 @@
+phase,db_bytes,wal_bytes,shm_bytes
+seed_checkpoint,1417216,0,32768
+104_commits,1417216,854496,32768
+after_checkpoint,1417216,0,32768

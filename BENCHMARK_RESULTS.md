@@ -1,5 +1,78 @@
 # PinDB benchmark results
 
+## Current storage optimization run
+
+**Engine baseline** `16f84d0` includes the 16-byte CRC32C change that was already in the checkout. **Optimized engine** `ac5abb2` adds the committed read cache, lending cursor, denser right-edge splits, identical-write elision, and page-copy reduction. `00efc33` supplies the PinBench workload and CI changes. The historical report below retains its own evidence cutoff and engine revisions. [Optimization log](OPTIMIZATION_LOG.md)
+
+The host was Windows 10.0.26200 x86-64 on a Core i9-9900K and 23.94 GiB visible RAM, using Balanced power mode. Unless stated otherwise, data used NTFS on the Intel SSDPEKNW010T8 NVMe system drive. The 10-million-row runs used an ST12000DM0007-2GR116 USB volume with NTFS. PinCore used Rust 1.98.1 in release mode. The standalone SQLite x64 reference is 3.55.0. The native reference remains Windows SQLite 3.43.2. SQLite queries use prepared statements, an 8 KiB page size, WAL mode and FULL synchronous durability. [Hardware and raw runs](benchmarks/raw/storage-optimization/) · [Reproduction](benchmarks/README.md) · [SQLite release](https://sqlite.org/download.html)
+
+### Warm 16,384-row reads
+
+The baseline and optimized owned paths ran in baseline–optimized–optimized–baseline order. The borrowed PinCore and SQLite variants use the same fixed query seed, mixed hit ratio and 32-row scan width. Each row below contains 14 trials. The two SQLite ownership variants consume borrowed column bytes or allocate and copy them. PinCore measures its ordered storage API. SQLite measures prepared SQL.
+
+| Warm workload | Ops/s | p50 µs | p99 µs |
+| --- | ---: | ---: | ---: |
+| Baseline PinCore owned lookup | 39,216 | 24.50 | 40.40 |
+| Optimized PinCore owned lookup | 2,564,084 | 0.30 | 0.50 |
+| Optimized PinCore borrowed lookup | 2,781,661 | 0.30 | 0.55 |
+| SQLite 3.55.0 borrowed lookup | 225,212 | 4.05 | 8.25 |
+| SQLite 3.55.0 owned lookup | 233,756 | 4.10 | 7.35 |
+| Windows SQLite 3.43.2 borrowed lookup | 197,439 | 4.20 | 9.45 |
+| Windows SQLite 3.43.2 owned lookup | 137,332 | 7.35 | 13.10 |
+| Baseline PinCore owned 32-row scan | 27,921 | 38.85 | 53.00 |
+| Optimized PinCore owned 32-row scan | 274,899 | 3.50 | 4.30 |
+| Optimized PinCore borrowed 32-row scan | 913,403 | 1.00 | 1.65 |
+| SQLite 3.55.0 borrowed 32-row scan | 103,533 | 9.25 | 16.00 |
+| SQLite 3.55.0 owned 32-row scan | 78,913 | 11.50 | 25.10 |
+| Windows SQLite 3.43.2 borrowed 32-row scan | 97,141 | 9.75 | 22.45 |
+| Windows SQLite 3.43.2 owned 32-row scan | 41,781 | 26.00 | 52.00 |
+
+Owned lookups improved **65.4× (+6,438%)**, and owned scans improved **9.85× (+885%)**. The larger fixtures exceed the bounded cache and showed smaller gains. At one million rows, PinCore measured 63,058 mixed point lookups/s at 13.2 µs p50. At 10 million rows on the USB volume, it measured 39,899/s at 26.4 µs p50. [Read profiling, percentiles and larger fixtures](READ_PERFORMANCE_ANALYSIS.md)
+
+### Scale comparison
+
+These are warm borrowed reads. Each PinCore row summarizes three trials. The SQLite rows use seven. PinCore at 100,000 and one million rows used the same NVMe volume as SQLite. Both 10-million-row fixtures used the USB volume. Each engine used the same 32-row scan and mixed lookup distribution.
+
+| Rows | PinCore / SQLite lookups/s | PinCore / SQLite point p50 µs | PinCore / SQLite scans/s | PinCore / SQLite scan p50 µs |
+| --- | ---: | ---: | ---: | ---: |
+| 100,000 | 130,158 / 108,848 | 11.6 / 9.4 | 93,091 / 63,839 | 12.7 / 14.8 |
+| 1,000,000 | 63,058 / 79,932 | 13.2 / 10.5 | 48,824 / 50,457 | 16.6 / 19.2 |
+| 10,000,000 | 39,899 / 59,218 | 26.4 / 14.6 | 32,440 / 39,741 | 28.8 / 23.4 |
+
+Standalone SQLite led point lookup throughput at one million and 10 million rows. The 10-million-row PinCore node cache hit rate was 57.5%.
+
+### Durability and writer concurrency
+
+The table uses the serially collected repeat. Early overlapping trials are archived separately and include large system sync stalls. PinCore queue cells use 14 trials per build and SQLite cells use seven trials per policy. Every trial committed 104 single-key updates. Producers waited for acknowledgment before submitting the next request, and the fixture was checked after reopen. SQLite's managed path used FIFO admission to one connection with one committed transaction per request.
+
+| Writers | Baseline default tx/s | Optimized default tx/s | Baseline direct tx/s | Optimized direct tx/s | SQLite independent tx/s | SQLite managed tx/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 692 | 702 | 1,212 | 1,241 | 1,043 | 1,120 |
+| 2 | 725 | 716 | 1,264 | 1,277 | 969 | 1,065 |
+| 8 | 2,412 | 2,408 | 3,702 | 3,719 | 686 | 1,037 |
+
+Eight-writer default and direct throughput changed by **−0.2%** and **+0.5%**. Optimized corresponding throughput was **2.32×** and **3.59×** the SQLite managed queue. Eight-writer p99 increased from 4.25 to 4.62 ms in the default build and from 2.52 to 3.09 ms in the direct build. The direct p50 improved from 2.02 to 1.92 ms. The tail regression remains unexplained. The optimized direct build reached 0.77 ms p50 at one writer, compared with 0.87 ms for the SQLite managed path. [Quiet writer rounds](benchmarks/raw/storage-optimization/)
+
+The independent WAL update trials measured 436 → 707 single-key commits/s and 273 → 469 ten-key commits/s. Median single-key commit latency fell from 1.47 to 1.35 ms. Baseline sync outliers contributed to the throughput difference. The sustained mixed run completed 40,000 cycles over 73.8 seconds of process time with 800 WAL rotations. It measured 613 cycles/s as the median trial throughput, 1.40 ms p50, 7.13 ms p99 and 8.53 ms p99.9. A cycle committed an update, looked it up and consumed a 32-row scan. [Raw mixed and sync runs](benchmarks/raw/storage-optimization/)
+
+### Storage, memory and correctness
+
+Ordered fixture occupancy grew from **50.2% to 88.8%**. Its checkpointed file set fell **42.7%**, from 2,474,036 to **1,417,268 bytes**, or **97.7%** of SQLite's measured 1,449,984 bytes. Ordered seed WAL bytes fell 30.4%, ordered delete WAL bytes fell 33.2%, and identical-value upserts produced zero WAL bytes. The random fixture consumed the same 1,802,240 tree bytes on both revisions and retained its existing write amplification. [Full byte attribution](STORAGE_EFFICIENCY_ANALYSIS.md)
+
+PinCore's process peak working set in the fixture read run rose from 5,505,024 to 6,590,464 bytes. Standalone SQLite measured 7,135,232 bytes in its reference process. The PinCore node cache has a fixed slot budget. [Process probes](benchmarks/raw/storage-optimization/)
+
+Windows passed **141 default tests**, **142 direct-journal tests**, and **two compile-fail lifetime doctests**. Formatting, Clippy with warnings denied, reference-map comparisons, and the torn-write matrix passed. The two-way file probe recovered the earlier engine's WAL using the newer build, then recovered the newer build's commits using the earlier build. No format migration was needed. Physical power-loss qualification remains open. [Verification artifacts](benchmarks/raw/storage-optimization/) · [Format contract](STORAGE_FORMAT.md)
+
+The Windows checks ran locally. GitHub's cross-platform matrix awaits authorization to publish the feature branch to the configured remote. The local WSL2 fallback failed to start because the required virtualization platform was unavailable. [Local fallback result](benchmarks/raw/storage-optimization/local-cross-platform-fallback.txt)
+
+### Scope and next phase
+
+The fixture tests covered 16,384, 100,000, one million, and 10 million rows. They also included random and sequential point variants, hit-only and miss-only workloads, short and long scans, random and ordered inserts, updates, deletes, concurrent readers and writers, and sustained checkpointing. The cold-cache experiment controlled the engine cache. A 100-million-row run, a controlled OS-cold run, per-process hardware branch and cache counters, and device-level write attribution remain outstanding.
+
+Prioritize bounded cache behavior and miss-path I/O on larger fixtures. On the write side, measure random-batch locality and checkpoint I/O before trying a smaller redo encoding or trailing-extent reclamation. Keep the 8 KiB revision-1 format and durable commit protocol as the compatibility baseline. [Read analysis](READ_PERFORMANCE_ANALYSIS.md) · [Storage analysis](STORAGE_EFFICIENCY_ANALYSIS.md)
+
+## Historical benchmark report
+
 **Evidence cutoff:** December 13, 2026. **Engine revision:** [`3e89809`](https://github.com/justciphertv/PinDB/commit/3e898095ebd2f8a2214dd50782f1307807ffeee1). Historical tables name the revision used for each result. The measured SQLite implementation is the Windows native SQLite 3.43.2 library.
 
 ## Summary
@@ -129,7 +202,7 @@ The isolated journal probe measured 625.7 µs p50 for the buffered slot write an
 
 ## Raw results and reproduction
 
-This report archives **55 CSV files**. The historical data files retain their original columns, which can differ between experiments. The sync-tail probe files contain both summary lines and per-commit lines beginning with `trace,`. Each trace line records trial, commit index, total nanoseconds, WAL sync nanoseconds, journal sync nanoseconds, and tree sync nanoseconds.
+The historical archive below contains **55 CSV files**. The historical data files retain their original columns, which can differ between experiments. The sync-tail probe files contain both summary lines and per-commit lines beginning with `trace,`. Each trace line records trial, commit index, total nanoseconds, WAL sync nanoseconds, journal sync nanoseconds, and tree sync nanoseconds.
 
 | Dataset | Archive |
 | --- | --- |

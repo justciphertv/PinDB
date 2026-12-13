@@ -1,0 +1,23 @@
+# PinCore storage optimization log
+
+The task started at report revision `1d2adff` with the previously measured 16-byte CRC32C change in the working tree. Commit `16f84d0` records that exact starting engine. All current deltas use it as the baseline unless marked historical. [Benchmark results](BENCHMARK_RESULTS.md)
+
+| Revision | Change | Evidence |
+| --- | --- | --- |
+| `16f84d0` | Process CRC32C in 16-byte blocks | Existing bitwise reference, arbitrary split updates, page and WAL corruption tests. |
+| `0d8c8de` | Cache validated read nodes and lend rows | Two-page lookups spent 10.44 µs in file access, 5.50 µs in CRC32C and 8.57 µs in node decode in the instrumented baseline. With the fixture resident, cached reads skip those repeated costs. |
+| `0aa959c` | Pack ordered right-edge splits and elide identical-value writes | Ordered leaf occupancy rose from 50.2% to 88.8%. The file fell from 299 physical pages to 170. An identical write changed zero WAL or tree bytes. |
+| `ac5abb2` | Pin the root, shard the node cache and borrow validated page payloads | The root no longer competes with data pages for a slot. File and staged traversal drop an intermediate payload allocation and copy. The four-reader runs exposed contention in the original single cache lock. |
+| `00efc33` | Extend PinBench and SQLite reference measurement | Owned and borrowed reads, hit/miss and sequential workloads, variable scan bounds, concurrent readers, storage accounting, configurable fixture sizes, and checkpointed mixed cycles. |
+
+## Experiments and limitations
+
+- The chunked zero-space scan tested during the prior CRC32C work produced a small and inconsistent end-to-end benefit. The first changes retained the existing free-space validation. [Zero-scan experiment](benchmarks/raw/storage-optimization/)
+- The first direct-mapped cache used one mutex and allowed collisions with the root. The latter was reproducible in a unit test. Root pinning and sharding helped concurrent point lookups. Single-reader trade-offs and larger-fixture miss rates are reported separately. [Read performance analysis](READ_PERFORMANCE_ANALYSIS.md)
+- A 4 KiB page build failed the maximum-record invariant. The 16 KiB and 32 KiB scratch builds raised bytes per changed frame. The 8 KiB revision remains the supported layout. [Storage efficiency analysis](STORAGE_EFFICIENCY_ANALYSIS.md)
+- The initial 10-million-row USB run spent too much time in 256-row setup commits. The retry uses larger durable setup batches. Read query sizes and the measurement loop are identical.
+- Prefix compression and compact slots offer a smaller upside for this fixture than filling existing leaves. The work kept the current key size limits, raw binary ordering, and format revision. [Storage efficiency analysis](STORAGE_EFFICIENCY_ANALYSIS.md)
+
+## Verification
+
+Regression coverage includes scoped borrowing, cache eviction and invalidation, file and staged page generation checks, concurrent immutable reads, snapshot visibility, sequential splits, unchanged writes, and reopen. The existing reference-map and torn-write crash matrices ran in the local suites. [Verification data](benchmarks/raw/storage-optimization/) · [Storage format](STORAGE_FORMAT.md)

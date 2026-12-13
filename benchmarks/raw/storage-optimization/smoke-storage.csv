@@ -1,0 +1,6 @@
+phase,rows,operations,batches,elapsed_ns,tree_bytes,wal_bytes,journal_bytes,wal_growth_bytes,wal_frames,tree_bytes_written
+seed_ordered,128,128,1,3662800,32768,24724,24576,24672,3,24576
+checkpoint,128,1,0,1438200,32768,24788,24576,,,
+update,128,4,4,5507300,32768,33140,24576,33088,4,32768
+same_value,128,4,0,128200,32768,33140,24576,0,0,0
+delete,128,4,4,5298500,32768,99028,24576,65888,8,65536

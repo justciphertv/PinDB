@@ -1,0 +1,12 @@
+property,value
+wall_ns_including_monitor,2060332700
+cpu_kernel_ns,46875000
+cpu_user_ns,1812500000
+peak_working_set_bytes,7507968
+process_page_faults,38150
+read_ops,338
+write_ops,319
+other_ops,256
+read_bytes,11075584
+write_bytes,13310759
+other_bytes,5918

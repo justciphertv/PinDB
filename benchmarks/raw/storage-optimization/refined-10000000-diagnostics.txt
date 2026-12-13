@@ -1,0 +1,1 @@
+read_cache_hits=203970,read_cache_misses=150722,resident_pages=513

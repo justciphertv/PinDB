@@ -1,0 +1,3 @@
+Baseline wrote checkpoint and uncheckpointed WAL for 512 keys.
+Optimized engine recovered the baseline, warmed reads, then deleted and inserted keys.
+Baseline recovered optimized WAL and verified all 480 keys and values.
