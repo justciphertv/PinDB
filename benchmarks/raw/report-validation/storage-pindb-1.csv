@@ -1,0 +1,4 @@
+phase,tree_bytes,wal_bytes,alternate_bytes,journal_bytes
+seed_checkpoint,2449408,0,52,24576
+104_commits,2449408,0,860340,24576
+after_checkpoint,2449408,52,0,24576
