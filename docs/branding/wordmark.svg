@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="84" viewBox="0 0 270 84" role="img" aria-labelledby="title desc">
+  <title id="title">PinDB wordmark</title>
+  <desc id="desc">A stack of emerald page outlines next to the PinDB name.</desc>
+  <rect x="1" y="1" width="268" height="82" rx="12" fill="#0c1724" stroke="#536978" stroke-width="2"/>
+  <g transform="translate(23 15)"><g fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 16 30 5l23 11-23 11Z" fill="#142b31" stroke="#61d8b2" stroke-width="2.8"/>
+  <path d="m7 27 23 11 23-11M7 38l23 11 23-11" stroke="#61d8b2" stroke-width="2.8"/>
+  <path d="M30 12v8m-4-4h8" stroke="#a6f1d9" stroke-width="2.2"/>
+</g><g fill="none" stroke="#f3f7fa" stroke-width="5.7" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M72 44V10h13c7 0 11 4 11 10s-4 10-11 10H72m37-8v22m0-34v.1m14 34V22m0 8c0-5 5-9 10-9 6 0 10 4 10 10v13"/>
+  <path d="M157 10h10c11 0 17 7 17 17s-6 17-17 17h-10Zm40 0h12c6 0 10 3 10 8s-4 9-10 9h-12m0 0h13c7 0 11 4 11 9s-4 8-11 8h-13V10"/>
+</g></g>
+</svg>

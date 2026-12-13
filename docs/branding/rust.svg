@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="84" height="24" viewBox="0 0 84 24" role="img" aria-labelledby="title desc">
+  <title id="title">Rust 1.98.1</title>
+  <desc id="desc">Rust 1.98.1.</desc>
+  <rect x=".5" y=".5" width="83" height="23" rx="5" fill="#192734" stroke="#627382"/>
+  <path d="M31 1v22" stroke="#627382"/>
+  <g font-family="system-ui, 'Segoe UI', sans-serif" text-anchor="middle" font-size="11" font-weight="600">
+    <text x="15.5" y="16" fill="#cfdae1">Rust</text>
+    <text x="57.5" y="16" fill="#a3e6d1">1.98.1</text>
+  </g>
+</svg>

@@ -1,77 +1,177 @@
-# PinDB
+<div align="center">
+  <img src="docs/branding/banner.svg" alt="PinDB logo" width="880">
 
-PinDB is a from-scratch embedded SQL database under development by Hive Foundry LLC. The engine is written in Rust and designed to run in-process and offline.
+  <h1>Embedded database infrastructure in Rust</h1>
+  <p>PinDB runs in-process. Its current milestone is PinCore, an ordered key-value storage engine by Hive Foundry LLC.</p>
 
-## Prototype
+  <a href="rust-toolchain.toml"><img src="docs/branding/rust.svg" alt="Pinned Rust 1.98.1"></a>
+  <a href="LICENSE"><img src="docs/branding/license.svg" alt="Mozilla Public License 2.0"></a>
+  <a href="#development-status"><img src="docs/branding/stage.svg" alt="Development status: in development"></a>
 
-The first storage increment provides typed storage identifiers, structured errors, a checksummed 8 KiB page codec, and a bounded memory pager. The workspace has two internal crates. `pindb-types` owns shared types, and `pincore` owns physical storage primitives and depends on `pindb-types`. Both use the Rust standard library and have no external dependencies.
+  <p>
+    <a href="#getting-started">Quick start</a> ·
+    <a href="#documentation">Documentation</a> ·
+    <a href="#performance-at-a-glance">Benchmarks</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#roadmap">Roadmap</a> ·
+    <a href="#license-and-ownership">License</a>
+  </p>
+</div>
 
-The second increment adds slotted pages and a paged B+ tree in `pincore`. A slotted page stores variable-length records with a validated slot directory, free-space accounting and compaction. The B+ tree stores byte-string keys up to 1,024 bytes and values up to 2,048 bytes. It supports point lookups, upserts, deletes and ordered range scans with inclusive, exclusive or open bounds. Nodes split and the root grows in place. A structural validator checks every reachable page. Seeded randomized tests compare the tree with `std::collections::BTreeMap`.
+## Overview
 
-The memory pager can free and reuse page slots. Reuse increments the allocation generation so old references cannot access the new contents. B+ tree deletion merges siblings when the combined records fit and the parent can remain valid. It frees merged pages for reuse and shrinks the root in place. Deleting the last record returns the tree to one empty root page. A full interior sibling can lend a child to repair a parent after a merge when the replacement separator fits. Overflow values, durable transactions, SQL, and the public database API are planned milestones.
+PinCore is a dependency-free Rust library for local data. It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The SQL layer and public database API are planned.
 
-A standalone file page store reads and writes checksummed pages under an exclusive lock. It supports reopening a page file and detects partial tails and corrupt page images. The standalone file pager records free slots on disk and rebuilds its free list on reopen. It verifies page generations before reading or reusing a slot. The B+ tree can use either pager. A dedicated tree file stores its root in the first slot and validates the entire tree on reopen.
+## Getting started
 
-The prototype WAL appends and syncs bounded batches of full-page images under an exclusive lock. Reopen checks batch integrity and sequence order against the expected generation. Tree mutations can also stage page changes in memory and produce ordered WAL frames. A newly created WAL-backed tree syncs its log and records the commit boundary in a separate journal before applying staged pages. A checkpoint syncs the tree file before its WAL history can be retired. Reopen validates the retained log against the journal, replays committed batches after the latest checkpoint, and verifies the restored tree. Explicit tail repair can remove an incomplete final WAL record after checking the recovery journal and complete log prefix. New trees can checkpoint and rotate between two reserved WAL files, reclaiming the retired log after the journal selects its successor. Older one-WAL trees remain usable with the original format. Ordered insert and delete batches share one private staged view and commit as a unit. A commit group keeps separate WAL records for ordered transactions and shares one WAL sync and one journal sync. Scoped write transactions can read and scan that private view, and use savepoints to roll back a group of changes before committing the transaction. An owned read snapshot copies committed entries up to a caller-specified limit and stays usable across later writes and WAL rotation. A write based on a snapshot can require that its committed revision still be current.
+From a checkout, use [rustup](https://rustup.rs/) and a platform linker. The [toolchain file](rust-toolchain.toml) pins Rust 1.98.1. Build the workspace and run a small in-memory workload from the repository root.
 
 ```sh
-cargo test --workspace --locked --offline
+cargo build --workspace --locked --offline
+cargo run --release -p pincore --example pinbench --locked --offline -- --smoke
+```
+
+### Use the Rust storage API
+
+This example runs against the workspace’s `pincore` crate with an in-memory pager. To run it in this checkout, save it as `crates/pincore/examples/quickstart.rs` and run `cargo run -p pincore --example quickstart --locked --offline`.
+
+```rust
+use pincore::{btree::BTree, pager::MemoryPager};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut pager = MemoryPager::new(32)?;
+    let tree = BTree::create(&mut pager)?;
+
+    tree.insert(&mut pager, b"ledger/001", b"posted")?;
+    let value = tree.get(&pager, b"ledger/001")?;
+
+    assert_eq!(value.as_deref(), Some(b"posted".as_slice()));
+    Ok(())
+}
+```
+
+### Run PinBench
+
+```sh
+# Borrowed reads from a WAL-backed tree
+cargo run --release -p pincore --example pinbench --locked --offline -- --wal --borrowed --reads-only
+
+# Commit queue with 1, 2, and 8 producers
+cargo run --release -p pincore --example pinbench --locked --offline -- --queue --smoke
+```
+
+On Windows, add `--features windows-direct-journal` before the argument separator to enable the journal experiment.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --queue --smoke
+```
+
+## Performance at a glance
+
+| PinCore workload | Measured result |
+| --- | ---: |
+| Cached mixed point lookups, one reader | **2.78 million/s** |
+| Cached mixed point lookups, four readers | **6.74 million/s** |
+| Borrowed 32-row range scans, one reader | **913,403/s** |
+| Cached mixed point lookup latency, one reader | **0.30 µs p50** |
+| Durable single-key transactions, eight producers, default journal | **2,408/s** |
+| Durable single-key transactions, eight producers, experimental Windows direct journal | **3,719/s** |
+| Average leaf occupancy, ordered inserts | **88.79%** |
+| Checkpointed file set, ordered inserts | **97.7% of SQLite** |
+
+These measurements use engine revision `ac5abb2` on a Core i9-9900K with 23.94 GiB visible RAM, Windows build 10.0.26200 x86-64, and an NTFS NVMe volume. PinCore used Rust 1.98.1 in release mode. The 16,384-row fixture has 4-byte keys and 64-byte values. The warm read fixture fits in PinCore’s node cache, and lookups are split evenly between hits and misses. Each writer trial issues 104 single-key transactions. The footprint comparison includes sidecar files. PinCore numbers are storage API measurements. SQLite 3.55.0 uses prepared SQL with comparable borrowed-result handling for read comparisons.
+
+| Warm mixed lookup fixture | PinCore lookups/s | SQLite 3.55.0 lookups/s |
+| --- | ---: | ---: |
+| 100,000 rows, NVMe | 130,158 | 108,848 |
+| 1 million rows, NVMe | 63,058 | 79,932 |
+| 10 million rows, USB volume | 39,899 | 59,218 |
+
+SQLite led point lookup throughput at one million and 10 million rows. PinCore’s measured node-cache hit rate fell to 57.5% at 10 million rows. [Full benchmark report](BENCHMARK_RESULTS.md) · [Reproduce the runs](benchmarks/README.md)
+
+## Engineering principles
+
+| Principle | Design practice |
+| --- | --- |
+| Correctness | Validate page identity, generations, key ordering, and commit boundaries. Check tree behavior against a reference map. |
+| Performance | Reuse validated nodes, lend rows from the active leaf, and share persistence work across ordered commits. |
+| Durability | Sync the WAL, record the recovery boundary, and publish staged images in that order. Exercise recovery with modeled torn writes. |
+| Efficiency | Bound the cache, reuse page slots, pack ordered leaves, and skip writes that leave a value unchanged. |
+| Transparency | Publish raw benchmark results, architectural decisions, and the limits of each verification run. |
+
+## Architecture
+
+<p align="center">
+  <img src="docs/branding/architecture.svg" width="640" alt="Implemented PinCore paths. Writes enter a bounded queue and group commit stages B+ tree pages. Committed readers use a validated node cache. Both use slotted pages and generation-aware allocation. Commit syncs the WAL, records the journal boundary, then publishes pages. Checkpoint syncs the tree before WAL retirement.">
+</p>
+
+Concurrent readers share an immutable borrow of the committed tree. Publication requires exclusive access. Owned snapshots can outlive later writes and WAL rotation. The broader design calls for a SQL compiler and executor, query optimization, MVCC, and language bindings. [Architecture specification](pindb.md#4-system-architecture) · [Committed read cache decision](docs/adr/0003-committed-read-cache.md)
+
+## Capabilities
+
+| Area | Status | Current scope |
+| --- | --- | --- |
+| Storage engine | Implemented | Memory and file pagers, slotted B+ tree pages, ordered scans, and generation-aware reuse. |
+| Transactions | Implemented | Atomic write batches, scoped write transactions, savepoints, and revision checks. |
+| Concurrency | Implemented | Concurrent submission to one commit worker, shared committed reads, and owned snapshots. |
+| Durability and recovery | Implemented | WAL, independent recovery journal, checkpointing, WAL rotation, and validated replay. |
+| Data integrity | Implemented | CRC32C, page identity and generation checks, and structural tree validation. |
+| Performance | Implemented | Bounded node cache, borrowed reads, group commit, and PinBench. |
+| Windows direct journal | Experimental | Opt-in aligned, unbuffered journal writes on Windows. |
+| SQL and query execution | Planned | Parser, planner, executor, and SQL conformance. |
+| Platform support | Unverified | Windows checks passed locally. The workflow defines Linux, macOS, and Windows jobs. The current engine revision’s full matrix remains pending. |
+
+## Reliability and validation
+
+Run the test suites, formatting check, and linter from the repository root. The pinned toolchain includes Clippy and `rustfmt`.
+
+```sh
+cargo test --workspace --all-targets --locked --offline
+cargo test --workspace --doc --locked --offline
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 ```
 
-The repository pins Rust 1.98.1 and the workspace currently requires Rust 1.98. Available toolchain components are listed in [rust-toolchain.toml](rust-toolchain.toml).
+The latest Windows run passed **141 default tests**, **142 direct-journal tests**, and **two compile-fail lifetime doctests**. The suite covers reference-map comparisons, transaction rollback and savepoints, torn-write recovery, corruption detection, stale page generations, and publication errors. Formatting and Clippy with warnings denied also passed. A two-way recovery probe verified WAL compatibility between the baseline and optimized engines. [Verification evidence](BENCHMARK_RESULTS.md#storage-memory-and-correctness)
 
-## PinBench storage baseline
+The [CI workflow](.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Cross-platform verification for the current engine, physical power-loss testing, and production qualification remain open.
 
-Run the warm, single-threaded memory-pager benchmark in release mode.
+## Development status
 
-```sh
-cargo run --release -p pincore --example pinbench --locked --offline > pinbench.csv
-```
+PinDB is in active development. PinCore is available for engineering evaluation. Production deployment should wait for durability and concurrency qualification, a stable compatibility contract, and SQL conformance testing.
 
-The benchmark inserts and validates 16,384 entries with 4-byte keys and 64-byte values before warmup. It then records seven trials. Each trial includes 20,000 point lookups split evenly between hits and misses, and 2,000 ordered scans of 32 entries each. The seed and query order are fixed. Timed lookups and scans include allocation and consumption of the results through the normal B+ tree API.
+## Documentation
 
-CSV rows report elapsed time, operation count, and nearest-rank p50, p95, p99, and maximum operation latency. For range scans, an operation is one fully consumed scan. Calculate operations per second as `operations * 1e9 / elapsed_ns` and compare repeated trials on the same machine and build profile. Elapsed time includes per-operation clock sampling. Record the commit, `rustc -Vv`, OS, CPU, RAM, and power settings with saved results. This mode measures in-memory B+ tree reads.
+| Resource | Coverage |
+| --- | --- |
+| [Engineering specification](pindb.md) | Architecture, transaction design, release scope, and contributor standards. |
+| [Storage format](STORAGE_FORMAT.md) | Page encoding, WAL frames, recovery boundaries, and compatibility. |
+| [Benchmark report](BENCHMARK_RESULTS.md) · [Reproduction guide](benchmarks/README.md) | Measured results, reference workloads, caveats, and links to raw data. |
+| [Read performance analysis](READ_PERFORMANCE_ANALYSIS.md) | Read-path profiling, cache behavior, and concurrent and large-fixture results. |
+| [Storage efficiency analysis](STORAGE_EFFICIENCY_ANALYSIS.md) | Page occupancy, logical footprint, write amplification, and page-size experiments. |
+| [Optimization history](OPTIMIZATION_LOG.md) · [Architecture decisions](docs/adr/) | Implementation changes, trade-offs, and verification. |
+| [Development roadmap](pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
+| [Security disclosure](#security) | How to report a suspected vulnerability privately. |
 
-Run the same read workload against a WAL-backed tree in the system temporary directory.
+## Roadmap
 
-```sh
-cargo run --release -p pincore --example pinbench --locked --offline -- --wal > pinbench-wal.csv
-```
+| Development area | Status and next work |
+| --- | --- |
+| Storage engine foundation | **Implemented.** Extend storage limits and preserve format compatibility. |
+| Scalable buffer pool | **In development.** Improve cache misses and evaluate larger working sets. |
+| Write amplification | **In development.** Measure random batches and checkpoint traffic. |
+| Concurrent read/write architecture | **Planned.** Establish publication and reclamation rules for overlapping reads and writes. |
+| Transaction isolation | **Planned.** Extend scoped transactions and snapshots toward MVCC. |
+| SQL execution and query optimization | **Planned.** Build parsing, planning, execution, and conformance coverage. |
+| Production qualification | **Unverified.** Expand recovery, compatibility, and platform validation. |
+| Developer ecosystem | **Planned.** Develop the public API, tooling, and language bindings. |
 
-The file-backed run warms reads before timing them. The operating system can serve those reads from its file cache. Two independently seeded trees then receive the same 100 replacements per trial. One commits each replacement individually, and the other commits ten replacements at a time as one atomic batch. Each commit returns after syncing the WAL and recovery journal and applying the tree pages. The tree file is synced at checkpoint. Setup, reopen checks, checkpoints, and WAL rotation run outside the timed operations. After each write trial, PinBench reopens the tree and verifies the updated values and commit sequence.
+## Security
 
-Write latency is measured per commit. Use `key_updates * 1e9 / elapsed_ns` to compare equivalent work across batch sizes. The sync timing columns report time spent inside each file's sync calls, both as trial totals and for the single slowest commit in that trial. Those three columns describe the same commit, so they can be compared with its `max_ns`. The tree sync columns are zero because checkpoint syncs are outside the timed commit. Regular writes do not collect these timings. Record the temporary directory's filesystem and storage device with saved results.
+Use the [repository’s Security tab](https://github.com/justciphertv/PinDB/security) to report a suspected vulnerability privately if GitHub offers that option. Keep vulnerability details, credentials, and sensitive data out of public issues.
 
-Run the automatic commit queue with one, two, and eight submitting threads.
+## License and ownership
 
-```sh
-cargo run --release -p pincore --example pinbench --locked --offline -- --queue > pinbench-queue.csv
-```
+PinDB is developed and maintained by **Hive Foundry LLC**. The core is distributed under the [Mozilla Public License 2.0](LICENSE).
 
-Each producer waits for its preceding write before submitting another. Each trial issues the same 104 single-key transactions. The benchmark times request latency through acknowledgment and checks the persisted values and commit sequence after each trial. It rotates the writer-count order between trials and excludes worker startup, recovery checks, and checkpoints from the timed interval.
-
-Pass `--smoke` after the argument separator to run the small fixture for any mode. CI checks all three modes without timing thresholds.
-
-### Windows direct journal experiment
-
-Build with `--features windows-direct-journal` to use aligned, unbuffered write-through updates to the recovery journal on Windows. The journal file layout and WAL ordering are unchanged. Journal creation and recovery still explicitly flush when needed. This experiment targets local NTFS and storage that honors write-through requests. The default build uses a buffered write followed by a flush.
-
-```sh
-cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --queue
-```
-
-For the profiled WAL workload, the existing journal sync CSV columns measure the aligned slot write in this mode. They measure the explicit flush in the default mode.
-
-## Design
-
-- [Master engineering specification](pindb.md)
-- [Product ecosystem](product-eco.md)
-- [Prototype page layout](specs/prototype-page.md)
-- [Prototype WAL batch layout](specs/wal-batch.md)
-- [Slotted page and B+ tree node layout](specs/btree-node.md)
-- [Storage foundation decision](docs/adr/0001-storage-foundation.md)
-- [Page reclamation decision](docs/adr/0002-page-reclamation.md)
-
-PinDB core is available under the [Mozilla Public License 2.0](LICENSE).
+<p align="center"><sub>PinDB · Hive Foundry LLC</sub></p>

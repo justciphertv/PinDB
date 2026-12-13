@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="24" viewBox="0 0 108 24" role="img" aria-labelledby="title desc">
+  <title id="title">License MPL-2.0</title>
+  <desc id="desc">License MPL-2.0.</desc>
+  <rect x=".5" y=".5" width="107" height="23" rx="5" fill="#192734" stroke="#627382"/>
+  <path d="M44 1v22" stroke="#627382"/>
+  <g font-family="system-ui, 'Segoe UI', sans-serif" text-anchor="middle" font-size="11" font-weight="600">
+    <text x="22" y="16" fill="#cfdae1">License</text>
+    <text x="76" y="16" fill="#e4edf0">MPL-2.0</text>
+  </g>
+</svg>

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="222" viewBox="0 0 880 222" role="img" aria-labelledby="title desc">
+  <title id="title">PinDB</title>
+  <desc id="desc">The PinDB wordmark centered in a deep navy panel with a minimal storage-page motif.</desc>
+  <rect x="1" y="1" width="878" height="220" rx="15" fill="#0c1724" stroke="#536978" stroke-width="2"/>
+  <g fill="none" stroke="#223744" stroke-width="1.5">
+    <path d="M40 52h86l24 24h32M40 170h86l24-24h32M698 76h32l24-24h86M698 146h32l24 24h86"/>
+    <path d="M40 111h130m540 0h130"/>
+  </g>
+  <g fill="#345e5c"><circle cx="182" cy="76" r="3"/><circle cx="182" cy="146" r="3"/><circle cx="698" cy="76" r="3"/><circle cx="698" cy="146" r="3"/></g>
+  <g transform="translate(200 44) scale(2.13)"><g fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 16 30 5l23 11-23 11Z" fill="#142b31" stroke="#61d8b2" stroke-width="2.8"/>
+  <path d="m7 27 23 11 23-11M7 38l23 11 23-11" stroke="#61d8b2" stroke-width="2.8"/>
+  <path d="M30 12v8m-4-4h8" stroke="#a6f1d9" stroke-width="2.2"/>
+</g><g fill="none" stroke="#f3f7fa" stroke-width="5.7" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M72 44V10h13c7 0 11 4 11 10s-4 10-11 10H72m37-8v22m0-34v.1m14 34V22m0 8c0-5 5-9 10-9 6 0 10 4 10 10v13"/>
+  <path d="M157 10h10c11 0 17 7 17 17s-6 17-17 17h-10Zm40 0h12c6 0 10 3 10 8s-4 9-10 9h-12m0 0h13c7 0 11 4 11 9s-4 8-11 8h-13V10"/>
+</g></g>
+  <text x="440" y="185" fill="#a9bac5" text-anchor="middle" font-family="system-ui, Segoe UI, sans-serif" font-size="19" font-weight="600" letter-spacing="3">HIVE FOUNDRY LLC</text>
+</svg>

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="140" height="24" viewBox="0 0 140 24" role="img" aria-labelledby="title desc">
+  <title id="title">Stage In development</title>
+  <desc id="desc">Stage In development.</desc>
+  <rect x=".5" y=".5" width="139" height="23" rx="5" fill="#192734" stroke="#627382"/>
+  <path d="M41 1v22" stroke="#627382"/>
+  <g font-family="system-ui, 'Segoe UI', sans-serif" text-anchor="middle" font-size="11" font-weight="600">
+    <text x="20.5" y="16" fill="#cfdae1">Stage</text>
+    <text x="90.5" y="16" fill="#a3e6d1">In development</text>
+  </g>
+</svg>
