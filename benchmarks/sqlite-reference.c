@@ -11,8 +11,9 @@
 #include <string.h>
 
 static int owned_results;
+static unsigned rows = 16384;
 
-enum { ROWS = 16384, UPDATES = 104, TRIALS = 7, KEY_BYTES = 4, VALUE_BYTES = 64 };
+enum { UPDATES = 104, TRIALS = 7, KEY_BYTES = 4, VALUE_BYTES = 64 };
 typedef unsigned char Key[KEY_BYTES];
 typedef unsigned char Value[VALUE_BYTES];
 
@@ -111,9 +112,11 @@ static void verify_value(sqlite3_stmt *stmt, int column, const Value wanted) {
 static void seed(sqlite3 *db) {
     execute(db, "CREATE TABLE storage (k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID");
     sqlite3_stmt *insert = prepare(db, "INSERT INTO storage VALUES (?1, ?2)");
-    for (unsigned first = 0; first < ROWS; first += 256) {
+    const unsigned batch_rows = rows > 1000000 ? 32768 : (rows > 16384 ? 8192 : 256);
+    for (unsigned first = 0; first < rows; first += batch_rows) {
+        const unsigned end = rows - first < batch_rows ? rows : first + batch_rows;
         execute(db, "BEGIN IMMEDIATE");
-        for (unsigned row = first; row < first + 256; row++) {
+        for (unsigned row = first; row < end; row++) {
             Key key;
             Value value;
             row_key(row, key);
@@ -124,7 +127,7 @@ static void seed(sqlite3 *db) {
     }
     finish(db, insert);
     sqlite3_stmt *scan = prepare(db, "SELECT k, v FROM storage ORDER BY k");
-    for (unsigned row = 0; row < ROWS; row++) {
+    for (unsigned row = 0; row < rows; row++) {
         Key key;
         Value value;
         row_key(row, key);
@@ -222,11 +225,11 @@ static void read_trials(sqlite3 *db, LONGLONG frequency) {
     static uint64_t durations[POINT_COUNT];
     uint64_t seed_value = 91731;
     for (unsigned i = 0; i < POINT_COUNT; i++) {
-        row_key(draw(&seed_value, ROWS), point_keys[i]);
+        row_key(draw(&seed_value, rows), point_keys[i]);
         point_keys[i][KEY_BYTES - 1] |= (unsigned char)(i % 2);
     }
     for (unsigned i = 0; i < SCANS; i++) {
-        const unsigned start = draw(&seed_value, ROWS - SCAN_WIDTH + 1);
+        const unsigned start = draw(&seed_value, rows - SCAN_WIDTH + 1);
         row_key(start, scan_keys[i][0]);
         row_key(start + SCAN_WIDTH, scan_keys[i][1]);
     }
@@ -280,7 +283,7 @@ static void resource_workload(sqlite3 *db, const char *path) {
     for (unsigned index = 0; index < UPDATES; index++) {
         Key key;
         Value value;
-        row_key(index * ROWS / UPDATES, key);
+        row_key(index * rows / UPDATES, key);
         row_value(key, value);
         value[VALUE_BYTES - 1] = 1;
         execute(db, "BEGIN IMMEDIATE");
@@ -326,7 +329,7 @@ static void wait_one(HANDLE signal) {
 }
 
 static void update_row(unsigned index, unsigned marker, Key key, Value value) {
-    row_key(index * ROWS / UPDATES, key);
+    row_key(index * rows / UPDATES, key);
     row_value(key, value);
     value[VALUE_BYTES - 1] = (unsigned char)marker;
 }
@@ -394,7 +397,9 @@ static void verify_after_reopen(const char *path, unsigned marker) {
         expect(db, sqlite3_clear_bindings(lookup), SQLITE_OK, "clear lookup");
     }
     finish(db, lookup);
-    check_setting(db, "SELECT count(*) FROM storage", "16384");
+    char count[32];
+    (void)snprintf(count, sizeof(count), "%u", rows);
+    check_setting(db, "SELECT count(*) FROM storage", count);
     checkpoint(db);
     expect(db, sqlite3_close(db), SQLITE_OK, "close after checkpoint");
 }
@@ -458,7 +463,13 @@ static void concurrent_workload(const char *path, LONGLONG frequency, int manage
     }
 }
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && argc != 4) return 2;
+    if (argc == 4) {
+        char *end = NULL;
+        const unsigned long requested = strtoul(argv[3], &end, 10);
+        if (!end || *end || requested < UPDATES || requested > 100000000UL) return 2;
+        rows = (unsigned)requested;
+    }
     LARGE_INTEGER frequency;
     if (!QueryPerformanceFrequency(&frequency)) return 1;
     fprintf(stderr, "SQLite %s, %s\n", sqlite3_libversion(), sqlite3_sourceid());
