@@ -153,7 +153,7 @@ impl BTree {
 
     fn read_leaf<'cache, P: TreePager>(
         self,
-        pager: &P,
+        pager: &'cache P,
         cache: Option<&'cache NodeCache>,
         resolve: Option<NodeResolver<P>>,
         key: Option<&[u8]>,
@@ -953,7 +953,7 @@ fn lock_cache<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-enum ReadNode<'cache> {
+pub(crate) enum ReadNode<'cache> {
     Owned(Node),
     Shared(Arc<Node>),
     Root(&'cache Arc<Node>),
@@ -971,17 +971,17 @@ impl Deref for ReadNode<'_> {
     }
 }
 
-pub(crate) type NodeResolver<P> = fn(&P, PageRef, bool) -> PagerResult<P, Arc<Node>>;
+pub(crate) type NodeResolver<P> = for<'a> fn(&'a P, PageRef, bool) -> PagerResult<P, ReadNode<'a>>;
 
 fn load_read_node<'cache, P: TreePager>(
-    pager: &P,
+    pager: &'cache P,
     cache: Option<&'cache NodeCache>,
     resolve: Option<NodeResolver<P>>,
     page: PageRef,
     admit: bool,
 ) -> PagerResult<P, ReadNode<'cache>> {
     if let Some(resolve) = resolve {
-        return resolve(pager, page, admit).map(ReadNode::Shared);
+        return resolve(pager, page, admit);
     }
     match cache {
         Some(cache) => cache.load_with_admission(pager, page, admit),
@@ -1076,7 +1076,7 @@ impl Node {
         Ok(node)
     }
 
-    fn decode(payload: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(payload: &[u8]) -> Result<Self> {
         let header = payload
             .first_chunk::<NODE_HEADER_SIZE>()
             .filter(|_| payload.len() == MAX_PAYLOAD_SIZE)
@@ -1125,7 +1125,7 @@ impl Node {
         Ok(node)
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut payload = Vec::with_capacity(MAX_PAYLOAD_SIZE);
         payload.push(if self.is_leaf() { LEAF } else { INTERIOR });
         payload.push(0);

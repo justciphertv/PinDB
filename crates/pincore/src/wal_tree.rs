@@ -899,8 +899,11 @@ impl WalTree {
     }
 
     pub(crate) fn shared_read_parts(
-        &self,
+        &mut self,
     ) -> Result<(BTree, crate::file_pages::SnapshotFile, u64, usize), WalTreeError> {
+        // The coordinator uses the staged pager for writes. Release any
+        // nodes populated before ownership transferred to the shared manager.
+        self.read_cache = NodeCache::new(self.tree.root());
         Ok((
             self.tree,
             self.pager.snapshot_file()?,
@@ -909,11 +912,17 @@ impl WalTree {
         ))
     }
 
-    pub(crate) fn shared_before_image(
+    pub(crate) fn shared_page_slots(&self) -> u64 {
+        self.pager.physical_slots()
+    }
+
+    pub(crate) fn shared_before_node(
         &self,
         id: pindb_types::PageId,
-    ) -> Result<Option<crate::format::PageImage>, WalTreeError> {
-        Ok(self.pager.before_image(id)?)
+    ) -> Result<Option<(pindb_types::PageGeneration, crate::btree::Node)>, WalTreeError> {
+        Ok(self.pager.before_image(id, |generation, payload| {
+            Ok((generation, crate::btree::Node::decode(payload)?))
+        })?)
     }
 
     pub(crate) fn publish_shared_group(

@@ -9,22 +9,22 @@ use std::{
     ops::Bound,
     path::Path,
     sync::{
-        Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
 };
 
-use pindb_types::{Error, PageId};
+use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
     btree::{
         BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, MAX_KEY_SIZE,
-        MAX_VALUE_SIZE, Node, NodeCache, read_node,
+        MAX_VALUE_SIZE, Node, NodeCache, ReadNode,
     },
     file_pages::{FilePageError, SnapshotFile},
-    format::{PAGE_SIZE, PageImage, decode_page},
+    format::{PAGE_SIZE, decode_page},
     pager::{PageRef, TreePager},
     wal_file::{WalCheckpoint, WalFileError, WalStart},
     wal_tree::{MAX_GROUP_COMMITS, WalMutation, WalTree, WalTreeError, WalWriteBatch},
@@ -67,6 +67,7 @@ pub enum DatabaseError {
     /// No durable write was attempted for this transaction.
     Conflict,
     HistoryFull,
+    SnapshotBusy,
     TransactionLimit,
     WriteLimit,
     QueueFull,
@@ -82,6 +83,7 @@ impl fmt::Display for DatabaseError {
             Self::Storage(error) => error.fmt(f),
             Self::Conflict => f.write_str("a newer transaction wrote the same key"),
             Self::HistoryFull => f.write_str("snapshot history budget exhausted"),
+            Self::SnapshotBusy => f.write_str("snapshot admission is paused for a bounded commit"),
             Self::TransactionLimit => f.write_str("active transaction or identifier limit reached"),
             Self::WriteLimit => f.write_str("transaction write-set or range-result limit reached"),
             Self::QueueFull => f.write_str("transaction queue is full"),
@@ -182,8 +184,23 @@ impl Database {
         Self::from_tree(WalTree::open(tree, wal, max_pages, start)?, config)
     }
 
+    /// Repairs a provably unacknowledged WAL tail as part of opening.
+    pub fn open_repairing_tail(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+    ) -> Result<Self, DatabaseError> {
+        validate_config(config)?;
+        Self::from_tree(
+            WalTree::open_repairing_tail(tree, wal, max_pages, start)?,
+            config,
+        )
+    }
+
     /// Transfers exclusive ownership of an initialized or recovered WalTree.
-    pub fn from_tree(tree: WalTree, config: TransactionConfig) -> Result<Self, DatabaseError> {
+    pub fn from_tree(mut tree: WalTree, config: TransactionConfig) -> Result<Self, DatabaseError> {
         validate_config(config)?;
         let (btree, file, sequence, pages) = tree.shared_read_parts()?;
         let cache = NodeCache::with_config(btree.root(), config.buffer_pool)
@@ -192,6 +209,9 @@ impl Database {
             btree,
             file,
             historical_reads: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            #[cfg(test)]
+            publication_hook: std::sync::Mutex::new(None),
             current: RwLock::new(History {
                 sequence,
                 pages,
@@ -204,8 +224,8 @@ impl Database {
                 retired: VecDeque::new(),
                 bytes: 0,
                 pending_bytes: 0,
+                pause_admission: false,
                 reclaimed: 0,
-                healthy: true,
             }),
         });
         let (commands, pending) = sync_channel(config.max_pending_writes);
@@ -248,8 +268,11 @@ impl Database {
     fn begin(&self, write: bool) -> Result<ReadTransaction, DatabaseError> {
         let read = &self.shared.read;
         let mut state = read.write()?;
-        if !state.healthy {
+        if read.failed.load(Ordering::Acquire) {
             return Err(DatabaseError::Closed);
+        }
+        if state.pause_admission {
+            return Err(DatabaseError::SnapshotBusy);
         }
         if state.readers + state.writers >= self.shared.config.max_active_transactions {
             return Err(DatabaseError::TransactionLimit);
@@ -264,6 +287,7 @@ impl Database {
         Ok(ReadTransaction {
             pager: SnapshotPager {
                 read: Arc::clone(read),
+                root: OnceLock::new(),
                 sequence,
                 pages,
                 write,
@@ -346,6 +370,9 @@ struct ReadState {
     btree: BTree,
     file: SnapshotFile,
     historical_reads: AtomicU64,
+    failed: AtomicBool,
+    #[cfg(test)]
+    publication_hook: std::sync::Mutex<Option<PublicationHook>>,
     current: RwLock<History>,
 }
 
@@ -366,13 +393,27 @@ struct History {
     active: BTreeMap<u64, usize>,
     readers: usize,
     writers: usize,
-    prior: BTreeMap<(PageId, u64), Box<PageImage>>,
+    prior: BTreeMap<(PageId, u64), RetainedNode>,
     keys: BTreeMap<Arc<[u8]>, u64>,
     retired: VecDeque<(u64, Retired)>,
     bytes: usize,
     pending_bytes: usize,
+    pause_admission: bool,
     reclaimed: u64,
-    healthy: bool,
+}
+
+struct RetainedNode {
+    generation: PageGeneration,
+    image: Arc<Node>,
+}
+
+impl RetainedNode {
+    fn node(&self, page: PageRef) -> Result<&Arc<Node>, FilePageError> {
+        if self.generation != page.generation() {
+            return Err(Error::StalePage(page.id()).into());
+        }
+        Ok(&self.image)
+    }
 }
 
 enum Retired {
@@ -395,7 +436,7 @@ impl History {
         self.reclaim(GC_BUDGET);
     }
 
-    fn prior(&self, page: PageRef, sequence: u64) -> Option<&PageImage> {
+    fn prior(&self, page: PageRef, sequence: u64) -> Option<&RetainedNode> {
         if sequence == self.sequence {
             return None;
         }
@@ -405,7 +446,7 @@ impl History {
                 Bound::Included((page.id(), u64::MAX)),
             ))
             .next()
-            .map(|(_, image)| image.as_ref())
+            .map(|(_, image)| image)
     }
 
     fn reclaim(&mut self, limit: usize) -> usize {
@@ -511,6 +552,7 @@ impl ReadCursor<'_> {
 
 struct SnapshotPager {
     read: Arc<ReadState>,
+    root: OnceLock<Arc<Node>>,
     sequence: u64,
     pages: usize,
     write: bool,
@@ -525,28 +567,36 @@ impl Drop for SnapshotPager {
 }
 
 impl SnapshotPager {
-    fn resolve(&self, page: PageRef, admit: bool) -> Result<Arc<Node>, FilePageError> {
+    fn resolve(&self, page: PageRef, admit: bool) -> Result<ReadNode<'_>, FilePageError> {
+        if page == self.read.btree.root() {
+            if self.read.failed.load(Ordering::Acquire) {
+                return Err(FilePageError::NeedsReopen);
+            }
+            if let Some(node) = self.root.get() {
+                return Ok(ReadNode::Root(node));
+            }
+            let node = self.load(page, admit)?;
+            return Ok(ReadNode::Root(self.root.get_or_init(|| node)));
+        }
+        self.load(page, admit).map(ReadNode::Shared)
+    }
+
+    fn load(&self, page: PageRef, admit: bool) -> Result<Arc<Node>, FilePageError> {
         let state = self.read.read()?;
-        if !state.healthy {
+        if self.read.failed.load(Ordering::Acquire) {
             return Err(FilePageError::NeedsReopen);
         }
-        let prior = state.prior(page, self.sequence);
-        let pager = ImageReader {
-            file: &self.read.file,
-            prior,
-        };
-        if prior.is_some() {
+        if let Some(prior) = state.prior(page, self.sequence) {
             self.read.historical_reads.fetch_add(1, Ordering::Relaxed);
-            return read_node(&pager, page).map(Arc::new);
+            return Ok(Arc::clone(prior.node(page)?));
         }
-        state.cache.load_guard(&pager, page, admit)
+        state
+            .cache
+            .load_guard(&ImageReader(&self.read.file), page, admit)
     }
 }
 
-struct ImageReader<'a> {
-    file: &'a SnapshotFile,
-    prior: Option<&'a PageImage>,
-}
+struct ImageReader<'a>(&'a SnapshotFile);
 
 macro_rules! read_only_pager {
     () => {
@@ -582,12 +632,7 @@ impl TreePager for ImageReader<'_> {
         page: PageRef,
         decode: impl FnOnce(&[u8]) -> pindb_types::Result<T>,
     ) -> Result<T, FilePageError> {
-        if let Some(image) = self.prior {
-            return Ok(decode(
-                decode_page(image, page.id(), page.generation())?.payload,
-            )?);
-        }
-        let image = self.file.read_image(page.id())?;
+        let image = self.0.read_image(page.id())?;
         Ok(decode(
             decode_page(&image, page.id(), page.generation())?.payload,
         )?)
@@ -607,14 +652,13 @@ impl TreePager for SnapshotPager {
         decode: impl FnOnce(&[u8]) -> pindb_types::Result<T>,
     ) -> Result<T, FilePageError> {
         let state = self.read.read()?;
-        if !state.healthy {
+        if self.read.failed.load(Ordering::Acquire) {
             return Err(FilePageError::NeedsReopen);
         }
-        ImageReader {
-            file: &self.read.file,
-            prior: state.prior(page, self.sequence),
+        if let Some(prior) = state.prior(page, self.sequence) {
+            return Ok(decode(&prior.node(page)?.encode())?);
         }
-        .read_with(page, decode)
+        ImageReader(&self.read.file).read_with(page, decode)
     }
 }
 
@@ -906,22 +950,20 @@ fn maintenance<T>(
     read: &ReadState,
     operation: impl FnOnce() -> Result<T, WalTreeError>,
 ) -> Result<T, DatabaseError> {
-    if !read.read()?.healthy {
+    if read.failed.load(Ordering::Acquire) {
         return Err(DatabaseError::Closed);
     }
     operation().map_err(|error| {
         // Tree sync or an uncertain generation change can poison the writer.
         // Close the shared view conservatively until the files are reopened.
-        if let Ok(mut state) = read.write() {
-            state.healthy = false;
-        }
+        read.failed.store(true, Ordering::Release);
         error.into()
     })
 }
 
 fn select_requests(read: &ReadState, group: &[WriteRequest]) -> Result<Vec<usize>, DatabaseError> {
     let state = read.read()?;
-    if !state.healthy {
+    if read.failed.load(Ordering::Acquire) {
         return Err(DatabaseError::Closed);
     }
     let mut earlier = BTreeSet::new();
@@ -988,40 +1030,73 @@ fn commit_group(
         return Ok(outcomes);
     };
 
-    // Capture only the live images that will be displaced. This step reads
-    // the old tree while its committed state is still available to readers.
+    // Reserve space before allocating any historical images. This upper bound
+    // also charges overwritten free slots, which cannot be reached by a snapshot.
+    let slots = tree.shared_page_slots();
+    let page_count = stage
+        .frames()
+        .filter(|frame| frame.id.get() <= slots)
+        .count();
+    let key_charge = selected
+        .iter()
+        .zip(&sequences)
+        .filter(|(_, sequence)| sequence.is_some())
+        .flat_map(|(&index, _)| group[index].writes.keys())
+        .try_fold(0usize, |bytes, key| {
+            bytes.checked_add(KEY_CHARGE + key.len())
+        });
+    let worst_case =
+        key_charge.and_then(|keys| page_count.checked_mul(PAGE_CHARGE)?.checked_add(keys));
+    let reservation = HistoryReservation::new(read, worst_case, limit, group.len())?;
+
     let mut before = Vec::new();
-    let mut charge = 0usize;
-    for frame in stage.frames() {
-        if let Some(image) = tree.shared_before_image(frame.id)? {
-            charge = add_charge(charge, PAGE_CHARGE, limit)?;
-            before.push((frame.id, Box::new(image)));
-        }
-    }
     let mut keys = Vec::new();
-    for (&index, sequence) in selected.iter().zip(&sequences) {
-        if sequence.is_some() {
-            for key in group[index].writes.keys() {
-                charge = add_charge(charge, KEY_CHARGE + key.len(), limit)?;
-                keys.push(Arc::<[u8]>::from(key.as_slice()));
+    let mut charge = 0usize;
+    if reservation.retain {
+        for frame in stage.frames() {
+            if let Some((generation, node)) = tree.shared_before_node(frame.id)? {
+                charge += PAGE_CHARGE;
+                before.push((
+                    frame.id,
+                    RetainedNode {
+                        generation,
+                        image: Arc::new(node),
+                    },
+                ));
             }
         }
-    }
-    {
-        let mut state = read.write()?;
-        state.reclaim(GC_BUDGET);
-        add_charge(state.bytes, charge, limit)?;
-        state.pending_bytes = charge;
+        for (&index, sequence) in selected.iter().zip(&sequences) {
+            if sequence.is_some() {
+                for key in group[index].writes.keys() {
+                    charge += KEY_CHARGE + key.len();
+                    keys.push(Arc::<[u8]>::from(key.as_slice()));
+                }
+            }
+        }
     }
 
     let persisted = tree.publish_shared_group(wal, stage, |pager, stage| {
         // The physical page write and the visibility switch are indivisible
         // to page resolution and snapshot acquisition. WAL and journal I/O
         // already completed without taking this gate.
+        #[cfg(test)]
+        let hook = read.publication_hook.lock().unwrap().take();
+        #[cfg(test)]
+        let fail = hook.is_some_and(|hook| (hook.before)());
         let mut state = read.write()?;
         state.cache.invalidate(stage.frames().map(|frame| frame.id));
-        if let Err(error) = pager.publish(stage) {
-            state.healthy = false;
+        let result = pager.publish(stage);
+        #[cfg(test)]
+        let result = result.and_then(|()| {
+            if fail {
+                return Err(FilePageError::Io(std::io::Error::other(
+                    "injected pre-visibility failure",
+                )));
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            read.failed.store(true, Ordering::Release);
             return Err(error);
         }
         for (id, image) in before {
@@ -1034,6 +1109,7 @@ fn commit_group(
         }
         state.bytes += charge;
         state.pending_bytes = 0;
+        state.pause_admission = false;
         state.sequence = end;
         state.pages = pager.allocated_pages();
         Ok(())
@@ -1056,11 +1132,8 @@ fn commit_group(
                     | WalTreeError::BoundaryUpdateFailed { .. }
                     | WalTreeError::RecoveryRequired { .. }
             );
-            if let Ok(mut state) = read.write() {
-                state.pending_bytes = 0;
-                if uncertain {
-                    state.healthy = false;
-                }
+            if uncertain {
+                read.failed.store(true, Ordering::Release);
             }
             let error = Arc::new(error);
             for &index in &selected {
@@ -1075,305 +1148,50 @@ fn commit_group(
     Ok(outcomes)
 }
 
-fn add_charge(current: usize, additional: usize, limit: usize) -> Result<usize, DatabaseError> {
-    current
-        .checked_add(additional)
-        .filter(|total| *total <= limit)
-        .ok_or(DatabaseError::HistoryFull)
+/// The only writer can reserve at most one pending set. On pressure,
+/// a group that owns all existing pins may publish without retaining history.
+struct HistoryReservation<'a> {
+    read: &'a ReadState,
+    retain: bool,
+}
+
+impl<'a> HistoryReservation<'a> {
+    fn new(
+        read: &'a ReadState,
+        bytes: Option<usize>,
+        limit: usize,
+        group_pins: usize,
+    ) -> Result<Self, DatabaseError> {
+        let mut state = read.write()?;
+        state.reclaim(GC_BUDGET);
+        let mut retain = true;
+        if let Some(bytes) = bytes.filter(|&charge| charge <= limit - state.bytes) {
+            state.pending_bytes = bytes;
+        } else if state.readers + state.writers == group_pins {
+            // Every existing pin belongs to a request owned by this worker.
+            // Pause admission until the commit finishes or fails.
+            state.pause_admission = true;
+            retain = false;
+        } else {
+            return Err(DatabaseError::HistoryFull);
+        }
+        Ok(Self { read, retain })
+    }
+}
+
+impl Drop for HistoryReservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.read.write() {
+            state.pending_bytes = 0;
+            state.pause_admission = false;
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{file_pages::tests::TempFile, wal::WalIdentity, wal_file::WalPosition};
-    use std::ops::Bound::Unbounded;
-
-    fn files() -> (TempFile, TempFile, WalStart) {
-        let main = TempFile::new();
-        let mut wal = TempFile::new();
-        wal.track_extra(wal.path.with_file_name("pages.pin.boundary"));
-        wal.track_extra(wal.path.with_file_name("pages.pin.alternate"));
-        let start = WalStart {
-            identity: WalIdentity {
-                database_id: [89; 16],
-                epoch: 1,
-            },
-            position: WalPosition {
-                first_lsn: 1,
-                commit_sequence: 1,
-            },
-        };
-        (main, wal, start)
-    }
-
-    #[test]
-    fn snapshots_isolate_updates_and_checkpoints() {
-        let (main, wal, start) = files();
-        let db = Database::create(
-            &main.path,
-            &wal.path,
-            256,
-            start,
-            TransactionConfig::default(),
-        )
-        .unwrap();
-        let mut seed = db.begin_write().unwrap();
-        seed.put(b"a", b"old").unwrap();
-        seed.put(b"z", b"last").unwrap();
-        let sequence = seed.commit().unwrap().commit_sequence.unwrap();
-        let old = db.begin_read().unwrap();
-        assert_eq!(old.commit_sequence(), sequence);
-        let mut writer = db.begin_write().unwrap();
-        writer.put(b"a", b"new").unwrap();
-        writer.delete(b"z").unwrap();
-        writer.put(b"b", b"insert").unwrap();
-        assert_eq!(writer.get(b"a").unwrap().unwrap(), b"new");
-        assert_eq!(old.get(b"a").unwrap().unwrap(), b"old");
-        std::thread::scope(|scope| {
-            scope
-                .spawn(move || writer.commit().unwrap())
-                .join()
-                .unwrap();
-        });
-        db.checkpoint().unwrap();
-        let now = db.begin_read().unwrap();
-        assert!(now.get(b"z").unwrap().is_none());
-        assert_eq!(now.get(b"b").unwrap().unwrap(), b"insert");
-        let mut cursor = old.scan(Unbounded, Unbounded).unwrap();
-        assert_eq!(
-            cursor.next_entry().unwrap().unwrap(),
-            (&b"a"[..], &b"old"[..])
-        );
-        assert_eq!(
-            cursor.next_entry().unwrap().unwrap(),
-            (&b"z"[..], &b"last"[..])
-        );
-        assert!(cursor.next_entry().unwrap().is_none());
-    }
-
-    #[test]
-    fn first_committer_wins_even_through_aba_but_disjoint_writes_can_skew() {
-        let (main, wal, start) = files();
-        let db = Database::create(
-            &main.path,
-            &wal.path,
-            256,
-            start,
-            TransactionConfig::default(),
-        )
-        .unwrap();
-        let mut seed = db.begin_write().unwrap();
-        seed.put(b"x", b"1").unwrap();
-        seed.put(b"y", b"1").unwrap();
-        seed.commit().unwrap();
-
-        let mut stale = db.begin_write().unwrap();
-        let mut a = db.begin_write().unwrap();
-        let mut b = db.begin_write().unwrap();
-        assert_eq!(a.get(b"y").unwrap().unwrap(), b"1");
-        assert_eq!(b.get(b"x").unwrap().unwrap(), b"1");
-        a.put(b"x", b"0").unwrap();
-        b.put(b"y", b"0").unwrap();
-        a.commit().unwrap();
-        b.commit().unwrap();
-        let mut aba = db.begin_write().unwrap();
-        aba.put(b"x", b"1").unwrap();
-        aba.commit().unwrap();
-        stale.put(b"x", b"2").unwrap();
-        assert!(matches!(stale.commit(), Err(DatabaseError::Conflict)));
-
-        let latest = db.begin_read().unwrap();
-        assert_eq!(latest.get(b"x").unwrap().unwrap(), b"1");
-        assert_eq!(latest.get(b"y").unwrap().unwrap(), b"0");
-        let mut identical = db.begin_write().unwrap();
-        identical.put(b"x", b"1").unwrap();
-        assert_eq!(identical.commit().unwrap().commit_sequence, None);
-        assert_eq!(
-            db.stats().unwrap().commit_sequence,
-            latest.commit_sequence()
-        );
-    }
-
-    #[test]
-    fn savepoint_rollback_and_ordered_overlay_keep_private_writes() {
-        let (main, wal, start) = files();
-        let db = Database::create(
-            &main.path,
-            &wal.path,
-            256,
-            start,
-            TransactionConfig::default(),
-        )
-        .unwrap();
-        let mut seed = db.begin_write().unwrap();
-        for key in [b"", b"a" as &[u8], b"c", b"z"] {
-            seed.put(key, key).unwrap();
-        }
-        seed.commit().unwrap();
-        let mut edit = db.begin_write().unwrap();
-        edit.delete(b"a").unwrap();
-        edit.put(b"b", b"new").unwrap();
-        edit.put(b"c", b"changed").unwrap();
-        let scope: Result<(), DatabaseError> = edit.with_savepoint(|save| {
-            save.delete(b"b")?;
-            save.put(b"d", b"transient")?;
-            assert!(save.get(b"b")?.is_none());
-            Err(DatabaseError::Conflict)
-        });
-        assert!(scope.is_err());
-        let expected = [b"", b"b" as &[u8], b"c", b"z"];
-        let range = edit.range(Unbounded, Unbounded, 10).unwrap();
-        assert_eq!(
-            range.iter().map(|row| row.0.as_slice()).collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(range[2].1, b"changed");
-        let reader = db.begin_read().unwrap();
-        assert_eq!(reader.get(b"c").unwrap().unwrap(), b"c");
-        edit.cancel();
-        assert_eq!(db.begin_read().unwrap().get(b"a").unwrap().unwrap(), b"a");
-    }
-
-    #[test]
-    fn old_cursor_remains_structurally_valid_through_contraction_reuse_and_rotation() {
-        let (main, wal, start) = files();
-        let config = TransactionConfig {
-            buffer_pool: BufferPoolConfig {
-                memory_budget_bytes: 256 * 1024,
-                ..BufferPoolConfig::default()
-            },
-            ..TransactionConfig::default()
-        };
-        let db = Database::create(&main.path, &wal.path, 512, start, config).unwrap();
-        fn key(index: u16) -> [u8; 192] {
-            let mut key = [0xff; 192];
-            key[..2].copy_from_slice(&index.to_be_bytes());
-            key
-        }
-        let value = [23; 1500];
-        for batch in 0..8 {
-            let mut edit = db.begin_write().unwrap();
-            for index in batch * 50..batch * 50 + 50 {
-                edit.put(&key(index), &value).unwrap();
-            }
-            edit.commit().unwrap();
-        }
-        let original = db.begin_read().unwrap();
-        let mut scan = original
-            .scan(Unbounded, Unbounded)
-            .unwrap()
-            .without_sibling_admission();
-        assert_eq!(scan.next_entry().unwrap().unwrap().0, key(0));
-        for batch in 0..8 {
-            let mut edit = db.begin_write().unwrap();
-            for index in batch * 50..batch * 50 + 50 {
-                edit.delete(&key(index)).unwrap();
-            }
-            edit.commit().unwrap();
-        }
-        for batch in 0..8 {
-            let mut edit = db.begin_write().unwrap();
-            for index in batch * 50..batch * 50 + 50 {
-                edit.put(&key(400 + index), b"reuse").unwrap();
-            }
-            edit.commit().unwrap();
-        }
-        db.rotate_wal().unwrap();
-        for index in 1..400 {
-            assert_eq!(
-                scan.next_entry().unwrap().unwrap(),
-                (key(index).as_slice(), value.as_slice())
-            );
-        }
-        assert!(scan.next_entry().unwrap().is_none());
-        assert_eq!(original.get(&key(200)).unwrap().unwrap(), value);
-        let now = db.begin_read().unwrap();
-        assert!(now.get(&key(200)).unwrap().is_none());
-        assert_eq!(now.get(&key(600)).unwrap().unwrap(), b"reuse");
-        let held = db.stats().unwrap();
-        assert!(held.retained_pages >= 100 && held.historical_page_reads >= 100);
-        drop(now);
-        drop(original);
-        assert!(db.reclaim_versions(16_384).unwrap() > 0);
-        assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
-    }
-
-    #[test]
-    fn bounded_history_rejects_before_wal_and_releases_after_last_old_reader() {
-        let (main, wal, start) = files();
-        let config = TransactionConfig {
-            max_history_bytes: 2 * (PAGE_CHARGE + KEY_CHARGE + 1),
-            max_active_transactions: 2,
-            ..TransactionConfig::default()
-        };
-        let db = Database::create(&main.path, &wal.path, 128, start, config).unwrap();
-        let reader = db.begin_read().unwrap();
-        let write = |value: &[u8]| {
-            let mut edit = db.begin_write()?;
-            edit.put(b"k", value)?;
-            edit.commit()
-        };
-        let second_reader = db.begin_read().unwrap();
-        assert!(matches!(
-            db.begin_write(),
-            Err(DatabaseError::TransactionLimit)
-        ));
-        assert!(matches!(db.clone().shutdown(), Err(DatabaseError::InUse)));
-        drop(second_reader);
-        write(b"1").unwrap();
-        write(b"2").unwrap();
-        let before = db.stats().unwrap();
-        assert_eq!(before.retained_pages, 2);
-        assert!(matches!(write(b"3"), Err(DatabaseError::HistoryFull)));
-        assert_eq!(db.stats().unwrap().commit_sequence, before.commit_sequence);
-        assert!(reader.get(b"k").unwrap().is_none());
-        drop(reader);
-        assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
-        assert_eq!(
-            write(b"3").unwrap().commit_sequence,
-            Some(before.commit_sequence + 1)
-        );
-        db.shutdown().unwrap();
-        let reopened = Database::open(&main.path, &wal.path, 128, start, config).unwrap();
-        assert_eq!(
-            reopened.begin_read().unwrap().get(b"k").unwrap().unwrap(),
-            b"3"
-        );
-    }
-
-    #[test]
-    fn compact_wal_and_history_survive_checkpoint_then_reopen_current_tree() {
-        let (main, wal, start) = files();
-        let mut tree = WalTree::create(&main.path, &wal.path, 64, start).unwrap();
-        tree.enable_wal_deltas().unwrap();
-        let db = Database::from_tree(tree, TransactionConfig::default()).unwrap();
-        let old = db.begin_read().unwrap();
-        for byte in [1, 2, 3, 4] {
-            let mut edit = db.begin_write().unwrap();
-            edit.put(b"x", &[byte; 64]).unwrap();
-            edit.commit().unwrap();
-        }
-        assert!(old.get(b"x").unwrap().is_none());
-        let sequence = db.stats().unwrap().commit_sequence;
-        drop(old);
-        db.shutdown().unwrap();
-        assert!(
-            std::fs::read(&wal.path)
-                .unwrap()
-                .windows(4)
-                .any(|window| window == b"PNWD")
-        );
-        let reopened = Database::open(
-            &main.path,
-            &wal.path,
-            64,
-            start,
-            TransactionConfig::default(),
-        )
-        .unwrap();
-        let reader = reopened.begin_read().unwrap();
-        assert_eq!(reader.commit_sequence(), sequence);
-        assert_eq!(reader.get(b"x").unwrap().unwrap(), [4; 64]);
-        reopened.rotate_wal().unwrap();
-    }
+struct PublicationHook {
+    before: Box<dyn FnOnce() -> bool + Send>,
 }
+
+#[cfg(test)]
+mod tests;

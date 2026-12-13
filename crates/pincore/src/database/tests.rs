@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+use super::*;
+use crate::{file_pages::tests::TempFile, wal::WalIdentity, wal_file::WalPosition};
+use std::ops::Bound::Unbounded;
+
+fn files() -> (TempFile, TempFile, WalStart) {
+    let main = TempFile::new();
+    let mut wal = TempFile::new();
+    wal.track_extra(wal.path.with_file_name("pages.pin.boundary"));
+    wal.track_extra(wal.path.with_file_name("pages.pin.alternate"));
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [89; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    (main, wal, start)
+}
+
+#[test]
+fn snapshots_isolate_updates_and_checkpoints() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut seed = db.begin_write().unwrap();
+    seed.put(b"a", b"old").unwrap();
+    seed.put(b"z", b"last").unwrap();
+    let sequence = seed.commit().unwrap().commit_sequence.unwrap();
+    let old = db.begin_read().unwrap();
+    assert_eq!(old.commit_sequence(), sequence);
+    let mut writer = db.begin_write().unwrap();
+    writer.put(b"a", b"new").unwrap();
+    writer.delete(b"z").unwrap();
+    writer.put(b"b", b"insert").unwrap();
+    assert_eq!(writer.get(b"a").unwrap().unwrap(), b"new");
+    assert_eq!(old.get(b"a").unwrap().unwrap(), b"old");
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || writer.commit().unwrap())
+            .join()
+            .unwrap();
+    });
+    db.checkpoint().unwrap();
+    let now = db.begin_read().unwrap();
+    assert!(now.get(b"z").unwrap().is_none());
+    assert_eq!(now.get(b"b").unwrap().unwrap(), b"insert");
+    let mut cursor = old.scan(Unbounded, Unbounded).unwrap();
+    assert_eq!(
+        cursor.next_entry().unwrap().unwrap(),
+        (&b"a"[..], &b"old"[..])
+    );
+    assert_eq!(
+        cursor.next_entry().unwrap().unwrap(),
+        (&b"z"[..], &b"last"[..])
+    );
+    assert!(cursor.next_entry().unwrap().is_none());
+}
+
+#[test]
+fn first_committer_wins_even_through_aba_but_disjoint_writes_can_skew() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut seed = db.begin_write().unwrap();
+    seed.put(b"x", b"1").unwrap();
+    seed.put(b"y", b"1").unwrap();
+    seed.commit().unwrap();
+
+    let mut stale = db.begin_write().unwrap();
+    let mut a = db.begin_write().unwrap();
+    let mut b = db.begin_write().unwrap();
+    assert_eq!(a.get(b"y").unwrap().unwrap(), b"1");
+    assert_eq!(b.get(b"x").unwrap().unwrap(), b"1");
+    a.put(b"x", b"0").unwrap();
+    b.put(b"y", b"0").unwrap();
+    a.commit().unwrap();
+    b.commit().unwrap();
+    let mut aba = db.begin_write().unwrap();
+    aba.put(b"x", b"1").unwrap();
+    aba.commit().unwrap();
+    stale.put(b"x", b"2").unwrap();
+    assert!(matches!(stale.commit(), Err(DatabaseError::Conflict)));
+
+    let latest = db.begin_read().unwrap();
+    assert_eq!(latest.get(b"x").unwrap().unwrap(), b"1");
+    assert_eq!(latest.get(b"y").unwrap().unwrap(), b"0");
+    let mut identical = db.begin_write().unwrap();
+    identical.put(b"x", b"1").unwrap();
+    assert_eq!(identical.commit().unwrap().commit_sequence, None);
+    assert_eq!(
+        db.stats().unwrap().commit_sequence,
+        latest.commit_sequence()
+    );
+}
+
+#[test]
+fn savepoint_rollback_and_ordered_overlay_keep_private_writes() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut seed = db.begin_write().unwrap();
+    for key in [b"", b"a" as &[u8], b"c", b"z"] {
+        seed.put(key, key).unwrap();
+    }
+    seed.commit().unwrap();
+    let mut edit = db.begin_write().unwrap();
+    edit.delete(b"a").unwrap();
+    edit.put(b"b", b"new").unwrap();
+    edit.put(b"c", b"changed").unwrap();
+    let scope: Result<(), DatabaseError> = edit.with_savepoint(|save| {
+        save.delete(b"b")?;
+        save.put(b"d", b"transient")?;
+        assert!(save.get(b"b")?.is_none());
+        Err(DatabaseError::Conflict)
+    });
+    assert!(scope.is_err());
+    let expected = [b"", b"b" as &[u8], b"c", b"z"];
+    let range = edit.range(Unbounded, Unbounded, 10).unwrap();
+    assert_eq!(
+        range.iter().map(|row| row.0.as_slice()).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(range[2].1, b"changed");
+    let reader = db.begin_read().unwrap();
+    assert_eq!(reader.get(b"c").unwrap().unwrap(), b"c");
+    edit.cancel();
+    assert_eq!(db.begin_read().unwrap().get(b"a").unwrap().unwrap(), b"a");
+}
+
+#[test]
+fn old_cursor_remains_structurally_valid_through_contraction_reuse_and_rotation() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig {
+        buffer_pool: BufferPoolConfig {
+            memory_budget_bytes: 256 * 1024,
+            ..BufferPoolConfig::default()
+        },
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 512, start, config).unwrap();
+    fn key(index: u16) -> [u8; 192] {
+        let mut key = [0xff; 192];
+        key[..2].copy_from_slice(&index.to_be_bytes());
+        key
+    }
+    let value = [23; 1500];
+    for batch in 0..8 {
+        let mut edit = db.begin_write().unwrap();
+        for index in batch * 50..batch * 50 + 50 {
+            edit.put(&key(index), &value).unwrap();
+        }
+        edit.commit().unwrap();
+    }
+    let original = db.begin_read().unwrap();
+    let mut scan = original
+        .scan(Unbounded, Unbounded)
+        .unwrap()
+        .without_sibling_admission();
+    assert_eq!(scan.next_entry().unwrap().unwrap().0, key(0));
+    for batch in 0..8 {
+        let mut edit = db.begin_write().unwrap();
+        for index in batch * 50..batch * 50 + 50 {
+            edit.delete(&key(index)).unwrap();
+        }
+        edit.commit().unwrap();
+    }
+    for batch in 0..8 {
+        let mut edit = db.begin_write().unwrap();
+        for index in batch * 50..batch * 50 + 50 {
+            edit.put(&key(400 + index), b"reuse").unwrap();
+        }
+        edit.commit().unwrap();
+    }
+    db.rotate_wal().unwrap();
+    for index in 1..400 {
+        assert_eq!(
+            scan.next_entry().unwrap().unwrap(),
+            (key(index).as_slice(), value.as_slice())
+        );
+    }
+    assert!(scan.next_entry().unwrap().is_none());
+    assert_eq!(original.get(&key(200)).unwrap().unwrap(), value);
+    let now = db.begin_read().unwrap();
+    assert!(now.get(&key(200)).unwrap().is_none());
+    assert_eq!(now.get(&key(600)).unwrap().unwrap(), b"reuse");
+    let held = db.stats().unwrap();
+    assert!(held.retained_pages >= 100 && held.historical_page_reads >= 100);
+    drop(now);
+    drop(original);
+    assert!(db.reclaim_versions(16_384).unwrap() > 0);
+    assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
+}
+
+#[test]
+fn bounded_history_rejects_before_wal_and_releases_after_last_old_reader() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig {
+        max_history_bytes: 2 * (PAGE_CHARGE + KEY_CHARGE + 1),
+        max_active_transactions: 2,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 128, start, config).unwrap();
+    let reader = db.begin_read().unwrap();
+    let write = |value: &[u8]| {
+        let mut edit = db.begin_write()?;
+        edit.put(b"k", value)?;
+        edit.commit()
+    };
+    let second_reader = db.begin_read().unwrap();
+    assert!(matches!(
+        db.begin_write(),
+        Err(DatabaseError::TransactionLimit)
+    ));
+    assert!(matches!(db.clone().shutdown(), Err(DatabaseError::InUse)));
+    drop(second_reader);
+    write(b"1").unwrap();
+    write(b"2").unwrap();
+    let before = db.stats().unwrap();
+    assert_eq!(before.retained_pages, 2);
+    assert!(matches!(write(b"3"), Err(DatabaseError::HistoryFull)));
+    assert_eq!(db.stats().unwrap().commit_sequence, before.commit_sequence);
+    assert!(reader.get(b"k").unwrap().is_none());
+    drop(reader);
+    assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
+    assert_eq!(
+        write(b"3").unwrap().commit_sequence,
+        Some(before.commit_sequence + 1)
+    );
+    db.shutdown().unwrap();
+    let reopened = Database::open(&main.path, &wal.path, 128, start, config).unwrap();
+    assert_eq!(
+        reopened.begin_read().unwrap().get(b"k").unwrap().unwrap(),
+        b"3"
+    );
+}
+
+#[test]
+fn compact_wal_recovers_torn_root_without_snapshot_history() {
+    let (main, wal, start) = files();
+    let mut tree = WalTree::create(&main.path, &wal.path, 64, start).unwrap();
+    tree.enable_wal_deltas().unwrap();
+    let db = Database::from_tree(tree, TransactionConfig::default()).unwrap();
+    let old = db.begin_read().unwrap();
+    for byte in [1, 2, 3, 4] {
+        let mut edit = db.begin_write().unwrap();
+        edit.put(b"x", &[byte; 64]).unwrap();
+        edit.commit().unwrap();
+    }
+    assert!(old.get(b"x").unwrap().is_none());
+    let sequence = db.stats().unwrap().commit_sequence;
+    drop(old);
+    db.shutdown().unwrap();
+    assert!(
+        std::fs::read(&wal.path)
+            .unwrap()
+            .windows(4)
+            .any(|window| window == b"PNWD")
+    );
+    // Simulate a torn tree page after dropping every in-memory version.
+    // The compact suffix must use its persisted full WAL anchor to recover.
+    let mut image = std::fs::read(&main.path).unwrap();
+    image[crate::format::PAGE_SIZE + 128] ^= 0x80;
+    std::fs::write(&main.path, image).unwrap();
+    let reopened = Database::open(
+        &main.path,
+        &wal.path,
+        64,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let reader = reopened.begin_read().unwrap();
+    assert_eq!(reader.commit_sequence(), sequence);
+    assert_eq!(reader.get(b"x").unwrap().unwrap(), [4; 64]);
+    reopened.rotate_wal().unwrap();
+}
+
+fn submit(db: &Database, edit: WriteTransaction) -> Receiver<Result<CommitReceipt, DatabaseError>> {
+    let (reply, result) = sync_channel(1);
+    db.send(Command::Write(WriteRequest {
+        snapshot: edit.read.pager,
+        id: edit.id,
+        writes: edit.writes,
+        reply,
+    }))
+    .unwrap();
+    result
+}
+
+fn stop_before_publication(db: &Database) -> (Receiver<()>, SyncSender<()>) {
+    let (arrived, wait) = sync_channel(1);
+    let (resume, release) = sync_channel(1);
+    *db.shared.read.publication_hook.lock().unwrap() = Some(PublicationHook {
+        before: Box::new(move || {
+            arrived.send(()).unwrap();
+            release.recv().unwrap();
+            false
+        }),
+    });
+    (wait, resume)
+}
+
+#[test]
+fn snapshot_during_durable_group_observes_only_whole_publications() {
+    use std::time::Duration;
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let (stopped, resume) = stop_before_publication(&db);
+    let oldest = db.begin_read().unwrap();
+    let mut first = db.begin_write().unwrap();
+    first.put(b"first", b"published first").unwrap();
+    let first = submit(&db, first);
+    stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(db.begin_read().unwrap().get(b"first").unwrap().is_none());
+
+    let mut a = db.begin_write().unwrap();
+    let mut b = db.begin_write().unwrap();
+    a.put(b"a", b"first in group").unwrap();
+    b.put(b"b", b"second in group").unwrap();
+    let a = submit(&db, a);
+    let b = submit(&db, b);
+    let (stopped, next) = stop_before_publication(&db);
+    resume.send(()).unwrap();
+    let first = first
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+    let before_group = db.begin_read().unwrap();
+    assert_eq!(
+        before_group.commit_sequence(),
+        first.commit_sequence.unwrap()
+    );
+    assert!(before_group.get(b"a").unwrap().is_none());
+    assert!(before_group.get(b"b").unwrap().is_none());
+    next.send(()).unwrap();
+    let a = a.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    let b = b.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(a.commit_sequence.unwrap() + 1, b.commit_sequence.unwrap());
+    let now = db.begin_read().unwrap();
+    assert_eq!(now.commit_sequence(), b.commit_sequence.unwrap());
+    assert_eq!(now.get(b"a").unwrap().unwrap(), b"first in group");
+    assert_eq!(now.get(b"b").unwrap().unwrap(), b"second in group");
+    assert!(before_group.get(b"a").unwrap().is_none());
+    assert!(oldest.get(b"first").unwrap().is_none());
+}
+
+#[test]
+fn durable_publication_failure_is_unknown_and_recovers_without_versions() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = Database::create(&main.path, &wal.path, 256, start, config).unwrap();
+    let old = db.begin_read().unwrap();
+    assert!(old.get(b"key").unwrap().is_none());
+    *db.shared.read.publication_hook.lock().unwrap() = Some(PublicationHook {
+        before: Box::new(|| true),
+    });
+    let mut edit = db.begin_write().unwrap();
+    edit.put(b"key", b"durable").unwrap();
+    assert!(matches!(
+        edit.commit(),
+        Err(DatabaseError::OutcomeUnknown(Some(_)))
+    ));
+    assert!(matches!(db.begin_read(), Err(DatabaseError::Closed)));
+    assert!(old.get(b"key").is_err());
+    drop(old);
+    db.shutdown().unwrap();
+    let reopened = Database::open(&main.path, &wal.path, 256, start, config).unwrap();
+    assert_eq!(
+        reopened.begin_read().unwrap().get(b"key").unwrap().unwrap(),
+        b"durable"
+    );
+}
+
+#[test]
+fn oversized_reservation_pauses_only_new_snapshots_without_external_pins() {
+    use std::time::Duration;
+    let (main, wal, start) = files();
+    let config = TransactionConfig {
+        max_history_bytes: PAGE_CHARGE,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 256, start, config).unwrap();
+    let (stopped, resume) = stop_before_publication(&db);
+    let mut edit = db.begin_write().unwrap();
+    edit.put(b"key", b"bounded").unwrap();
+    let edit = submit(&db, edit);
+    stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(db.begin_read(), Err(DatabaseError::SnapshotBusy)));
+    assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
+    resume.send(()).unwrap();
+    edit.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(
+        db.begin_read().unwrap().get(b"key").unwrap().unwrap(),
+        b"bounded"
+    );
+}
+
+#[test]
+fn randomized_snapshots_match_reference_maps_while_writer_changes_keys() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut reference = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    let mut history = VecDeque::new();
+    let mut seed = 513u64;
+    for turn in 0..96u8 {
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..5 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = vec![(seed >> 32) as u8 % 32, 0, 255];
+            if seed >> 61 == 0 {
+                edit.delete(&key).unwrap();
+                reference.remove(&key);
+            } else {
+                let value = vec![turn, index];
+                edit.put(&key, &value).unwrap();
+                reference.insert(key, value);
+            }
+        }
+        edit.commit().unwrap();
+        if turn % 8 == 0 {
+            if history.len() == 4 {
+                history.pop_front();
+            }
+            history.push_back((db.begin_read().unwrap(), reference.clone()));
+            std::thread::scope(|scope| {
+                for (snapshot, reference) in &history {
+                    scope.spawn(move || {
+                        let mut cursor = snapshot.scan(Unbounded, Unbounded).unwrap();
+                        for (key, value) in reference {
+                            assert_eq!(
+                                cursor.next_entry().unwrap().unwrap(),
+                                (key.as_slice(), value.as_slice())
+                            );
+                        }
+                        assert!(cursor.next_entry().unwrap().is_none());
+                    });
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn readers_and_writer_overlap_without_torn_visibility() {
+    use std::sync::Barrier;
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Database>();
+    send_sync::<ReadTransaction>();
+
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut seed = db.begin_write().unwrap();
+    for key in [b"a", b"z"] {
+        seed.put(key, b"seed").unwrap();
+    }
+    seed.commit().unwrap();
+    let ready = Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                ready.wait();
+                for _ in 0..256 {
+                    let view = db.begin_read().unwrap();
+                    let first = view.get(b"a").unwrap();
+                    std::thread::yield_now();
+                    assert_eq!(first, view.get(b"z").unwrap());
+                }
+            });
+        }
+        ready.wait();
+        for generation in 0..64u8 {
+            let mut edit = db.begin_write().unwrap();
+            for key in [b"a", b"z"] {
+                edit.put(key, &[generation]).unwrap();
+            }
+            edit.commit().unwrap();
+        }
+    });
+}
+
+#[test]
+fn borrowed_point_can_reenter_writer_without_invalidating_its_bytes() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut seed = db.begin_write().unwrap();
+    seed.put(b"k", b"old").unwrap();
+    seed.commit().unwrap();
+    let old = db.begin_read().unwrap();
+    old.with_value(b"k", |bytes| {
+        let mut edit = db.begin_write().unwrap();
+        edit.put(b"k", b"new").unwrap();
+        edit.commit().unwrap();
+        assert_eq!(bytes, b"old");
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(db.begin_read().unwrap().get(b"k").unwrap().unwrap(), b"new");
+}
