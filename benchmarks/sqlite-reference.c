@@ -233,7 +233,7 @@ static void print_trial(const char *workload, unsigned trial, uint64_t *duration
            (unsigned long long)durations[operations - 1]);
 }
 
-static void read_trials(sqlite3 *db, LONGLONG frequency) {
+static void read_trials(sqlite3 *db, LONGLONG frequency, int transactional) {
     static Key point_keys[POINT_COUNT];
     static Key scan_keys[SCANS][2];
     static uint64_t durations[POINT_COUNT];
@@ -252,7 +252,13 @@ static void read_trials(sqlite3 *db, LONGLONG frequency) {
     for (unsigned i = 0; i < POINT_COUNT; i++) point(db, get, point_keys[i], i % 2 == 0);
     for (unsigned i = 0; i < SCANS; i++) range(db, scan, scan_keys[i]);
     puts("backend,workload,trial,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,p999_ns,max_ns");
+    sqlite3_stmt *begin = transactional ? prepare(db, "BEGIN") : NULL;
+    sqlite3_stmt *commit = transactional ? prepare(db, "COMMIT") : NULL;
     for (unsigned trial = 1; trial <= TRIALS; trial++) {
+        if (transactional) {
+            run(db, begin);
+            point(db, get, point_keys[0], 1);
+        }
         LONGLONG start = now();
         for (unsigned i = 0; i < POINT_COUNT; i++) {
             const LONGLONG one = now();
@@ -267,6 +273,24 @@ static void read_trials(sqlite3 *db, LONGLONG frequency) {
             durations[i] = ns(now() - one, frequency);
         }
         print_trial("range_32", trial, durations, SCANS, ns(now() - start, frequency));
+        if (transactional) {
+            run(db, commit);
+            start = now();
+            for (unsigned i = 0; i < POINT_COUNT; i++) {
+                const LONGLONG one = now();
+                run(db, begin);
+                /* A deferred BEGIN takes its snapshot at first read. */
+                point(db, get, point_keys[0], 1);
+                run(db, commit);
+                durations[i] = ns(now() - one, frequency);
+            }
+            print_trial("snapshot_acquire_touch_release", trial, durations, POINT_COUNT,
+                        ns(now() - start, frequency));
+        }
+    }
+    if (transactional) {
+        finish(db, begin);
+        finish(db, commit);
     }
     finish(db, get);
     finish(db, scan);
@@ -489,9 +513,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "SQLite %s, %s\n", sqlite3_libversion(), sqlite3_sourceid());
     sqlite3 *db = open_db(argv[2], 1);
     seed(db);
-    if (strcmp(argv[1], "--reads") == 0 || strcmp(argv[1], "--reads-owned") == 0) {
+    const int snapshot = strcmp(argv[1], "--snapshot-reads") == 0;
+    if (snapshot || strcmp(argv[1], "--reads") == 0 || strcmp(argv[1], "--reads-owned") == 0) {
         owned_results = strcmp(argv[1], "--reads-owned") == 0;
-        read_trials(db, frequency.QuadPart);
+        read_trials(db, frequency.QuadPart, snapshot);
     }
     else if (strcmp(argv[1], "--writers") == 0 || strcmp(argv[1], "--writer-queue") == 0) {
         expect(db, sqlite3_close(db), SQLITE_OK, "close seeded fixture");

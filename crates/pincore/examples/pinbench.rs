@@ -12,13 +12,17 @@ use std::{
     ops::Bound::{Excluded, Included, Unbounded},
     path::PathBuf,
     process,
-    sync::{Arc, Barrier, Mutex},
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use pincore::{
     btree::{BTree, BufferPoolConfig, BufferPoolPolicy, Entry},
+    database::{Database, DatabaseError, TransactionConfig},
     pager::MemoryPager,
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
@@ -560,6 +564,307 @@ fn run_scan_admission(config: Config) -> std::result::Result<(), Box<dyn Error>>
     Ok(())
 }
 
+fn run_transactions(
+    config: Config,
+    queries: &Workload,
+    mixed: Option<usize>,
+    pressure: bool,
+    scenarios: bool,
+) -> std::result::Result<(), Box<dyn Error>> {
+    let files = ScratchDatabase::new()?;
+    let (tree, _) = seed_wal(&files, config)?;
+    let db = Database::from_tree(
+        tree,
+        TransactionConfig {
+            buffer_pool: config.buffer_pool.unwrap_or_default(),
+            max_history_bytes: if pressure {
+                4 * 1024 * 1024
+            } else {
+                128 * 1024 * 1024
+            },
+            ..TransactionConfig::default()
+        },
+    )?;
+    if pressure {
+        return run_version_pressure(db, &files, config);
+    }
+    if scenarios {
+        return run_transaction_scenarios(&db, config);
+    }
+    if let Some(percent) = mixed {
+        for trial in 1..=config.trials {
+            // Disjoint write keys in each trial isolate commit overlap from
+            // conflicts. Reads use the same deterministic PinBench query seed.
+            let work: Vec<_> = queries
+                .lookups
+                .iter()
+                .copied()
+                .take(config.rows as usize)
+                .enumerate()
+                .collect();
+            let conflicts = AtomicUsize::new(0);
+            let read_ops = AtomicUsize::new(0);
+            let writes = AtomicUsize::new(0);
+            let timed = time_read_trial(
+                &work,
+                config.readers,
+                &|(index, lookup)| -> std::result::Result<(), DatabaseError> {
+                    let write = (index * 37) % 100 < percent;
+                    if write {
+                        let key = (*index as u32 * 2).to_be_bytes();
+                        let mut tx = db.begin_write()?;
+                        tx.put(&key, &update_value(trial, key))?;
+                        match tx.commit() {
+                            Ok(receipt) => {
+                                black_box(receipt);
+                                writes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(DatabaseError::Conflict) => {
+                                conflicts.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        black_box(db.begin_read()?.with_value(lookup, consume_bytes)?);
+                        read_ops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+            )?;
+            print_trial(
+                "transactional",
+                &format!("mixed_{percent}_pct_writes"),
+                trial,
+                config.rows,
+                &timed,
+                None,
+            );
+            let stats = db.stats()?;
+            eprintln!(
+                "{trial},{percent},{},{},{},{},{},{},{}",
+                read_ops.into_inner(),
+                writes.into_inner(),
+                conflicts.into_inner(),
+                stats.retained_pages,
+                stats.accounted_history_bytes,
+                stats.buffer_pool.reads.hits,
+                stats.buffer_pool.reads.misses
+            );
+            db.rotate_wal()?;
+        }
+        return Ok(());
+    }
+    let snapshot = db.begin_read()?;
+    run_reads::<DatabaseError>(
+        "snapshot",
+        config,
+        queries,
+        |key| {
+            black_box(snapshot.with_value(black_box(key), consume_bytes)?);
+            Ok(())
+        },
+        |(start, end)| {
+            let mut cursor = snapshot.scan(Included(start), Excluded(end))?;
+            while let Some((key, value)) = cursor.next_entry()? {
+                consume_bytes(key);
+                consume_bytes(value);
+            }
+            Ok(())
+        },
+    )?;
+    drop(snapshot);
+    for trial in 1..=config.trials {
+        let admission = time_read_trial(
+            &queries.lookups,
+            config.readers,
+            &|_| -> std::result::Result<(), DatabaseError> {
+                black_box(db.begin_read()?.commit_sequence());
+                Ok(())
+            },
+        )?;
+        print_trial(
+            "transactional",
+            "snapshot_acquire_release",
+            trial,
+            config.rows,
+            &admission,
+            None,
+        );
+        let hot_key = queries.lookups[0];
+        let with_point = time_read_trial(
+            &queries.lookups,
+            config.readers,
+            &|_| -> std::result::Result<(), DatabaseError> {
+                black_box(db.begin_read()?.with_value(&hot_key, consume_bytes)?);
+                Ok(())
+            },
+        )?;
+        print_trial(
+            "transactional",
+            "snapshot_acquire_touch_release",
+            trial,
+            config.rows,
+            &with_point,
+            None,
+        );
+    }
+    let stats = db.stats()?;
+    eprintln!("snapshot_cache_hits,snapshot_cache_misses,resident_pages,historical_page_reads");
+    eprintln!(
+        "{},{},{},{}",
+        stats.buffer_pool.reads.hits,
+        stats.buffer_pool.reads.misses,
+        stats.buffer_pool.reads.resident_pages,
+        stats.historical_page_reads
+    );
+    Ok(())
+}
+
+fn run_transaction_scenarios(
+    db: &Database,
+    config: Config,
+) -> std::result::Result<(), Box<dyn Error>> {
+    let operations: Vec<_> = (0..config.updates.min((config.rows / 2) as usize)).collect();
+    assert!(!operations.is_empty());
+    for trial in 1..=config.trials {
+        for workload in [
+            "insert_pair",
+            "delete_pair",
+            "savepoint_rollback",
+            "conflicting_update",
+        ] {
+            let timed = time_trial(
+                &operations,
+                |&index| -> std::result::Result<(), DatabaseError> {
+                    // Odd keys do not exist in the seeded fixture.
+                    let a = ((index as u32 * 4) + 1).to_be_bytes();
+                    let b = ((index as u32 * 4) + 3).to_be_bytes();
+                    let mut tx = db.begin_write()?;
+                    match workload {
+                        "insert_pair" => {
+                            tx.put(&a, &update_value(trial, a))?;
+                            tx.put(&b, &update_value(trial, b))?;
+                        }
+                        "delete_pair" => {
+                            tx.delete(&a)?;
+                            tx.delete(&b)?;
+                        }
+                        "savepoint_rollback" => {
+                            let mut save = tx.savepoint();
+                            save.put(&a, b"private")?;
+                            save.delete(&b)?;
+                            save.rollback();
+                            assert!(tx.get(&a)?.is_none());
+                        }
+                        _ => {
+                            let existing = (index as u32 * 2).to_be_bytes();
+                            tx.put(&existing, b"conflict")?;
+                            let mut wins = db.begin_write()?;
+                            wins.put(&existing, &update_value(trial, existing))?;
+                            assert!(wins.commit()?.commit_sequence.is_some());
+                            assert!(matches!(tx.commit(), Err(DatabaseError::Conflict)));
+                            return Ok(());
+                        }
+                    }
+                    black_box(tx.commit()?);
+                    Ok(())
+                },
+            )?;
+            print_trial("transactional", workload, trial, config.rows, &timed, None);
+        }
+        db.rotate_wal()?;
+    }
+    Ok(())
+}
+
+fn run_version_pressure(
+    db: Database,
+    files: &ScratchDatabase,
+    config: Config,
+) -> std::result::Result<(), Box<dyn Error>> {
+    let old = db.begin_read()?;
+    let key = 0u32.to_be_bytes();
+    let mut updates = Vec::with_capacity(1024);
+    let mut checkpoint_ns = 0;
+    let start = Instant::now();
+    let mut refused = false;
+    for index in 0..1024 {
+        let mut tx = db.begin_write()?;
+        tx.put(&key, &update_value(index + 1, key))?;
+        let commit = Instant::now();
+        match tx.commit() {
+            Ok(_) => updates.push(commit.elapsed().as_nanos()),
+            Err(DatabaseError::HistoryFull) => {
+                refused = true;
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if index == 255 {
+            let checkpoint = Instant::now();
+            db.rotate_wal()?;
+            checkpoint_ns = checkpoint.elapsed().as_nanos();
+        }
+    }
+    let elapsed = start.elapsed().as_nanos();
+    assert_eq!(old.get(&key)?.as_deref(), Some(value_for(key).as_slice()));
+    let reads = time_trial(
+        &[key; 2_000],
+        |key| -> std::result::Result<(), DatabaseError> {
+            black_box(old.with_value(key, consume_bytes)?);
+            Ok(())
+        },
+    )?;
+    print_trial(
+        "transactional",
+        "historical_point",
+        1,
+        config.rows,
+        &reads,
+        None,
+    );
+    let stats = db.stats()?;
+    let gc_start = Instant::now();
+    drop(old);
+    let incremental = db.stats()?.retained_pages;
+    let reclaimed = db.reclaim_versions(usize::MAX)?;
+    let reclaim_ns = gc_start.elapsed().as_nanos();
+    let after = db.stats()?;
+    let wal_bytes = files.file_sizes()?.wal;
+    db.shutdown()?;
+    let reopening = Instant::now();
+    let reopened = Database::open(
+        &files.tree,
+        &files.wal,
+        config.rows as usize,
+        files.start,
+        TransactionConfig::default(),
+    )?;
+    let reopen_ns = reopening.elapsed().as_nanos();
+    assert_eq!(reopened.stats()?.commit_sequence, stats.commit_sequence);
+    let duration = finish_trial(elapsed, updates);
+    print_trial(
+        "transactional",
+        "pinned_writer",
+        1,
+        config.rows,
+        &duration,
+        None,
+    );
+    eprintln!(
+        "retained_pages,accounted_history_bytes,history_full,checkpoint_ns,historical_page_reads,retained_after_drop,explicit_gc_entries,reclaim_ns,bytes_after_gc,wal_bytes,reopen_ns"
+    );
+    eprintln!(
+        "{},{},{},{checkpoint_ns},{},{incremental},{reclaimed},{reclaim_ns},{},{wal_bytes},{reopen_ns}",
+        stats.retained_pages,
+        stats.accounted_history_bytes,
+        refused,
+        stats.historical_page_reads,
+        after.accounted_history_bytes
+    );
+    Ok(())
+}
+
 fn run_wal(
     config: Config,
     queries: &Workload,
@@ -1088,6 +1393,9 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let mut capture = None;
     let mut compact_wal = false;
     let mut cache_mib = None;
+    let mut transaction_mix = None;
+    let mut version_pressure = false;
+    let mut transaction_scenarios = false;
     let mut queue_profile_limit = None;
     let mut cache_policy = BufferPoolPolicy::Direct;
     enum Mode {
@@ -1098,6 +1406,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         Checksum,
         DeltaCycle,
         ScanAdmission,
+        Transactions,
     }
 
     let mut mode = None;
@@ -1107,6 +1416,12 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             Some("--smoke") if !smoke => smoke = true,
             Some("--wal") if mode.is_none() => mode = Some(Mode::Wal),
             Some("--queue") if mode.is_none() => mode = Some(Mode::Queue),
+            Some("--transactions") if mode.is_none() => mode = Some(Mode::Transactions),
+            Some("--transaction-mix") => {
+                transaction_mix = Some(numeric_argument(&mut args)? as usize)
+            }
+            Some("--version-pressure") => version_pressure = true,
+            Some("--transaction-scenarios") => transaction_scenarios = true,
             Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
             Some("--storage") if mode.is_none() => mode = Some(Mode::Storage),
             Some("--checksum") if mode.is_none() => mode = Some(Mode::Checksum),
@@ -1164,8 +1479,11 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     }
     config.queue_profile_limit = queue_profile_limit;
     if cache_mib.is_some() || cache_policy != BufferPoolPolicy::Direct {
-        if !matches!(mode, Some(Mode::Wal | Mode::ScanAdmission)) {
-            return Err("cache settings require --wal or --scan-admission".into());
+        if !matches!(
+            mode,
+            Some(Mode::Wal | Mode::ScanAdmission | Mode::Transactions)
+        ) {
+            return Err("cache settings require --wal, --scan-admission, or --transactions".into());
         }
         let mut pool = BufferPoolConfig {
             policy: cache_policy,
@@ -1190,8 +1508,20 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     if !warmup && (!matches!(mode, Some(Mode::Wal)) || config.trials != 1 || !reads_only) {
         return Err("--cold-engine-cache requires --wal --reads-only and one trial".into());
     }
-    if (borrowed || reads_only || readers != 1) && !matches!(mode, Some(Mode::Wal)) {
-        return Err("--borrowed, --reads-only, and --readers require --wal".into());
+    if ((borrowed || reads_only) && !matches!(mode, Some(Mode::Wal)))
+        || (readers != 1 && !matches!(mode, Some(Mode::Wal | Mode::Transactions)))
+    {
+        return Err("invalid read options for the selected mode".into());
+    }
+    let transaction_variants = usize::from(transaction_mix.is_some())
+        + usize::from(version_pressure)
+        + usize::from(transaction_scenarios);
+    if (transaction_variants > 0 && !matches!(mode, Some(Mode::Transactions)))
+        || transaction_variants > 1
+        || transaction_mix.is_some_and(|percent| percent > 100)
+        || (transaction_scenarios && config.rows < 2)
+    {
+        return Err("invalid transaction benchmark options".into());
     }
     if random_inserts && !matches!(mode, Some(Mode::Wal | Mode::Storage)) {
         return Err("--random-inserts requires --wal or --storage".into());
@@ -1230,6 +1560,28 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     match mode {
         Some(Mode::Wal) => run_wal(config, &queries, borrowed, reads_only)?,
         Some(Mode::Queue) => run_queue(config)?,
+        Some(Mode::Transactions) => {
+            if let Some(percent) = transaction_mix {
+                eprintln!(
+                    "trial,write_percent,reads,writes,conflicts,retained_pages,history_bytes,cache_hits,cache_misses"
+                );
+                if percent == 100 {
+                    config.lookups = config.updates.next_multiple_of(config.readers);
+                }
+            }
+            let queries = if transaction_mix == Some(100) {
+                workload(config)
+            } else {
+                queries
+            };
+            run_transactions(
+                config,
+                &queries,
+                transaction_mix,
+                version_pressure,
+                transaction_scenarios,
+            )?;
+        }
         Some(Mode::Mixed) => run_mixed(config, &queries)?,
         Some(Mode::Checksum) => {
             let bytes: [u8; 8193] = std::array::from_fn(|i| ((i * 73) ^ (i >> 4)) as u8);
