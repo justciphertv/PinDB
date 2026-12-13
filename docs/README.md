@@ -1,12 +1,12 @@
 <div align="center">
-  <img src="docs/branding/banner.svg" alt="PinDB logo" width="880">
+  <img src="branding/banner.svg" alt="PinDB logo" width="880">
 
   <h1>Embedded database infrastructure in Rust</h1>
   <p>PinDB runs in-process. Its current milestone is PinCore, an ordered key-value storage engine by Hive Foundry LLC.</p>
 
-  <a href="rust-toolchain.toml"><img src="docs/branding/rust.svg" alt="Pinned Rust 1.98.1"></a>
-  <a href="LICENSE"><img src="docs/branding/license.svg" alt="Mozilla Public License 2.0"></a>
-  <a href="#development-status"><img src="docs/branding/stage.svg" alt="Development status: in development"></a>
+  <a href="../rust-toolchain.toml"><img src="branding/rust.svg" alt="Pinned Rust 1.98.1"></a>
+  <a href="../LICENSE"><img src="branding/license.svg" alt="Mozilla Public License 2.0"></a>
+  <a href="#development-status"><img src="branding/stage.svg" alt="Development status: in development"></a>
 
   <p>
     <a href="#getting-started">Quick start</a> ·
@@ -24,7 +24,7 @@ PinCore is a dependency-free Rust library for local data. It combines an 8 KiB p
 
 ## Getting started
 
-From a checkout, use [rustup](https://rustup.rs/) and a platform linker. The [toolchain file](rust-toolchain.toml) pins Rust 1.98.1. Build the workspace and run a small in-memory workload from the repository root.
+From a checkout, use [rustup](https://rustup.rs/) and a platform linker. The [toolchain file](../rust-toolchain.toml) pins Rust 1.98.1. Build the workspace and run a small in-memory workload from the repository root.
 
 ```sh
 cargo build --workspace --locked --offline
@@ -68,7 +68,7 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 
 ## Performance at a glance
 
-Phase 7–8 measured **1.07 million borrowed lookups/s** at one million rows with a 128 MiB pool and **105,974/s** at ten million rows on the USB test volume. The opt-in hybrid WAL averaged **180.72 log bytes** per hot-page replacement including its full anchor. [Phase 7–8 benchmark report](docs/BENCHMARK_RESULTS.md#phase-78-storage-infrastructure-results) · [Buffer pool](docs/BUFFER_POOL_ARCHITECTURE.md) · [Experimental WAL](docs/WAL_ARCHITECTURE.md)
+Phase 7–8 measured **1.07 million borrowed lookups/s** at one million rows with a 128 MiB pool and **105,974/s** at ten million rows on the USB test volume. The opt-in hybrid WAL averaged **180.72 log bytes** per hot-page replacement including its full anchor. [Phase 7–8 benchmark report](BENCHMARK_RESULTS.md#phase-78-storage-infrastructure-results) · [Buffer pool](BUFFER_POOL_ARCHITECTURE.md) · [Experimental WAL](WAL_ARCHITECTURE.md)
 
 The scorecard below describes the previous optimization round.
 
@@ -91,7 +91,7 @@ These measurements use engine revision `ac5abb2` on a Core i9-9900K with 23.94 G
 | 1 million rows, NVMe | 63,058 | 79,932 |
 | 10 million rows, USB volume | 39,899 | 59,218 |
 
-SQLite led point lookup throughput at one million and 10 million rows. PinCore’s measured node-cache hit rate fell to 57.5% at 10 million rows. [Full benchmark report](docs/BENCHMARK_RESULTS.md) · [Reproduce the runs](docs/benchmarking.md)
+In the historical runs above, SQLite led point lookup throughput at one million and ten million rows. PinCore’s measured node-cache hit rate fell to 57.5% at ten million rows. [Full benchmark report](BENCHMARK_RESULTS.md) · [Reproduce the runs](benchmarking.md)
 
 ## Engineering principles
 
@@ -106,10 +106,10 @@ SQLite led point lookup throughput at one million and 10 million rows. PinCore�
 ## Architecture
 
 <p align="center">
-  <img src="docs/branding/architecture.svg" width="640" alt="Implemented PinCore paths. Writes enter a bounded queue and group commit stages B+ tree pages. Committed readers use a validated node cache. Both use slotted pages and generation-aware allocation. Commit syncs the WAL, records the journal boundary, then publishes pages. Checkpoint syncs the tree before WAL retirement.">
+  <img src="branding/architecture.svg" width="640" alt="Implemented PinCore paths. Writes enter a bounded queue and group commit stages B+ tree pages. Committed readers use a validated node cache. Both use slotted pages and generation-aware allocation. Commit syncs the WAL, records the journal boundary, then publishes pages. Checkpoint syncs the tree before WAL retirement.">
 </p>
 
-Concurrent readers share an immutable borrow of the committed tree. Publication requires exclusive access. Owned snapshots can outlive later writes and WAL rotation. The broader design calls for a SQL compiler and executor, query optimization, MVCC, and language bindings. [Architecture specification](docs/pindb.md#4-system-architecture) · [Committed read cache decision](docs/adr/0003-committed-read-cache.md)
+Concurrent readers share an immutable borrow of the committed tree. Publication requires exclusive access. Owned snapshots can outlive later writes and WAL rotation. The broader design calls for a SQL compiler and executor, query optimization, MVCC, and language bindings. [Architecture specification](pindb.md#4-system-architecture) · [Committed read cache decision](adr/0003-committed-read-cache.md)
 
 ## Capabilities
 
@@ -136,9 +136,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 ```
 
-The latest Windows run passed **141 default tests**, **142 direct-journal tests**, and **two compile-fail lifetime doctests**. The suite covers reference-map comparisons, transaction rollback and savepoints, torn-write recovery, corruption detection, stale page generations, and publication errors. Formatting and Clippy with warnings denied also passed. A two-way recovery probe verified WAL compatibility between the baseline and optimized engines. [Verification evidence](docs/BENCHMARK_RESULTS.md#storage-memory-and-correctness)
+The Phase 7–8 Windows run passed **150 default tests**, **151 direct-journal tests**, and **two compile-fail lifetime doctests**. The suite covers reference-map comparisons, transaction rollback and savepoints, torn-write recovery, corruption detection, stale page generations, and publication errors. Formatting and Clippy with warnings denied also passed. Modeled compact WAL tests cover torn tree images, truncated acknowledged WAL records, and interrupted checkpoints and rotation. [Verification evidence](BENCHMARK_RESULTS.md#phase-78-verification)
 
-The [CI workflow](.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Cross-platform verification for the current engine, physical power-loss testing, and production qualification remain open.
+The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 7–8 passed Linux x86-64 and macOS ARM64 compile checks and ran the runtime suite on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
 
 ## Development status
 
@@ -148,13 +148,14 @@ PinDB is in active development. PinCore is available for engineering evaluation.
 
 | Resource | Coverage |
 | --- | --- |
-| [Engineering specification](docs/pindb.md) | Architecture, transaction design, release scope, and contributor standards. |
-| [Storage format](docs/STORAGE_FORMAT.md) | Page encoding, WAL frames, recovery boundaries, and compatibility. |
-| [Benchmark report](docs/BENCHMARK_RESULTS.md) · [Reproduction guide](docs/benchmarking.md) | Measured results, reference workloads, caveats, and links to raw data. |
-| [Read performance analysis](docs/READ_PERFORMANCE_ANALYSIS.md) | Read-path profiling, cache behavior, and concurrent and large-fixture results. |
-| [Storage efficiency analysis](docs/STORAGE_EFFICIENCY_ANALYSIS.md) | Page occupancy, logical footprint, write amplification, and page-size experiments. |
-| [Optimization history](docs/OPTIMIZATION_LOG.md) · [Architecture decisions](docs/adr) | Implementation changes, trade-offs, and verification. |
-| [Development roadmap](docs/pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](docs/pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
+| [Engineering specification](pindb.md) | Architecture, transaction design, release scope, and contributor standards. |
+| [Storage format](STORAGE_FORMAT.md) | Page encoding, WAL frames, recovery boundaries, and compatibility. |
+| [Benchmark report](BENCHMARK_RESULTS.md) · [Reproduction guide](benchmarking.md) | Measured results, reference workloads, caveats, and links to raw data. |
+| [Read performance analysis](READ_PERFORMANCE_ANALYSIS.md) | Read-path profiling, cache behavior, and concurrent and large-fixture results. |
+| [Storage efficiency analysis](STORAGE_EFFICIENCY_ANALYSIS.md) | Page occupancy, logical footprint, write amplification, and page-size experiments. |
+| [Buffer pool architecture](BUFFER_POOL_ARCHITECTURE.md) · [Hybrid WAL architecture](WAL_ARCHITECTURE.md) | Cache accounting, page loading, compact replay records, and compatibility. |
+| [Optimization history](OPTIMIZATION_LOG.md) · [Architecture decisions](adr) | Implementation changes, trade-offs, and verification. |
+| [Development roadmap](pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
 | [Security disclosure](#security) | How to report a suspected vulnerability privately. |
 
 ## Roadmap
@@ -176,6 +177,6 @@ Use the [repository’s Security tab](https://github.com/justciphertv/PinDB/secu
 
 ## License and ownership
 
-PinDB is developed and maintained by **Hive Foundry LLC**. The core is distributed under the [Mozilla Public License 2.0](LICENSE).
+PinDB is developed and maintained by **Hive Foundry LLC**. The core is distributed under the [Mozilla Public License 2.0](../LICENSE).
 
 <p align="center"><sub>PinDB · Hive Foundry LLC</sub></p>

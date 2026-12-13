@@ -21,11 +21,11 @@ The standalone SQLite 3.55.0 prepared-SQL run with a 128 MiB cache setting reach
 
 The Phase 7–8 host used Windows x64 on a Core i9-9900K, with an NTFS NVMe system volume for fixtures through one million rows and an NTFS USB volume at ten million. [Compiler and target](../benchmarks/raw/phase-7-8/compiler.txt)
 
-The Phase 7–8 runs covered 16,384, 100,000, one million and ten million rows, eight pool budgets, one through 64 readers, cold-load counters, clustered and sequential accesses, random and ordered insertion, durable hot-page replacements, capped group commit and a sustained mixed run. Physical power loss, controlled OS-cold runs, 100 million rows and updated execution on Linux/macOS remain unverified. The published baseline workflow passed before these changes. [Raw phase data](../benchmarks/raw/phase-7-8/) · [Reproduction](benchmarking.md#phase-78-matrix)
+The Phase 7–8 runs covered 16,384, 100,000, one million and ten million rows, eight pool budgets, one through 64 readers, cold-load counters, clustered and sequential accesses, random and ordered insertion, durable hot-page replacements, capped group commit and a sustained mixed run. Physical power loss, controlled OS-cold runs, 100 million rows, and Linux/macOS runtime behavior remain unverified. The published baseline workflow passed before these changes. [Raw phase data](../benchmarks/raw/phase-7-8/) · [Reproduction](benchmarking.md#phase-78-matrix)
 
 ### Phase 7–8 verification
 
-On Windows x86-64, cargo fmt and all-features Clippy with warnings denied passed. The default suite passed 150 tests, Windows direct-journal passed 151, all features passed 151 and both compile-fail doctests passed. Compact WAL coverage includes torn tree and WAL images, interrupted checkpoint tails and WAL rotation. These are modeled recovery tests. [Test logs](../benchmarks/raw/phase-7-8/)
+On Windows x86-64, cargo fmt and all-features Clippy with warnings denied passed. The default suite passed 150 tests, Windows direct-journal passed 151, all features passed 151 and both compile-fail doctests passed. Compact WAL coverage includes torn tree and WAL images, interrupted checkpoint tails and WAL rotation. These are modeled recovery tests. Linux x86-64 and macOS ARM64 passed workspace all-target compile checks via Clippy with warnings denied. They were cross-compiled from Windows. [Test logs](../benchmarks/raw/phase-7-8/)
 
 ## Current storage optimization run
 
