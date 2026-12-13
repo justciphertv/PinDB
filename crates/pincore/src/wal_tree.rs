@@ -19,7 +19,7 @@ use std::{
 use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
-    btree::{BTree, Entry, Range, TreeStats},
+    btree::{BTree, Cursor, Entry, NodeCache, Range, ReadCacheStats, TreeStats},
     file_pager::{FilePager, PreparedStage, StagedPager},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::PageRef,
@@ -153,6 +153,7 @@ pub(crate) enum GroupWriteError {
 /// Reopen validates the bound files before applying any logged changes.
 pub struct WalTree {
     tree: BTree,
+    read_cache: NodeCache,
     pager: FilePager,
     wal: WalFile,
     journal: RecoveryJournal,
@@ -315,6 +316,7 @@ impl WalTree {
         let standby = Some(WalFile::create_standby(alternate_path)?);
         Ok(Self {
             tree,
+            read_cache: NodeCache::default(),
             pager,
             wal,
             journal,
@@ -490,6 +492,7 @@ impl WalTree {
         }
         Ok(Self {
             tree,
+            read_cache: NodeCache::default(),
             pager,
             wal,
             journal,
@@ -498,7 +501,44 @@ impl WalTree {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, WalTreeError> {
-        Ok(self.tree.get(&self.pager, key)?)
+        self.with_value(key, <[u8]>::to_vec)
+    }
+
+    /// Calls `read` with a value pinned for the duration of the call.
+    ///
+    /// ```compile_fail
+    /// fn escape(tree: &pincore::wal_tree::WalTree) -> &[u8] {
+    ///     tree.with_value(b"key", |value| value).unwrap().unwrap()
+    /// }
+    /// ```
+    pub fn with_value<T>(
+        &self,
+        key: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, WalTreeError> {
+        self.pager.ensure_open()?;
+        Ok(self
+            .tree
+            .with_value_from(&self.pager, Some(&self.read_cache), key, read)?)
+    }
+
+    /// Opens a lending cursor over the current committed revision.
+    ///
+    /// ```compile_fail
+    /// fn escape(tree: &pincore::wal_tree::WalTree) -> &[u8] {
+    ///     let mut cursor = tree.scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded).unwrap();
+    ///     cursor.next_entry().unwrap().unwrap().1
+    /// }
+    /// ```
+    pub fn scan(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<Cursor<'_, FilePager>, WalTreeError> {
+        self.pager.ensure_open()?;
+        Ok(self
+            .tree
+            .scan_from(&self.pager, Some(&self.read_cache), lower, upper)?)
     }
 
     pub fn range(
@@ -506,7 +546,11 @@ impl WalTree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Result<Range<'_, FilePager>, WalTreeError> {
-        Ok(self.tree.range(&self.pager, lower, upper)?)
+        self.scan(lower, upper).map(Range)
+    }
+
+    pub fn read_cache_stats(&self) -> ReadCacheStats {
+        self.read_cache.stats()
     }
 
     /// Captures all committed entries up to the caller's entry limit.
@@ -912,6 +956,8 @@ impl WalTree {
             self.pager.require_reopen();
             return Err(WalTreeError::BoundaryUpdateFailed { commit, source });
         }
+        self.read_cache
+            .invalidate(prepared.frames().map(|frame| frame.id));
         if let Err(source) = publish(&mut self.pager, prepared) {
             self.pager.require_reopen();
             return Err(WalTreeError::RecoveryRequired { commit, source });
@@ -1028,6 +1074,47 @@ mod tests {
             commit_sequence: 1,
         },
     };
+
+    #[test]
+    fn borrowed_reads_follow_publication_and_snapshot_visibility() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 32, START).unwrap();
+        for key in 0..12u8 {
+            tree.insert(u64::from(key) + 1, &[key], &[key; MAX_VALUE_SIZE])
+                .unwrap();
+        }
+        let snapshot = tree.read_snapshot(12).unwrap();
+        assert_eq!(tree.with_value(&[4], |value| value[0]).unwrap(), Some(4));
+        assert_eq!(tree.with_value(&[99], |_| ()).unwrap(), None);
+        assert!(tree.read_cache_stats().hits > 0);
+        let removed = tree.delete(13, &[4]).unwrap().unwrap();
+        assert_eq!(snapshot.get(&[4]), Some(removed.as_slice()));
+        assert!(tree.get(&[4]).unwrap().is_none());
+        tree.insert(14, &[4], b"replacement").unwrap();
+        assert_eq!(tree.with_value(&[4], <[u8]>::len).unwrap(), Some(11));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut cursor = tree
+                        .scan(Bound::Excluded(&[2]), Bound::Included(&[7]))
+                        .unwrap();
+                    for expected in 3..=7 {
+                        let (key, value) = cursor.next_entry().unwrap().unwrap();
+                        assert_eq!(key, &[expected]);
+                        if expected == 4 {
+                            assert_eq!(value, b"replacement");
+                        }
+                    }
+                    assert!(cursor.next_entry().unwrap().is_none());
+                });
+            }
+        });
+        tree.rotate_wal().unwrap();
+        drop(tree);
+        let tree = WalTree::open(&main.path, &log.path, 32, START).unwrap();
+        assert_eq!(tree.with_value(&[4], <[u8]>::len).unwrap(), Some(11));
+    }
 
     #[test]
     fn snapshot_revision_survives_no_op_checkpoint_rotation_and_reopen() {

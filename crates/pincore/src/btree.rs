@@ -12,7 +12,13 @@
 //! The node layout is specified in
 //! `specs/btree-node.md`.
 
-use std::{cmp::Ordering, collections::BTreeMap, ops::Bound, path::Path};
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    ops::Bound,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use pindb_types::{Error, PageGeneration, PageId, Result};
 
@@ -31,6 +37,9 @@ pub const MAX_VALUE_SIZE: usize = 2048;
 
 /// A key and its value, as returned by range scans.
 pub type Entry = (Vec<u8>, Vec<u8>);
+
+/// A key and value borrowed from the cursor's current leaf.
+pub type EntryRef<'a> = (&'a [u8], &'a [u8]);
 
 type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
 
@@ -111,12 +120,45 @@ impl BTree {
     }
 
     pub fn get<P: TreePager>(self, pager: &P, key: &[u8]) -> PagerResult<P, Option<Vec<u8>>> {
-        let leaf = self.descend(pager, Some(key))?.pop().map(|(_, node)| node);
-        let leaf = leaf.ok_or(Error::Corruption("empty tree path"))?;
-        Ok(match leaf.search(key) {
-            Ok(slot) => Some(leaf_value(leaf.record(slot)).to_vec()),
-            Err(_) => None,
-        })
+        self.with_value_from(pager, None, key, <[u8]>::to_vec)
+    }
+
+    pub(crate) fn with_value_from<P: TreePager, T>(
+        self,
+        pager: &P,
+        cache: Option<&NodeCache>,
+        key: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> PagerResult<P, Option<T>> {
+        let leaf = self.read_leaf(pager, cache, Some(key))?;
+        Ok(leaf
+            .search(key)
+            .ok()
+            .map(|slot| read(leaf_value(leaf.record(slot)))))
+    }
+
+    fn read_leaf<P: TreePager>(
+        self,
+        pager: &P,
+        cache: Option<&NodeCache>,
+        key: Option<&[u8]>,
+    ) -> PagerResult<P, Arc<Node>> {
+        let mut node = load_read_node(pager, cache, self.root)?;
+        while !node.is_leaf() {
+            let child = match key {
+                Some(key) => node.child_for(key)?,
+                None => node.leftmost()?,
+            };
+            let next = load_read_node(pager, cache, child)?;
+            if next.root_entries != 0 {
+                return Err(Error::Corruption("entry count on non-root node").into());
+            }
+            if next.level.checked_add(1) != Some(node.level) {
+                return Err(Error::Corruption("child level mismatch").into());
+            }
+            node = next;
+        }
+        Ok(node)
     }
 
     /// Inserts or replaces a value and returns the previous value. Fails with
@@ -301,14 +343,16 @@ impl BTree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> PagerResult<P, Range<'pager, P>> {
-        let mut range = Range {
-            pager,
-            buffered: Vec::new().into_iter(),
-            next_leaf: None,
-            upper: upper.map(<[u8]>::to_vec),
-            last_key: None,
-            leaves_left: pager.allocated_pages(),
-        };
+        self.scan_from(pager, None, lower, upper).map(Range)
+    }
+
+    pub(crate) fn scan_from<'pager, P: TreePager>(
+        self,
+        pager: &'pager P,
+        cache: Option<&'pager NodeCache>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> PagerResult<P, Cursor<'pager, P>> {
         let empty = match (lower, upper) {
             (Bound::Included(low), Bound::Included(high)) => low > high,
             (
@@ -321,20 +365,22 @@ impl BTree {
             Bound::Included(key) | Bound::Excluded(key) => Some(key),
             Bound::Unbounded => None,
         };
-        let (_, leaf) = self
-            .descend(pager, start_key)?
-            .pop()
-            .ok_or(Error::Corruption("empty tree path"))?;
-        if empty {
-            return Ok(range);
-        }
-        let start = match lower {
+        let leaf = self.read_leaf(pager, cache, start_key)?;
+        let slot = match lower {
             Bound::Included(key) => leaf.search(key).unwrap_or_else(|slot| slot),
             Bound::Excluded(key) => leaf.search(key).map_or_else(|slot| slot, |slot| slot + 1),
             Bound::Unbounded => 0,
         };
-        range.fill(&leaf, start);
-        Ok(range)
+        Ok(Cursor {
+            pager,
+            cache,
+            next_leaf: leaf.link,
+            leaf,
+            slot,
+            upper: upper.map(<[u8]>::to_vec),
+            leaves_left: pager.allocated_pages(),
+            finished: empty,
+        })
     }
 
     /// Checks every reachable page: each decodes, keys ascend within nodes and
@@ -456,74 +502,175 @@ impl BTree {
     }
 }
 
-/// An ordered scan over a key range. Each step yields an entry or the error
-/// that stopped the scan.
-pub struct Range<'pager, P: TreePager = MemoryPager> {
-    pager: &'pager P,
-    buffered: std::vec::IntoIter<Entry>,
-    next_leaf: Option<PageRef>,
-    upper: Bound<Vec<u8>>,
-    last_key: Option<Vec<u8>>,
-    leaves_left: usize,
-}
-
-impl<P: TreePager> Range<'_, P> {
-    /// Buffers a leaf's entries from `start` up to the upper bound, and decides
-    /// whether the scan continues with the next sibling.
-    fn fill(&mut self, leaf: &Node, start: usize) {
-        let mut entries = Vec::new();
-        self.next_leaf = leaf.link;
-        for record in leaf.area.iter().skip(start) {
-            let key = record_key(record);
-            let in_range = match &self.upper {
-                Bound::Included(upper) => key <= upper.as_slice(),
-                Bound::Excluded(upper) => key < upper.as_slice(),
-                Bound::Unbounded => true,
-            };
-            if !in_range {
-                self.next_leaf = None;
-                break;
-            }
-            entries.push((key.to_vec(), leaf_value(record).to_vec()));
-        }
-        if let Some((key, _)) = entries.last() {
-            self.last_key = Some(key.clone());
-        }
-        self.buffered = entries.into_iter();
-    }
-
-    fn load_next(&mut self, page: PageRef) -> PagerResult<P, ()> {
-        self.leaves_left = self
-            .leaves_left
-            .checked_sub(1)
-            .ok_or(Error::Corruption("leaf sibling cycle"))?;
-        let leaf = read_node(self.pager, page)?;
-        if !leaf.is_leaf() {
-            return Err(Error::Corruption("sibling link to an interior node").into());
-        }
-        if let (Some(last), Some(first)) = (&self.last_key, leaf.area.iter().next())
-            && record_key(first) <= last.as_slice()
-        {
-            return Err(Error::Corruption("leaf siblings out of order").into());
-        }
-        self.fill(&leaf, 0);
-        Ok(())
-    }
-}
+/// An ordered scan returning owned entries.
+pub struct Range<'pager, P: TreePager = MemoryPager>(pub(crate) Cursor<'pager, P>);
 
 impl<P: TreePager> Iterator for Range<'_, P> {
     type Item = PagerResult<P, Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(entry) = self.buffered.next() {
-                return Some(Ok(entry));
+        self.0
+            .next_entry()
+            .map(|entry| entry.map(|(key, value)| (key.to_vec(), value.to_vec())))
+            .transpose()
+    }
+}
+
+/// An ordered scan that lends one entry at a time from its current leaf.
+/// The borrowed entry cannot outlive the cursor or be held while advancing it.
+pub struct Cursor<'pager, P: TreePager = MemoryPager> {
+    pager: &'pager P,
+    cache: Option<&'pager NodeCache>,
+    leaf: Arc<Node>,
+    slot: usize,
+    next_leaf: Option<PageRef>,
+    upper: Bound<Vec<u8>>,
+    leaves_left: usize,
+    finished: bool,
+}
+
+impl<P: TreePager> Cursor<'_, P> {
+    /// Returns the next key and value without allocating or copying the row.
+    pub fn next_entry(&mut self) -> PagerResult<P, Option<EntryRef<'_>>> {
+        if self.finished || !self.advance_to_record()? {
+            return Ok(None);
+        }
+        let record = self.leaf.record(self.slot);
+        let key = record_key(record);
+        let in_range = match &self.upper {
+            Bound::Included(upper) => key <= upper.as_slice(),
+            Bound::Excluded(upper) => key < upper.as_slice(),
+            Bound::Unbounded => true,
+        };
+        if !in_range {
+            self.finished = true;
+            return Ok(None);
+        }
+        self.slot += 1;
+        Ok(Some((key, leaf_value(record))))
+    }
+
+    fn advance_to_record(&mut self) -> PagerResult<P, bool> {
+        while self.slot >= self.leaf.area.len() {
+            let Some(page) = self.next_leaf.take() else {
+                return Ok(false);
+            };
+            self.leaves_left = self
+                .leaves_left
+                .checked_sub(1)
+                .ok_or(Error::Corruption("leaf sibling cycle"))?;
+            let leaf = load_read_node(self.pager, self.cache, page)?;
+            if !leaf.is_leaf() {
+                return Err(Error::Corruption("sibling link to an interior node").into());
             }
-            let page = self.next_leaf.take()?;
-            if let Err(error) = self.load_next(page) {
-                return Some(Err(error));
+            self.next_leaf = leaf.link;
+            if leaf.area.is_empty() {
+                continue;
+            }
+            if self.leaf.area.len().checked_sub(1).is_some_and(|slot| {
+                record_key(leaf.record(0)) <= record_key(self.leaf.record(slot))
+            }) {
+                self.next_leaf = None;
+                return Err(Error::Corruption("leaf siblings out of order").into());
+            }
+            self.leaf = leaf;
+            self.slot = 0;
+        }
+        Ok(true)
+    }
+}
+
+/// Lifetime counters for page accesses through the WAL tree's read cache.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReadCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub resident_pages: usize,
+}
+
+const READ_CACHE_SLOTS: usize = 512;
+
+#[derive(Default)]
+pub(crate) struct NodeCache {
+    state: Mutex<CacheState>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    slots: Vec<Option<(PageRef, Arc<Node>)>>,
+    stats: ReadCacheStats,
+}
+
+impl NodeCache {
+    fn index(id: PageId) -> usize {
+        (id.get() % READ_CACHE_SLOTS as u64) as usize
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn stats(&self) -> ReadCacheStats {
+        self.lock().stats
+    }
+
+    pub(crate) fn invalidate(&mut self, ids: impl Iterator<Item = PageId>) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in ids {
+            let index = Self::index(id);
+            if let Some(slot) = state.slots.get_mut(index)
+                && slot.as_ref().is_some_and(|(page, _)| page.id() == id)
+            {
+                *slot = None;
+                state.stats.resident_pages -= 1;
             }
         }
+    }
+
+    fn load<P: TreePager>(&self, pager: &P, page: PageRef) -> PagerResult<P, Arc<Node>> {
+        let index = Self::index(page.id());
+        {
+            let mut state = self.lock();
+            if let Some(Some((cached, node))) = state.slots.get(index)
+                && *cached == page
+            {
+                let node = Arc::clone(node);
+                state.stats.hits += 1;
+                return Ok(node);
+            }
+            state.stats.misses += 1;
+        }
+
+        // Do I/O and validation without holding the cache lock. Concurrent
+        // misses can repeat the work, but both observe the committed image.
+        let node = Arc::new(read_node(pager, page)?);
+        let mut state = self.lock();
+        if state.slots.is_empty() {
+            state.slots.resize_with(READ_CACHE_SLOTS, || None);
+        }
+        if state.slots[index]
+            .replace((page, Arc::clone(&node)))
+            .is_none()
+        {
+            state.stats.resident_pages += 1;
+        }
+        Ok(node)
+    }
+}
+
+fn load_read_node<P: TreePager>(
+    pager: &P,
+    cache: Option<&NodeCache>,
+    page: PageRef,
+) -> PagerResult<P, Arc<Node>> {
+    match cache {
+        Some(cache) => cache.load(pager, page),
+        None => read_node(pager, page).map(Arc::new),
     }
 }
 
