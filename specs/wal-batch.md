@@ -70,6 +70,14 @@ For an insert, delete, or ordered batch, the writer stages the changes and prepa
 
 An ambiguous WAL append or sync failure leaves the tree file untouched and makes the writer unusable. A journal update failure leaves the tree untouched, reports the synced commit metadata, and makes the writer unusable. A failure writing the tree after durable boundary publication reports `RecoveryRequired` with the logged commit metadata and makes the writer unusable. The retained log contains the images needed for recovery.
 
+## Commit groups
+
+`WalTree::write_group` stages up to 16 ordered transaction batches before writing any files. Each member reads the private state left by earlier members. A member with changed page images writes its own ordinary WAL record and consumes its own commit sequence. The group may log up to 1,024 page images in total, counting a repeated page once per record. A group without changed images performs no syncs. A staging or validation error discards all members before touching the files.
+
+The writer appends the records together, syncs the WAL once, then syncs the independent journal to the exact end of the final record. Only after that point does it publish the final page images and acknowledge the group. The journal boundary protects every earlier record through the existing contiguous sequence checks. The existing rotation and checkpoint formats require no changes.
+
+A failed or interrupted group may leave a complete prefix of transactions on disk without acknowledgment. Recovery can replay that prefix as it would for individually appended transactions. Repair can trim an incomplete final record only if the surviving complete prefix contains the journaled boundary. A group provides separate recovery records. To require that several mutations recover as one transaction, submit them in one `write_batch` call.
+
 ## Read snapshots
 
 `WalTree::read_snapshot(max_entries)` scans the committed tree under a shared borrow, which keeps mutations and rotation out of the capture. The full scan must succeed and fit within the entry limit. Each captured entry is subject to the tree's key and value size limits. The snapshot owns its entries and serves byte-ordered point and range reads without further file access. It can outlive the tree handle and does not pin pages or retain WAL generations. Capture copies the full data set into memory, so its cost scales with the number and size of the stored entries.

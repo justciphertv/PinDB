@@ -383,3 +383,168 @@ fn rotation_survives_torn_headers_selectors_and_retirement_in_both_directions() 
         writer = source.open(false).unwrap();
     }
 }
+
+#[test]
+fn commit_group_retains_individual_records_and_detects_suffix_loss() {
+    use crate::wal::{BatchRead, decode_batch};
+
+    let source = Files::new();
+    let restored = Files::new();
+    drop(source.create());
+    let before = source.capture();
+    let mut writer = source.open(false).unwrap();
+
+    let results = writer
+        .write_group(&[
+            WalWriteBatch {
+                transaction_id: 101,
+                mutations: &[WalMutation::Insert {
+                    key: b"first",
+                    value: b"old",
+                }],
+            },
+            WalWriteBatch {
+                transaction_id: 102,
+                mutations: &[WalMutation::Delete { key: b"absent" }],
+            },
+            WalWriteBatch {
+                transaction_id: 103,
+                mutations: &[
+                    WalMutation::Insert {
+                        key: b"first",
+                        value: b"new",
+                    },
+                    WalMutation::Insert {
+                        key: b"second",
+                        value: b"added",
+                    },
+                ],
+            },
+        ])
+        .unwrap();
+    assert_eq!(
+        results,
+        [vec![None], vec![None], vec![Some(b"old".to_vec()), None]]
+    );
+    assert_eq!(
+        writer.journal.current().unwrap().unwrap().commit_sequence,
+        START.position.commit_sequence + 1
+    );
+    drop(writer);
+
+    let durable = source.capture();
+    // Both WAL records advance just one of the two journal slots.
+    assert_eq!(
+        torn_journal(&before.journal, &durable.journal, PAGE_SIZE),
+        durable.journal
+    );
+    let mut offset = before.wal.len();
+    for id in [101, 103] {
+        let BatchRead::Complete(batch) =
+            decode_batch(&durable.wal[offset..], START.identity).unwrap()
+        else {
+            panic!("missing committed record");
+        };
+        assert_eq!(batch.metadata().transaction_id, id);
+        offset += batch.encoded_len();
+    }
+    assert_eq!(offset, durable.wal.len());
+    let BatchRead::Complete(first) =
+        decode_batch(&durable.wal[before.wal.len()..], START.identity).unwrap()
+    else {
+        panic!("missing first record");
+    };
+    let prefix_end = before.wal.len() + first.encoded_len();
+
+    // Lose all unpublished main pages after a successful group and redo.
+    restored.restore(&Images {
+        tree: before.tree.clone(),
+        ..durable.clone()
+    });
+    let complete = Model::from([
+        (b"first".to_vec(), b"new".to_vec()),
+        (b"second".to_vec(), b"added".to_vec()),
+    ]);
+    assert_repeatable(&restored, &complete, "acknowledged group", false);
+
+    for tail_end in [prefix_end, prefix_end + 31] {
+        let shortened = durable.wal[..tail_end].to_vec();
+        let lost = Images {
+            wal: shortened.clone(),
+            ..durable.clone()
+        };
+        restored.restore(&lost);
+        assert!(
+            restored.open(true).is_err(),
+            "missing acknowledged group record"
+        );
+        assert!(restored.capture() == lost);
+
+        // Before the journal sync, a complete prefix may have survived.
+        restored.restore(&Images {
+            wal: shortened,
+            ..before.clone()
+        });
+        let prefix = Model::from([(b"first".to_vec(), b"old".to_vec())]);
+        assert_repeatable(&restored, &prefix, "unacknowledged group prefix", true);
+    }
+}
+
+#[test]
+fn commit_group_discards_all_staged_changes_on_error() {
+    let source = Files::new();
+    drop(source.create());
+    let before = source.capture();
+    let mut writer = source.open(false).unwrap();
+    let invalid = [0; MAX_VALUE_SIZE + 1];
+    assert!(
+        writer
+            .write_group(&[
+                WalWriteBatch {
+                    transaction_id: 101,
+                    mutations: &[WalMutation::Insert {
+                        key: b"first",
+                        value: b"valid"
+                    }],
+                },
+                WalWriteBatch {
+                    transaction_id: 102,
+                    mutations: &[WalMutation::Insert {
+                        key: b"second",
+                        value: &invalid
+                    }],
+                },
+            ])
+            .is_err()
+    );
+    assert_eq!(writer.get(b"first").unwrap(), None);
+    assert_eq!(writer.wal.next_position(), Some(START.position));
+    drop(writer);
+    assert!(source.capture() == before);
+}
+
+#[test]
+fn commit_group_enforces_batch_count_and_skips_empty_groups() {
+    let source = Files::new();
+    drop(source.create());
+    let before = source.capture();
+    let mut writer = source.open(false).unwrap();
+    let no_op = WalWriteBatch {
+        transaction_id: 101,
+        mutations: &[],
+    };
+    assert!(matches!(
+        writer.write_group(&[no_op; MAX_GROUP_COMMITS + 1]),
+        Err(WalTreeError::Page(FilePageError::Storage(
+            Error::LimitExceeded
+        )))
+    ));
+    assert_eq!(
+        writer.write_group(&[no_op]).unwrap(),
+        [WalBatchResults::new()]
+    );
+    assert!(writer.write_group(&[]).unwrap().is_empty());
+    assert_eq!(writer.wal.next_position(), Some(START.position));
+    drop(writer);
+    assert!(source.capture() == before);
+}

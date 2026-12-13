@@ -230,6 +230,20 @@ impl StagedPager<'_> {
         Ok(page_frames(&self.store.images))
     }
 
+    /// Exports only images changed relative to the stage this view forked.
+    pub(crate) fn changed_frames_from<'stage>(
+        &'stage self,
+        previous: &'stage Self,
+    ) -> impl Iterator<Item = PageFrame<'stage>> {
+        page_frames(&self.store.images).filter(|frame| {
+            let prior = &previous.store.images;
+            match prior.binary_search_by_key(&frame.id, |(id, _)| *id) {
+                Ok(index) => &*prior[index].1 != frame.image,
+                Err(_) => true,
+            }
+        })
+    }
+
     /// Transfers the final images and allocator state out of the staged view.
     /// The caller can then write the WAL and publish this exact set.
     pub(crate) fn prepare(self) -> Result<PreparedStage, FilePageError> {

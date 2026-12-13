@@ -16,8 +16,9 @@ use crate::{
     format::crc32c,
     recovery_boundary::RecoveryBoundary,
     wal::{
-        BatchMetadata, BatchRead, DecodedBatch, HEADER_SIZE as BATCH_HEADER_SIZE, PageFrame,
-        WalIdentity, decode_batch, decode_batch_header, encode_batch, validate_batch_header_prefix,
+        BatchMetadata, BatchRead, DecodedBatch, HEADER_SIZE as BATCH_HEADER_SIZE, MAX_BATCH_PAGES,
+        PageFrame, WalIdentity, decode_batch, decode_batch_header, encode_batch,
+        validate_batch_header_prefix,
     },
 };
 
@@ -153,6 +154,52 @@ pub(crate) enum TailPolicy {
 pub struct WalFile {
     file: File,
     state: WalState,
+}
+
+/// Prepared bytes for individually framed commits sharing a single WAL sync.
+pub(crate) struct PreparedWalGroup {
+    identity: WalIdentity,
+    start_offset: u64,
+    next: Option<WalPosition>,
+    last: Option<(BatchMetadata, u64)>,
+    frames: usize,
+    bytes: Vec<u8>,
+}
+
+impl PreparedWalGroup {
+    pub(crate) fn push(
+        &mut self,
+        transaction_id: u64,
+        pages: &[PageFrame<'_>],
+    ) -> Result<(), WalFileError> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let frames = self.frames + pages.len();
+        if frames > MAX_BATCH_PAGES {
+            return Err(Error::LimitExceeded.into());
+        }
+        let position = self.next.ok_or(Error::LimitExceeded)?;
+        let commit_lsn = position
+            .first_lsn
+            .checked_add(pages.len() as u64)
+            .ok_or(Error::LimitExceeded)?;
+        let metadata = BatchMetadata {
+            identity: self.identity,
+            transaction_id,
+            commit_sequence: position.commit_sequence,
+            first_lsn: position.first_lsn,
+        };
+        let encoded = encode_batch(metadata, pages)?;
+        self.bytes
+            .try_reserve(encoded.len())
+            .map_err(|_| Error::LimitExceeded)?;
+        self.bytes.extend_from_slice(&encoded);
+        self.frames = frames;
+        self.last = Some((metadata, commit_lsn));
+        self.next = following_position(commit_lsn, metadata.commit_sequence);
+        Ok(())
+    }
 }
 
 impl WalFile {
@@ -327,6 +374,50 @@ impl WalFile {
         } else {
             self.state.next
         }
+    }
+
+    pub(crate) fn prepare_group(&self) -> Result<PreparedWalGroup, WalFileError> {
+        if self.state.needs_reopen || self.state.incomplete_tail {
+            return Err(WalFileError::NeedsReopen);
+        }
+        Ok(PreparedWalGroup {
+            identity: self.state.identity,
+            start_offset: self.state.end,
+            next: self.state.next,
+            last: None,
+            frames: 0,
+            bytes: Vec::new(),
+        })
+    }
+
+    pub(crate) fn append_group(
+        &mut self,
+        group: PreparedWalGroup,
+    ) -> Result<Option<(BatchMetadata, RecoveryBoundary)>, WalFileError> {
+        if self.state.needs_reopen || self.state.incomplete_tail {
+            return Err(WalFileError::NeedsReopen);
+        }
+        if self.state.identity != group.identity || self.state.end != group.start_offset {
+            return Err(Error::Corruption("stale prepared WAL group").into());
+        }
+        let Some((last, commit_lsn)) = group.last else {
+            return Ok(None);
+        };
+        self.state.write_record(
+            &mut self.file,
+            &group.bytes,
+            |file| file.sync_all(),
+            WalFileError::CommitUnknown,
+        )?;
+        self.state.record_commit(commit_lsn, last.commit_sequence);
+        Ok(Some((
+            last,
+            RecoveryBoundary {
+                wal_end: self.state.end,
+                commit_lsn,
+                commit_sequence: last.commit_sequence,
+            },
+        )))
     }
 
     /// Appends and syncs one batch before returning its assigned metadata.

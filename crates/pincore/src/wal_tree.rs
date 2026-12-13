@@ -36,6 +36,9 @@ const ROOT_ID: u64 = 2;
 const BINDING_MAGIC: &[u8; 4] = b"PNWG";
 const LEGACY_BINDING_MAGIC: &[u8; 4] = b"PNWJ";
 
+/// Maximum number of transaction batches accepted in one commit group.
+pub const MAX_GROUP_COMMITS: usize = 16;
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum WalTreeError {
@@ -129,6 +132,16 @@ pub enum WalMutation<'a> {
     /// Removes the key if it exists.
     Delete { key: &'a [u8] },
 }
+
+/// One transaction within a group of WAL commits.
+#[derive(Clone, Copy)]
+pub struct WalWriteBatch<'a> {
+    pub transaction_id: u64,
+    pub mutations: &'a [WalMutation<'a>],
+}
+
+/// The previous value, if any, returned for each mutation in one batch.
+pub type WalBatchResults = Vec<Option<Vec<u8>>>;
 
 /// Owns one tree, its WAL files and an independent recovery journal.
 /// Reopen validates the bound files before applying any logged changes.
@@ -655,6 +668,49 @@ impl WalTree {
         )
     }
 
+    /// Writes ordered transactions with one WAL sync and one journal sync.
+    ///
+    /// Each transaction sees earlier staged transactions in the group. Only
+    /// transactions with changed images emit WAL records. Any staging error
+    /// discards the entire group before I/O, and success acknowledges every
+    /// member together. After an I/O failure, recovery may find a complete
+    /// prefix of an unacknowledged group.
+    ///
+    /// A group accepts at most MAX_GROUP_COMMITS batches and MAX_BATCH_PAGES
+    /// total logged frames, counting a repeated page once per WAL record.
+    pub fn write_group(
+        &mut self,
+        batches: &[WalWriteBatch<'_>],
+    ) -> Result<Vec<WalBatchResults>, WalTreeError> {
+        if batches.len() > MAX_GROUP_COMMITS {
+            return Err(FilePageError::Storage(Error::LimitExceeded).into());
+        }
+        let mut stage = self.pager.stage(MAX_BATCH_PAGES)?;
+        let mut group = self.wal.prepare_group()?;
+        let mut results = Vec::with_capacity(batches.len());
+        for batch in batches {
+            check_transaction_id(batch.transaction_id)?;
+            // Keep the preceding view so the WAL gets this transaction's
+            // after-images, while subsequent transactions see the entire stage.
+            let mut next = stage.fork()?;
+            results.push(stage_batch(self.tree, &mut next, batch.mutations)?);
+            let frames: Vec<_> = next.changed_frames_from(&stage).collect();
+            group.push(batch.transaction_id, &frames)?;
+            stage = next;
+        }
+        let prepared = stage.prepare()?;
+        let appended = self.wal.append_group(group);
+        if let Some(commit) = self.require_append(appended)? {
+            self.publish_committed(
+                commit,
+                prepared,
+                RecoveryJournal::advance,
+                FilePager::publish,
+            )?;
+        }
+        Ok(results)
+    }
+
     /// Writes a batch and measures only its actual file sync calls.
     ///
     /// The timings are cleared at entry. Each attempted sync records its
@@ -747,9 +803,7 @@ impl WalTree {
 
     fn write_stage(&mut self, transaction_id: u64) -> Result<StagedPager<'_>, WalTreeError> {
         let stage = self.pager.stage(MAX_BATCH_PAGES)?;
-        if transaction_id == 0 {
-            return Err(WalFileError::Format(Error::Corruption("zero WAL transaction ID")).into());
-        }
+        check_transaction_id(transaction_id)?;
         Ok(stage)
     }
 
@@ -797,8 +851,15 @@ impl WalTree {
 
         // After this append succeeds, the log is the source of truth. A
         // publication failure requires recovery before the tree can serve reads.
-        let (commit, boundary) = match append(&mut self.wal, transaction_id, &images) {
-            Ok(commit) => commit,
+        let appended = append(&mut self.wal, transaction_id, &images);
+        let commit = self.require_append(appended)?;
+        drop(images);
+        self.publish_committed(commit, prepared, advance, publish)
+    }
+
+    fn require_append<T>(&mut self, result: Result<T, WalFileError>) -> Result<T, WalTreeError> {
+        match result {
+            Ok(commit) => Ok(commit),
             Err(error) => {
                 if matches!(
                     error,
@@ -806,11 +867,20 @@ impl WalTree {
                 ) {
                     self.pager.require_reopen();
                 }
-                return Err(error.into());
+                Err(error.into())
             }
-        };
-        drop(images);
-        // Record the synced batch independently before it can reach the tree.
+        }
+    }
+
+    fn publish_committed(
+        &mut self,
+        (commit, boundary): (BatchMetadata, RecoveryBoundary),
+        prepared: PreparedStage,
+        advance: impl FnOnce(&mut RecoveryJournal, RecoveryBoundary) -> Result<(), FilePageError>,
+        publish: impl FnOnce(&mut FilePager, PreparedStage) -> Result<(), FilePageError>,
+    ) -> Result<(), WalTreeError> {
+        // A group's final boundary covers all earlier records in that group.
+        // Record it before any of those pages can reach the tree.
         if let Err(source) = advance(&mut self.journal, boundary) {
             self.pager.require_reopen();
             return Err(WalTreeError::BoundaryUpdateFailed { commit, source });
@@ -821,6 +891,13 @@ impl WalTree {
         }
         Ok(())
     }
+}
+
+fn check_transaction_id(transaction_id: u64) -> Result<(), WalTreeError> {
+    if transaction_id == 0 {
+        return Err(WalFileError::Format(Error::Corruption("zero WAL transaction ID")).into());
+    }
+    Ok(())
 }
 
 fn stage_batch(
