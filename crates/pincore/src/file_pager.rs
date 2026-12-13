@@ -76,6 +76,19 @@ impl FilePager {
         })
     }
 
+    pub(crate) fn snapshot_file(&self) -> Result<crate::file_pages::SnapshotFile, FilePageError> {
+        self.store.snapshot_file()
+    }
+
+    pub(crate) fn before_image(&self, id: PageId) -> Result<Option<PageImage>, FilePageError> {
+        if id.get() > self.physical_slots() {
+            return Ok(None);
+        }
+        let image = self.store.read_image(id)?;
+        let slot = decode_slot(&image, id)?;
+        Ok(slot.payload.is_some().then_some(image))
+    }
+
     pub(crate) fn physical_slots(&self) -> u64 {
         self.store.page_count()
     }

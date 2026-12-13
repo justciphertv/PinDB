@@ -851,6 +851,23 @@ impl WalTree {
         &mut self,
         batches: &[WalWriteBatch<'_>],
     ) -> Result<(PreparedWalGroup, PreparedStage, Vec<WalBatchResults>), WalTreeError> {
+        self.prepare_group_with(batches, false, |_| {})
+    }
+
+    pub(crate) fn prepare_shared_group(
+        &mut self,
+        batches: &[WalWriteBatch<'_>],
+        report: impl FnMut(Option<u64>),
+    ) -> Result<(PreparedWalGroup, PreparedStage, Vec<WalBatchResults>), WalTreeError> {
+        self.prepare_group_with(batches, true, report)
+    }
+
+    fn prepare_group_with(
+        &mut self,
+        batches: &[WalWriteBatch<'_>],
+        use_sequence_ids: bool,
+        mut report: impl FnMut(Option<u64>),
+    ) -> Result<(PreparedWalGroup, PreparedStage, Vec<WalBatchResults>), WalTreeError> {
         if batches.len() > MAX_GROUP_COMMITS {
             return Err(FilePageError::Storage(Error::LimitExceeded).into());
         }
@@ -864,10 +881,52 @@ impl WalTree {
             let mut next = stage.fork()?;
             results.push(stage_batch(self.tree, &mut next, batch.mutations)?);
             let frames: Vec<_> = next.changed_frames_from(&stage).collect();
-            group.push(batch.transaction_id, &frames)?;
+            let sequence = if frames.is_empty() {
+                None
+            } else {
+                group.next_sequence()
+            };
+            let id = if use_sequence_ids {
+                sequence.unwrap_or(batch.transaction_id)
+            } else {
+                batch.transaction_id
+            };
+            group.push(id, &frames)?;
+            report(sequence);
             stage = next;
         }
         Ok((group, stage.prepare()?, results))
+    }
+
+    pub(crate) fn shared_read_parts(
+        &self,
+    ) -> Result<(BTree, crate::file_pages::SnapshotFile, u64, usize), WalTreeError> {
+        Ok((
+            self.tree,
+            self.pager.snapshot_file()?,
+            self.committed_revision()?.commit_sequence,
+            self.pager.allocated_pages(),
+        ))
+    }
+
+    pub(crate) fn shared_before_image(
+        &self,
+        id: pindb_types::PageId,
+    ) -> Result<Option<crate::format::PageImage>, WalTreeError> {
+        Ok(self.pager.before_image(id)?)
+    }
+
+    pub(crate) fn publish_shared_group(
+        &mut self,
+        group: PreparedWalGroup,
+        stage: PreparedStage,
+        publish: impl FnOnce(&mut FilePager, PreparedStage) -> Result<(), FilePageError>,
+    ) -> Result<(), WalTreeError> {
+        let appended = self.wal.append_group_with_sync(group, File::sync_all);
+        if let Some(commit) = self.require_append(appended)? {
+            self.publish_committed(commit, stage, RecoveryJournal::advance, publish)?;
+        }
+        Ok(())
     }
 
     /// Writes a batch and measures the operations that make it durable.

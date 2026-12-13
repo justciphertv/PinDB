@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Copyright © 2026 Hive Foundry LLC
+// Copyright Â© 2026 Hive Foundry LLC
 
 //! A paged B+ tree over byte-string keys and values.
 //!
@@ -133,7 +133,18 @@ impl BTree {
         key: &[u8],
         read: impl FnOnce(&[u8]) -> T,
     ) -> PagerResult<P, Option<T>> {
-        let leaf = self.read_leaf(pager, cache, Some(key))?;
+        self.with_resolved_value(pager, cache, None, key, read)
+    }
+
+    pub(crate) fn with_resolved_value<P: TreePager, T>(
+        self,
+        pager: &P,
+        cache: Option<&NodeCache>,
+        resolve: Option<NodeResolver<P>>,
+        key: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> PagerResult<P, Option<T>> {
+        let leaf = self.read_leaf(pager, cache, resolve, Some(key))?;
         Ok(leaf
             .search(key)
             .ok()
@@ -144,15 +155,16 @@ impl BTree {
         self,
         pager: &P,
         cache: Option<&'cache NodeCache>,
+        resolve: Option<NodeResolver<P>>,
         key: Option<&[u8]>,
     ) -> PagerResult<P, ReadNode<'cache>> {
-        let mut node = load_read_node(pager, cache, self.root)?;
+        let mut node = load_read_node(pager, cache, resolve, self.root, true)?;
         while !node.is_leaf() {
             let child = match key {
                 Some(key) => node.child_for(key)?,
                 None => node.leftmost()?,
             };
-            let next = load_read_node(pager, cache, child)?;
+            let next = load_read_node(pager, cache, resolve, child, true)?;
             if next.root_entries != 0 {
                 return Err(Error::Corruption("entry count on non-root node").into());
             }
@@ -363,6 +375,17 @@ impl BTree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> PagerResult<P, Cursor<'pager, P>> {
+        self.scan_resolved(pager, cache, None, lower, upper)
+    }
+
+    pub(crate) fn scan_resolved<'pager, P: TreePager>(
+        self,
+        pager: &'pager P,
+        cache: Option<&'pager NodeCache>,
+        resolve: Option<NodeResolver<P>>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> PagerResult<P, Cursor<'pager, P>> {
         let empty = match (lower, upper) {
             (Bound::Included(low), Bound::Included(high)) => low > high,
             (
@@ -375,7 +398,7 @@ impl BTree {
             Bound::Included(key) | Bound::Excluded(key) => Some(key),
             Bound::Unbounded => None,
         };
-        let leaf = self.read_leaf(pager, cache, start_key)?;
+        let leaf = self.read_leaf(pager, cache, resolve, start_key)?;
         let slot = match lower {
             Bound::Included(key) => leaf.search(key).unwrap_or_else(|slot| slot),
             Bound::Excluded(key) => leaf.search(key).map_or_else(|slot| slot, |slot| slot + 1),
@@ -384,6 +407,7 @@ impl BTree {
         Ok(Cursor {
             pager,
             cache,
+            resolve,
             admit_siblings: true,
             next_leaf: leaf.link,
             leaf,
@@ -540,6 +564,7 @@ impl<P: TreePager> Iterator for Range<'_, P> {
 pub struct Cursor<'pager, P: TreePager = MemoryPager> {
     pager: &'pager P,
     cache: Option<&'pager NodeCache>,
+    resolve: Option<NodeResolver<P>>,
     admit_siblings: bool,
     leaf: ReadNode<'pager>,
     slot: usize,
@@ -589,10 +614,13 @@ impl<P: TreePager> Cursor<'_, P> {
                 .leaves_left
                 .checked_sub(1)
                 .ok_or(Error::Corruption("leaf sibling cycle"))?;
-            let leaf = match self.cache {
-                Some(cache) => cache.load_with_admission(self.pager, page, self.admit_siblings)?,
-                None => read_node(self.pager, page).map(ReadNode::Owned)?,
-            };
+            let leaf = load_read_node(
+                self.pager,
+                self.cache,
+                self.resolve,
+                page,
+                self.admit_siblings,
+            )?;
             if !leaf.is_leaf() {
                 return Err(Error::Corruption("sibling link to an interior node").into());
             }
@@ -670,7 +698,7 @@ pub struct BufferPoolStats {
 
 pub(crate) struct NodeCache {
     root_page: PageRef,
-    root: OnceLock<Node>,
+    root: OnceLock<Arc<Node>>,
     root_loading: Mutex<()>,
     root_hits: AtomicU64,
     root_misses: AtomicU64,
@@ -799,6 +827,20 @@ impl NodeCache {
         }
     }
 
+    pub(crate) fn load_guard<P: TreePager>(
+        &self,
+        pager: &P,
+        page: PageRef,
+        admit: bool,
+    ) -> PagerResult<P, Arc<Node>> {
+        match self.load_with_admission(pager, page, admit)? {
+            ReadNode::Root(root) => Ok(Arc::clone(root)),
+            ReadNode::Shared(node) => Ok(node),
+            ReadNode::Owned(node) => Ok(Arc::new(node)),
+        }
+    }
+
+    #[cfg(test)]
     fn load<'cache, P: TreePager>(
         &'cache self,
         pager: &P,
@@ -827,7 +869,7 @@ impl NodeCache {
             let root = read_node(pager, page)?;
             // This is the only loader holding the root mutex. A committed
             // write cannot invalidate the root during a shared read.
-            return Ok(ReadNode::Root(self.root.get_or_init(|| root)));
+            return Ok(ReadNode::Root(self.root.get_or_init(|| Arc::new(root))));
         }
 
         let (shard, set) = self.index(page.id());
@@ -914,7 +956,7 @@ fn lock_cache<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 enum ReadNode<'cache> {
     Owned(Node),
     Shared(Arc<Node>),
-    Root(&'cache Node),
+    Root(&'cache Arc<Node>),
 }
 
 impl Deref for ReadNode<'_> {
@@ -929,13 +971,20 @@ impl Deref for ReadNode<'_> {
     }
 }
 
+pub(crate) type NodeResolver<P> = fn(&P, PageRef, bool) -> PagerResult<P, Arc<Node>>;
+
 fn load_read_node<'cache, P: TreePager>(
     pager: &P,
     cache: Option<&'cache NodeCache>,
+    resolve: Option<NodeResolver<P>>,
     page: PageRef,
+    admit: bool,
 ) -> PagerResult<P, ReadNode<'cache>> {
+    if let Some(resolve) = resolve {
+        return resolve(pager, page, admit).map(ReadNode::Shared);
+    }
     match cache {
-        Some(cache) => cache.load(pager, page),
+        Some(cache) => cache.load_with_admission(pager, page, admit),
         None => read_node(pager, page).map(ReadNode::Owned),
     }
 }
@@ -996,7 +1045,7 @@ impl<P: TreePager> Validation<'_, P> {
 
 /// A decoded node. Records are validated on decode, so accessors may slice
 /// them without further checks.
-struct Node {
+pub(crate) struct Node {
     level: u16,
     /// Nonzero only on a counted interior root.
     root_entries: u32,
@@ -1331,7 +1380,7 @@ fn merge_nodes(
     Ok(Some(merged))
 }
 
-fn read_node<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
+pub(crate) fn read_node<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
     pager.read_with(page, Node::decode)
 }
 

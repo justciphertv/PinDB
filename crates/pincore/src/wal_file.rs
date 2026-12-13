@@ -170,6 +170,14 @@ pub(crate) struct PreparedWalGroup {
 }
 
 impl PreparedWalGroup {
+    pub(crate) fn last_sequence(&self) -> Option<u64> {
+        self.last.map(|(metadata, _)| metadata.commit_sequence)
+    }
+
+    pub(crate) fn next_sequence(&self) -> Option<u64> {
+        self.next.map(|position| position.commit_sequence)
+    }
+
     pub(crate) fn push(
         &mut self,
         transaction_id: u64,

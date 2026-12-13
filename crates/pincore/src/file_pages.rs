@@ -11,7 +11,7 @@ use std::{
     fs::{File, TryLockError},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 #[cfg(all(windows, feature = "windows-direct-journal"))]
@@ -72,10 +72,41 @@ impl From<Error> for FilePageError {
     }
 }
 
+/// A read-only capability for the same locked tree file. The version gate
+/// excludes seek-based publication while a snapshot reads a current image.
+pub(crate) struct SnapshotFile {
+    file: File,
+    #[cfg(not(any(unix, windows)))]
+    cursor: Arc<Mutex<()>>,
+}
+
+impl SnapshotFile {
+    pub(crate) fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
+        let offset = page_offset(id)?;
+        let mut image = [0; PAGE_SIZE];
+        #[cfg(any(unix, windows))]
+        let result = read_page_at(&self.file, &mut image, offset);
+        #[cfg(not(any(unix, windows)))]
+        let result = {
+            let _held = self.cursor.lock().map_err(|_| FilePageError::NeedsReopen)?;
+            let mut file = &self.file;
+            file.seek(SeekFrom::Start(offset))
+                .and_then(|_| file.read_exact(&mut image))
+        };
+        match result {
+            Ok(()) => Ok(image),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(Error::Corruption("truncated snapshot page").into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 /// A file of consecutive page images, accessed through a single locked handle.
 pub struct FilePageStore {
     file: File,
-    read_cursor: Mutex<()>,
+    read_cursor: Arc<Mutex<()>>,
     state: PageFileState,
     direct: bool,
 }
@@ -128,7 +159,7 @@ impl FilePageStore {
         let state = PageFileState::new(length)?;
         Ok(Self {
             file,
-            read_cursor: Mutex::new(()),
+            read_cursor: Arc::new(Mutex::new(())),
             state,
             direct,
         })
@@ -149,6 +180,14 @@ impl FilePageStore {
             .into());
         }
         Ok(metadata.len())
+    }
+
+    pub(crate) fn snapshot_file(&self) -> Result<SnapshotFile, FilePageError> {
+        Ok(SnapshotFile {
+            file: self.file.try_clone()?,
+            #[cfg(not(any(unix, windows)))]
+            cursor: Arc::clone(&self.read_cursor),
+        })
     }
 
     /// Counts slots in the aligned file at open plus complete appends.
