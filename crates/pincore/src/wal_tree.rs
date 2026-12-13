@@ -568,6 +568,14 @@ impl WalTree {
         self.read_cache.details()
     }
 
+    /// Enables experimental, anchored delta records for eligible future commits.
+    /// The setting lasts for this handle. Older engines reject compact records.
+    pub fn enable_wal_deltas(&mut self) -> Result<(), WalTreeError> {
+        self.pager.ensure_open()?;
+        self.wal.enable_deltas();
+        Ok(())
+    }
+
     /// Captures all committed entries up to the caller's entry limit.
     /// Exceeding the limit fails without returning a partial snapshot. Keys
     /// and values retain the tree's size limits.

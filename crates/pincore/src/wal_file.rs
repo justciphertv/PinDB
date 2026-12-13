@@ -20,6 +20,7 @@ use crate::{
         PageFrame, WalIdentity, decode_batch, decode_batch_header, encode_batch,
         validate_batch_header_prefix,
     },
+    wal_delta::{self, Anchors},
 };
 
 const FILE_MAGIC: &[u8; 4] = b"PNWL";
@@ -164,6 +165,8 @@ pub(crate) struct PreparedWalGroup {
     last: Option<(BatchMetadata, u64)>,
     frames: usize,
     bytes: Vec<u8>,
+    compact: bool,
+    anchors: Anchors,
 }
 
 impl PreparedWalGroup {
@@ -190,11 +193,19 @@ impl PreparedWalGroup {
             commit_sequence: position.commit_sequence,
             first_lsn: position.first_lsn,
         };
-        let encoded = encode_batch(metadata, pages)?;
+        let full = encode_batch(metadata, pages)?;
+        let compact = self
+            .compact
+            .then(|| self.anchors.encode(&full, pages))
+            .flatten();
+        let bytes = compact.as_deref().unwrap_or(&full);
         self.bytes
-            .try_reserve(encoded.len())
+            .try_reserve(bytes.len())
             .map_err(|_| Error::LimitExceeded)?;
-        self.bytes.extend_from_slice(&encoded);
+        self.bytes.extend_from_slice(bytes);
+        if self.compact && compact.is_none() {
+            self.anchors.remember(pages.iter().copied());
+        }
         self.frames = frames;
         self.last = Some((metadata, commit_lsn));
         self.next = following_position(commit_lsn, metadata.commit_sequence);
@@ -300,7 +311,9 @@ impl WalFile {
     /// The journal has durably selected the successor. Both locks stay held.
     pub(crate) fn switch_to(&mut self, standby: &mut File, start: WalStart) {
         std::mem::swap(&mut self.file, standby);
+        let compact = self.state.compact;
         self.state = WalState::new(start);
+        self.state.compact = compact;
     }
 
     pub(crate) fn retire(file: &File) -> Result<(), WalFileError> {
@@ -376,6 +389,10 @@ impl WalFile {
         }
     }
 
+    pub(crate) fn enable_deltas(&mut self) {
+        self.state.compact = true;
+    }
+
     pub(crate) fn prepare_group(&self) -> Result<PreparedWalGroup, WalFileError> {
         if self.state.needs_reopen || self.state.incomplete_tail {
             return Err(WalFileError::NeedsReopen);
@@ -387,6 +404,12 @@ impl WalFile {
             last: None,
             frames: 0,
             bytes: Vec::new(),
+            compact: self.state.compact,
+            anchors: if self.state.compact {
+                self.state.anchors.clone()
+            } else {
+                Anchors::default()
+            },
         })
     }
 
@@ -409,6 +432,7 @@ impl WalFile {
             |file| file.sync_all(),
             WalFileError::CommitUnknown,
         )?;
+        self.state.anchors = group.anchors;
         self.state.record_commit(commit_lsn, last.commit_sequence);
         Ok(Some((
             last,
@@ -479,6 +503,8 @@ struct WalState {
     end: u64,
     needs_reopen: bool,
     incomplete_tail: bool,
+    compact: bool,
+    anchors: Anchors,
 }
 
 impl WalState {
@@ -491,6 +517,8 @@ impl WalState {
             end: FILE_HEADER_SIZE as u64,
             needs_reopen: false,
             incomplete_tail: false,
+            compact: false,
+            anchors: Anchors::default(),
         }
     }
 
@@ -530,7 +558,9 @@ impl WalState {
             // A short record can be the result of an interrupted append.
             // Leave the bytes intact for a recovery policy with a trusted boundary.
             if read < header.len() {
-                if matches!(tail, TailPolicy::Inspect) {
+                if matches!(tail, TailPolicy::Inspect)
+                    || header[..read].starts_with(wal_delta::MAGIC)
+                {
                     self.validate_short_header(&header[..read])
                         .map_err(WalFileError::from)?;
                 } else if !CHECKPOINT_MAGIC.starts_with(&header[..read.min(CHECKPOINT_MAGIC.len())])
@@ -544,11 +574,17 @@ impl WalState {
                     .map_err(WalFileError::from)?;
                 self.end = file_end(self.end, header.len()).map_err(WalFileError::from)?;
                 self.checkpoint = Some((checkpoint, self.end));
+                self.anchors.reset();
                 visit(WalRecord::Checkpoint(checkpoint))?;
                 continue;
             }
-            let (metadata, length) =
-                decode_batch_header(&header, self.identity).map_err(WalFileError::from)?;
+            let compact = &header[..4] == wal_delta::MAGIC;
+            let (metadata, length) = if compact {
+                wal_delta::header(&header, self.identity)
+            } else {
+                decode_batch_header(&header, self.identity)
+            }
+            .map_err(WalFileError::from)?;
             let position = WalPosition {
                 first_lsn: metadata.first_lsn,
                 commit_sequence: metadata.commit_sequence,
@@ -568,11 +604,26 @@ impl WalState {
             bytes[..header.len()].copy_from_slice(&header);
             let read = header.len()
                 + read_up_to(source, &mut bytes[header.len()..]).map_err(WalFileError::from)?;
+            let decoded_bytes = if compact {
+                if read != length {
+                    return self.stop_at_tail(tail).map_err(E::from);
+                }
+                bytes = self
+                    .anchors
+                    .expand(&bytes, metadata)
+                    .map_err(WalFileError::from)?;
+                bytes.as_slice()
+            } else {
+                &bytes[..read]
+            };
             let BatchRead::Complete(batch) =
-                decode_batch(&bytes[..read], self.identity).map_err(WalFileError::from)?
+                decode_batch(decoded_bytes, self.identity).map_err(WalFileError::from)?
             else {
                 return self.stop_at_tail(tail).map_err(E::from);
             };
+            if !compact {
+                self.anchors.remember(batch.frames());
+            }
             self.record_commit(batch.commit_lsn(), position.commit_sequence);
             visit(WalRecord::Batch { batch, end })?;
             self.end = end;
@@ -592,6 +643,11 @@ impl WalState {
     fn validate_short_header(&self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.len() < 4 {
             decode_batch(bytes, self.identity)?;
+        } else if &bytes[..4] == wal_delta::MAGIC {
+            let next = self
+                .next
+                .ok_or(Error::Corruption("WAL batch position is exhausted"))?;
+            wal_delta::validate_prefix(bytes, self.identity, next.first_lsn, next.commit_sequence)?;
         } else if &bytes[..4] == CHECKPOINT_MAGIC {
             let (commit_lsn, commit_sequence) = self
                 .last_commit
@@ -646,8 +702,22 @@ impl WalState {
             commit_sequence: position.commit_sequence,
             first_lsn: position.first_lsn,
         };
-        let bytes = encode_batch(metadata, pages)?;
-        self.write_record(file, &bytes, sync, WalFileError::CommitUnknown)?;
+        let full = encode_batch(metadata, pages)?;
+        let compact = self
+            .compact
+            .then(|| self.anchors.encode(&full, pages))
+            .flatten();
+        self.write_record(
+            file,
+            compact.as_deref().unwrap_or(&full),
+            sync,
+            WalFileError::CommitUnknown,
+        )?;
+        if !self.compact {
+            self.anchors.reset();
+        } else if compact.is_none() {
+            self.anchors.remember(pages.iter().copied());
+        }
         self.record_commit(commit_lsn, position.commit_sequence);
         Ok(metadata)
     }
@@ -681,6 +751,7 @@ impl WalState {
         let header = encode_checkpoint(self.identity, checkpoint);
         self.write_record(file, &header, sync, WalFileError::CheckpointUnknown)?;
         self.checkpoint = Some((checkpoint, self.end));
+        self.anchors.reset();
         Ok(Some(checkpoint))
     }
 

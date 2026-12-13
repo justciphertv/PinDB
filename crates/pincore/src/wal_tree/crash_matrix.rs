@@ -122,6 +122,121 @@ fn torn_journal(old: &[u8], new: &[u8], count: usize) -> Vec<u8> {
 }
 
 #[test]
+fn compact_wal_group_keeps_individual_commit_positions() {
+    let files = Files::new();
+    let mut tree = files.create();
+    tree.enable_wal_deltas().unwrap();
+    tree.insert(1, b"same", &[1; 64]).unwrap();
+    let left = [WalMutation::Insert {
+        key: b"same",
+        value: &[2; 64],
+    }];
+    let right = [WalMutation::Insert {
+        key: b"same",
+        value: &[3; 64],
+    }];
+    let before = tree.wal.next_position().unwrap();
+    tree.write_group(&[
+        WalWriteBatch {
+            transaction_id: 2,
+            mutations: &left,
+        },
+        WalWriteBatch {
+            transaction_id: 3,
+            mutations: &right,
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        tree.wal.next_position().unwrap().commit_sequence,
+        before.commit_sequence + 2
+    );
+    drop(tree);
+
+    let mut observed = Vec::new();
+    let wal = WalFile::lock_existing(&files.wal.path).unwrap();
+    WalFile::inspect_locked(wal, START, None, TailPolicy::Reject, |record| {
+        if let WalRecord::Batch { batch, .. } = record {
+            observed.push(batch.metadata().transaction_id);
+        }
+        Ok::<(), WalFileError>(())
+    })
+    .unwrap();
+    assert_eq!(observed, vec![1, 2, 3]);
+    assert_repeatable(
+        &files,
+        &Model::from([(b"same".to_vec(), vec![3; 64])]),
+        "compact group",
+        false,
+    );
+}
+
+#[test]
+fn anchored_deltas_recover_torn_tree_and_reset_at_checkpoint() {
+    let files = Files::new();
+    let mut writer = files.create();
+    writer.enable_wal_deltas().unwrap();
+    writer.insert(1, b"ledger", &[1; 64]).unwrap();
+    writer.checkpoint().unwrap().unwrap();
+    writer.insert(2, b"ledger", &[2; 64]).unwrap();
+    drop(writer);
+    let anchor = files.capture();
+
+    let mut writer = files.open(false).unwrap();
+    writer.enable_wal_deltas().unwrap();
+    for revision in 3..7u8 {
+        writer
+            .insert(u64::from(revision), b"ledger", &[revision; 64])
+            .unwrap();
+    }
+    drop(writer);
+    let committed = files.capture();
+    assert!(committed.wal.len() - anchor.wal.len() < 4 * 1024);
+    assert_eq!(
+        &committed.wal[anchor.wal.len()..anchor.wal.len() + 4],
+        b"PNWD"
+    );
+
+    let mut damaged = committed.clone();
+    damaged.tree[PAGE_SIZE + 64..PAGE_SIZE * 2].fill(0xa5);
+    files.restore(&damaged);
+    let model = Model::from([(b"ledger".to_vec(), vec![6; 64])]);
+    assert_repeatable(&files, &model, "delta after torn tree", false);
+
+    let mut bad_delta = committed.clone();
+    bad_delta.wal[anchor.wal.len() + 70] ^= 1;
+    files.restore(&bad_delta);
+    assert!(files.open(true).is_err());
+    assert!(files.capture() == bad_delta);
+
+    let mut truncated = committed.clone();
+    truncated.wal.pop();
+    files.restore(&truncated);
+    assert!(files.open(true).is_err());
+    assert!(files.capture() == truncated);
+
+    files.restore(&committed);
+    let mut writer = files.open(false).unwrap();
+    writer.enable_wal_deltas().unwrap();
+    writer.checkpoint().unwrap().unwrap();
+    let before = writer.wal.next_position().unwrap();
+    writer.insert(7, b"ledger", &[7; 64]).unwrap();
+    assert_eq!(
+        writer.wal.next_position().unwrap().commit_sequence,
+        before.commit_sequence + 1
+    );
+    drop(writer);
+    let checkpointed = files.capture();
+    assert_eq!(&checkpointed.wal[committed.wal.len() + 64..][..4], b"PNWB");
+    assert_repeatable(
+        &files,
+        &Model::from([(b"ledger".to_vec(), vec![7; 64])]),
+        "full after checkpoint",
+        false,
+    );
+}
+
+#[test]
 fn recovery_replays_all_acknowledged_changes_from_only_the_checkpointed_tree() {
     let value = [8; MAX_VALUE_SIZE];
     for rotate in [false, true] {
