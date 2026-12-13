@@ -44,3 +44,7 @@ The shared-handle benchmark times each client's transaction acquisition, logical
 At eight producers the optional direct-journal shared handle reached 4,434 changed transactions/s with 2.48 ms p99. The reproduced raw queue measured 3,865 tx/s at 2.64 ms p99, and a later raw repeat measured 4,342 tx/s at 2.58 ms p99. The requests had different key orders, and all three runs preserve one WAL commit boundary per changed transaction. Buffered 50/50 mixed traffic measured 4.65 ms combined p99 across 20 trials and about 80 seconds of timed work. That percentile includes both read and write requests.
 
 Single-thread snapshot acquisition and release took 0.10 µs p50 at both 16K and one million rows. At 64 simultaneous acquisition workers it reached 296.3 µs p99. Sharding the registry or deriving pins from a narrower publication interface is a candidate for the next measured experiment. [Qualification data](BENCHMARK_RESULTS.md#phase-9-transactional-storage)
+
+## Snapshot admission follow-up
+
+Snapshot registration now uses a sharded registry. Current-boundary transaction admission and release no longer take the version gate. At 64 reader threads, the final alternating-series test reduced acquire-and-release p99 from 276.65 to 2.80 µs. With a point operation inside each transaction, p99 moved from 989.05 to 31.45 µs. Raw storage timings and point-only timings with an existing shared snapshot represent different parts of the read path. [Benchmark evidence](BENCHMARK_RESULTS.md#snapshot-admission-follow-up)

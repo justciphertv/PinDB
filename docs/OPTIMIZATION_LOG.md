@@ -45,3 +45,9 @@ The first 4 MiB sweep hit a full system drive. The repeated run used fresh scrat
 - Measured an initial per-page version gate cost. Cached the resolved root per snapshot, then measured both the raw engine and transactional entry points again. The initial historical path decoded on every lookup. Retaining validated decoded nodes moved that work to the writer once per displaced page.
 - Reserved history before copying images and added explicit pressure errors. An oversized commit can proceed with temporarily paused admission only when it owns all current pins.
 - Exercised mixed ratios, matched SQLite WAL snapshots, long-lived history pressure, structural reuse, and ambiguous publication recovery. [Phase 9 evidence](BENCHMARK_RESULTS.md#phase-9-transactional-storage)
+
+## Snapshot admission follow-up
+
+- Reproduced exclusive registry contention on the Phase 9 baseline and added a test that holds the version gate while another thread registers and releases a snapshot.
+- Split the active transaction capacity across bounded registry shards. Keep the current pin count separately and move only live older boundaries into per-shard maps at publication.
+- Preserved coherent group publication and checked the global cap under contention and reclamation across different shards. No storage encoding changes were needed. [Decision record](adr/0009-shard-snapshot-admission.md) · [Measurements](BENCHMARK_RESULTS.md#snapshot-admission-follow-up)

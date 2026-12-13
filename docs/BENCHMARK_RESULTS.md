@@ -347,3 +347,28 @@ All-target Clippy passed for Linux x86-64, Linux ARM64 and macOS ARM64. Windows 
 ### Next phase
 
 Measure snapshot admission contention under independent short transactions, then reduce registry hot spots without holding a gate across user code. Qualify long-reader memory and checkpoint behavior on native Linux and macOS. Use the verified transaction boundary for catalog and secondary-index changes before introducing SQL execution.
+
+## Snapshot admission follow-up
+
+Compared `8b6bc08` and `de38f6e` on the same Windows x86-64 host and the 16,384-row fixture. Each point uses the median of 18 trials, split across two runs per build in baseline–final–final–baseline order. The short benchmark opens and closes a read transaction per operation without touching a page. The separate touch workload also executes one borrowed point read. The point-only control shares one already-open snapshot. [Raw traces](../benchmarks/raw/snapshot-admission/) · [Reproduction](benchmarking.md#snapshot-admission-follow-up)
+
+| Reader threads | Baseline opens and closes/s | Sharded opens and closes/s | Baseline p99 | Sharded p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 7,480,411 | 8,343,763 | 0.10 µs | 0.10 µs |
+| 4 | 2,209,874 | 8,328,696 | 7.90 µs | 0.50 µs |
+| 8 | 2,359,549 | 8,300,743 | 20.70 µs | 1.10 µs |
+| 16 | 2,263,842 | 9,774,922 | 49.50 µs | 1.90 µs |
+| 32 | 2,146,777 | 8,545,192 | 181.25 µs | 2.30 µs |
+| 64 | 1,994,207 | 6,803,881 | 276.65 µs | 2.80 µs |
+
+At 64 readers, a transaction that also touched one key improved from 0.87M to 2.74M operations/s. Its p99 fell from 989.05 to 31.45 µs. The first sharded prototype still used an ordered map for current pins. Its separate test block reached 7.06M opens and closes/s with one reader and 6.58M/s with 64. Counting current pins avoids allocating a map entry when the current boundary goes from zero to one active pin.
+
+The already-open snapshot control at eight readers measured 7.50M/s baseline and 6.60M/s final in the main block. The corresponding 64-reader control moved from 4.99M/s to 5.40M/s. A longer alternating repeat at eight readers, 42 trials per build, measured 7.16M/s baseline and 7.17M/s final with 1.70 µs p99 in both builds. The 32-row scan control in that repeat moved from 1.95M/s to 1.93M/s. These controls are sensitive to run-to-run variation.
+
+The eight-thread buffered 50/50 workload used disjoint write keys. Across ten trials per build, total throughput moved from 4,919 to 4,973 operations/s. Combined read/write p99 moved from 4.93 to 5.05 ms. There were no conflicts.
+
+At eight producers with the optional Windows direct journal, the durable write-only workload measured 3,981 tx/s baseline and 4,088 tx/s after the change across 30 trials per build. Commit p99 increased from 2.41 to 2.58 ms. The writer now updates all registry descriptors as one publication and retains the existing WAL and journal barriers.
+
+With a pinned reader and a 4 MiB history cap, both builds retained 488 page versions and 4,187,040 accounted bytes before returning a pre-WAL `HistoryFull`. Both reclaimed all accounted history after the reader closed. The final run spent 0.58 ms on release plus explicit reclaim and retained the same 1,919,156 WAL bytes.
+
+Windows passed 167 default tests, 168 direct-journal tests, 168 all-features tests, and four compile-fail doctests. New tests cover unblocked snapshot churn while the version gate is held, exact capacity under simultaneous admission, and safe reclamation with an old snapshot in another shard. Existing publication, modeled crash recovery, pressure, and checkpoint tests passed. Formatting and warnings-denied Clippy passed, including cross-target checks for Linux x86-64, Linux ARM64, and macOS ARM64. [Test and benchmark evidence](../benchmarks/raw/snapshot-admission/)

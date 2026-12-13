@@ -97,3 +97,16 @@ cargo run --release -p pincore --example pinbench --locked --offline -- --transa
 Set `--transaction-mix` to 1, 5, 10, 30 or 50 for the mixed matrix. The 100% write variant uses at most 104 writes per eight-producer trial. Mixed writes target distinct keys within each trial. The conflicting-update scenario includes one winning durable commit before each losing attempt. The retention case pins a pre-update snapshot, rotates partway through the run, stops at a configured 4 MiB history limit, then reclaims after releasing the snapshot. Stdout carries timings. Mode-specific counters go to stderr.
 
 Build the standalone comparator as described above and use `--snapshot-reads fresh.db 1000000` for prepared SQL in an explicit WAL read transaction. Set `PINBENCH_SQLITE_CACHE_KIB=131072` for the one-million-row case. SQLite deferred BEGIN acquires a snapshot at the first read, so its short acquisition test includes that first point operation. [Raw evidence](../benchmarks/raw/phase-9/)
+
+## Snapshot admission follow-up
+
+Reproduce the short-transaction comparison with release builds at `8b6bc08` and the follow-up engine revision. Alternate two runs per revision in baseline–final–final–baseline order. Use the same fixture options. Repeat the reader command at 1, 4, 8, 16, 32, and 64 threads. The CSV includes separately timed acquire-and-release, acquire-touch-and-release, and already-open snapshot reads.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --trials 9 --readers 64
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --readers 8 --transaction-mix 50 --trials 5
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --transactions --readers 8 --transaction-mix 100 --trials 15
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --version-pressure
+```
+
+Record stdout and stderr separately. Report the median trial throughput and median of each trial percentile. [Raw traces](../benchmarks/raw/snapshot-admission/)
