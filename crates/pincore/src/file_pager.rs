@@ -6,7 +6,7 @@
 //! The allocator works over either the file or a private set of pending page
 //! images. Both paths use the same free-slot and generation checks.
 
-use std::{borrow::Cow, cmp::Ordering, path::Path};
+use std::{borrow::Cow, cmp::Ordering, path::Path, sync::Arc};
 
 use pindb_types::{Error, PageGeneration, PageId};
 
@@ -207,7 +207,7 @@ impl StagedPager<'_> {
         self.store.ensure_open()
     }
 
-    /// Copies all provisional state while leaving the original stage intact.
+    /// Forks allocator state and shares the page images until they are written.
     pub(crate) fn fork(&self) -> Result<Self, FilePageError> {
         self.ensure_open()?;
         let mut images = Vec::new();
@@ -235,12 +235,17 @@ impl StagedPager<'_> {
         &'stage self,
         previous: &'stage Self,
     ) -> impl Iterator<Item = PageFrame<'stage>> {
-        page_frames(&self.store.images).filter(|frame| {
+        self.store.images.iter().filter_map(move |(id, image)| {
             let prior = &previous.store.images;
-            match prior.binary_search_by_key(&frame.id, |(id, _)| *id) {
-                Ok(index) => &*prior[index].1 != frame.image,
-                Err(_) => true,
+            if let Ok(index) = prior.binary_search_by_key(id, |(id, _)| *id) {
+                let original = &prior[index].1;
+                // The usual case is the same allocation. A rewritten image
+                // can still be identical, so compare its bytes if detached.
+                if Arc::ptr_eq(image, original) || image.as_ref() == original.as_ref() {
+                    return None;
+                }
             }
+            Some(PageFrame { id: *id, image })
         })
     }
 
@@ -256,7 +261,7 @@ impl StagedPager<'_> {
 }
 
 pub(crate) struct PreparedStage {
-    images: Vec<(PageId, Box<PageImage>)>,
+    images: Vec<(PageId, Arc<PageImage>)>,
     allocator: SlotAllocator,
 }
 
@@ -267,7 +272,7 @@ impl PreparedStage {
 }
 
 fn page_frames(
-    images: &[(PageId, Box<PageImage>)],
+    images: &[(PageId, Arc<PageImage>)],
 ) -> impl ExactSizeIterator<Item = PageFrame<'_>> {
     images
         .iter()
@@ -342,7 +347,7 @@ impl SlotImages for FilePageStore {
 struct StagedImages<'file> {
     base: &'file FilePageStore,
     page_count: u64,
-    images: Vec<(PageId, Box<PageImage>)>,
+    images: Vec<(PageId, Arc<PageImage>)>,
     max_frames: usize,
     failed: bool,
 }
@@ -370,7 +375,16 @@ impl SlotImages for StagedImages<'_> {
     fn write_image(&mut self, id: PageId, image: &PageImage) -> Result<(), FilePageError> {
         self.ensure_open()?;
         match self.images.binary_search_by_key(&id, |(id, _)| *id) {
-            Ok(index) => *self.images[index].1 = *image,
+            Ok(index) => {
+                let current = &mut self.images[index].1;
+                if let Some(existing) = Arc::get_mut(current) {
+                    *existing = *image;
+                } else {
+                    // The writer supplies a full image, so a shared image
+                    // can be replaced without first copying its old bytes.
+                    *current = Arc::new(*image);
+                }
+            }
             Err(index) => {
                 if self.images.len() == self.max_frames {
                     return Err(Error::LimitExceeded.into());
@@ -378,7 +392,7 @@ impl SlotImages for StagedImages<'_> {
                 self.images
                     .try_reserve(1)
                     .map_err(|_| Error::LimitExceeded)?;
-                self.images.insert(index, (id, Box::new(*image)));
+                self.images.insert(index, (id, Arc::new(*image)));
             }
         }
         self.page_count = self.page_count.max(id.get());
@@ -499,6 +513,62 @@ mod tests {
     use std::fs;
 
     use crate::{file_pages::tests::TempFile, format::MAX_PAYLOAD_SIZE};
+
+    #[test]
+    fn fork_shares_unchanged_images_and_isolates_writes() {
+        let temp = TempFile::new();
+        let mut pager = FilePager::create(&temp.path, 3).unwrap();
+        let mut stage = pager.stage(3).unwrap();
+        let first = stage.allocate(b"original").unwrap();
+        let second = stage.allocate(b"untouched").unwrap();
+        let mut branch = stage.fork().unwrap();
+
+        // A fork holds the original allocations until it actually edits one.
+        for (parent, child) in stage.frames().unwrap().zip(branch.frames().unwrap()) {
+            assert!(std::ptr::eq(parent.image, child.image));
+        }
+        assert_eq!(branch.changed_frames_from(&stage).count(), 0);
+
+        branch.write(first, b"changed").unwrap();
+        {
+            let mut parent = stage.frames().unwrap();
+            let mut child = branch.frames().unwrap();
+            assert!(!std::ptr::eq(
+                parent.next().unwrap().image,
+                child.next().unwrap().image
+            ));
+            assert!(std::ptr::eq(
+                parent.next().unwrap().image,
+                child.next().unwrap().image
+            ));
+        }
+        assert_eq!(stage.read(first).unwrap().as_ref(), b"original");
+        assert_eq!(branch.read(first).unwrap().as_ref(), b"changed");
+        assert_eq!(branch.read(second).unwrap().as_ref(), b"untouched");
+        assert_eq!(
+            branch
+                .changed_frames_from(&stage)
+                .map(|frame| frame.id)
+                .collect::<Vec<_>>(),
+            [first.id()]
+        );
+
+        // Different allocations can still describe the same on-disk image.
+        branch.write(first, b"original").unwrap();
+        assert_eq!(branch.changed_frames_from(&stage).count(), 0);
+
+        let third = branch.allocate(b"new").unwrap();
+        branch.write(first, b"changed").unwrap();
+        assert_eq!(
+            branch
+                .changed_frames_from(&stage)
+                .map(|frame| frame.id)
+                .collect::<Vec<_>>(),
+            [first.id(), third.id()]
+        );
+        assert_eq!(stage.allocated_pages(), 2);
+        assert_eq!(branch.allocated_pages(), 3);
+    }
 
     #[test]
     fn staged_root_split_reads_its_updates_and_leaves_the_file_unchanged() {
