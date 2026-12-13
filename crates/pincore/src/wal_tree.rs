@@ -18,7 +18,7 @@ use std::{
 use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
-    btree::{BTree, Range, TreeStats},
+    btree::{BTree, Entry, Range, TreeStats},
     file_pager::{FilePager, PreparedStage, StagedPager},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::PageRef,
@@ -118,6 +118,55 @@ pub struct WalTree {
     wal: WalFile,
     journal: RecoveryJournal,
     standby: Option<File>,
+}
+
+/// An owned, read-only copy of the committed entries in key order.
+///
+/// Once captured it has no dependency on the database handle, its files,
+/// or the lifetimes of the tree pages that held the original entries.
+pub struct WalReadSnapshot {
+    entries: Vec<Entry>,
+}
+
+impl WalReadSnapshot {
+    /// Looks up a key in the captured view.
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        let index = self
+            .entries
+            .binary_search_by(|(stored, _)| stored.as_slice().cmp(key))
+            .ok()?;
+        Some(self.entries[index].1.as_slice())
+    }
+
+    /// Iterates over borrowed entries in key order. Empty or inverted bounds
+    /// yield an empty iterator.
+    pub fn range<'snapshot>(
+        &'snapshot self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> impl ExactSizeIterator<Item = (&'snapshot [u8], &'snapshot [u8])> + use<'snapshot> {
+        let start = match lower {
+            Bound::Unbounded => 0,
+            Bound::Included(bound) => self
+                .entries
+                .partition_point(|(key, _)| key.as_slice() < bound),
+            Bound::Excluded(bound) => self
+                .entries
+                .partition_point(|(key, _)| key.as_slice() <= bound),
+        };
+        let end = match upper {
+            Bound::Unbounded => self.entries.len(),
+            Bound::Included(bound) => self
+                .entries
+                .partition_point(|(key, _)| key.as_slice() <= bound),
+            Bound::Excluded(bound) => self
+                .entries
+                .partition_point(|(key, _)| key.as_slice() < bound),
+        };
+        self.entries[start..end.max(start)]
+            .iter()
+            .map(|(key, value)| (key.as_slice(), value.as_slice()))
+    }
 }
 
 /// The private view used by a scoped WAL-backed write transaction.
@@ -377,6 +426,26 @@ impl WalTree {
         upper: Bound<&[u8]>,
     ) -> Result<Range<'_, FilePager>, WalTreeError> {
         Ok(self.tree.range(&self.pager, lower, upper)?)
+    }
+
+    /// Captures all committed entries up to the caller's entry limit.
+    /// Exceeding the limit fails without returning a partial snapshot. Keys
+    /// and values retain the tree's size limits.
+    pub fn read_snapshot(&self, max_entries: usize) -> Result<WalReadSnapshot, WalTreeError> {
+        let mut entries = Vec::new();
+        // Holding a shared borrow for the full scan prevents commits and WAL
+        // rotation until the owned copy has been captured.
+        for entry in self.range(Bound::Unbounded, Bound::Unbounded)? {
+            let entry = entry?;
+            if entries.len() == max_entries {
+                return Err(FilePageError::Storage(Error::LimitExceeded).into());
+            }
+            entries
+                .try_reserve(1)
+                .map_err(|_| FilePageError::Storage(Error::LimitExceeded))?;
+            entries.push(entry);
+        }
+        Ok(WalReadSnapshot { entries })
     }
 
     pub fn validate(&self) -> Result<TreeStats, WalTreeError> {
@@ -722,6 +791,84 @@ mod tests {
             commit_sequence: 1,
         },
     };
+
+    #[test]
+    fn read_snapshot_survives_later_commits_page_reuse_and_rotation() {
+        use Bound::{Excluded, Included, Unbounded};
+
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        let value = [7; MAX_VALUE_SIZE];
+        for (id, key) in [(1, b"a"), (2, b"b"), (3, b"c"), (4, b"d")] {
+            tree.insert(id, key, &value).unwrap();
+        }
+        assert_eq!(tree.validate().unwrap().height, 2);
+        let snapshot = tree.read_snapshot(4).unwrap();
+        let slots = tree.pager.physical_slots();
+
+        tree.delete(5, b"d").unwrap();
+        assert_eq!(tree.validate().unwrap().height, 1);
+        tree.insert(6, b"e", &value).unwrap();
+        assert_eq!(tree.validate().unwrap().height, 2);
+        assert_eq!(tree.pager.physical_slots(), slots);
+        tree.insert(7, b"a", b"updated").unwrap();
+        tree.rotate_wal().unwrap().unwrap();
+        drop(tree);
+
+        let tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        let current = tree.read_snapshot(4).unwrap();
+        assert_eq!(current.get(b"a"), Some(b"updated".as_slice()));
+        assert_eq!(current.get(b"d"), None);
+        assert_eq!(current.get(b"e"), Some(value.as_slice()));
+
+        assert_eq!(snapshot.get(b"a"), Some(value.as_slice()));
+        assert_eq!(snapshot.get(b"d"), Some(value.as_slice()));
+        assert_eq!(snapshot.get(b"e"), None);
+        assert_eq!(snapshot.range(Unbounded, Unbounded).len(), 4);
+        assert_eq!(
+            snapshot
+                .range(Excluded(b"a"), Included(b"c"))
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            [b"b", b"c"]
+        );
+        assert_eq!(snapshot.range(Included(b"b"), Included(b"b")).len(), 1);
+        assert_eq!(snapshot.range(Included(b"b"), Excluded(b"b")).len(), 0);
+        assert_eq!(snapshot.range(Included(b"d"), Included(b"a")).len(), 0);
+    }
+
+    #[test]
+    fn read_snapshot_respects_entry_limit_and_refuses_a_poisoned_tree() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(
+            tree.read_snapshot(0)
+                .unwrap()
+                .range(Bound::Unbounded, Bound::Unbounded)
+                .len(),
+            0
+        );
+
+        tree.insert(1, b"", b"first").unwrap();
+        tree.insert(2, b"\xff", b"second").unwrap();
+        assert!(matches!(
+            tree.read_snapshot(1),
+            Err(WalTreeError::Page(FilePageError::Storage(
+                Error::LimitExceeded
+            )))
+        ));
+        let snapshot = tree.read_snapshot(2).unwrap();
+
+        tree.pager.require_reopen();
+        assert!(matches!(
+            tree.read_snapshot(2),
+            Err(WalTreeError::Page(FilePageError::NeedsReopen))
+        ));
+        assert_eq!(snapshot.get(b""), Some(b"first".as_slice()));
+        assert_eq!(snapshot.get(b"\xff"), Some(b"second".as_slice()));
+    }
 
     #[test]
     fn write_transaction_can_read_staged_changes_before_committing() {

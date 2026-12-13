@@ -64,9 +64,13 @@ For an insert, delete, or ordered batch, the writer stages the changes and prepa
 
 `WalTree::write_batch` applies its operations in order against one private stage. Each result reports the previous value as seen by that operation, including earlier operations in the same batch. A staging error discards the entire batch. The 1,024-page frame limit applies to the distinct slots changed across the batch. A nonempty page image set commits under one transaction ID and one commit sequence using the same log format as a single-key write.
 
-`WalTree::write_transaction` holds exclusive access while its callback reads and writes the private stage. Point lookups and ordered scans include the callback's earlier writes. Returning `Ok(Some(value))` requests commit using the same publication path and page budget as a batch. Returning `Ok(None)` or an error drops the stage without writing files. A failed tree mutation prevents commit even if the callback handles the error internally. Read-only transactions write no WAL record. This scope ends when the callback returns. Concurrent snapshots and MVCC remain future work.
+`WalTree::write_transaction` holds exclusive access while its callback reads and writes the private stage. Point lookups and ordered scans include the callback's earlier writes. Returning `Ok(Some(value))` requests commit using the same publication path and page budget as a batch. Returning `Ok(None)` or an error drops the stage without writing files. A failed tree mutation prevents commit even if the callback handles the error internally. Read-only transactions write no WAL record. This scope ends when the callback returns. Concurrent snapshot capture during writes and MVCC remain future work.
 
 An ambiguous WAL append or sync failure leaves the tree file untouched and makes the writer unusable. A journal update failure leaves the tree untouched, reports the synced commit metadata, and makes the writer unusable. A failure writing or syncing the tree after durable boundary publication reports `RecoveryRequired` with the logged commit metadata and makes the writer unusable. The retained log contains the images needed for recovery.
+
+## Read snapshots
+
+`WalTree::read_snapshot(max_entries)` scans the committed tree under a shared borrow, which keeps mutations and rotation out of the capture. The full scan must succeed and fit within the entry limit. Each captured entry is subject to the tree's key and value size limits. The snapshot owns its entries and serves byte-ordered point and range reads without further file access. It can outlive the tree handle and does not pin pages or retain WAL generations. Capture copies the full data set into memory, so its cost scales with the number and size of the stored entries.
 
 ## Prototype recovery
 
