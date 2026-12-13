@@ -1,0 +1,6 @@
+backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns
+codec,crc32c_8192_bytes,1,91731,16384,64,20000,54527600,2600,3200,3600,23000,,,,,,,,,5600
+codec,crc32c_8192_bytes,2,91731,16384,64,20000,52543600,2600,2700,3100,33200,,,,,,,,,5300
+codec,crc32c_8192_bytes,3,91731,16384,64,20000,53030500,2600,2800,3500,64600,,,,,,,,,5500
+codec,crc32c_8192_bytes,4,91731,16384,64,20000,52948700,2600,2700,3000,89400,,,,,,,,,6300
+codec,crc32c_8192_bytes,5,91731,16384,64,20000,54353000,2600,3100,3600,40700,,,,,,,,,5500

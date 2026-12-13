@@ -12,7 +12,7 @@ The task started at report revision `1d2adff` with the previously measured 16-by
 
 ## Experiments and limitations
 
-- The chunked zero-space scan tested during the prior CRC32C work produced a small and inconsistent end-to-end benefit. The first changes retained the existing free-space validation. [Zero-scan experiment](benchmarks/raw/storage-optimization/)
+- The chunked zero-space scan tested during the prior CRC32C work produced a small and inconsistent end-to-end benefit. The first changes retained the existing free-space validation. [Zero-scan experiment](../benchmarks/raw/storage-optimization)
 - The first direct-mapped cache used one mutex and allowed collisions with the root. The latter was reproducible in a unit test. Root pinning and sharding helped concurrent point lookups. Single-reader trade-offs and larger-fixture miss rates are reported separately. [Read performance analysis](READ_PERFORMANCE_ANALYSIS.md)
 - A 4 KiB page build failed the maximum-record invariant. The 16 KiB and 32 KiB scratch builds raised bytes per changed frame. The 8 KiB revision remains the supported layout. [Storage efficiency analysis](STORAGE_EFFICIENCY_ANALYSIS.md)
 - The initial 10-million-row USB run spent too much time in 256-row setup commits. The retry uses larger durable setup batches. Read query sizes and the measurement loop are identical.
@@ -20,4 +20,14 @@ The task started at report revision `1d2adff` with the previously measured 16-by
 
 ## Verification
 
-Regression coverage includes scoped borrowing, cache eviction and invalidation, file and staged page generation checks, concurrent immutable reads, snapshot visibility, sequential splits, unchanged writes, and reopen. The existing reference-map and torn-write crash matrices ran in the local suites. [Verification data](benchmarks/raw/storage-optimization/) · [Storage format](STORAGE_FORMAT.md)
+Regression coverage includes scoped borrowing, cache eviction and invalidation, file and staged page generation checks, concurrent immutable reads, snapshot visibility, sequential splits, unchanged writes, and reopen. The existing reference-map and torn-write crash matrices ran in the local suites. [Verification data](../benchmarks/raw/storage-optimization) · [Storage format](STORAGE_FORMAT.md)
+
+## Phase 7–8
+
+| Revision | Change | Result |
+| --- | --- | --- |
+| `e6f9915` | Budgeted pools, positional page reads and runtime hardware CRC32C | Default one-million-row throughput rose 37.6%. The 128 MiB four-way experiment reached 1.07 million lookups/s. |
+| `b0ce6ba` | Opt-in WAL deltas backed by full replay anchors | 180.72 amortized WAL bytes per hot 64-byte update including the full anchor. |
+| Phase benchmark and validation commit | Group cap and timing observer, scale and SQLite workload comparisons | Direct cap 16 reached 4,074 tx/s at 2.43 ms p99 in the observed round. The buffered tail remained variable. |
+
+The first 4 MiB sweep hit a full system drive. The repeated run used fresh scratch space. Four-way placement lost to direct mapping at equal 4 MiB budgets on the 100,000-row concurrent tests. The 256 and 512 MiB budgets did not improve the one-million-row hit rate above 128 MiB. Direct-journal compact p99 worsened in the controlled hot-page comparison despite lower WAL bytes. The earlier group-cap behavior remains the default. [Phase archive](../benchmarks/raw/phase-7-8/)

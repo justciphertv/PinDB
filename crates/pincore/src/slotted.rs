@@ -3,7 +3,7 @@
 
 //! Slotted record area for variable-length records inside a page payload.
 //!
-//! The byte layout is specified in `specs/btree-node.md`.
+//! The byte layout is specified in `docs/specs/btree-node.md`.
 
 use pindb_types::{Error, Result};
 

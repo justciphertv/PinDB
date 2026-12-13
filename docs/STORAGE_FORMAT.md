@@ -21,6 +21,20 @@ Point callbacks and lending cursors retain access to validated immutable node by
 
 A changed transaction appends and synchronizes the WAL, advances the independent recovery boundary, and publishes the staged tree images. The tree is synchronized at checkpoint before its WAL history is reclaimed. Group commit preserves a separate WAL record for each changed transaction. An identical-value upsert returns the previous value and leaves its page unchanged. A transaction with no staged page images follows the existing no-change path and advances neither the committed revision nor the WAL.
 
-The two-way compatibility probe recovered a baseline file and pending WAL with the optimized build, wrote additional commits and reopened those commits with the baseline. Both checked every surviving key and value in the 480-entry result. Physical-device power-loss behavior requires separate testing. [Compatibility probe output](benchmarks/raw/storage-optimization/format-compatibility.txt)
+The two-way compatibility probe recovered a baseline file and pending WAL with the optimized build, wrote additional commits and reopened those commits with the baseline. Both checked every surviving key and value in the 480-entry result. Physical-device power-loss behavior requires separate testing. [Compatibility probe output](../benchmarks/raw/storage-optimization/format-compatibility.txt)
 
 The 16 and 32 KiB builds in the measurement archive were isolated experiments on scratch files. The 4 KiB build failed the existing maximum-record split invariant. A supported alternative page size will require a versioned persistent layout and a reader that validates the stored size before reading page offsets.
+
+## Experimental compact WAL records
+
+The default writer continues to emit revision-1 batches. A reader on this revision also supports compact WAL record magic `PNWD` with explicit revision `2`. Existing tree pages, binding data, checkpoint records and recovery-journal slots keep their existing encoding. Multibyte compact fields are little-endian.
+
+| Component | Encoding |
+| --- | --- |
+| Header | 64 bytes. The identity and position fields use the normal batch offsets. Offset 56 holds compact body length. Offset 60 holds the CRC32C of the first 60 bytes. |
+| Body prefix | 8-byte page ID, 4-byte anchor page checksum, 4-byte result page checksum, and 2-byte patch count. |
+| Patches | Between 1 and 16 sorted disjoint ranges. Each has a 16-bit page-relative offset, a 16-bit positive length, and the replacement bytes. |
+| Trailer | 4-byte CRC32C of header and body before the trailer. |
+| Limits | Maximum body length is 1,024 bytes including trailer. A compact record represents one live page at the anchor generation. It consumes the same LSN positions as its full-frame equivalent. |
+
+Each compact record requires a full frame in its checkpoint replay suffix as an anchor. The bounded anchor table is cleared at checkpoints and rotation. Deltas cannot create chains. First writes and out-of-policy updates use full revision-1 records. Older readers reject the new magic. [Wire design and downgrade procedure](WAL_ARCHITECTURE.md)

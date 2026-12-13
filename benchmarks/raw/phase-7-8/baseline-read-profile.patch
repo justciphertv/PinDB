@@ -1,0 +1,101 @@
+--- a/crates/pincore/examples/pinbench.rs
++++ b/crates/pincore/examples/pinbench.rs
+@@ -276,0 +277 @@
++        pincore::read_probe::start();
+@@ -277,0 +279 @@
++        pincore::read_probe::report("point", trial, queries.lookups.len());
+@@ -285,0 +288 @@
++        pincore::read_probe::start();
+@@ -286,0 +290 @@
++        pincore::read_probe::report("range", trial, queries.scans.len());
+--- a/crates/pincore/src/btree.rs
++++ b/crates/pincore/src/btree.rs
+@@ -703,0 +704 @@
++            let _clock = crate::read_probe::Timer::new(0);
+@@ -716 +717,4 @@
+-        let node = Arc::new(read_node(pager, page)?);
++        let node = {
++            let _clock = crate::read_probe::Timer::new(1);
++            Arc::new(read_node(pager, page)?)
++        };
+@@ -849,0 +854 @@
++        let _clock = crate::read_probe::Timer::new(2);
+--- a/crates/pincore/src/file_pager.rs
++++ b/crates/pincore/src/file_pager.rs
+@@ -347,0 +348 @@
++        let _clock = crate::read_probe::Timer::new(7);
+--- a/crates/pincore/src/file_pages.rs
++++ b/crates/pincore/src/file_pages.rs
+@@ -162 +162,4 @@
+-        let mut file = self.file.lock().map_err(|_| FilePageError::NeedsReopen)?;
++        let mut file = {
++            let _clock = crate::read_probe::Timer::new(4);
++            self.file.lock().map_err(|_| FilePageError::NeedsReopen)?
++        };
+@@ -208 +211,4 @@
+-        let mut file = self.file.lock().map_err(|_| FilePageError::NeedsReopen)?;
++        let mut file = {
++            let _clock = crate::read_probe::Timer::new(4);
++            self.file.lock().map_err(|_| FilePageError::NeedsReopen)?
++        };
+@@ -364,2 +370,9 @@
+-        file.seek(SeekFrom::Start(page_offset(id)?))?;
+-        match file.read_exact(&mut image) {
++        {
++            let _clock = crate::read_probe::Timer::new(5);
++            file.seek(SeekFrom::Start(page_offset(id)?))?;
++        }
++        let result = {
++            let _clock = crate::read_probe::Timer::new(6);
++            file.read_exact(&mut image)
++        };
++        match result {
+--- a/crates/pincore/src/format.rs
++++ b/crates/pincore/src/format.rs
+@@ -121,0 +122 @@
++    let _clock = crate::read_probe::Timer::new(3);
+--- a/crates/pincore/src/lib.rs
++++ b/crates/pincore/src/lib.rs
+@@ -10,0 +11 @@
++pub mod read_probe;
+--- /dev/null
++++ b/crates/pincore/src/read_probe.rs
+@@ -0,0 +1,38 @@
++use std::{cell::{Cell, RefCell}, time::Instant};
++
++thread_local! {
++    static ON: Cell<bool> = const { Cell::new(false) };
++    static COUNTERS: RefCell<[(u128, u64); 8]> = const { RefCell::new([(0, 0); 8]) };
++}
++
++pub struct Timer(usize, Option<Instant>);
++
++impl Timer {
++    pub fn new(index: usize) -> Self {
++        Self(index, ON.get().then(Instant::now))
++    }
++}
++
++impl Drop for Timer {
++    fn drop(&mut self) {
++        if let Some(start) = self.1 {
++            let elapsed = start.elapsed().as_nanos();
++            COUNTERS.with_borrow_mut(|c| { c[self.0].0 += elapsed; c[self.0].1 += 1; });
++        }
++    }
++}
++
++pub fn start() {
++    COUNTERS.with_borrow_mut(|c| *c = [(0, 0); 8]);
++    ON.set(true);
++}
++
++pub fn report(workload: &str, trial: usize, operations: usize) {
++    ON.set(false);
++    COUNTERS.with_borrow(|c| {
++        for (phase, &(nanos, calls)) in ["cache_lookup", "cache_load", "node_decode", "crc32c",
++            "file_cursor_lock", "file_seek", "file_read_exact", "owned_payload_read"].iter().zip(c) {
++            eprintln!("probe,{workload},{trial},{operations},{phase},{nanos},{calls}");
++        }
++    });
++}

@@ -1,0 +1,18 @@
+# PinCore buffer pool
+
+The committed read path keeps decoded immutable nodes. The root has dedicated storage. Nonroot nodes share 16 shards, each with a short resident lock and an independent loading mutex for each set. The default retains 512 nonroot slots with direct indexing. Applications can change the budget through `WalTree::configure_buffer_pool` while holding exclusive access.
+
+Placement uses the page ID. Hits compare the complete generation-bearing page reference. A miss acquires its set’s loading guard, checks residency again, and performs I/O and validation outside the resident lock. Other hits in the shard can proceed during I/O. Two misses in the same set serialize, and readers of a page already loaded by their peer reuse it. The load guard releases on error or unwinding.
+
+Existing owned values and lending cursors use the same validated nodes. An Arc pins a resident node while a cursor or lookup uses its bytes. A pinned entry is excluded from victim selection. If every candidate is pinned, the reader receives a transient owned node. Publication holds the tree exclusively and invalidates the changed IDs. Explicit tree validation and recovery continue to use the underlying pager.
+
+The configured budget covers estimated capacity for decoded buffers, cache entries, loading mutexes, and the dedicated root. The implementation charges each configured slot conservatively and rounds down to whole sets per shard. Concurrent transient reads, allocator-specific overhead beyond the charge, owned read snapshots, staged writes, WAL anchors, and the OS page cache are outside this budget. The working-set measurement includes those process allocations and is separate from resident-pool accounting.
+
+| Policy | Role |
+| --- | --- |
+| Direct indexing | Default. One candidate per set. Preserves the smallest lookup and admission path. |
+| Four-way FIFO with internal-node preference | Experimental. Evicts an unpinned leaf before an internal node when both are available. The root remains dedicated and internal-node residency stays bounded. |
+
+At 4 MiB with four readers and a 100,000-row fixture, direct indexing led four-way placement in the mixed, hot/cold, and sequential workloads. The larger-budget runs tested the experimental four-way policy separately. [Capacity sweep and policy measurements](LARGE_DATABASE_PERFORMANCE.md)
+
+The measured workload did not justify a background prefetch queue, timed batching, or a second production eviction policy. A cache admission experiment that bypasses cold scan leaves can be evaluated before adding background prefetch. [Read-side decision](adr/0004-buffer-pool-and-positional-reads.md)

@@ -1,0 +1,13 @@
+# Experimental hybrid WAL
+
+`WalTree::enable_wal_deltas` opts the current handle into compact single-page records. Existing applications continue to write revision-1 full-page records by default. Current readers accept a mix. The experimental writer uses full frames for multipage transactions, allocations, reclamation, generation changes, unavailable anchors, and modifications that cannot fit the compact bounds.
+
+The reconstruction base is a full live-page record in the current replay suffix. A deterministic 64-entry direct-placement table retains those full anchors. A delta cannot become an anchor or depend on another delta. The writer and scanner reset anchors after every checkpoint and WAL rotation. In particular, suffix replay following a checkpoint can rebuild any anchor it needs without opening an older log or trusting the current contents of a damaged tree page.
+
+A `PNWD` revision-2 record retains transaction identity, first LSN, commit sequence, and WAL generation identity in its checksummed header. A bounded payload identifies the page and records the anchor and result page checksums. It contains up to 16 ordered, disjoint byte replacements. The outer CRC32C covers the whole record. Replay validates the anchor, the reconstructed page, page allocation generation, and the normal transaction sequence. It hands the resulting full image to the existing tree replay path. [Storage format](STORAGE_FORMAT.md) · [WAL decision](adr/0005-replay-anchored-wal-deltas.md)
+
+Acknowledgment still requires a synced WAL and a synced independent recovery boundary before publishing tree images. Distinct transactions in a group retain their own positions and recovery records. Checkpoint sync and file retirement keep their established ordering.
+
+The earlier format remains readable. Engines built before the compact reader reject the new record magic. Use a current reader to recover any retained compact WAL before downgrading. Finish a checkpoint and WAL rotation with all writes quiesced, then confirm that no active suffix contains compact records. Existing tree page bytes require no migration. Moving a database with pending compact records to an older build is unsupported.
+
+Tests cover a corrupted compact record, an absent or mismatched anchor, invalid patch extents, a torn tree page, an acknowledged truncated WAL, preserved group positions and the first full image after a checkpoint. The existing full-page crash matrix also ran. A separate modeled test interrupts a compact-WAL checkpoint at four byte offsets and verifies the full anchor and following delta in the new WAL generation. Physical power-loss qualification remains outstanding. [Verification archive](../benchmarks/raw/phase-7-8/)

@@ -45,4 +45,25 @@ sqlite-native.exe --reads native-large.db 100000
 
 For the standalone comparison, obtain the official x64 SQLite 3.55.0 DLL ZIP and verify its SHA3-256 `5f7a30b2c16df8173222e9f2d32713ee894c0b8bc71e378d5880043ed3820a14`. Place the DLL next to the comparator executable. Build its import library with `lib /def:sqlite3.def /machine:x64 /out:sqlite3.lib` and link the same source against `sqlite3.lib`. Both versions print the source ID to stderr. [SQLite download catalogue](https://sqlite.org/download.html)
 
-`benchmarks/measure-windows.py OUTPUT_PREFIX PROGRAM [ARGS...]` captures process peak working set, user and kernel CPU time, logical I/O and stdout. Measurements include process setup and cleanup. Keep benchmark runs isolated before interpreting small throughput differences. [Archived runs](raw/storage-optimization/)
+`benchmarks/measure-windows.py OUTPUT_PREFIX PROGRAM [ARGS...]` captures process peak working set, user and kernel CPU time, logical I/O and stdout. Measurements include process setup and cleanup. Keep benchmark runs isolated before interpreting small throughput differences. [Archived runs](../benchmarks/raw/storage-optimization)
+
+## Phase 7–8 matrix
+
+Run below from the repository root with the pinned toolchain. Benchmark outputs go to stdout. Cache or group-counters CSV goes to stderr for the relevant modes. Use the same host and fixture settings across revisions and capture `rustc -Vv` with the results.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline -- --wal --borrowed --reads-only --rows 1000000 --trials 3 --seed-batch-rows 8192 --cache-mib 128 --cache-associative
+cargo run --release -p pincore --example pinbench --locked --offline -- --wal --borrowed --reads-only --rows 100000 --readers 4 --cache-mib 4 --point-pattern hot-cold
+cargo run --release -p pincore --example pinbench --locked --offline -- --checksum --trials 5
+cargo run --release -p pincore --example pinbench --locked --offline --features force-portable-crc32c -- --checksum --trials 5
+cargo run --release -p pincore --example pinbench --locked --offline -- --delta-cycle --compact-wal
+cargo run --release -p pincore --example pinbench --locked --offline -- --queue --queue-profile 16
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --queue --queue-profile 16
+cargo run --release -p pincore --example pinbench --locked --offline -- --mixed --trials 400
+```
+
+Use cache budgets 4, 8, 16, 32, 64, 128, 256 and 512 MiB for the one-million-row sweep. Use reader counts 1, 2, 4, 8, 16, 32 and 64 on the warm small fixture. For the ten-million-row variant use `--rows 10000000 --seed-batch-rows 32768` and an existing directory on the recorded scratch volume through `PINBENCH_WORK_DIR`. A separate default run omits `--cache-mib` and `--cache-associative`. Omit `--compact-wal` to get full-image records for the same hot-page trace.
+
+For the instrumented baseline, start from a disposable checkout of `0fae3a6`, apply `git apply --unidiff-zero /path/to/baseline-read-profile.patch`, then run the one-million-row workload with default cache settings. The probe writes phase totals to stderr. Keep the probe outside production timing runs. [Profile patch](../benchmarks/raw/phase-7-8/baseline-read-profile.patch)
+
+Set `PINBENCH_SQLITE_CACHE_KIB=131072` for the one-million-row standalone SQLite process and pass `--reads fresh.db 1000000` to the SQLite reference driver. Its cache pragma is approximate and PinCore budgets account for their own resident nodes and metadata. [Raw phase files](../benchmarks/raw/phase-7-8/)

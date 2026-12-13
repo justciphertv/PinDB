@@ -1,0 +1,1 @@
+Error: RecoveryRequired { commit: BatchMetadata { identity: WalIdentity { database_id: [120, 86, 187, 159, 63, 211, 240, 24, 0, 0, 0, 0, 196, 41, 0, 0], epoch: 1 }, transaction_id: 62, commit_sequence: 62, first_lsn: 5371 }, source: Io(Os { code: 112, kind: StorageFull, message: "There is not enough space on the disk." }) }

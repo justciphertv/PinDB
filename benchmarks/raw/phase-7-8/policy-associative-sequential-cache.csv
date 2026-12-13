@@ -1,0 +1,2 @@
+hits,misses,resident_pages,capacity_pages,accounted_capacity_bytes,collisions,evictions,coalesced_loads,pinned_bypasses,internal_loads,leaf_loads
+260053,6615,449,449,3721170,6166,6135,31,0,6,6577

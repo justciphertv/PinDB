@@ -20,4 +20,4 @@ The decoder validates page size, version, checksum, identity, allocation generat
 
 ## Follow-on and compatibility
 
-The page layout is an internal prototype described in [the page specification](../../specs/prototype-page.md). There are no persisted database files to migrate. The next storage increment can introduce slotted records and compare ordered operations with a reference map. File I/O, ownership locks, and deterministic fault injection need an explicit filesystem contract before WAL and recovery can claim durability.
+The page layout is an internal prototype described in [the page specification](../specs/prototype-page.md). There are no persisted database files to migrate. The next storage increment can introduce slotted records and compare ordered operations with a reference map. File I/O, ownership locks, and deterministic fault injection need an explicit filesystem contract before WAL and recovery can claim durability.

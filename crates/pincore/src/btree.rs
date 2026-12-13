@@ -10,7 +10,7 @@
 //! moves: splits and merges can change its height in place. Deletion merges
 //! adjacent siblings when their records fit and the parent can be kept valid.
 //! The node layout is specified in
-//! `specs/btree-node.md`.
+//! `docs/specs/btree-node.md`.
 
 use std::{
     cmp::Ordering,

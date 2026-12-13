@@ -1,10 +1,37 @@
 # PinDB benchmark results
 
+## Phase 7–8 storage infrastructure results
+
+The reproduced baseline was repository revision `0fae3a6` with engine revision `ac5abb2`. Local read code was checkpointed at `e6f9915`, the experimental compact WAL codec at `b0ce6ba` and queue and benchmark instrumentation at `d430116`. The older results below retain their original workloads, raw data and revisions.
+
+| Metric | Baseline | Phase 7–8 |
+| --- | ---: | ---: |
+| 16,384-row borrowed mixed lookups/s | 2,771,503 | 2,795,639 |
+| Four readers, paired 16,384-row lookups/s | 7,360,654 | 7,002,312 |
+| 100,000-row lookups/s, default pool | 140,673 | 179,485 |
+| One-million-row lookups/s, default pool | 59,696 | 82,128 |
+| One-million-row lookups/s, 128 MiB configured | 59,696 with old default | 1,072,242 |
+| Ten-million-row lookups/s, USB | 39,899 historical | 105,974 with 128 MiB |
+| Hot-page WAL bytes per 64-byte replacement | 8,272 | 180.72 including the anchor |
+| Eight writers, direct journal | 3,719/s and 3.09 ms p99 historical | 4,074/s and 2.43 ms p99 with cap 16 and observer |
+
+At one million rows the 128 MiB run was 17.96× the reproduced fixed-cache baseline. The fixed-budget default improved 37.6%. The ten-million-row run reached 2.66× the historical result and an 80.74% engine hit rate. The paired four-reader repeat was 4.9% slower. Those runs use storage APIs, warm operating-system caches and short measured access batches. The phases differ in memory capacity as shown. [Large fixture and budget breakdown](LARGE_DATABASE_PERFORMANCE.md)
+
+The standalone SQLite 3.55.0 prepared-SQL run with a 128 MiB cache setting reached 201,066 mixed lookups/s and 96,147 scans/s at one million rows. The optimized PinCore process with its own 128 MiB budget peaked at 85,098,496 bytes including setup. Direct-journal and compact-WAL results use explicit opt-ins. Random seed frames were unchanged. [Write amplification](WRITE_AMPLIFICATION_ANALYSIS.md) · [Queue profiling](TRANSACTION_LATENCY_ANALYSIS.md)
+
+The Phase 7–8 host used Windows x64 on a Core i9-9900K, with an NTFS NVMe system volume for fixtures through one million rows and an NTFS USB volume at ten million. [Compiler and target](../benchmarks/raw/phase-7-8/compiler.txt)
+
+The Phase 7–8 runs covered 16,384, 100,000, one million and ten million rows, eight pool budgets, one through 64 readers, cold-load counters, clustered and sequential accesses, random and ordered insertion, durable hot-page replacements, capped group commit and a sustained mixed run. Physical power loss, controlled OS-cold runs, 100 million rows and updated execution on Linux/macOS remain unverified. The published baseline workflow passed before these changes. [Raw phase data](../benchmarks/raw/phase-7-8/) · [Reproduction](benchmarking.md#phase-78-matrix)
+
+### Phase 7–8 verification
+
+On Windows x86-64, cargo fmt and all-features Clippy with warnings denied passed. The default suite passed 150 tests, Windows direct-journal passed 151, all features passed 151 and both compile-fail doctests passed. Compact WAL coverage includes torn tree and WAL images, interrupted checkpoint tails and WAL rotation. These are modeled recovery tests. [Test logs](../benchmarks/raw/phase-7-8/)
+
 ## Current storage optimization run
 
 **Engine baseline** `16f84d0` includes the 16-byte CRC32C change that was already in the checkout. **Optimized engine** `ac5abb2` adds the committed read cache, lending cursor, denser right-edge splits, identical-write elision, and page-copy reduction. `00efc33` supplies the PinBench workload and CI changes. The historical report below retains its own evidence cutoff and engine revisions. [Optimization log](OPTIMIZATION_LOG.md)
 
-The host was Windows 10.0.26200 x86-64 on a Core i9-9900K and 23.94 GiB visible RAM, using Balanced power mode. Unless stated otherwise, data used NTFS on the Intel SSDPEKNW010T8 NVMe system drive. The 10-million-row runs used an ST12000DM0007-2GR116 USB volume with NTFS. PinCore used Rust 1.98.1 in release mode. The standalone SQLite x64 reference is 3.55.0. The native reference remains Windows SQLite 3.43.2. SQLite queries use prepared statements, an 8 KiB page size, WAL mode and FULL synchronous durability. [Hardware and raw runs](benchmarks/raw/storage-optimization/) · [Reproduction](benchmarks/README.md) · [SQLite release](https://sqlite.org/download.html)
+The host was Windows 10.0.26200 x86-64 on a Core i9-9900K and 23.94 GiB visible RAM, using Balanced power mode. Unless stated otherwise, data used NTFS on the Intel SSDPEKNW010T8 NVMe system drive. The 10-million-row runs used an ST12000DM0007-2GR116 USB volume with NTFS. PinCore used Rust 1.98.1 in release mode. The standalone SQLite x64 reference is 3.55.0. The native reference remains Windows SQLite 3.43.2. SQLite queries use prepared statements, an 8 KiB page size, WAL mode and FULL synchronous durability. [Hardware and raw runs](../benchmarks/raw/storage-optimization) · [Reproduction](benchmarking.md) · [SQLite release](https://sqlite.org/download.html)
 
 ### Warm 16,384-row reads
 
@@ -51,19 +78,19 @@ The table uses the serially collected repeat. Early overlapping trials are archi
 | 2 | 725 | 716 | 1,264 | 1,277 | 969 | 1,065 |
 | 8 | 2,412 | 2,408 | 3,702 | 3,719 | 686 | 1,037 |
 
-Eight-writer default and direct throughput changed by **−0.2%** and **+0.5%**. Optimized corresponding throughput was **2.32×** and **3.59×** the SQLite managed queue. Eight-writer p99 increased from 4.25 to 4.62 ms in the default build and from 2.52 to 3.09 ms in the direct build. The direct p50 improved from 2.02 to 1.92 ms. The tail regression remains unexplained. The optimized direct build reached 0.77 ms p50 at one writer, compared with 0.87 ms for the SQLite managed path. [Quiet writer rounds](benchmarks/raw/storage-optimization/)
+Eight-writer default and direct throughput changed by **−0.2%** and **+0.5%**. Optimized corresponding throughput was **2.32×** and **3.59×** the SQLite managed queue. Eight-writer p99 increased from 4.25 to 4.62 ms in the default build and from 2.52 to 3.09 ms in the direct build. The direct p50 improved from 2.02 to 1.92 ms. The tail regression remains unexplained. The optimized direct build reached 0.77 ms p50 at one writer, compared with 0.87 ms for the SQLite managed path. [Quiet writer rounds](../benchmarks/raw/storage-optimization)
 
-The independent WAL update trials measured 436 → 707 single-key commits/s and 273 → 469 ten-key commits/s. Median single-key commit latency fell from 1.47 to 1.35 ms. Baseline sync outliers contributed to the throughput difference. The sustained mixed run completed 40,000 cycles over 73.8 seconds of process time with 800 WAL rotations. It measured 613 cycles/s as the median trial throughput, 1.40 ms p50, 7.13 ms p99 and 8.53 ms p99.9. A cycle committed an update, looked it up and consumed a 32-row scan. [Raw mixed and sync runs](benchmarks/raw/storage-optimization/)
+The independent WAL update trials measured 436 → 707 single-key commits/s and 273 → 469 ten-key commits/s. Median single-key commit latency fell from 1.47 to 1.35 ms. Baseline sync outliers contributed to the throughput difference. The sustained mixed run completed 40,000 cycles over 73.8 seconds of process time with 800 WAL rotations. It measured 613 cycles/s as the median trial throughput, 1.40 ms p50, 7.13 ms p99 and 8.53 ms p99.9. A cycle committed an update, looked it up and consumed a 32-row scan. [Raw mixed and sync runs](../benchmarks/raw/storage-optimization)
 
 ### Storage, memory and correctness
 
 Ordered fixture occupancy grew from **50.2% to 88.8%**. Its checkpointed file set fell **42.7%**, from 2,474,036 to **1,417,268 bytes**, or **97.7%** of SQLite's measured 1,449,984 bytes. Ordered seed WAL bytes fell 30.4%, ordered delete WAL bytes fell 33.2%, and identical-value upserts produced zero WAL bytes. The random fixture consumed the same 1,802,240 tree bytes on both revisions and retained its existing write amplification. [Full byte attribution](STORAGE_EFFICIENCY_ANALYSIS.md)
 
-PinCore's process peak working set in the fixture read run rose from 5,505,024 to 6,590,464 bytes. Standalone SQLite measured 7,135,232 bytes in its reference process. The PinCore node cache has a fixed slot budget. [Process probes](benchmarks/raw/storage-optimization/)
+PinCore's process peak working set in the fixture read run rose from 5,505,024 to 6,590,464 bytes. Standalone SQLite measured 7,135,232 bytes in its reference process. The PinCore node cache has a fixed slot budget. [Process probes](../benchmarks/raw/storage-optimization)
 
-Windows passed **141 default tests**, **142 direct-journal tests**, and **two compile-fail lifetime doctests**. Formatting, Clippy with warnings denied, reference-map comparisons, and the torn-write matrix passed. The two-way file probe recovered the earlier engine's WAL using the newer build, then recovered the newer build's commits using the earlier build. No format migration was needed. Physical power-loss qualification remains open. [Verification artifacts](benchmarks/raw/storage-optimization/) · [Format contract](STORAGE_FORMAT.md)
+Windows passed **141 default tests**, **142 direct-journal tests**, and **two compile-fail lifetime doctests**. Formatting, Clippy with warnings denied, reference-map comparisons, and the torn-write matrix passed. The two-way file probe recovered the earlier engine's WAL using the newer build, then recovered the newer build's commits using the earlier build. No format migration was needed. Physical power-loss qualification remains open. [Verification artifacts](../benchmarks/raw/storage-optimization) · [Format contract](STORAGE_FORMAT.md)
 
-The Windows checks ran locally. GitHub's cross-platform matrix awaits authorization to publish the feature branch to the configured remote. The local WSL2 fallback failed to start because the required virtualization platform was unavailable. [Local fallback result](benchmarks/raw/storage-optimization/local-cross-platform-fallback.txt)
+The Windows checks ran locally. GitHub's cross-platform matrix awaits authorization to publish the feature branch to the configured remote. The local WSL2 fallback failed to start because the required virtualization platform was unavailable. [Local fallback result](../benchmarks/raw/storage-optimization/local-cross-platform-fallback.txt)
 
 ### Scope and next phase
 
@@ -83,7 +110,7 @@ The latest Windows suites passed **136 default** and **137 direct-journal** test
 
 ## Hardware and benchmark configuration
 
-- Intel Core i9-9900K at a reported 3.60 GHz, 16 logical processors, 23.94 GiB physical memory reported by Windows. Windows build 10.0.26200, x86-64. The benchmarks used the same local NTFS volume as the system temporary directory. Storage device model, controller, cache policy, and power settings were unrecorded. [Hardware capture](benchmarks/raw/report-validation/hardware.csv)
+- Intel Core i9-9900K at a reported 3.60 GHz, 16 logical processors, 23.94 GiB physical memory reported by Windows. Windows build 10.0.26200, x86-64. The benchmarks used the same local NTFS volume as the system temporary directory. Storage device model, controller, cache policy, and power settings were unrecorded. [Hardware capture](../benchmarks/raw/report-validation/hardware.csv)
 - PinDB ran in Rust release mode using Rust 1.98.1, target `x86_64-pc-windows-msvc`. SQLite used the Windows `winsqlite3.dll` 3.43.2 native library and a native C harness built with MSVC `/O2`. The library source ID was `4310099cce5a487035fa535dd3002c59ac7f1d1bec68d7cf317fd3e769484790`. SQLite used prepared statements and an 8 KiB page size, with `journal_mode=WAL` and `synchronous=FULL` checked at runtime. The concurrent harness used one connection per producer and a 5-second busy timeout. Automatic checkpoints and SQLite checkpoint-on-close were disabled in the write harnesses.
 - Both engines used 16,384 ordered 4-byte binary keys and 64-byte values. SQLite used a BLOB primary key on a `WITHOUT ROWID` table. PinCore directly stored the key and value bytes. Read trials used the same deterministic seed (91,731), 20,000 lookups split equally between hits and misses, and 2,000 scans of 32 entries. Both warmed the workload before timing it.
 - In the current concurrent run, each trial completed 104 single-key durable transactions. Each producer waited for acknowledgment before submitting another. The engine order ran default PinDB, direct PinDB, SQLite, SQLite, direct PinDB, default PinDB. Within each run the producer count rotated between 1, 2, and 8. Commit timing included queue or lock waits. Setup, reopen checks, and checkpoints were outside the timed windows.
@@ -160,7 +187,7 @@ At the final checkpoint PinDB stored 2,449,408 tree bytes plus its journal and W
 | Isolation | One worker owns the tree. Queued mutations have FIFO admission and one publisher. Scoped transactions read their own writes. Owned snapshots retain prior values, and stale snapshot revisions reject guarded writes. | MVCC, SQL isolation levels, concurrent snapshot capture, and cross-process isolation. |
 | Durability | WAL sync precedes journal persistence and publication. Recovery rejects loss of an acknowledged WAL suffix when its committed journal boundary survives. Redo rebuilt all committed changes from a checkpoint after discarding subsequent tree-file writes. | Physical power cuts, flush-ignoring storage, rollback or loss of both journal slots, durable publication of newly created filenames, and broad filesystem qualification. |
 
-The [crash matrix](crates/pincore/src/wal_tree/crash_matrix.rs) modifies file images captured from completed operations and then reopens via the regular recovery path. It covers partial WAL records, torn journal and tree writes, tree splits, page reclamation and reuse, loss of all post-checkpoint tree writes, and rotation in both directions. Tail repair rejects a missing acknowledged prefix and preserves the validated prefix of a torn unacknowledged group. Separate queue fault injection verified that possibly committed requests are not retried, and unattempted requests are rejected after worker shutdown.
+The [crash matrix](../crates/pincore/src/wal_tree/crash_matrix.rs) modifies file images captured from completed operations and then reopens via the regular recovery path. It covers partial WAL records, torn journal and tree writes, tree splits, page reclamation and reuse, loss of all post-checkpoint tree writes, and rotation in both directions. Tail repair rejects a missing acknowledged prefix and preserves the validated prefix of a torn unacknowledged group. Separate queue fault injection verified that possibly committed requests are not retried, and unattempted requests are rejected after worker shutdown.
 
 The direct journal stays opt-in. It requests aligned, unbuffered write-through on Windows and relies on storage honoring that request. The full logical recovery suite passed with the feature enabled. Hardware write-through behavior under a power cut remains unverified. [Microsoft file I/O documentation](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#caching-behavior)
 
@@ -168,8 +195,8 @@ The direct journal stays opt-in. It requests aligned, unbuffered write-through o
 
 | Configuration | Passed | Failed | Ignored | Evidence |
 | --- | ---: | ---: | ---: | --- |
-| Windows default, workspace and all targets | 136 | 0 | 0 | [Named test log](benchmarks/raw/verification/default.txt) |
-| Windows with direct journal, workspace and all targets | 137 | 0 | 0 | [Named test log](benchmarks/raw/verification/direct-journal.txt) |
+| Windows default, workspace and all targets | 136 | 0 | 0 | [Named test log](../benchmarks/raw/verification/default.txt) |
+| Windows with direct journal, workspace and all targets | 137 | 0 | 0 | [Named test log](../benchmarks/raw/verification/direct-journal.txt) |
 | Formatting and all-feature Clippy with warnings denied | Passed | 0 | N/A | Local recheck at the engine revision |
 | Linux, Windows and macOS CI at `3e89809` | Passed | 0 jobs | N/A | [GitHub Actions run](https://github.com/justciphertv/PinDB/actions/runs/49090781435) |
 
@@ -190,7 +217,7 @@ Physical power-loss runs, cross-process writer stress, long-duration mixed workl
 | Direct journal, `650c77e` | 1.63 ms single-key p50 | 0.97 ms single-key p50 | 1.69×, 40.8% lower |
 | CRC32C, `3e89809` | 60.28 µs one-page WAL encode | 7.20 µs one-page WAL encode | 8.37×, 88.0% lower |
 
-The isolated journal probe measured 625.7 µs p50 for the buffered slot write and flush and 54.0 µs p50 for the aligned write-through slot. The CRC change also moved matched direct-journal PinBench point lookups from 77.2 to 26.2 µs p50 and ten-key commits from 3.22 to 1.49 ms p50. The [codec CSVs](benchmarks/raw/crc32c/) include page encode, page decode, and WAL decode.
+The isolated journal probe measured 625.7 µs p50 for the buffered slot write and flush and 54.0 µs p50 for the aligned write-through slot. The CRC change also moved matched direct-journal PinBench point lookups from 77.2 to 26.2 µs p50 and ten-key commits from 3.22 to 1.49 ms p50. The [codec CSVs](../benchmarks/raw/crc32c) include page encode, page decode, and WAL decode.
 
 ## Current bottlenecks and opportunities
 
@@ -206,15 +233,15 @@ The historical archive below contains **55 CSV files**. The historical data file
 
 | Dataset | Archive |
 | --- | --- |
-| Current paired reads, concurrent writes, footprint, RAM, and host data | [Report validation](benchmarks/raw/report-validation/) |
-| Historical memory and initial file-backed reads and writes | [Memory reads](benchmarks/raw/memory-reads/), [Initial WAL](benchmarks/raw/initial-wal/) |
-| Sync profiling, file control, and checkpoint policy | [Sync profiling](benchmarks/raw/sync-profiling/), [Stall probes](benchmarks/raw/sync-stall-probes/), [Deferred tree sync](benchmarks/raw/deferred-tree-sync/) |
-| Historical SQLite comparisons | [Atomic batches](benchmarks/raw/sqlite-batches/), [Concurrent writes](benchmarks/raw/sqlite-concurrency/) |
-| Group commit, staged image sharing, and automatic queue | [Group commit](benchmarks/raw/group-commit/), [Shared staging](benchmarks/raw/shared-staging/), [Automatic queue](benchmarks/raw/automatic-queue/) |
-| Windows journal and CRC32C experiments | [Direct journal](benchmarks/raw/direct-journal/), [CRC32C](benchmarks/raw/crc32c/) |
-| Named local test outcomes | [Verification logs](benchmarks/raw/verification/) |
+| Current paired reads, concurrent writes, footprint, RAM, and host data | [Report validation](../benchmarks/raw/report-validation) |
+| Historical memory and initial file-backed reads and writes | [Memory reads](../benchmarks/raw/memory-reads), [Initial WAL](../benchmarks/raw/initial-wal) |
+| Sync profiling, file control, and checkpoint policy | [Sync profiling](../benchmarks/raw/sync-profiling), [Stall probes](../benchmarks/raw/sync-stall-probes), [Deferred tree sync](../benchmarks/raw/deferred-tree-sync) |
+| Historical SQLite comparisons | [Atomic batches](../benchmarks/raw/sqlite-batches), [Concurrent writes](../benchmarks/raw/sqlite-concurrency) |
+| Group commit, staged image sharing, and automatic queue | [Group commit](../benchmarks/raw/group-commit), [Shared staging](../benchmarks/raw/shared-staging), [Automatic queue](../benchmarks/raw/automatic-queue) |
+| Windows journal and CRC32C experiments | [Direct journal](../benchmarks/raw/direct-journal), [CRC32C](../benchmarks/raw/crc32c) |
+| Named local test outcomes | [Verification logs](../benchmarks/raw/verification) |
 
-Run [PinBench](crates/pincore/examples/pinbench.rs) at the report's engine revision to reproduce the default workloads.
+Run [PinBench](../crates/pincore/examples/pinbench.rs) at the report's engine revision to reproduce the default workloads.
 
 ```sh
 cargo run --release -p pincore --example pinbench --locked --offline > memory.csv

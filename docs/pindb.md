@@ -397,7 +397,7 @@ Batch adjacent reads, prefetch predictable scans, group commit flushes, coalesce
 
 ### 8.5 Current committed read path
 
-The WAL tree caches validated nodes by page ID and generation. It reserves one root entry and 512 sharded data slots. A committed update invalidates its changed IDs. A point callback and leaf cursor provide borrowed access alongside the owned API. Concurrent readers can share an immutable WalTree borrow. Publication requires an exclusive borrow, and snapshots continue to own their data. [Read cache ADR](docs/adr/0003-committed-read-cache.md) · [Read performance measurements](READ_PERFORMANCE_ANALYSIS.md)
+The WAL tree caches validated nodes by page ID and generation. It reserves one root entry and 512 sharded data slots. A committed update invalidates its changed IDs. A point callback and leaf cursor provide borrowed access alongside the owned API. Concurrent readers can share an immutable WalTree borrow. Publication requires an exclusive borrow, and snapshots continue to own their data. [Read cache ADR](adr/0003-committed-read-cache.md) · [Read performance measurements](READ_PERFORMANCE_ANALYSIS.md)
 
 ## 9. Transactions, MVCC and concurrency
 
@@ -1021,3 +1021,9 @@ PinDB 1.0 may be declared production-ready only after the agreed SQL subset, pub
 
 **PinDB — Small footprint. Massive performance.**  
 **Hive Foundry LLC** · Master product and engineering specification · Proposed baseline
+
+## Appendix. Phase 7–8 implementation checkpoint
+
+PinCore now supports an explicit committed-node pool budget, per-set single-flight loads, positional page reads and portable or hardware CRC32C. The experimental WAL writer uses bounded patches anchored to complete images in the replay suffix. The existing page layout and default WAL encoding remain the compatibility baseline. [Buffer pool](BUFFER_POOL_ARCHITECTURE.md) · [Hardware acceleration](HARDWARE_ACCELERATION.md) · [WAL architecture](WAL_ARCHITECTURE.md)
+
+The next storage increment should measure scan admission under mixed access, isolate per-group tail phases, and validate bounded dirty-page retention or random multipage compaction before changing checkpoint publication. [Phase benchmarks](BENCHMARK_RESULTS.md#phase-78-storage-infrastructure-results)

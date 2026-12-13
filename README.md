@@ -68,6 +68,10 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 
 ## Performance at a glance
 
+Phase 7–8 measured **1.07 million borrowed lookups/s** at one million rows with a 128 MiB pool and **105,974/s** at ten million rows on the USB test volume. The opt-in hybrid WAL averaged **180.72 log bytes** per hot-page replacement including its full anchor. [Phase 7–8 benchmark report](docs/BENCHMARK_RESULTS.md#phase-78-storage-infrastructure-results) · [Buffer pool](docs/BUFFER_POOL_ARCHITECTURE.md) · [Experimental WAL](docs/WAL_ARCHITECTURE.md)
+
+The scorecard below describes the previous optimization round.
+
 | PinCore workload | Measured result |
 | --- | ---: |
 | Cached mixed point lookups, one reader | **2.78 million/s** |
@@ -87,7 +91,7 @@ These measurements use engine revision `ac5abb2` on a Core i9-9900K with 23.94 G
 | 1 million rows, NVMe | 63,058 | 79,932 |
 | 10 million rows, USB volume | 39,899 | 59,218 |
 
-SQLite led point lookup throughput at one million and 10 million rows. PinCore’s measured node-cache hit rate fell to 57.5% at 10 million rows. [Full benchmark report](BENCHMARK_RESULTS.md) · [Reproduce the runs](benchmarks/README.md)
+SQLite led point lookup throughput at one million and 10 million rows. PinCore’s measured node-cache hit rate fell to 57.5% at 10 million rows. [Full benchmark report](docs/BENCHMARK_RESULTS.md) · [Reproduce the runs](docs/benchmarking.md)
 
 ## Engineering principles
 
@@ -105,7 +109,7 @@ SQLite led point lookup throughput at one million and 10 million rows. PinCore�
   <img src="docs/branding/architecture.svg" width="640" alt="Implemented PinCore paths. Writes enter a bounded queue and group commit stages B+ tree pages. Committed readers use a validated node cache. Both use slotted pages and generation-aware allocation. Commit syncs the WAL, records the journal boundary, then publishes pages. Checkpoint syncs the tree before WAL retirement.">
 </p>
 
-Concurrent readers share an immutable borrow of the committed tree. Publication requires exclusive access. Owned snapshots can outlive later writes and WAL rotation. The broader design calls for a SQL compiler and executor, query optimization, MVCC, and language bindings. [Architecture specification](pindb.md#4-system-architecture) · [Committed read cache decision](docs/adr/0003-committed-read-cache.md)
+Concurrent readers share an immutable borrow of the committed tree. Publication requires exclusive access. Owned snapshots can outlive later writes and WAL rotation. The broader design calls for a SQL compiler and executor, query optimization, MVCC, and language bindings. [Architecture specification](docs/pindb.md#4-system-architecture) · [Committed read cache decision](docs/adr/0003-committed-read-cache.md)
 
 ## Capabilities
 
@@ -132,7 +136,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 ```
 
-The latest Windows run passed **141 default tests**, **142 direct-journal tests**, and **two compile-fail lifetime doctests**. The suite covers reference-map comparisons, transaction rollback and savepoints, torn-write recovery, corruption detection, stale page generations, and publication errors. Formatting and Clippy with warnings denied also passed. A two-way recovery probe verified WAL compatibility between the baseline and optimized engines. [Verification evidence](BENCHMARK_RESULTS.md#storage-memory-and-correctness)
+The latest Windows run passed **141 default tests**, **142 direct-journal tests**, and **two compile-fail lifetime doctests**. The suite covers reference-map comparisons, transaction rollback and savepoints, torn-write recovery, corruption detection, stale page generations, and publication errors. Formatting and Clippy with warnings denied also passed. A two-way recovery probe verified WAL compatibility between the baseline and optimized engines. [Verification evidence](docs/BENCHMARK_RESULTS.md#storage-memory-and-correctness)
 
 The [CI workflow](.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Cross-platform verification for the current engine, physical power-loss testing, and production qualification remain open.
 
@@ -144,13 +148,13 @@ PinDB is in active development. PinCore is available for engineering evaluation.
 
 | Resource | Coverage |
 | --- | --- |
-| [Engineering specification](pindb.md) | Architecture, transaction design, release scope, and contributor standards. |
-| [Storage format](STORAGE_FORMAT.md) | Page encoding, WAL frames, recovery boundaries, and compatibility. |
-| [Benchmark report](BENCHMARK_RESULTS.md) · [Reproduction guide](benchmarks/README.md) | Measured results, reference workloads, caveats, and links to raw data. |
-| [Read performance analysis](READ_PERFORMANCE_ANALYSIS.md) | Read-path profiling, cache behavior, and concurrent and large-fixture results. |
-| [Storage efficiency analysis](STORAGE_EFFICIENCY_ANALYSIS.md) | Page occupancy, logical footprint, write amplification, and page-size experiments. |
-| [Optimization history](OPTIMIZATION_LOG.md) · [Architecture decisions](docs/adr/) | Implementation changes, trade-offs, and verification. |
-| [Development roadmap](pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
+| [Engineering specification](docs/pindb.md) | Architecture, transaction design, release scope, and contributor standards. |
+| [Storage format](docs/STORAGE_FORMAT.md) | Page encoding, WAL frames, recovery boundaries, and compatibility. |
+| [Benchmark report](docs/BENCHMARK_RESULTS.md) · [Reproduction guide](docs/benchmarking.md) | Measured results, reference workloads, caveats, and links to raw data. |
+| [Read performance analysis](docs/READ_PERFORMANCE_ANALYSIS.md) | Read-path profiling, cache behavior, and concurrent and large-fixture results. |
+| [Storage efficiency analysis](docs/STORAGE_EFFICIENCY_ANALYSIS.md) | Page occupancy, logical footprint, write amplification, and page-size experiments. |
+| [Optimization history](docs/OPTIMIZATION_LOG.md) · [Architecture decisions](docs/adr) | Implementation changes, trade-offs, and verification. |
+| [Development roadmap](docs/pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](docs/pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
 | [Security disclosure](#security) | How to report a suspected vulnerability privately. |
 
 ## Roadmap
