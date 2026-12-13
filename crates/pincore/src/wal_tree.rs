@@ -42,6 +42,8 @@ pub enum WalTreeError {
     Wal(WalFileError),
     Journal(FilePageError),
     RotationUnavailable,
+    /// The supplied snapshot revision does not match the committed tree.
+    SnapshotConflict,
     /// The batch is synced but the recovery boundary update failed.
     BoundaryUpdateFailed {
         commit: BatchMetadata,
@@ -62,6 +64,9 @@ impl fmt::Display for WalTreeError {
             Self::Journal(error) => write!(formatter, "recovery journal: {error}"),
             Self::RotationUnavailable => {
                 formatter.write_str("this tree format does not reserve an alternate WAL")
+            }
+            Self::SnapshotConflict => {
+                formatter.write_str("snapshot revision does not match the committed tree")
             }
             Self::BoundaryUpdateFailed { commit, source } => write!(
                 formatter,
@@ -85,7 +90,7 @@ impl std::error::Error for WalTreeError {
             | Self::BoundaryUpdateFailed { source: error, .. }
             | Self::RecoveryRequired { source: error, .. } => Some(error),
             Self::Wal(error) => Some(error),
-            Self::RotationUnavailable => None,
+            Self::RotationUnavailable | Self::SnapshotConflict => None,
         }
     }
 }
@@ -120,15 +125,28 @@ pub struct WalTree {
     standby: Option<File>,
 }
 
+/// Identifies the committed revision captured by a read snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalReadRevision {
+    origin: WalStart,
+    commit_sequence: u64,
+}
+
 /// An owned, read-only copy of the committed entries in key order.
 ///
 /// Once captured it has no dependency on the database handle, its files,
 /// or the lifetimes of the tree pages that held the original entries.
 pub struct WalReadSnapshot {
+    revision: WalReadRevision,
     entries: Vec<Entry>,
 }
 
 impl WalReadSnapshot {
+    /// Returns the guard for a write based on this captured view.
+    pub fn revision(&self) -> WalReadRevision {
+        self.revision
+    }
+
     /// Looks up a key in the captured view.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         let index = self
@@ -432,6 +450,7 @@ impl WalTree {
     /// Exceeding the limit fails without returning a partial snapshot. Keys
     /// and values retain the tree's size limits.
     pub fn read_snapshot(&self, max_entries: usize) -> Result<WalReadSnapshot, WalTreeError> {
+        let revision = self.committed_revision()?;
         let mut entries = Vec::new();
         // Holding a shared borrow for the full scan prevents commits and WAL
         // rotation until the owned copy has been captured.
@@ -445,7 +464,7 @@ impl WalTree {
                 .map_err(|_| FilePageError::Storage(Error::LimitExceeded))?;
             entries.push(entry);
         }
-        Ok(WalReadSnapshot { entries })
+        Ok(WalReadSnapshot { revision, entries })
     }
 
     pub fn validate(&self) -> Result<TreeStats, WalTreeError> {
@@ -639,6 +658,36 @@ impl WalTree {
         Ok(Some(result))
     }
 
+    /// Runs a write transaction only if the supplied snapshot revision is
+    /// still current. Any intervening WAL commit invalidates it, including
+    /// commits to keys the snapshot user did not read.
+    pub fn write_transaction_at<T>(
+        &mut self,
+        transaction_id: u64,
+        revision: WalReadRevision,
+        action: impl FnOnce(&mut WalWriteTransaction<'_, '_>) -> Result<Option<T>, WalTreeError>,
+    ) -> Result<Option<T>, WalTreeError> {
+        // Keep the exclusive borrow through validation and publication so no
+        // writer can change the revision between the check and the callback.
+        if self.committed_revision()? != revision {
+            return Err(WalTreeError::SnapshotConflict);
+        }
+        self.write_transaction(transaction_id, action)
+    }
+
+    fn committed_revision(&self) -> Result<WalReadRevision, WalTreeError> {
+        // A synced boundary may be ahead of the tree after a failed publish.
+        self.pager.ensure_open()?;
+        let (origin, commit_sequence) = self
+            .journal
+            .committed_revision()
+            .map_err(WalTreeError::Journal)?;
+        Ok(WalReadRevision {
+            origin,
+            commit_sequence,
+        })
+    }
+
     fn write_stage(&mut self, transaction_id: u64) -> Result<StagedPager<'_>, WalTreeError> {
         let stage = self.pager.stage(MAX_BATCH_PAGES)?;
         if transaction_id == 0 {
@@ -791,6 +840,101 @@ mod tests {
             commit_sequence: 1,
         },
     };
+
+    #[test]
+    fn snapshot_revision_survives_no_op_checkpoint_rotation_and_reopen() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        tree.insert(1, b"key", b"original").unwrap();
+        let revision = tree.read_snapshot(1).unwrap().revision();
+        assert_eq!(tree.delete(2, b"absent").unwrap(), None);
+        tree.checkpoint().unwrap().unwrap();
+        tree.rotate_wal().unwrap().unwrap();
+        drop(tree);
+
+        let mut tree = WalTree::open(&main.path, &log.path, 8, START).unwrap();
+        assert_eq!(
+            tree.write_transaction_at(2, revision, |tx| {
+                tx.insert(b"key", b"replacement")?;
+                Ok(Some(()))
+            })
+            .unwrap(),
+            Some(())
+        );
+        let current = tree.read_snapshot(1).unwrap().revision();
+        assert_ne!(current, revision);
+        assert!(matches!(
+            tree.write_transaction_at::<()>(3, revision, |_| panic!("stale snapshot ran callback")),
+            Err(WalTreeError::SnapshotConflict)
+        ));
+        assert_eq!(tree.read_snapshot(1).unwrap().revision(), current);
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"replacement".as_slice())
+        );
+    }
+
+    #[test]
+    fn snapshot_revision_rejects_another_database_and_respects_recovery_required() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let tree = WalTree::create(&main.path, &log.path, 8, START).unwrap();
+        let revision = tree.read_snapshot(0).unwrap().revision();
+
+        let other_main = TempFile::new();
+        let other_log = temp_log();
+        let other_start = WalStart {
+            identity: WalIdentity {
+                database_id: [9; 16],
+                ..START.identity
+            },
+            ..START
+        };
+        let mut other = WalTree::create(&other_main.path, &other_log.path, 8, other_start).unwrap();
+        assert!(matches!(
+            other.write_transaction_at::<()>(1, revision, |_| panic!(
+                "foreign snapshot ran callback"
+            )),
+            Err(WalTreeError::SnapshotConflict)
+        ));
+
+        other.pager.require_reopen();
+        assert!(matches!(
+            other.write_transaction_at::<()>(1, revision, |_| panic!("poisoned tree ran callback")),
+            Err(WalTreeError::Page(FilePageError::NeedsReopen))
+        ));
+    }
+
+    #[test]
+    fn snapshot_revision_keeps_final_commit_readable_when_sequence_is_exhausted() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let start = WalStart {
+            position: WalPosition {
+                commit_sequence: u64::MAX,
+                ..START.position
+            },
+            ..START
+        };
+        let mut tree = WalTree::create(&main.path, &log.path, 8, start).unwrap();
+        let empty = tree.read_snapshot(0).unwrap().revision();
+        tree.insert(1, b"key", b"last").unwrap();
+        assert!(tree.wal.next_position().is_none());
+        let last = tree.read_snapshot(1).unwrap();
+        assert_ne!(last.revision(), empty);
+        assert_eq!(last.get(b"key"), Some(b"last".as_slice()));
+        drop(tree);
+
+        let mut tree = WalTree::open(&main.path, &log.path, 8, start).unwrap();
+        assert_eq!(tree.read_snapshot(1).unwrap().revision(), last.revision());
+        assert!(matches!(
+            tree.write_transaction_at::<()>(2, empty, |_| panic!(
+                "pre-commit snapshot ran callback"
+            )),
+            Err(WalTreeError::SnapshotConflict)
+        ));
+    }
 
     #[test]
     fn read_snapshot_survives_later_commits_page_reuse_and_rotation() {
@@ -1739,6 +1883,7 @@ mod tests {
         let before = fs::read(&main.path).unwrap();
 
         let mut tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        let revision = tree.read_snapshot(1).unwrap().revision();
         let error = tree.commit_with(
             2,
             |tree, stage| tree.insert(stage, b"key", b"second"),
@@ -1764,8 +1909,14 @@ mod tests {
         let journal = RecoveryJournal::open(journal_path(&log.path), START).unwrap();
         assert_eq!(journal.current().unwrap().unwrap().commit_sequence, 1);
         drop(journal);
-        let tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
+        let mut tree = WalTree::open(&main.path, &log.path, 4, START).unwrap();
         assert_eq!(tree.journal.current().unwrap().unwrap().commit_sequence, 2);
+        assert!(matches!(
+            tree.write_transaction_at::<()>(3, revision, |_| panic!(
+                "recovered commit was ignored"
+            )),
+            Err(WalTreeError::SnapshotConflict)
+        ));
         assert_eq!(
             tree.get(b"key").unwrap().as_deref(),
             Some(b"second".as_slice())

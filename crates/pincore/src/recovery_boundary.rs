@@ -110,6 +110,16 @@ impl RecoveryJournal {
         Ok(self.active.boundary)
     }
 
+    pub(crate) fn committed_revision(&self) -> Result<(WalStart, u64), FilePageError> {
+        let sequence = self.current()?.map_or_else(
+            // An empty generation's first commit will be the next sequence.
+            // Zero represents the empty original tree when counting from one.
+            || self.active.active.start.position.commit_sequence - 1,
+            |boundary| boundary.commit_sequence,
+        );
+        Ok((self.start, sequence))
+    }
+
     /// Syncs a newer boundary. The caller has already synced the matching WAL
     /// batch. If the journal write or sync fails, reopen to determine its state.
     pub fn advance(&mut self, boundary: RecoveryBoundary) -> Result<(), FilePageError> {

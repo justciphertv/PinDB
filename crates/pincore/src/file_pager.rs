@@ -108,7 +108,7 @@ impl FilePager {
     /// Creates a private write set with a limit on distinct page images.
     /// Dropping the stage discards its changes.
     pub fn stage(&mut self, max_frames: usize) -> Result<StagedPager<'_>, FilePageError> {
-        self.store.ensure_open()?;
+        self.ensure_open()?;
         if !(1..=MAX_BATCH_PAGES).contains(&max_frames) {
             return Err(Error::LimitExceeded.into());
         }
@@ -137,6 +137,10 @@ impl FilePager {
                 max_pages: self.allocator.max_pages,
             },
         })
+    }
+
+    pub(crate) fn ensure_open(&self) -> Result<(), FilePageError> {
+        self.store.ensure_open()
     }
 
     pub(crate) fn require_reopen(&mut self) {
