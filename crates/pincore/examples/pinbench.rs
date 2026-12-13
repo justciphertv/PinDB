@@ -30,6 +30,26 @@ use pindb_types::Result;
 const SEED: u64 = 91_731;
 const VALUE_BYTES: usize = 64;
 const SCAN_ROWS: u32 = 32;
+const MAX_FIXTURE_ROWS: u32 = 100_000_000;
+
+#[derive(Clone, Copy)]
+enum PointPattern {
+    Mixed,
+    Hits,
+    Misses,
+    Sequential,
+}
+
+impl PointPattern {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mixed => "point_mixed",
+            Self::Hits => "point_hits",
+            Self::Misses => "point_misses",
+            Self::Sequential => "point_sequential",
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Config {
@@ -38,7 +58,13 @@ struct Config {
     scans: usize,
     updates: usize,
     batch_size: usize,
+    seed_batch_rows: u32,
     trials: usize,
+    scan_rows: u32,
+    point_pattern: PointPattern,
+    random_inserts: bool,
+    readers: usize,
+    warmup: bool,
 }
 
 const BASELINE: Config = Config {
@@ -47,7 +73,13 @@ const BASELINE: Config = Config {
     scans: 2_000,
     updates: 100,
     batch_size: 10,
+    seed_batch_rows: 256,
     trials: 7,
+    scan_rows: SCAN_ROWS,
+    point_pattern: PointPattern::Mixed,
+    random_inserts: false,
+    readers: 1,
+    warmup: true,
 };
 
 const SMOKE: Config = Config {
@@ -57,6 +89,7 @@ const SMOKE: Config = Config {
     updates: 4,
     batch_size: 2,
     trials: 1,
+    ..BASELINE
 };
 
 type Key = [u8; 4];
@@ -69,25 +102,35 @@ struct Workload {
 fn workload(config: Config) -> Workload {
     let mut seed = SEED;
     // Use a fixed generator so the sequence is independent of Rust's stdlib.
-    let mut draw = |limit: u32| {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        ((seed >> 32) as u32) % limit
-    };
+    let mut draw = |limit: u32| next_random(&mut seed, limit);
 
     // Even keys exist. An adjacent odd key is a guaranteed miss.
     let lookups = (0..config.lookups)
-        .map(|index| (draw(config.rows) * 2 + (index % 2) as u32).to_be_bytes())
+        .map(|index| {
+            let key = match config.point_pattern {
+                PointPattern::Mixed => draw(config.rows) * 2 + (index % 2) as u32,
+                PointPattern::Hits => draw(config.rows) * 2,
+                PointPattern::Misses => draw(config.rows) * 2 + 1,
+                PointPattern::Sequential => (index as u32 % config.rows) * 2,
+            };
+            key.to_be_bytes()
+        })
         .collect();
     let scans = (0..config.scans)
         .map(|_| {
-            let start = draw(config.rows - SCAN_ROWS + 1);
+            let start = draw(config.rows - config.scan_rows + 1);
             (
                 (start * 2).to_be_bytes(),
-                ((start + SCAN_ROWS) * 2).to_be_bytes(),
+                ((start + config.scan_rows) * 2).to_be_bytes(),
             )
         })
         .collect();
     Workload { lookups, scans }
+}
+
+fn next_random(seed: &mut u64, limit: u32) -> u32 {
+    *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    ((*seed >> 32) as u32) % limit
 }
 
 fn value_for(key: Key) -> [u8; VALUE_BYTES] {
@@ -97,7 +140,7 @@ fn value_for(key: Key) -> [u8; VALUE_BYTES] {
 }
 
 fn build_tree(rows: u32) -> Result<(BTree, MemoryPager)> {
-    let mut pager = MemoryPager::new(rows as usize)?;
+    let mut pager = MemoryPager::new(rows.div_ceil(32) as usize + 8)?;
     let tree = BTree::create(&mut pager)?;
     for row in 0..rows {
         let key = (row * 2).to_be_bytes();
@@ -159,7 +202,11 @@ fn finish_trial(elapsed_ns: u128, mut latencies: Vec<u128>) -> Trial {
 }
 
 fn percentile(sorted: &[u128], percent: usize) -> u128 {
-    let rank = (sorted.len() * percent).div_ceil(100);
+    percentile_per_mille(sorted, percent * 10)
+}
+
+fn percentile_per_mille(sorted: &[u128], per_mille: usize) -> u128 {
+    let rank = (sorted.len() * per_mille).div_ceil(1000);
     sorted[rank - 1]
 }
 
@@ -199,36 +246,83 @@ fn print_trial(
     if let Some(writes) = writes {
         let [wal, journal, tree] = writes.sync_total_ns;
         let [slow_wal, slow_journal, slow_tree] = writes.slowest_sync_ns;
-        println!(
+        print!(
             ",{},{},{wal},{journal},{tree},{slow_wal},{slow_journal},{slow_tree}",
             writes.keys, writes.keys_per_commit,
         );
     } else {
-        println!(",,,,,,,,");
+        print!(",,,,,,,,");
     }
+    println!(",{}", percentile_per_mille(latencies, 999));
 }
 
-fn run_reads<E>(
+fn run_reads<E: Send>(
     backend: &str,
     config: Config,
     queries: &Workload,
-    mut lookup: impl FnMut(&Key) -> std::result::Result<(), E>,
-    mut scan: impl FnMut(&(Key, Key)) -> std::result::Result<(), E>,
+    lookup: impl Fn(&Key) -> std::result::Result<(), E> + Sync,
+    scan: impl Fn(&(Key, Key)) -> std::result::Result<(), E> + Sync,
 ) -> std::result::Result<(), E> {
     // Warm both read paths and the fixture before recording the first trial.
-    for key in &queries.lookups {
-        lookup(key)?;
+    if config.warmup {
+        for key in &queries.lookups {
+            lookup(key)?;
+        }
+        for bounds in &queries.scans {
+            scan(bounds)?;
+        }
     }
-    for bounds in &queries.scans {
-        scan(bounds)?;
-    }
+    let scan_label = format!("range_{}", config.scan_rows);
     for trial in 1..=config.trials {
-        let points = time_trial(&queries.lookups, &mut lookup)?;
-        print_trial(backend, "point_mixed", trial, config.rows, &points, None);
-        let ranges = time_trial(&queries.scans, &mut scan)?;
-        print_trial(backend, "range_32", trial, config.rows, &ranges, None);
+        let points = time_read_trial(&queries.lookups, config.readers, &lookup)?;
+        print_trial(
+            backend,
+            config.point_pattern.label(),
+            trial,
+            config.rows,
+            &points,
+            None,
+        );
+        let ranges = time_read_trial(&queries.scans, config.readers, &scan)?;
+        print_trial(backend, &scan_label, trial, config.rows, &ranges, None);
     }
     Ok(())
+}
+
+fn time_read_trial<Q: Sync, E: Send>(
+    queries: &[Q],
+    readers: usize,
+    operation: &(impl Fn(&Q) -> std::result::Result<(), E> + Sync),
+) -> std::result::Result<Trial, E> {
+    if readers == 1 {
+        return time_trial(queries, operation);
+    }
+    let slices = queries.chunks(queries.len().div_ceil(readers));
+    let ready = Barrier::new(slices.len() + 1);
+    thread::scope(|workers| {
+        let ready = &ready;
+        let jobs: Vec<_> = slices
+            .map(|slice| {
+                workers.spawn(move || {
+                    let mut latencies = Vec::with_capacity(slice.len());
+                    ready.wait();
+                    for query in slice {
+                        let start = Instant::now();
+                        operation(query)?;
+                        latencies.push(start.elapsed().as_nanos());
+                    }
+                    Ok(latencies)
+                })
+            })
+            .collect();
+        let start = Instant::now();
+        ready.wait();
+        let mut latencies = Vec::with_capacity(queries.len());
+        for job in jobs {
+            latencies.extend(job.join().expect("PinBench reader panicked")?);
+        }
+        Ok(finish_trial(start.elapsed().as_nanos(), latencies))
+    })
 }
 
 fn run_memory(config: Config, queries: &Workload) -> Result<()> {
@@ -264,7 +358,8 @@ impl ScratchDatabase {
             .map_err(io::Error::other)?
             .as_nanos();
         let pid = process::id();
-        let directory = env::temp_dir().join(format!("pinbench-{pid}-{nonce}"));
+        let base = env::var_os("PINBENCH_WORK_DIR").map_or_else(env::temp_dir, PathBuf::from);
+        let directory = base.join(format!("pinbench-{pid}-{nonce}"));
         let database_id = (nonce ^ (u128::from(pid) << 96)).to_le_bytes();
         fs::create_dir(&directory)?;
         Ok(Self {
@@ -312,17 +407,21 @@ fn update_value(trial: usize, key: Key) -> [u8; VALUE_BYTES] {
     value
 }
 
-fn seed_wal(
-    files: &ScratchDatabase,
-    rows: u32,
-) -> std::result::Result<(WalTree, u64), WalTreeError> {
-    let capacity = rows as usize;
-    let mut tree = WalTree::create(&files.tree, &files.wal, capacity, files.start)?;
+fn seed_rows(tree: &mut WalTree, config: Config) -> std::result::Result<u64, WalTreeError> {
+    let order = config.random_inserts.then(|| {
+        let mut order: Vec<_> = (0..config.rows).collect();
+        let mut seed = SEED;
+        for index in (1..order.len()).rev() {
+            let other = next_random(&mut seed, index as u32 + 1) as usize;
+            order.swap(index, other);
+        }
+        order
+    });
     let mut next_id = 1;
-    // Seed in bounded batches to avoid timing setup syncs and limit each
-    // batch's page images. Rotate once so no setup records remain active.
-    for first in (0..rows).step_by(256) {
-        let rows: Vec<_> = (first..(first + 256).min(rows))
+    for first in (0..config.rows).step_by(config.seed_batch_rows as usize) {
+        let end = (first + config.seed_batch_rows).min(config.rows);
+        let rows: Vec<_> = (first..end)
+            .map(|index| order.as_ref().map_or(index, |items| items[index as usize]))
             .map(|row| {
                 let key = (row * 2).to_be_bytes();
                 (key, value_for(key))
@@ -335,37 +434,137 @@ fn seed_wal(
         tree.write_batch(next_id, &mutations)?;
         next_id += 1;
     }
-    assert_eq!(tree.validate()?.entries, capacity);
-    verify_fixture(rows, tree.range(Unbounded, Unbounded)?)?;
+    Ok(next_id)
+}
+
+fn seed_wal(
+    files: &ScratchDatabase,
+    config: Config,
+) -> std::result::Result<(WalTree, u64), WalTreeError> {
+    let mut tree = WalTree::create(&files.tree, &files.wal, config.rows as usize, files.start)?;
+    let next_id = seed_rows(&mut tree, config)?;
+    assert_eq!(tree.validate()?.entries, config.rows as usize);
+    verify_fixture(config.rows, tree.range(Unbounded, Unbounded)?)?;
     tree.rotate_wal()?.expect("seed commits");
     Ok((tree, next_id))
 }
 
-fn run_wal(config: Config, queries: &Workload) -> std::result::Result<(), Box<dyn Error>> {
+fn run_wal(
+    config: Config,
+    queries: &Workload,
+    borrowed: bool,
+    reads_only: bool,
+) -> std::result::Result<(), Box<dyn Error>> {
     let files = ScratchDatabase::new()?;
-    let (tree, next_id) = seed_wal(&files, config.rows)?;
+    let (mut tree, next_id) = seed_wal(&files, config)?;
+    if !config.warmup {
+        drop(tree);
+        tree = WalTree::open(&files.tree, &files.wal, config.rows as usize, files.start)?;
+    }
+    let before = tree.read_cache_stats();
     run_reads::<WalTreeError>(
-        "wal",
+        if borrowed { "wal_borrowed" } else { "wal" },
         config,
         queries,
         |key| {
-            black_box(tree.get(black_box(key))?);
+            if borrowed {
+                black_box(tree.with_value(black_box(key), consume_bytes)?);
+            } else {
+                black_box(tree.get(black_box(key))?);
+            }
             Ok(())
         },
         |(start, end)| {
-            for entry in tree.range(Included(black_box(start)), Excluded(black_box(end)))? {
-                black_box(entry?);
+            let lower = Included(black_box(start.as_slice()));
+            let upper = Excluded(black_box(end.as_slice()));
+            if borrowed {
+                let mut cursor = tree.scan(lower, upper)?;
+                while let Some((key, value)) = cursor.next_entry()? {
+                    consume_bytes(key);
+                    consume_bytes(value);
+                }
+            } else {
+                for entry in tree.range(lower, upper)? {
+                    black_box(entry?);
+                }
             }
             Ok(())
         },
     )?;
+    let after = tree.read_cache_stats();
+    eprintln!(
+        "read_cache_hits={},read_cache_misses={},resident_pages={}",
+        after.hits - before.hits,
+        after.misses - before.misses,
+        after.resident_pages
+    );
+    if reads_only {
+        return Ok(());
+    }
 
     run_writes(&files, tree, next_id, config, 1)?;
 
     let batched_files = ScratchDatabase::new()?;
-    let (tree, next_id) = seed_wal(&batched_files, config.rows)?;
+    let (tree, next_id) = seed_wal(&batched_files, config)?;
     run_writes(&batched_files, tree, next_id, config, config.batch_size)?;
     Ok(())
+}
+
+fn run_mixed(config: Config, queries: &Workload) -> std::result::Result<(), Box<dyn Error>> {
+    let files = ScratchDatabase::new()?;
+    let (mut tree, mut next_id) = seed_wal(&files, config)?;
+    let keys = update_keys(config);
+    let mut expected = vec![[0; VALUE_BYTES]; keys.len()];
+    let mut samples = Vec::with_capacity(keys.len());
+    let mut commits = 0usize;
+    for trial in 1..=config.trials {
+        let start = Instant::now();
+        // Each cycle commits a replacement, checks it, and scans 32 rows
+        // (or the configured width). Checkpoints are included in the timing.
+        for (index, key) in keys.iter().enumerate() {
+            let one = Instant::now();
+            let mut value = value_for(*key);
+            value[VALUE_BYTES - 1] = trial as u8;
+            tree.insert(next_id, key, &value)?;
+            next_id += 1;
+            commits += 1;
+            assert_eq!(tree.with_value(key, |stored| stored == value)?, Some(true));
+            let (low, high) = &queries.scans[index % queries.scans.len()];
+            {
+                let mut cursor = tree.scan(Included(low), Excluded(high))?;
+                while let Some((key, bytes)) = cursor.next_entry()? {
+                    consume_bytes(key);
+                    consume_bytes(bytes);
+                }
+            }
+            if commits.is_multiple_of(50) {
+                tree.rotate_wal()?.expect("mixed workload commits");
+            }
+            samples.push(one.elapsed().as_nanos());
+            expected[index] = value;
+        }
+        let timed = finish_trial(start.elapsed().as_nanos(), std::mem::take(&mut samples));
+        print_trial(
+            "wal_mixed",
+            "update_lookup_scan_checkpoint",
+            trial,
+            config.rows,
+            &timed,
+            None,
+        );
+        samples = timed.latencies;
+        samples.clear();
+    }
+    drop(tree);
+    let tree = WalTree::open(&files.tree, &files.wal, config.rows as usize, files.start)?;
+    for (key, value) in keys.iter().zip(expected) {
+        assert_eq!(tree.with_value(key, |stored| stored == value)?, Some(true));
+    }
+    Ok(())
+}
+
+fn consume_bytes(bytes: &[u8]) {
+    black_box((bytes.len(), bytes.first().copied(), bytes.last().copied()));
 }
 
 fn run_writes(
@@ -483,7 +682,7 @@ fn run_queue(mut config: Config) -> std::result::Result<(), Box<dyn Error>> {
     let keys = update_keys(config);
 
     let files = ScratchDatabase::new()?;
-    let (mut tree, mut next_id) = seed_wal(&files, config.rows)?;
+    let (mut tree, mut next_id) = seed_wal(&files, config)?;
     let widths = [1, 2, 8];
     for trial in 1..=config.trials {
         // Rotate the execution order so short-lived host stalls do not
@@ -527,35 +726,257 @@ fn run_queue(mut config: Config) -> std::result::Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct FileSizes {
+    tree: u64,
+    wal: u64,
+    journal: u64,
+}
+
+impl ScratchDatabase {
+    fn file_sizes(&self) -> io::Result<FileSizes> {
+        Ok(FileSizes {
+            tree: fs::metadata(&self.tree)?.len(),
+            wal: fs::metadata(&self.wal)?.len()
+                + fs::metadata(self.directory.join("wal.alternate"))?.len(),
+            journal: fs::metadata(self.directory.join("wal.boundary"))?.len(),
+        })
+    }
+}
+
+fn print_storage_phase(
+    phase: &str,
+    rows: u32,
+    operations: usize,
+    batches: usize,
+    elapsed_ns: u128,
+    sizes: FileSizes,
+    previous_wal: u64,
+) {
+    // Prototype batch layout. Checkpoints and rotations do not use this
+    // frame accounting. Each of these workloads has a known batch count.
+    let growth = sizes.wal.saturating_sub(previous_wal);
+    let batch_headers = batches as u64 * 72;
+    let frame_size = pincore::format::PAGE_SIZE as u64 + 8;
+    assert!(growth >= batch_headers && (growth - batch_headers).is_multiple_of(frame_size));
+    let frames = (growth - batch_headers) / frame_size;
+    let tree_bytes_written = frames * pincore::format::PAGE_SIZE as u64;
+    println!(
+        "{phase},{rows},{operations},{batches},{elapsed_ns},{},{},{},{growth},{frames},{tree_bytes_written}",
+        sizes.tree, sizes.wal, sizes.journal,
+    );
+}
+
+fn run_storage(
+    config: Config,
+    capture: Option<PathBuf>,
+) -> std::result::Result<(), Box<dyn Error>> {
+    let files = ScratchDatabase::new()?;
+    let capacity = config.rows as usize;
+    let mut tree = WalTree::create(&files.tree, &files.wal, capacity, files.start)?;
+    let initial = files.file_sizes()?;
+    println!(
+        "phase,rows,operations,batches,elapsed_ns,tree_bytes,wal_bytes,journal_bytes,wal_growth_bytes,wal_frames,tree_bytes_written"
+    );
+    let start = Instant::now();
+    let mut next_id = seed_rows(&mut tree, config)?;
+    let elapsed = start.elapsed().as_nanos();
+    print_storage_phase(
+        if config.random_inserts {
+            "seed_random"
+        } else {
+            "seed_ordered"
+        },
+        config.rows,
+        capacity,
+        next_id as usize - 1,
+        elapsed,
+        files.file_sizes()?,
+        initial.wal,
+    );
+    let start = Instant::now();
+    let checkpoint = tree.checkpoint()?.expect("seed commits");
+    let elapsed = start.elapsed().as_nanos();
+    let sizes = files.file_sizes()?;
+    assert_eq!(
+        checkpoint.page_count * pincore::format::PAGE_SIZE as u64,
+        sizes.tree
+    );
+    println!(
+        "checkpoint,{capacity},1,0,{elapsed},{},{},{},,,",
+        sizes.tree, sizes.wal, sizes.journal
+    );
+    tree.rotate_wal()?.expect("seed commits");
+    assert_eq!(tree.validate()?.entries, capacity);
+    if let Some(capture) = capture {
+        drop(tree);
+        let mut input = fs::File::open(&files.tree)?;
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(capture)?;
+        io::copy(&mut input, &mut output)?;
+        tree = WalTree::open(&files.tree, &files.wal, capacity, files.start)?;
+    }
+
+    let keys = update_keys(config);
+    let values: Vec<_> = keys.iter().map(|&key| update_value(1, key)).collect();
+    for phase in ["update", "same_value", "delete"] {
+        let before = files.file_sizes()?;
+        let start = Instant::now();
+        for (key, value) in keys.iter().zip(&values) {
+            if phase == "delete" {
+                assert!(tree.delete(next_id, key)?.is_some());
+            } else {
+                assert!(tree.insert(next_id, key, value)?.is_some());
+            }
+            next_id += 1;
+        }
+        let elapsed = start.elapsed().as_nanos();
+        let sizes = files.file_sizes()?;
+        let batches = if sizes.wal == before.wal {
+            0
+        } else {
+            keys.len()
+        };
+        print_storage_phase(
+            phase,
+            config.rows,
+            keys.len(),
+            batches,
+            elapsed,
+            sizes,
+            before.wal,
+        );
+    }
+    tree.checkpoint()?;
+    assert_eq!(tree.validate()?.entries, capacity - keys.len());
+    Ok(())
+}
+
 fn main() -> std::result::Result<(), Box<dyn Error>> {
     let mut smoke = false;
+    let mut rows = None;
+    let mut trials = None;
+    let mut seed_batch_rows = BASELINE.seed_batch_rows;
+    let mut scan_rows = SCAN_ROWS;
+    let mut point_pattern = PointPattern::Mixed;
+    let mut readers = 1;
+    let mut warmup = true;
+    let mut random_inserts = false;
+    let mut borrowed = false;
+    let mut reads_only = false;
+    let mut capture = None;
     enum Mode {
         Wal,
         Queue,
+        Storage,
+        Mixed,
     }
 
     let mut mode = None;
-    for flag in env::args_os().skip(1) {
+    let mut args = env::args_os().skip(1);
+    while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--smoke") if !smoke => smoke = true,
             Some("--wal") if mode.is_none() => mode = Some(Mode::Wal),
             Some("--queue") if mode.is_none() => mode = Some(Mode::Queue),
-            _ => return Err("usage: pinbench [--smoke] [--wal|--queue]".into()),
+            Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
+            Some("--storage") if mode.is_none() => mode = Some(Mode::Storage),
+            Some("--borrowed") => borrowed = true,
+            Some("--reads-only") => reads_only = true,
+            Some("--random-inserts") => random_inserts = true,
+            Some("--cold-engine-cache") => warmup = false,
+            Some("--capture-tree") => {
+                capture = Some(PathBuf::from(
+                    args.next().ok_or("--capture-tree needs a path")?,
+                ))
+            }
+            Some("--rows") => rows = Some(numeric_argument(&mut args)?),
+            Some("--trials") => trials = Some(numeric_argument(&mut args)? as usize),
+            Some("--seed-batch-rows") => seed_batch_rows = numeric_argument(&mut args)?,
+            Some("--scan-rows") => scan_rows = numeric_argument(&mut args)?,
+            Some("--readers") => readers = numeric_argument(&mut args)? as usize,
+            Some("--point-pattern") => {
+                point_pattern = match args.next().as_deref().and_then(|arg| arg.to_str()) {
+                    Some("mixed") => PointPattern::Mixed,
+                    Some("hits") => PointPattern::Hits,
+                    Some("misses") => PointPattern::Misses,
+                    Some("sequential") => PointPattern::Sequential,
+                    _ => {
+                        return Err(
+                            "--point-pattern needs mixed, hits, misses, or sequential".into()
+                        );
+                    }
+                };
+            }
+            _ => return Err(format!("invalid PinBench argument: {flag:?}").into()),
         }
     }
-    let config = if smoke { SMOKE } else { BASELINE };
+    let mut config = if smoke { SMOKE } else { BASELINE };
+    config.rows = rows.unwrap_or(config.rows);
+    config.trials = trials.unwrap_or(if warmup { config.trials } else { 1 });
+    config.readers = readers;
+    config.scan_rows = scan_rows;
+    config.seed_batch_rows = seed_batch_rows;
+    config.point_pattern = point_pattern;
+    config.warmup = warmup;
+    config.random_inserts = random_inserts;
+    if !(1..=MAX_FIXTURE_ROWS).contains(&config.rows)
+        || !(1..=config.rows).contains(&scan_rows)
+        || config.trials == 0
+        || !(1..=64).contains(&readers)
+        || !(1..=32_768).contains(&seed_batch_rows)
+        || (random_inserts && seed_batch_rows > BASELINE.seed_batch_rows)
+    {
+        return Err("invalid rows, scan length, trial count, or reader count".into());
+    }
+    if !warmup && (!matches!(mode, Some(Mode::Wal)) || config.trials != 1 || !reads_only) {
+        return Err("--cold-engine-cache requires --wal --reads-only and one trial".into());
+    }
+    if (borrowed || reads_only || readers != 1) && !matches!(mode, Some(Mode::Wal)) {
+        return Err("--borrowed, --reads-only, and --readers require --wal".into());
+    }
+    if random_inserts && !matches!(mode, Some(Mode::Wal | Mode::Storage)) {
+        return Err("--random-inserts requires --wal or --storage".into());
+    }
+    if matches!(mode, Some(Mode::Storage)) {
+        if config.rows < config.updates as u32 {
+            return Err("storage row count must cover the update fixture".into());
+        }
+        return run_storage(config, capture);
+    }
+    if capture.is_some() {
+        return Err("--capture-tree requires --storage".into());
+    }
+    if (!reads_only
+        && matches!(mode, Some(Mode::Wal | Mode::Mixed))
+        && config.rows < config.updates as u32)
+        || (matches!(mode, Some(Mode::Queue)) && config.rows < 104)
+    {
+        return Err("row count must cover the update fixture".into());
+    }
     let queries = workload(config);
     println!(concat!(
         "backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,",
         "key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,",
-        "slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns"
+        "slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns"
     ));
     match mode {
-        Some(Mode::Wal) => run_wal(config, &queries)?,
+        Some(Mode::Wal) => run_wal(config, &queries, borrowed, reads_only)?,
         Some(Mode::Queue) => run_queue(config)?,
+        Some(Mode::Mixed) => run_mixed(config, &queries)?,
+        Some(Mode::Storage) => unreachable!("storage mode already handled"),
         None => run_memory(config, &queries)?,
     }
     Ok(())
+}
+
+fn numeric_argument(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> std::result::Result<u32, Box<dyn Error>> {
+    let value = args.next().ok_or("missing numeric argument")?;
+    Ok(value.to_str().ok_or("invalid numeric argument")?.parse()?)
 }
 
 #[cfg(test)]

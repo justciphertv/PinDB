@@ -27,6 +27,12 @@ jobs:
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --smoke
       - name: Smoke-test PinBench WAL reads and writes
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --wal --smoke
+      - name: Smoke-test PinBench lending cursor
+        run: cargo run --release -p pincore --example pinbench --locked --offline -- --wal --borrowed --reads-only --smoke
+      - name: Smoke-test PinBench storage accounting
+        run: cargo run --release -p pincore --example pinbench --locked --offline -- --storage --smoke
+      - name: Smoke-test PinBench mixed workload
+        run: cargo run --release -p pincore --example pinbench --locked --offline -- --mixed --smoke
       - name: Smoke-test PinBench commit queue
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --queue --smoke
       - name: Test Windows direct journal

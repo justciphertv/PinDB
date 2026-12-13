@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright 2026 Hive Foundry LLC
+import argparse
+import csv
+import struct
+import sys
+from pathlib import Path
+
+def analyze(path, size):
+    capacity = size - 64
+    main = path.read_bytes()
+    assert len(main) % size == 0
+    counts = dict(tree_file_bytes=len(main), physical_pages=len(main)//size,
+                  leaf_pages=0, interior_pages=0, free_pages=0, depth=0,
+                  entries=0, slot_bytes=0, record_header_bytes=0,
+                  leaf_key_bytes=0, leaf_value_bytes=0, interior_key_bytes=0,
+                  child_ref_bytes=0, contiguous_free_bytes=0, fragmented_bytes=0)
+    occupancy = []
+    for pos in range(size, len(main), size):  # page 1 binds the WAL
+        page = main[pos:pos+size]
+        assert page[:4] == b"PINP"
+        if page[6] == 2:
+            counts["free_pages"] += 1
+            continue
+        kind = page[32]
+        level = struct.unpack_from("<H", page, 34)[0]
+        counts["depth"] = max(counts["depth"], level + 1)
+        area = page[56:]
+        slots, heap = struct.unpack_from("<HH", area)
+        counts["slot_bytes"] += 4 * slots
+        counts["record_header_bytes"] += 2 * slots
+        live = 0
+        for index in range(slots):
+            offset, length = struct.unpack_from("<HH", area, 8 + 4 * index)
+            key_bytes = struct.unpack_from("<H", area, offset)[0]
+            live += length
+            if kind == 1:
+                counts["leaf_key_bytes"] += key_bytes
+                counts["leaf_value_bytes"] += length - key_bytes - 2
+            else:
+                assert kind == 2
+                counts["interior_key_bytes"] += key_bytes
+                counts["child_ref_bytes"] += length - key_bytes - 2
+        counts["contiguous_free_bytes"] += heap - (8 + 4 * slots)
+        counts["fragmented_bytes"] += len(area) - heap - live
+        if kind == 1:
+            counts["entries"] += slots
+            counts["leaf_pages"] += 1
+            occupancy.append((live + 4 * slots) / capacity)
+        else:
+            counts["interior_pages"] += 1
+    counts["fixed_node_bytes"] = 64 * (counts["leaf_pages"] + counts["interior_pages"])
+    counts["binding_bytes"] = size
+    counts["free_slot_bytes"] = counts["free_pages"] * size
+    accounted = sum(value for key, value in counts.items() if key.endswith("_bytes") and key != "tree_file_bytes")
+    assert accounted == len(main), (accounted, len(main))
+    counts.update(leaf_min=min(occupancy), leaf_mean=sum(occupancy)/len(occupancy), leaf_max=max(occupancy))
+    return counts
+
+writer = csv.writer(sys.stdout, lineterminator="\n")
+writer.writerow(("property", "value"))
+parser = argparse.ArgumentParser(description="Attribute bytes in a checkpointed PinBench tree image.")
+parser.add_argument("tree", type=Path)
+parser.add_argument("--page-size", type=int, choices=(4096, 8192, 16384, 32768), default=8192)
+args = parser.parse_args()
+writer.writerows(analyze(args.tree, args.page_size).items())
