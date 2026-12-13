@@ -68,6 +68,8 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 
 ## Performance at a glance
 
+Phase 9 shared snapshots measured **2.69 million point lookups/s** at 16,384 rows on one reader and **1.26 million/s** at one million rows with a 128 MiB pool in the final repeat. The same report records earlier slower runs, the cache settings, and the storage API versus prepared SQL distinction. [Phase 9 benchmark results](BENCHMARK_RESULTS.md#phase-9-transactional-storage)
+
 Phase 7–8 measured **1.07 million borrowed lookups/s** at one million rows with a 128 MiB pool and **105,974/s** at ten million rows on the USB test volume. The opt-in hybrid WAL averaged **180.72 log bytes** per hot-page replacement including its full anchor. [Phase 7–8 benchmark report](BENCHMARK_RESULTS.md#phase-78-storage-infrastructure-results) · [Buffer pool](BUFFER_POOL_ARCHITECTURE.md) · [Experimental WAL](WAL_ARCHITECTURE.md)
 
 The scorecard below describes the previous optimization round.
