@@ -131,6 +131,10 @@ An advance writes the next generation to the inactive slot and syncs the journal
 
 The tree uses these primitives for its normal commit and recovery paths. Durable publication of newly created filenames remains pending.
 
+### Windows write-through journal
+
+The opt-in `windows-direct-journal` build uses Windows unbuffered write-through I/O for the same fixed journal slots. Each request transfers one page using an aligned buffer. A failed or short write still poisons the handle. The WAL sync precedes the slot write, and the journal updates its selected state only after that write completes. Journal creation explicitly flushes the initialized file. Reopen still flushes a selected or previously observed boundary, which may have been written by a buffered handle. The feature changes the I/O policy and preserves the byte format. Physical persistence still depends on the volume and device honoring the requested guarantee. See the [Microsoft CreateFileW caching documentation](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#caching-behavior).
+
 ## Explicit WAL tail repair
 
 `WalTree::open_repairing_tail` opts in to truncating a compatible incomplete final record. It uses the same exclusive locks, file bindings, checkpoint checks and tree-extent preflight as ordinary open. The complete generation header and every complete record must validate. Available fixed header fields, full page IDs, and available commit-marker bytes are also checked on the incomplete record. Short payload bytes alone cannot establish the integrity of a missing page image.

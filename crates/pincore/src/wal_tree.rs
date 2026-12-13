@@ -116,10 +116,11 @@ impl From<WalFileError> for WalTreeError {
     }
 }
 
-/// Elapsed time inside each file sync attempted by a profiled commit.
+/// Durations of the persistence operations attempted by a profiled commit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WalCommitSyncTimings {
     pub wal: Option<Duration>,
+    /// Journal flush, or the slot write itself on a direct write-through handle.
     pub journal: Option<Duration>,
     /// Ordinary commits defer the tree sync to checkpoint, so this is None.
     pub tree: Option<Duration>,
@@ -739,9 +740,9 @@ impl WalTree {
         Ok((group, stage.prepare()?, results))
     }
 
-    /// Writes a batch and measures only its actual file sync calls.
+    /// Writes a batch and measures the operations that make it durable.
     ///
-    /// The timings are cleared at entry. Each attempted sync records its
+    /// The timings are cleared at entry. Each attempted persistence operation records its
     /// duration, including on failure. A no-op performs no syncs.
     pub fn write_batch_profiled(
         &mut self,
@@ -758,9 +759,7 @@ impl WalTree {
                     timed_sync(file, &mut timings.wal)
                 })
             },
-            |journal, boundary| {
-                journal.advance_with_sync(boundary, |file| timed_sync(file, &mut timings.journal))
-            },
+            |journal, boundary| journal.advance_profiled(boundary, &mut timings.journal),
             FilePager::publish,
         )
     }

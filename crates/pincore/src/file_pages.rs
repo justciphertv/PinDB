@@ -14,6 +14,9 @@ use std::{
     sync::Mutex,
 };
 
+#[cfg(all(windows, feature = "windows-direct-journal"))]
+use std::os::windows::fs::OpenOptionsExt;
+
 use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::format::{PAGE_SIZE, PageImage, decode_page, encode_page};
@@ -73,24 +76,42 @@ impl From<Error> for FilePageError {
 pub struct FilePageStore {
     file: Mutex<File>,
     state: PageFileState,
+    direct: bool,
 }
 
 impl FilePageStore {
     /// Creates and locks a new empty file. An existing path is never truncated.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, FilePageError> {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        Self::lock(file)
+        Self::open_with_policy(path.as_ref(), true, false)
     }
 
     /// Locks an existing regular file and checks its length. Each page is
     /// validated when read or overwritten.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FilePageError> {
-        let file = File::options().read(true).write(true).open(path)?;
-        Self::lock(file)
+        Self::open_with_policy(path.as_ref(), false, false)
+    }
+
+    pub(crate) fn open_journal(path: &Path, create: bool) -> Result<Self, FilePageError> {
+        let direct = cfg!(all(windows, feature = "windows-direct-journal"));
+        Self::open_with_policy(path, create, direct)
+    }
+
+    fn open_with_policy(path: &Path, create: bool, direct: bool) -> Result<Self, FilePageError> {
+        let mut options = File::options();
+        options.read(true).write(true).create_new(create);
+        #[cfg(all(windows, feature = "windows-direct-journal"))]
+        if direct {
+            const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+            const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+            options.custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+        }
+        let file = options.open(path)?;
+        let length = Self::lock_length(&file)?;
+        Self::from_locked(file, length, direct)
+    }
+
+    pub(crate) fn uses_direct_writes(&self) -> bool {
+        self.direct
     }
 
     /// A failed publication can leave a partial next slot. The recovery
@@ -99,19 +120,15 @@ impl FilePageStore {
         let file = File::options().read(true).write(true).open(path)?;
         let length = Self::lock_length(&file)?;
         let tail = length % FILE_PAGE_SIZE;
-        Ok((Self::from_locked(file, length - tail)?, tail != 0))
+        Ok((Self::from_locked(file, length - tail, false)?, tail != 0))
     }
 
-    fn lock(file: File) -> Result<Self, FilePageError> {
-        let length = Self::lock_length(&file)?;
-        Self::from_locked(file, length)
-    }
-
-    fn from_locked(file: File, length: u64) -> Result<Self, FilePageError> {
+    fn from_locked(file: File, length: u64, direct: bool) -> Result<Self, FilePageError> {
         let state = PageFileState::new(length)?;
         Ok(Self {
             file: Mutex::new(file),
             state,
+            direct,
         })
     }
 
@@ -143,7 +160,14 @@ impl FilePageStore {
         generation: PageGeneration,
     ) -> Result<Vec<u8>, FilePageError> {
         let mut file = self.file.lock().map_err(|_| FilePageError::NeedsReopen)?;
-        self.state.read(&mut *file, id, generation)
+        self.state.read(
+            &mut PageIo {
+                file: &mut file,
+                direct: self.direct,
+            },
+            id,
+            generation,
+        )
     }
 
     /// Overwrites a validated slot or appends the next consecutive slot.
@@ -153,10 +177,15 @@ impl FilePageStore {
         generation: PageGeneration,
         payload: &[u8],
     ) -> Result<(), FilePageError> {
+        let file = self
+            .file
+            .get_mut()
+            .map_err(|_| FilePageError::NeedsReopen)?;
         self.state.write(
-            self.file
-                .get_mut()
-                .map_err(|_| FilePageError::NeedsReopen)?,
+            &mut PageIo {
+                file,
+                direct: self.direct,
+            },
             id,
             generation,
             payload,
@@ -177,7 +206,13 @@ impl FilePageStore {
 
     pub(crate) fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
         let mut file = self.file.lock().map_err(|_| FilePageError::NeedsReopen)?;
-        self.state.read_image(&mut *file, id)
+        self.state.read_image(
+            &mut PageIo {
+                file: &mut file,
+                direct: self.direct,
+            },
+            id,
+        )
     }
 
     /// Writes an allocator transition whose old slot and new image have
@@ -187,10 +222,15 @@ impl FilePageStore {
         id: PageId,
         image: &PageImage,
     ) -> Result<(), FilePageError> {
+        let file = self
+            .file
+            .get_mut()
+            .map_err(|_| FilePageError::NeedsReopen)?;
         self.state.write_image(
-            self.file
-                .get_mut()
-                .map_err(|_| FilePageError::NeedsReopen)?,
+            &mut PageIo {
+                file,
+                direct: self.direct,
+            },
             id,
             image,
         )
@@ -198,18 +238,76 @@ impl FilePageStore {
 
     /// Requests synchronization of file content and metadata.
     pub fn sync(&mut self) -> Result<(), FilePageError> {
-        self.sync_with(File::sync_all)
-    }
-
-    pub(crate) fn sync_with(
-        &mut self,
-        sync: impl FnOnce(&File) -> io::Result<()>,
-    ) -> Result<(), FilePageError> {
         let file = self
             .file
             .get_mut()
             .map_err(|_| FilePageError::NeedsReopen)?;
-        self.state.sync(|| sync(file))
+        self.state.sync(|| file.sync_all())
+    }
+}
+
+// Direct journal handles accept one aligned page per request. A short
+// transfer must fail rather than retry at an unaligned address or offset.
+#[repr(align(8192))]
+struct AlignedPage(PageImage);
+
+struct PageIo<'file> {
+    file: &'file mut File,
+    direct: bool,
+}
+
+impl Read for PageIo<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if !self.direct {
+            return self.file.read(buffer);
+        }
+        if buffer.len() != PAGE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct reads require one page",
+            ));
+        }
+        let mut page = AlignedPage([0; PAGE_SIZE]);
+        if self.file.read(&mut page.0)? != PAGE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short direct page read",
+            ));
+        }
+        buffer.copy_from_slice(&page.0);
+        Ok(PAGE_SIZE)
+    }
+}
+
+impl Write for PageIo<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if !self.direct {
+            return self.file.write(buffer);
+        }
+        let bytes = <&PageImage>::try_from(buffer).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct writes require one page",
+            )
+        })?;
+        let page = AlignedPage(*bytes);
+        if self.file.write(&page.0)? != PAGE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short direct page write",
+            ));
+        }
+        Ok(PAGE_SIZE)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for PageIo<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
     }
 }
 

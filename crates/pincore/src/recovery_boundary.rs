@@ -6,7 +6,10 @@
 //! The caller syncs the WAL before advancing this journal. On recovery it
 //! must verify the stored offset and position against the same complete batch.
 
-use std::{fs::File, io, path::Path};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use pindb_types::{Error, PageGeneration, PageId};
 
@@ -64,7 +67,7 @@ impl RecoveryJournal {
     /// Creates and syncs a journal with an empty boundary.
     pub fn create(path: impl AsRef<Path>, start: WalStart) -> Result<Self, FilePageError> {
         let binding = encode_generation_header(start, JOURNAL_MAGIC)?;
-        let mut store = FilePageStore::create(path)?;
+        let mut store = FilePageStore::open_journal(path.as_ref(), true)?;
         let generation = PageGeneration::INITIAL;
         store.write(PageId::new(1).unwrap(), generation, &binding)?;
         store.write_image(
@@ -87,7 +90,7 @@ impl RecoveryJournal {
 
     pub fn open(path: impl AsRef<Path>, start: WalStart) -> Result<Self, FilePageError> {
         let binding = encode_generation_header(start, JOURNAL_MAGIC)?;
-        let mut store = FilePageStore::open(path)?;
+        let mut store = FilePageStore::open_journal(path.as_ref(), false)?;
         if store.page_count() != SLOT_COUNT {
             return Err(Error::Corruption("wrong recovery journal size").into());
         }
@@ -123,25 +126,33 @@ impl RecoveryJournal {
     /// Syncs a newer boundary. The caller has already synced the matching WAL
     /// batch. If the journal write or sync fails, reopen to determine its state.
     pub fn advance(&mut self, boundary: RecoveryBoundary) -> Result<(), FilePageError> {
-        self.advance_with_sync(boundary, File::sync_all)
+        self.advance_inner(boundary, None)
     }
 
-    pub(crate) fn advance_with_sync(
+    pub(crate) fn advance_profiled(
         &mut self,
         boundary: RecoveryBoundary,
-        sync: impl FnOnce(&File) -> io::Result<()>,
+        timing: &mut Option<Duration>,
+    ) -> Result<(), FilePageError> {
+        self.advance_inner(boundary, Some(timing))
+    }
+
+    fn advance_inner(
+        &mut self,
+        boundary: RecoveryBoundary,
+        timing: Option<&mut Option<Duration>>,
     ) -> Result<(), FilePageError> {
         let previous = self.current()?;
         validate_boundary(self.active.active.start, boundary)?;
         if previous == Some(boundary) {
             // A previous opener may have observed a complete update after an
             // ambiguous sync. Sync it before acknowledging the same boundary.
-            return self.store.sync_with(sync);
+            return record_time(timing, || self.store.sync());
         }
         if previous.is_some_and(|previous| !follows(boundary, previous)) {
             return Err(Error::Corruption("recovery boundary regressed").into());
         }
-        self.publish(self.active.active, Some(boundary), sync)
+        self.publish(self.active.active, Some(boundary), timing)
     }
 
     pub(crate) fn active_generation(&self) -> Result<ActiveGeneration, FilePageError> {
@@ -160,14 +171,14 @@ impl RecoveryJournal {
         if !is_successor(self.active, active) {
             return Err(Error::Corruption("invalid recovery journal generation switch").into());
         }
-        self.publish(active, None, File::sync_all)
+        self.publish(active, None, None)
     }
 
     fn publish(
         &mut self,
         active: ActiveGeneration,
         boundary: Option<RecoveryBoundary>,
-        sync: impl FnOnce(&File) -> io::Result<()>,
+        timing: Option<&mut Option<Duration>>,
     ) -> Result<(), FilePageError> {
         let generation = self
             .active
@@ -180,16 +191,33 @@ impl RecoveryJournal {
             boundary,
         };
         let image = encode_generation_record(self.start, record)?;
-        let result = self
-            .store
-            .write_image(slot_for(generation), &image)
-            .and_then(|()| self.store.sync_with(sync));
+        let id = slot_for(generation);
+        let result = if self.store.uses_direct_writes() {
+            // This fixed slot already exists. Direct write-through requests
+            // persistence at completion, without a second file flush.
+            record_time(timing, || self.store.write_image(id, &image))
+        } else {
+            self.store
+                .write_image(id, &image)
+                .and_then(|()| record_time(timing, || self.store.sync()))
+        };
         if let Err(error) = result {
             self.store.require_reopen();
             return Err(error);
         }
         self.active = record;
         Ok(())
+    }
+}
+
+fn record_time<T>(timing: Option<&mut Option<Duration>>, io: impl FnOnce() -> T) -> T {
+    if let Some(timing) = timing {
+        let start = Instant::now();
+        let result = io();
+        *timing = Some(start.elapsed());
+        result
+    } else {
+        io()
     }
 }
 
@@ -408,6 +436,34 @@ mod tests {
         fs,
         io::{Seek, SeekFrom, Write},
     };
+
+    #[cfg(all(windows, feature = "windows-direct-journal"))]
+    #[test]
+    fn direct_journal_can_reopen_and_uses_existing_slot_layout() {
+        let temp = TempFile::new();
+        let mut journal = RecoveryJournal::create(&temp.path, START).unwrap();
+        assert!(journal.store.uses_direct_writes());
+        let boundary = RecoveryBoundary {
+            wal_end: 9_000,
+            commit_lsn: START.position.first_lsn + 1,
+            commit_sequence: START.position.commit_sequence,
+        };
+        journal.advance(boundary).unwrap();
+        drop(journal);
+
+        let buffered = FilePageStore::open(&temp.path).unwrap();
+        let binding = encode_generation_header(START, JOURNAL_MAGIC).unwrap();
+        let record = read_record(&buffered, START, PageId::new(3).unwrap(), &binding)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.boundary, Some(boundary));
+        drop(buffered);
+
+        let mut journal = RecoveryJournal::open(&temp.path, START).unwrap();
+        assert!(journal.store.uses_direct_writes());
+        assert_eq!(journal.current().unwrap(), Some(boundary));
+        journal.advance(boundary).unwrap();
+    }
 
     const START: WalStart = WalStart {
         identity: WalIdentity {

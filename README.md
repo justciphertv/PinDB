@@ -54,6 +54,16 @@ Each producer waits for its preceding write before submitting another. Each tria
 
 Pass `--smoke` after the argument separator to run the small fixture for any mode. CI checks all three modes without timing thresholds.
 
+### Windows direct journal experiment
+
+Build with `--features windows-direct-journal` to use aligned, unbuffered write-through updates to the recovery journal on Windows. The journal file layout and WAL ordering are unchanged. Journal creation and recovery still explicitly flush when needed. This experiment targets local NTFS and storage that honors write-through requests. The default build uses a buffered write followed by a flush.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --queue
+```
+
+For the profiled WAL workload, the existing journal sync CSV columns measure the aligned slot write in this mode. They measure the explicit flush in the default mode.
+
 ## Design
 
 - [Master engineering specification](pindb.md)

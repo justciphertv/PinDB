@@ -29,3 +29,9 @@ jobs:
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --wal --smoke
       - name: Smoke-test PinBench commit queue
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --queue --smoke
+      - name: Test Windows direct journal
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --all-targets --locked --offline --features windows-direct-journal
+      - name: Smoke-test Windows direct journal
+        if: runner.os == 'Windows'
+        run: cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --queue --smoke
