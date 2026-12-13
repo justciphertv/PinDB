@@ -22,4 +22,6 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
       - name: Run tests
-        run: cargo test --workspace --locked --offline
+        run: cargo test --workspace --all-targets --locked --offline
+      - name: Smoke-test PinBench
+        run: cargo run --release -p pincore --example pinbench --locked --offline -- --smoke

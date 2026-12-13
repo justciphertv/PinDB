@@ -22,6 +22,20 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
 The repository pins Rust 1.98.1 and the workspace currently requires Rust 1.98. Available toolchain components are listed in [rust-toolchain.toml](rust-toolchain.toml).
 
+## PinBench storage baseline
+
+Run the warm, single-threaded memory-pager benchmark in release mode.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline > pinbench.csv
+```
+
+The benchmark inserts and validates 16,384 entries with 4-byte keys and 64-byte values before warmup. It then records seven trials. Each trial includes 20,000 point lookups split evenly between hits and misses, and 2,000 ordered scans of 32 entries each. The seed and query order are fixed. Timed lookups and scans include allocation and consumption of the results through the normal B+ tree API.
+
+CSV rows report elapsed time, operation count, and nearest-rank p50, p95, p99, and maximum operation latency. For range scans, an operation is one fully consumed scan. Calculate operations per second as `operations * 1e9 / elapsed_ns` and compare repeated trials on the same machine and build profile. Elapsed time includes per-operation clock sampling. Record the commit, `rustc -Vv`, OS, CPU, RAM, and power settings with saved results. The workload measures in-memory B+ tree reads. File I/O, WAL, SQL, and concurrent workloads require separate benchmarks.
+
+Pass `-- --smoke` to run the small fixture used by CI, which checks execution and result correctness without a timing threshold.
+
 ## Design
 
 - [Master engineering specification](pindb.md)
