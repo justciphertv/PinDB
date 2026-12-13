@@ -10,6 +10,7 @@ use std::{
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -96,7 +97,20 @@ struct Request {
     transaction_id: u64,
     mutations: Vec<WalOwnedMutation>,
     reply: SyncSender<Outcome>,
+    timing: Option<(Instant, Duration)>,
 }
+
+/// Timing for one drained group. Wait fields are maxima across its requests.
+#[derive(Clone, Copy, Debug)]
+pub struct WalQueueGroupSample {
+    pub requests: usize,
+    pub admission: Duration,
+    pub queued: Duration,
+    pub formation: Duration,
+    pub service: Duration,
+}
+
+type GroupObserver = Arc<dyn Fn(WalQueueGroupSample) + Send + Sync>;
 
 /// A cloneable producer for one bounded WAL commit queue.
 #[derive(Clone)]
@@ -104,6 +118,8 @@ pub struct WalCommitQueue {
     // Closing this one sender closes admission for every producer. The
     // worker can still drain accepted requests from the receiver.
     sender: Arc<Mutex<Option<SyncSender<Request>>>>,
+    group_limit: usize,
+    observer: Option<GroupObserver>,
 }
 
 /// Owns the one worker that has exclusive use of the tree.
@@ -129,13 +145,35 @@ impl WalCommitQueue {
     /// Starts a worker with room for the given number of pending requests,
     /// in addition to the group currently being processed.
     pub fn start(tree: WalTree, capacity: usize) -> io::Result<(Self, WalCommitWorker)> {
-        if capacity == 0 {
+        Self::start_with(tree, capacity, MAX_GROUP_COMMITS, None)
+    }
+
+    /// Allows experiments with a lower drain cap and group instrumentation.
+    /// No batching delay is introduced. The observer runs on the worker thread.
+    pub fn start_profiled(
+        tree: WalTree,
+        capacity: usize,
+        group_limit: usize,
+        observer: impl Fn(WalQueueGroupSample) + Send + Sync + 'static,
+    ) -> io::Result<(Self, WalCommitWorker)> {
+        Self::start_with(tree, capacity, group_limit, Some(Arc::new(observer)))
+    }
+
+    fn start_with(
+        tree: WalTree,
+        capacity: usize,
+        group_limit: usize,
+        observer: Option<GroupObserver>,
+    ) -> io::Result<(Self, WalCommitWorker)> {
+        if capacity == 0 || !(1..=MAX_GROUP_COMMITS).contains(&group_limit) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "commit queue capacity must be positive",
+                "invalid commit queue limits",
             ));
         }
-        let (queue, receiver) = Self::channel(capacity);
+        let (mut queue, receiver) = Self::channel(capacity);
+        queue.group_limit = group_limit;
+        queue.observer = observer;
         let worker = WalCommitWorker::spawn(tree, queue.clone(), receiver)?;
         Ok((queue, worker))
     }
@@ -147,6 +185,7 @@ impl WalCommitQueue {
         transaction_id: u64,
         mutations: Vec<WalOwnedMutation>,
     ) -> Result<WalCommitReceipt, WalCommitQueueError> {
+        let started = self.observer.as_ref().map(|_| Instant::now());
         if mutations.len() > MAX_QUEUED_MUTATIONS || !mutations.iter().all(WalOwnedMutation::fits) {
             return Err(WalCommitQueueError::RequestTooLarge);
         }
@@ -158,6 +197,10 @@ impl WalCommitQueue {
                 transaction_id,
                 mutations,
                 reply,
+                timing: started.map(|start| {
+                    let accepted = Instant::now();
+                    (accepted, accepted - start)
+                }),
             })
             .map_err(|error| match error {
                 TrySendError::Full(_) => WalCommitQueueError::Full,
@@ -176,6 +219,8 @@ impl WalCommitQueue {
         (
             Self {
                 sender: Arc::new(Mutex::new(Some(sender))),
+                group_limit: MAX_GROUP_COMMITS,
+                observer: None,
             },
             receiver,
         )
@@ -232,10 +277,38 @@ fn run_worker(
 ) -> WalTree {
     let mut pending = Vec::with_capacity(MAX_GROUP_COMMITS);
     while let Ok(first) = receiver.recv() {
+        let started = control.observer.as_ref().map(|_| Instant::now());
         pending.push(first);
         // Drain only what is already queued. A lone request commits now.
-        pending.extend(receiver.try_iter().take(MAX_GROUP_COMMITS - 1));
-        if resolve_requests(&mut tree, &mut pending, &mut write_group) {
+        pending.extend(receiver.try_iter().take(control.group_limit - 1));
+        let sample = started.map(|start| {
+            let formed = Instant::now();
+            let (admission, queued) = pending.iter().filter_map(|request| request.timing).fold(
+                (Duration::ZERO, Duration::ZERO),
+                |(admission, queued), (accepted, elapsed)| {
+                    (
+                        admission.max(elapsed),
+                        queued.max(formed.saturating_duration_since(accepted)),
+                    )
+                },
+            );
+            (
+                formed,
+                WalQueueGroupSample {
+                    requests: pending.len(),
+                    admission,
+                    queued,
+                    formation: formed - start,
+                    service: Duration::ZERO,
+                },
+            )
+        });
+        let halted = resolve_requests(&mut tree, &mut pending, &mut write_group);
+        if let (Some(observer), Some((formed, mut sample))) = (&control.observer, sample) {
+            sample.service = formed.elapsed();
+            observer(sample);
+        }
+        if halted {
             control.close();
             for request in receiver.try_iter() {
                 let _ = request.reply.send(Err(WalCommitQueueError::Closed));
@@ -362,6 +435,34 @@ mod tests {
             key: b"key".to_vec(),
             value: value.to_vec(),
         }]
+    }
+
+    #[test]
+    fn profiled_queue_cap_preserves_order_and_reports_each_drain() {
+        let (main, wal) = files();
+        let tree = WalTree::create(&main.path, &wal.path, 8, START).unwrap();
+        let (mut queue, receiver) = WalCommitQueue::channel(4);
+        queue.group_limit = 1;
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&samples);
+        queue.observer = Some(Arc::new(move |sample| output.lock().unwrap().push(sample)));
+        let first = queue.enqueue(1, put(b"first")).unwrap();
+        let second = queue.enqueue(2, put(b"second")).unwrap();
+        let worker = WalCommitWorker::spawn(tree, queue.clone(), receiver).unwrap();
+        let tree = worker.shutdown().unwrap();
+        assert_eq!(first.wait().unwrap(), [None]);
+        assert_eq!(second.wait().unwrap(), [Some(b"first".to_vec())]);
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+        let requests: Vec<_> = samples
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.requests)
+            .collect();
+        assert_eq!(requests, [1, 1]);
     }
 
     #[test]

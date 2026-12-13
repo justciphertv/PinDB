@@ -12,7 +12,7 @@ use std::{
     ops::Bound::{Excluded, Included, Unbounded},
     path::PathBuf,
     process,
-    sync::Barrier,
+    sync::{Arc, Barrier, Mutex},
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +22,7 @@ use pincore::{
     pager::MemoryPager,
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
-    wal_queue::{WalCommitQueue, WalCommitQueueError, WalOwnedMutation},
+    wal_queue::{WalCommitQueue, WalCommitQueueError, WalOwnedMutation, WalQueueGroupSample},
     wal_tree::{MAX_GROUP_COMMITS, WalCommitSyncTimings, WalMutation, WalTree, WalTreeError},
 };
 use pindb_types::Result;
@@ -68,6 +68,7 @@ struct Config {
     readers: usize,
     warmup: bool,
     buffer_pool: Option<BufferPoolConfig>,
+    queue_profile_limit: Option<usize>,
 }
 
 const BASELINE: Config = Config {
@@ -84,6 +85,7 @@ const BASELINE: Config = Config {
     readers: 1,
     warmup: true,
     buffer_pool: None,
+    queue_profile_limit: None,
 };
 
 const SMOKE: Config = Config {
@@ -710,6 +712,9 @@ fn run_queue(mut config: Config) -> std::result::Result<(), Box<dyn Error>> {
     let files = ScratchDatabase::new()?;
     let (mut tree, mut next_id) = seed_wal(&files, config)?;
     let widths = [1, 2, 8];
+    if config.queue_profile_limit.is_some() {
+        eprintln!("trial,writers,requests,admission_max_ns,queue_max_ns,formation_ns,service_ns");
+    }
     for trial in 1..=config.trials {
         // Rotate the execution order so short-lived host stalls do not
         // consistently affect the same producer count.
@@ -730,9 +735,29 @@ fn run_queue(mut config: Config) -> std::result::Result<(), Box<dyn Error>> {
                     )
                 })
                 .collect();
-            let (queue, worker) = WalCommitQueue::start(tree, MAX_GROUP_COMMITS)?;
+            let samples = Arc::new(Mutex::new(Vec::<WalQueueGroupSample>::with_capacity(
+                config.updates,
+            )));
+            let (queue, worker) = if let Some(limit) = config.queue_profile_limit {
+                let destination = Arc::clone(&samples);
+                WalCommitQueue::start_profiled(tree, MAX_GROUP_COMMITS, limit, move |sample| {
+                    destination.lock().expect("profile samples").push(sample);
+                })?
+            } else {
+                WalCommitQueue::start(tree, MAX_GROUP_COMMITS)?
+            };
             let results = time_concurrent_requests(&queue, writers, requests);
             drop(worker.shutdown()?);
+            for sample in samples.lock().expect("profile samples").iter() {
+                eprintln!(
+                    "{trial},{writers},{},{},{},{},{}",
+                    sample.requests,
+                    sample.admission.as_nanos(),
+                    sample.queued.as_nanos(),
+                    sample.formation.as_nanos(),
+                    sample.service.as_nanos()
+                );
+            }
             let results = results?;
             next_id += keys.len() as u64;
 
@@ -768,6 +793,56 @@ impl ScratchDatabase {
             journal: fs::metadata(self.directory.join("wal.boundary"))?.len(),
         })
     }
+}
+
+fn run_delta_cycle(config: Config, compact: bool) -> std::result::Result<(), Box<dyn Error>> {
+    let files = ScratchDatabase::new()?;
+    let (mut tree, mut next_id) = seed_wal(&files, config)?;
+    let key = 0u32.to_be_bytes();
+    let updates: Vec<_> = (0..config.updates).collect();
+    println!(
+        "encoding,trial,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,logical_value_bytes,wal_bytes,tree_image_bytes,journal_slot_bytes,reopen_ns,checkpoint_rotate_ns"
+    );
+    for trial in 1..=config.trials {
+        if compact {
+            tree.enable_wal_deltas()?;
+        }
+        let before = files.file_sizes()?;
+        let timed = time_trial(
+            &updates,
+            |&index| -> std::result::Result<(), WalTreeError> {
+                let value = update_value(index + trial, key);
+                black_box(tree.insert(next_id, &key, &value)?);
+                next_id += 1;
+                Ok(())
+            },
+        )?;
+        let wal_bytes = files.file_sizes()?.wal - before.wal;
+        drop(tree);
+        let reopen = Instant::now();
+        tree = WalTree::open(&files.tree, &files.wal, config.rows as usize, files.start)?;
+        let reopen_ns = reopen.elapsed().as_nanos();
+        assert_eq!(
+            tree.get(&key)?.as_deref(),
+            Some(update_value(config.updates - 1 + trial, key).as_slice())
+        );
+        let checkpoint = Instant::now();
+        tree.rotate_wal()?.expect("timed commits");
+        let checkpoint_ns = checkpoint.elapsed().as_nanos();
+        let mode = if compact { "compact" } else { "full" };
+        println!(
+            "{mode},{trial},{},{},{},{},{},{},{wal_bytes},{},{},{reopen_ns},{checkpoint_ns}",
+            updates.len(),
+            timed.elapsed_ns,
+            percentile(&timed.latencies, 50),
+            percentile(&timed.latencies, 95),
+            percentile(&timed.latencies, 99),
+            updates.len() * VALUE_BYTES,
+            updates.len() * pincore::format::PAGE_SIZE,
+            updates.len() * pincore::format::PAGE_SIZE,
+        );
+    }
+    Ok(())
 }
 
 fn print_storage_phase(
@@ -893,7 +968,9 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let mut borrowed = false;
     let mut reads_only = false;
     let mut capture = None;
+    let mut compact_wal = false;
     let mut cache_mib = None;
+    let mut queue_profile_limit = None;
     let mut cache_policy = BufferPoolPolicy::Direct;
     enum Mode {
         Wal,
@@ -901,6 +978,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         Storage,
         Mixed,
         Checksum,
+        DeltaCycle,
     }
 
     let mut mode = None;
@@ -913,6 +991,8 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
             Some("--storage") if mode.is_none() => mode = Some(Mode::Storage),
             Some("--checksum") if mode.is_none() => mode = Some(Mode::Checksum),
+            Some("--delta-cycle") if mode.is_none() => mode = Some(Mode::DeltaCycle),
+            Some("--compact-wal") => compact_wal = true,
             Some("--borrowed") => borrowed = true,
             Some("--reads-only") => reads_only = true,
             Some("--random-inserts") => random_inserts = true,
@@ -928,6 +1008,9 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             Some("--scan-rows") => scan_rows = numeric_argument(&mut args)?,
             Some("--readers") => readers = numeric_argument(&mut args)? as usize,
             Some("--cache-mib") => cache_mib = Some(numeric_argument(&mut args)? as usize),
+            Some("--queue-profile") => {
+                queue_profile_limit = Some(numeric_argument(&mut args)? as usize)
+            }
             Some("--cache-associative") => cache_policy = BufferPoolPolicy::Associative,
             Some("--point-pattern") => {
                 point_pattern = match args.next().as_deref().and_then(|arg| arg.to_str()) {
@@ -956,6 +1039,10 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     config.point_pattern = point_pattern;
     config.warmup = warmup;
     config.random_inserts = random_inserts;
+    if queue_profile_limit.is_some() && !matches!(mode, Some(Mode::Queue)) {
+        return Err("--queue-profile requires --queue".into());
+    }
+    config.queue_profile_limit = queue_profile_limit;
     if cache_mib.is_some() || cache_policy != BufferPoolPolicy::Direct {
         if !matches!(mode, Some(Mode::Wal)) {
             return Err("cache settings require --wal".into());
@@ -988,6 +1075,12 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     }
     if random_inserts && !matches!(mode, Some(Mode::Wal | Mode::Storage)) {
         return Err("--random-inserts requires --wal or --storage".into());
+    }
+    if matches!(mode, Some(Mode::DeltaCycle)) {
+        return run_delta_cycle(config, compact_wal);
+    }
+    if compact_wal {
+        return Err("--compact-wal requires --delta-cycle".into());
     }
     if matches!(mode, Some(Mode::Storage)) {
         if config.rows < config.updates as u32 {
@@ -1032,7 +1125,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 );
             }
         }
-        Some(Mode::Storage) => unreachable!("storage mode already handled"),
+        Some(Mode::Storage | Mode::DeltaCycle) => unreachable!("storage mode already handled"),
         None => run_memory(config, &queries)?,
     }
     Ok(())

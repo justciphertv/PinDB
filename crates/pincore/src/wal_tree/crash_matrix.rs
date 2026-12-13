@@ -122,6 +122,46 @@ fn torn_journal(old: &[u8], new: &[u8], count: usize) -> Vec<u8> {
 }
 
 #[test]
+fn compact_wal_survives_interrupted_checkpoint_and_rotation() {
+    let files = Files::new();
+    let mut tree = files.create();
+    tree.enable_wal_deltas().unwrap();
+    tree.insert(1, b"key", &[1; 64]).unwrap();
+    tree.insert(2, b"key", &[2; 64]).unwrap();
+    drop(tree);
+    let committed = files.capture();
+
+    let mut tree = files.open(false).unwrap();
+    tree.checkpoint().unwrap().unwrap();
+    drop(tree);
+    let complete = files.capture();
+    let model = Model::from([(b"key".to_vec(), vec![2; 64])]);
+    for cut in [1, 3, 16, 63] {
+        let mut torn = complete.clone();
+        torn.wal.truncate(committed.wal.len() + cut);
+        files.restore(&torn);
+        assert_repeatable(&files, &model, "compact WAL with torn checkpoint", true);
+    }
+
+    files.restore(&complete);
+    let mut tree = files.open(false).unwrap();
+    tree.enable_wal_deltas().unwrap();
+    tree.rotate_wal().unwrap().unwrap();
+    tree.insert(3, b"key", &[3; 64]).unwrap();
+    tree.insert(4, b"key", &[4; 64]).unwrap();
+    drop(tree);
+    let rotated = files.capture();
+    assert_eq!(&rotated.alternate[52..56], b"PNWB");
+    assert_eq!(&rotated.alternate[52 + 8272..56 + 8272], b"PNWD");
+    assert_repeatable(
+        &files,
+        &Model::from([(b"key".to_vec(), vec![4; 64])]),
+        "rotated compact suffix",
+        false,
+    );
+}
+
+#[test]
 fn compact_wal_group_keeps_individual_commit_positions() {
     let files = Files::new();
     let mut tree = files.create();

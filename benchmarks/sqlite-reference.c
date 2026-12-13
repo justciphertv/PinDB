@@ -68,6 +68,20 @@ static sqlite3 *open_db(const char *path, int create) {
     execute(db, "PRAGMA synchronous=FULL");
     check_setting(db, "PRAGMA synchronous", "2");
     check_setting(db, "PRAGMA page_size", "8192");
+    char configured_cache[24];
+    const DWORD cache_chars = GetEnvironmentVariableA("PINBENCH_SQLITE_CACHE_KIB", configured_cache, sizeof(configured_cache));
+    if (cache_chars) {
+        char *end = NULL;
+        if (cache_chars >= sizeof(configured_cache)) exit(2);
+        const unsigned long kib = strtoul(configured_cache, &end, 10);
+        if (!kib || kib > 524288 || !end || *end) exit(2);
+        char assignment[80];
+        char expected[24];
+        (void)snprintf(assignment, sizeof(assignment), "PRAGMA cache_size=-%lu", kib);
+        (void)snprintf(expected, sizeof(expected), "-%lu", kib);
+        execute(db, assignment);
+        check_setting(db, "PRAGMA cache_size", expected);
+    }
     expect(db, sqlite3_wal_autocheckpoint(db, 0), SQLITE_OK, "disable automatic checkpoints");
     return db;
 }

@@ -618,7 +618,7 @@ const CACHE_PAGE_CHARGE: usize =
 pub enum BufferPoolPolicy {
     #[default]
     Direct,
-    /// Four entries per set, FIFO within each class, with internal-node preference.
+    /// Experimental four-way placement with FIFO and internal-node preference.
     Associative,
 }
 
@@ -1697,6 +1697,64 @@ mod tests {
         let all = scan(tree, &pager, Unbounded, Unbounded);
         assert_eq!(all.len(), 300);
         assert!(all.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn concurrent_buffer_pool_misses_share_one_page_read() {
+        use std::{
+            borrow::Cow,
+            sync::{Barrier, atomic::AtomicUsize},
+            thread,
+        };
+
+        struct CountedPager {
+            pager: MemoryPager,
+            reads: AtomicUsize,
+        }
+
+        impl TreePager for CountedPager {
+            type Error = Error;
+            fn allocated_pages(&self) -> usize {
+                self.pager.allocated_pages()
+            }
+            fn free_pages(&self) -> usize {
+                self.pager.free_pages()
+            }
+            fn allocate(&mut self, payload: &[u8]) -> Result<PageRef> {
+                self.pager.allocate(payload)
+            }
+            fn read(&self, page: PageRef) -> Result<Cow<'_, [u8]>> {
+                self.reads.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(Cow::Borrowed(self.pager.read(page)?))
+            }
+            fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<()> {
+                self.pager.write(page, payload)
+            }
+            fn free(&mut self, page: PageRef) -> Result<()> {
+                self.pager.free(page)
+            }
+        }
+
+        let mut pager = CountedPager {
+            pager: MemoryPager::new(4).unwrap(),
+            reads: AtomicUsize::new(0),
+        };
+        let tree = BTree::create(&mut pager).unwrap();
+        let page = pager
+            .allocate(&Node::new(0, None).unwrap().encode())
+            .unwrap();
+        let cache = NodeCache::new(tree.root());
+        let ready = Barrier::new(8);
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    ready.wait();
+                    assert!(cache.load(&pager, page).unwrap().is_leaf());
+                });
+            }
+        });
+        assert_eq!(pager.reads.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(cache.details().leaf_loads, 1);
     }
 
     #[test]
