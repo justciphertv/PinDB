@@ -127,11 +127,11 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     !update_crc(u32::MAX, bytes)
 }
 
-static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+static CRC_TABLES: [[u32; 256]; 16] = crc_tables();
 
-const fn crc_tables() -> [[u32; 256]; 8] {
+const fn crc_tables() -> [[u32; 256]; 16] {
     const REFLECTED_CASTAGNOLI: u32 = 0x82f6_3b78;
-    let mut tables = [[0; 256]; 8];
+    let mut tables = [[0; 256]; 16];
     let mut byte = 0;
     while byte < 256 {
         let mut crc = byte as u32;
@@ -146,7 +146,7 @@ const fn crc_tables() -> [[u32; 256]; 8] {
     }
 
     // Each successive table advances the preceding contribution by one
-    // zero byte so a block can combine eight contributions independently.
+    // zero byte so a block can combine sixteen contributions independently.
     let mut table = 1;
     while table < tables.len() {
         let mut byte = 0;
@@ -161,19 +161,18 @@ const fn crc_tables() -> [[u32; 256]; 8] {
 }
 
 fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
-    let (chunks, tail) = bytes.as_chunks::<8>();
-    for &[a, b, c, d, e, f, g, h] in chunks {
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    for &block in chunks {
         // The first four bytes absorb the previous accumulator. Earlier
         // bytes in the block pass through more zero-byte steps.
-        let [low, mid_low, mid_high, high] = crc.to_le_bytes();
-        crc = CRC_TABLES[7][usize::from(a ^ low)]
-            ^ CRC_TABLES[6][usize::from(b ^ mid_low)]
-            ^ CRC_TABLES[5][usize::from(c ^ mid_high)]
-            ^ CRC_TABLES[4][usize::from(d ^ high)]
-            ^ CRC_TABLES[3][usize::from(e)]
-            ^ CRC_TABLES[2][usize::from(f)]
-            ^ CRC_TABLES[1][usize::from(g)]
-            ^ CRC_TABLES[0][usize::from(h)];
+        let mut contribution = 0;
+        for (index, byte) in crc.to_le_bytes().into_iter().enumerate() {
+            contribution ^= CRC_TABLES[15 - index][usize::from(block[index] ^ byte)];
+        }
+        for (table, &byte) in CRC_TABLES[..12].iter().rev().zip(&block[4..]) {
+            contribution ^= table[usize::from(byte)];
+        }
+        crc = contribution;
     }
     for &byte in tail {
         crc = (crc >> 8) ^ CRC_TABLES[0][usize::from(crc as u8 ^ byte)];
