@@ -110,3 +110,15 @@ cargo run --release -p pincore --example pinbench --locked --offline -- --transa
 ```
 
 Record stdout and stderr separately. Report the median trial throughput and median of each trial percentile. [Raw traces](../benchmarks/raw/snapshot-admission/)
+
+## Shared coordinator timing
+
+Capture client trial results on stdout and one timing row per drained group on stderr. Without the timing flag, stderr carries the ordinary transaction mix counters.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --readers 8 --transaction-mix 100 --trials 25 --transaction-profile
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --transactions --readers 8 --transaction-mix 100 --trials 25 --transaction-profile
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --transactions --readers 8 --transaction-mix 10 --trials 3 --transaction-profile
+```
+
+Compare client trials by taking the median throughput and median trial p99. For same-group attribution pool the recorded groups, rank by queue maximum plus service, and inspect the slowest 1% and their immediately preceding groups within each trial. The queue and service columns are worker-side measurements. [Raw evidence](../benchmarks/raw/shared-commit-tail/)

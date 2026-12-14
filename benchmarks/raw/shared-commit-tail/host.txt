@@ -1,0 +1,4 @@
+Windows build: Microsoft Windows NT 10.0.26200.0
+Processor: Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz
+Logical processors: 16
+System volume filesystem: NTFS

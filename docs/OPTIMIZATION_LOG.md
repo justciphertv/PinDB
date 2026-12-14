@@ -51,3 +51,9 @@ The first 4 MiB sweep hit a full system drive. The repeated run used fresh scrat
 - Reproduced exclusive registry contention on the Phase 9 baseline and added a test that holds the version gate while another thread registers and releases a snapshot.
 - Split the active transaction capacity across bounded registry shards. Keep the current pin count separately and move only live older boundaries into per-shard maps at publication.
 - Preserved coherent group publication and checked the global cap under contention and reclamation across different shards. No storage encoding changes were needed. [Decision record](adr/0009-shard-snapshot-admission.md) · [Measurements](BENCHMARK_RESULTS.md#snapshot-admission-follow-up)
+
+## Shared commit tail follow-up
+
+- Added opt-in phase samples for the shared transaction coordinator and a PinBench capture mode. Samples include queueing, validation and staging, history work, persistence, visibility, and releasing snapshot pins.
+- WAL and journal persistence were the largest timed components in slow groups. Repeated direct-journal controls qualify the uncertainty around the earlier snapshot-sharding comparison.
+- Reverted the fresh-stage fork experiment after per-group staging timings failed to show consistent savings. The candidate's faster client run remains in the archive. [Latency analysis](TRANSACTION_LATENCY_ANALYSIS.md#shared-coordinator-commit-phases)

@@ -39,7 +39,7 @@ The 20-trial profiled/unprofiled eight-writer client runs measured 1,681/2,044 t
 
 ## Phase 9 shared transaction latency
 
-The shared-handle benchmark times each client's transaction acquisition, logical staging, queue wait, and durable outcome. Its writer uses the existing WAL and recovery journal, then installs page versions and publishes a boundary before responding. The per-stage observer earlier in this file measures the lower-level `WalCommitQueue`. Separate stage timings for the shared coordinator remain follow-up work.
+The shared-handle benchmark times each client's transaction acquisition, logical staging, queue wait, and durable outcome. Its writer uses the existing WAL and recovery journal, then installs page versions and publishes a boundary before responding. The per-stage observer earlier in this file measures the lower-level `WalCommitQueue`. [The shared coordinator now has dedicated stage timings](#shared-coordinator-commit-phases).
 
 At eight producers the optional direct-journal shared handle reached 4,434 changed transactions/s with 2.48 ms p99. The reproduced raw queue measured 3,865 tx/s at 2.64 ms p99, and a later raw repeat measured 4,342 tx/s at 2.58 ms p99. The requests had different key orders, and all three runs preserve one WAL commit boundary per changed transaction. Buffered 50/50 mixed traffic measured 4.65 ms combined p99 across 20 trials and about 80 seconds of timed work. That percentile includes both read and write requests.
 
@@ -48,3 +48,34 @@ Single-thread snapshot acquisition and release took 0.10 µs p50 at both 16K and
 ## Snapshot admission follow-up
 
 Snapshot registration now uses a sharded registry. Current-boundary transaction admission and release no longer take the version gate. At 64 reader threads, the final alternating-series test reduced acquire-and-release p99 from 276.65 to 2.80 µs. With a point operation inside each transaction, p99 moved from 989.05 to 31.45 µs. Raw storage timings and point-only timings with an existing shared snapshot represent different parts of the read path. [Benchmark evidence](BENCHMARK_RESULTS.md#snapshot-admission-follow-up)
+
+## Shared coordinator commit phases
+
+Engine revision 6a8adef exposes an opt-in bounded stream of shared database drain timings through `Database::from_tree_profiled`. PinBench enables it with `--transaction-profile` on a transaction mix. Send attempts are nonblocking and may drop samples if the channel is full. PinBench sizes its channel for a trial and drains it after the rotation barrier. It checks that the samples account for every submitted request in its successful workloads.
+
+The queue span runs from submission to drain completion. Service includes staging, persistence, visibility, releasing pins and sending replies. The WAL append span includes WAL sync. Shared tree publication includes invalidating changed cache entries. A group that failed preparation and retried individually is flagged. Its service includes the retries and its phase fields describe the initial attempt. The tail group ranking uses maximum queue wait plus total service, which approximates the oldest request's worker completion time. It excludes producer scheduling after response delivery. [Raw timing files](../benchmarks/raw/shared-commit-tail/) · [Reproduction](benchmarking.md#shared-coordinator-timing)
+
+| Worker phase | Direct median | Direct p99 | Buffered median | Buffered p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Maximum queue wait | 925.90 µs | 1,566.00 µs | 1,549.10 µs | 2,941.40 µs |
+| Validation and staging | 97.20 µs | 180.80 µs | 115.60 µs | 315.30 µs |
+| History reservation | 0.70 µs | 1.40 µs | 0.70 µs | 3.30 µs |
+| History capture | 8.80 µs | 17.10 µs | 8.50 µs | 34.70 µs |
+| WAL sync | 705.70 µs | 1,283.30 µs | 702.30 µs | 1,477.70 µs |
+| Journal persistence | 76.40 µs | 138.10 µs | 641.75 µs | 1,365.80 µs |
+| Publication gate wait | 0.10 µs | 0.10 µs | 0.10 µs | 0.50 µs |
+| Tree writes and invalidation | 10.10 µs | 17.20 µs | 11.90 µs | 39.40 µs |
+| Version visibility publication | 2.60 µs | 4.90 µs | 3.10 µs | 16.60 µs |
+| Pin release and triggered reclamation | 2.90 µs | 5.80 µs | 3.50 µs | 16.20 µs |
+
+Each mode covers 50 trials of 104 changed transactions at eight producers. The direct trial had 1,274 drains. Within its slowest 1% of groups, WAL plus journal persistence had a 1.33 ms median in the group and a 1.32 ms median in its immediate predecessor. Visibility and pin release in those tail groups had medians of 2.90 and 3.40 µs. The buffered trial had 1,102 drains. Persistence in its slowest 1% had a 2.64 ms median in the group and 2.83 ms in the preceding group. Independently computed phase percentiles cannot be added to derive a request percentile.
+
+The direct 90/10 mixed run saw a 13.40 ms WAL sync and the next group experienced 14.51 ms of queue wait. Across that run, publication-gate wait had 0.8 µs p99 and pin release had 96.3 µs p99. The elapsed timing locates stalls in the persistence and queueing spans, with device, filesystem and scheduler contributions unresolved.
+
+The pre-sharding 8b6bc08 and post-sharding 468fec9 binaries were rerun in alternating order without profiling, 60 trials per build. Direct-journal throughput moved from 4,413 to 4,007 tx/s and p99 moved from 2.410 to 2.513 ms. The earlier report measured higher post-sharding throughput and a similar direction for p99. The stage samples support a diagnosis of the current slow groups, while the cause of the revision-to-revision difference remains unisolated.
+
+Client results also varied with profiling. The trace-enabled direct runs measured 4,035 tx/s with 2.58 ms p99. The same binary with tracing disabled measured 3,977 tx/s and 2.63 ms p99. The baseline binary measured 4,081 tx/s and 2.70 ms p99 in the initial control block. These differences do not establish a profiling overhead estimate.
+
+A trial removed the first staging fork in a group. In four-request drains, direct median staging moved from 92.8 to 95.8 µs and buffered staging moved from 95.7 to 94.5 µs. Client throughput and p99 improved in those separate runs, while the measured staging effect varied by group size and journal mode. The change was reverted. The raw archive preserves both candidate and control runs.
+
+Windows validation passed 168 default tests, 169 direct-journal tests, 169 all-features tests, and four lifetime doctests. The new test verifies that an undrained diagnostics channel cannot block durable commits and that a no-op leaves all persistence phases absent. Formatting and warnings-denied Clippy passed, including Linux x86-64, Linux ARM64, and macOS ARM64 cross-target checks.
