@@ -1481,6 +1481,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         ScanAdmission,
         Transactions,
         Relational,
+        RelationalCacheCompare,
         RelationalFixtures,
     }
 
@@ -1504,6 +1505,9 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             }
             Some("--relational-fixtures") if mode.is_none() => {
                 mode = Some(Mode::RelationalFixtures)
+            }
+            Some("--relational-cache-compare") if mode.is_none() => {
+                mode = Some(Mode::RelationalCacheCompare)
             }
             Some("--relational") if mode.is_none() => mode = Some(Mode::Relational),
             Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
@@ -1562,6 +1566,17 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         return Err("--queue-profile requires --queue".into());
     }
     config.queue_profile_limit = queue_profile_limit;
+    if matches!(mode, Some(Mode::RelationalCacheCompare))
+        && cache_policy != BufferPoolPolicy::Direct
+    {
+        return Err("--relational-cache-compare measures both cache policies".into());
+    }
+    if matches!(mode, Some(Mode::RelationalCacheCompare)) && config.trials % 2 != 0 {
+        return Err(
+            "--relational-cache-compare needs an even --trials count to balance policy order"
+                .into(),
+        );
+    }
     if cache_mib.is_some() || cache_policy != BufferPoolPolicy::Direct {
         if !matches!(
             mode,
@@ -1571,10 +1586,11 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                     | Mode::Transactions
                     | Mode::Relational
                     | Mode::RelationalFixtures
+                    | Mode::RelationalCacheCompare
             )
         ) {
             return Err(
-                "cache settings require --wal, --scan-admission, --transactions, --relational, or --relational-fixtures"
+                "cache settings require --wal, --scan-admission, --transactions, --relational, --relational-fixtures, or --relational-cache-compare"
                     .into(),
             );
         }
@@ -1658,6 +1674,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     ));
     match mode {
         Some(Mode::Relational) => relational::run(config, &queries, capture, reads_only)?,
+        Some(Mode::RelationalCacheCompare) => relational::compare_caches(config, &queries)?,
         Some(Mode::RelationalFixtures) => relational_fixtures::run(config, &queries)?,
         Some(Mode::Wal) => run_wal(config, &queries, borrowed, reads_only)?,
         Some(Mode::Queue) => run_queue(config)?,

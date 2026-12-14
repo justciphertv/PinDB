@@ -34,6 +34,29 @@ At 16 MiB, four-way improved mixed-lookups throughput by 3.9% and 6.8% across th
 
 The read-only runs reported 2,017 direct slots and 1,985 four-way slots at 16 MiB. At 64 MiB they reported 8,097 and 8,065 slots, respectively.
 
+### Interleaved paired runs
+
+The sequential runs above measured each policy in a separate process, so drift between runs could hide or invert small differences. `--relational-cache-compare` seeds one fixture, then opens it once per policy in each trial with a fresh engine cache. Policy order alternates by trial, and the mode requires an even trial count so each policy runs first equally often. Each open times a pool-cold first pass and then a replay of the same 20,000 lookups. Every pass must find the same number of rows. The fixture is written just before the trials, so the first pass is cold only in the engine pool, not in the Windows filesystem cache. Each case used eight trials on one million accounts. Throughput is the median of each policy. The paired gain is the median of the per-trial four-way change, with the trial range in brackets.
+
+| Workload | Pass | Direct lookups/s | Four-way lookups/s | Paired gain [range] | Direct misses | Four-way misses |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 MiB mixed | First pass | 94,258 | 98,801 | +5.0% [−0.0, +18.7] | 16,733 | 15,867 |
+| 16 MiB mixed | Replay | 100,451 | 103,680 | +3.9% [+0.7, +9.9] | 16,183 | 15,494 |
+| 64 MiB mixed | First pass | 141,533 | 148,110 | +4.4% [+2.0, +10.1] | 8,439 | 8,128 |
+| 64 MiB mixed | Replay | 525,056 | 453,998 | −14.7% [−37.2, −2.5] | 1,266 | 1,741 |
+| 16 MiB hot/cold | First pass | 487,434 | 503,626 | +3.1% [−1.3, +8.1] | 2,153 | 2,013 |
+| 16 MiB hot/cold | Replay | 758,810 | 830,303 | +8.7% [+4.9, +13.0] | 1,199 | 988 |
+| 64 MiB hot/cold | First pass | 489,233 | 500,053 | +2.3% [−3.8, +9.1] | 2,017 | 1,947 |
+| 64 MiB hot/cold | Replay | 1,477,176 | 1,648,373 | +11.2% [−0.7, +36.7] | 136 | 5 |
+
+The interleaved runs agree with the sequential ones. Four-way is faster whenever the working set overflows the pool, mostly because it keeps internal nodes resident. It lost every 64 MiB mixed replay trial, with 37.5% more misses. At 64 MiB hot/cold it kept nearly the whole hot set resident, but the per-trial range crosses zero. Four-way also had about 1.6% fewer slots under the same budget because each shard rounds down to whole sets, so its gains are slightly understated. The 64 MiB mixed regression still rules it out as the general default, so direct mapping stays the default.
+
+```powershell
+target/release/examples/pinbench.exe --relational-cache-compare --rows 1000000 --seed-batch-rows 1024 --trials 8 --cache-mib 16
+```
+
+Use `--cache-mib 64` or `--point-pattern hot-cold` for the other cases. Timings go to stdout and per-pass pool counters go to stderr. [Paired timings and counters](../benchmarks/raw/relational-cache-paired)
+
 The new `--relational --reads-only` combination skips timed updates and mixed read/write trials. Fixture creation and verification still run. `projection_pool` reports the policy, actual page slots and accounted bytes before the raw benchmark. A configured budget can round down to a different slot count for the two policies.
 
 ```powershell

@@ -3,7 +3,8 @@
 
 use super::*;
 use pincore::relational::{
-    Column, DataType, Error as RelationalError, RelationalDatabase, TableDefinition,
+    Column, DataType, Error as RelationalError, PrimaryKey, ReadTable, RelationalDatabase,
+    TableDefinition,
     ValueRef::{self, Int16, Int64, Text},
 };
 
@@ -50,40 +51,9 @@ pub(super) fn run(
         buffer_pool: config.buffer_pool.unwrap_or_default(),
         ..TransactionConfig::default()
     };
-    let db =
-        RelationalDatabase::create(&files.tree, &files.wal, max_pages, files.start, db_config)?;
-    let mut ddl = db.begin_write()?;
-    ddl.create_table("public", "accounts", definition()?)?;
-    ddl.commit()?;
-    let seed_batch = config.seed_batch_rows.min(1024);
-    for start in (0..config.rows).step_by(seed_batch as usize) {
-        let mut tx = db.begin_write()?;
-        let records: Vec<_> = (start..(start + seed_batch).min(config.rows))
-            .map(|row_id| row(i64::from(row_id) * 2, 10_000))
-            .collect();
-        tx.open_table("public", "accounts")?
-            .insert_batch(records.iter().map(|row| row.as_slice()))?;
-        tx.commit()?;
-        if (start / seed_batch) % 32 == 31 {
-            db.checkpoint()?;
-        }
-    }
-    let checkpoint = Instant::now();
-    db.checkpoint()?;
-    db.rotate_wal()?;
-    eprintln!(
-        "fixture,{},{},{}",
-        config.rows,
-        fs::metadata(&files.tree)?.len(),
-        checkpoint.elapsed().as_nanos()
-    );
-
+    let db = seed_accounts(config, &files, max_pages, db_config)?;
     let start = files.start;
-    let ids: Vec<_> = queries
-        .lookups
-        .iter()
-        .map(|key| i64::from(u32::from_be_bytes(*key)))
-        .collect();
+    let ids = account_ids(queries);
     let raw_keys;
     let layout;
     {
@@ -94,13 +64,7 @@ pub(super) fn run(
             .iter()
             .map(|id| table.prepare_key(&[Int64(*id)]))
             .collect::<pincore::relational::Result<Vec<_>>>()?;
-        let mut verify = table.scan(Unbounded, Unbounded)?;
-        for index in 0..config.rows {
-            let row = verify.next_row()?.expect("fixture row");
-            assert_eq!(row.get(0)?, Int64(i64::from(index) * 2));
-            assert_eq!(row.get(1)?, Text(OWNER));
-        }
-        assert!(verify.next_row()?.is_none());
+        verify_accounts(&table, config.rows)?;
         let table_open = vec![(); config.lookups];
         for trial in 1..=config.trials {
             let sample = time_trial(&raw_keys, |key| {
@@ -223,6 +187,156 @@ pub(super) fn run(
                 after.internal_loads - before.internal_loads
             );
             print(config, label, trial, &sample);
+        }
+    }
+    Ok(())
+}
+
+fn account_ids(queries: &Workload) -> Vec<i64> {
+    queries
+        .lookups
+        .iter()
+        .map(|key| i64::from(u32::from_be_bytes(*key)))
+        .collect()
+}
+
+fn seed_accounts(
+    config: Config,
+    files: &ScratchDatabase,
+    max_pages: usize,
+    db_config: TransactionConfig,
+) -> std::result::Result<RelationalDatabase, Box<dyn Error>> {
+    let db =
+        RelationalDatabase::create(&files.tree, &files.wal, max_pages, files.start, db_config)?;
+    let mut ddl = db.begin_write()?;
+    ddl.create_table("public", "accounts", definition()?)?;
+    ddl.commit()?;
+    let seed_batch = config.seed_batch_rows.min(1024);
+    for start in (0..config.rows).step_by(seed_batch as usize) {
+        let mut tx = db.begin_write()?;
+        let records: Vec<_> = (start..(start + seed_batch).min(config.rows))
+            .map(|row_id| row(i64::from(row_id) * 2, 10_000))
+            .collect();
+        tx.open_table("public", "accounts")?
+            .insert_batch(records.iter().map(|row| row.as_slice()))?;
+        tx.commit()?;
+        if (start / seed_batch) % 32 == 31 {
+            db.checkpoint()?;
+        }
+    }
+    let checkpoint = Instant::now();
+    db.checkpoint()?;
+    db.rotate_wal()?;
+    eprintln!(
+        "fixture,{},{},{}",
+        config.rows,
+        fs::metadata(&files.tree)?.len(),
+        checkpoint.elapsed().as_nanos()
+    );
+
+    Ok(db)
+}
+
+fn verify_accounts(table: &ReadTable<'_>, rows: u32) -> pincore::relational::Result<()> {
+    let mut verify = table.scan(Unbounded, Unbounded)?;
+    for index in 0..rows {
+        let row = verify.next_row()?.expect("fixture row");
+        assert_eq!(row.get(0)?, Int64(i64::from(index) * 2));
+        assert_eq!(row.get(1)?, Text(OWNER));
+    }
+    assert!(verify.next_row()?.is_none());
+    Ok(())
+}
+
+pub(super) fn compare_caches(
+    config: Config,
+    queries: &Workload,
+) -> std::result::Result<(), Box<dyn Error>> {
+    let files = ScratchDatabase::new()?;
+    let max_pages = config.rows.div_ceil(32) as usize + 128;
+    let seed = seed_accounts(config, &files, max_pages, TransactionConfig::default())?;
+    let keys: Vec<PrimaryKey> = {
+        let read = seed.begin_read()?;
+        let table = read.open_table("public", "accounts")?;
+        verify_accounts(&table, config.rows)?;
+        account_ids(queries)
+            .into_iter()
+            .map(|id| table.prepare_key(&[Int64(id)]))
+            .collect::<pincore::relational::Result<_>>()?
+    };
+    seed.shutdown()?;
+
+    let budget = config.buffer_pool.unwrap_or_default().memory_budget_bytes;
+    eprintln!(concat!(
+        "placement_sample,policy,trial,position,pass,budget_bytes,slots,accounted_bytes,",
+        "hits,misses,leaf_loads,internal_loads,collisions,evictions,pinned_bypasses"
+    ));
+    let mut expected_found = None;
+    for trial in 1..=config.trials {
+        let mut policies = [
+            (BufferPoolPolicy::Direct, "direct"),
+            (BufferPoolPolicy::Associative, "four_way"),
+        ];
+        policies.rotate_left((trial - 1) % 2);
+        for (position, (policy, label)) in policies.into_iter().enumerate() {
+            let raw = Database::open(
+                &files.tree,
+                &files.wal,
+                max_pages,
+                files.start,
+                TransactionConfig {
+                    buffer_pool: BufferPoolConfig {
+                        memory_budget_bytes: budget,
+                        policy,
+                    },
+                    ..TransactionConfig::default()
+                },
+            )?;
+            let read = raw.begin_read()?;
+            for pass in ["first_pass", "replay"] {
+                let before = raw.stats()?.buffer_pool;
+                let mut found = 0usize;
+                let sample = time_trial(&keys, |key| {
+                    found += usize::from(
+                        read.with_value(key.as_bytes(), |bytes| {
+                            black_box(bytes);
+                        })?
+                        .is_some(),
+                    );
+                    Ok::<_, DatabaseError>(())
+                })?;
+                let after = raw.stats()?.buffer_pool;
+                // Every policy and pass must observe the same rows.
+                if *expected_found.get_or_insert(found) != found {
+                    return Err(
+                        format!("{label} {pass} found {found} rows in trial {trial}").into(),
+                    );
+                }
+                let order = position + 1;
+                eprintln!(
+                    "placement_sample,{label},{trial},{order},{pass},{budget},{},{},{},{},{},{},{},{},{}",
+                    after.capacity_pages,
+                    after.accounted_capacity_bytes,
+                    after.reads.hits - before.reads.hits,
+                    after.reads.misses - before.reads.misses,
+                    after.leaf_loads - before.leaf_loads,
+                    after.internal_loads - before.internal_loads,
+                    after.collisions - before.collisions,
+                    after.evictions - before.evictions,
+                    after.pinned_bypasses - before.pinned_bypasses
+                );
+                print_trial_with_value_size(
+                    label,
+                    pass,
+                    trial,
+                    config.rows,
+                    ROW_BYTES,
+                    &sample,
+                    None,
+                );
+            }
+            drop(read);
+            raw.shutdown()?;
         }
     }
     Ok(())
