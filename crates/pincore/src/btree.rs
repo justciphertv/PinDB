@@ -1470,7 +1470,7 @@ fn child_ref(record: &[u8]) -> Result<PageRef> {
     decode_ref(child)?.ok_or(Error::Corruption("missing child reference"))
 }
 
-fn encode_ref(page: Option<PageRef>) -> [u8; CHILD_SIZE] {
+pub(crate) fn encode_ref(page: Option<PageRef>) -> [u8; CHILD_SIZE] {
     let mut bytes = [0; CHILD_SIZE];
     if let Some(page) = page {
         bytes[..8].copy_from_slice(&page.id().get().to_le_bytes());
@@ -1480,7 +1480,7 @@ fn encode_ref(page: Option<PageRef>) -> [u8; CHILD_SIZE] {
 }
 
 /// Decodes a reference where all-zero bytes mean "none".
-fn decode_ref(bytes: &[u8]) -> Result<Option<PageRef>> {
+pub(crate) fn decode_ref(bytes: &[u8]) -> Result<Option<PageRef>> {
     let (id, rest) = bytes
         .split_first_chunk::<8>()
         .ok_or(Error::Corruption("truncated page reference"))?;

@@ -8,6 +8,9 @@ pub mod database;
 pub mod file_pager;
 pub mod file_pages;
 pub mod format;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod pager;
 pub mod recovery_boundary;
 pub mod relational;

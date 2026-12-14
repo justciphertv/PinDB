@@ -76,28 +76,56 @@ pub(super) fn run(
                 black_box(found);
                 Ok::<_, RelationalError>(())
             })?;
+            // Untimed: the prepared keys must resolve to the expected row identities.
+            for (key, id) in raw_keys.iter().zip(&ids) {
+                let found = table.with_key(key, |row| {
+                    Ok((row.get(0)? == Int64(*id)) && (row.get(1)? == Text(OWNER)))
+                })?;
+                assert_eq!(found, (id % 2 == 0).then_some(true), "prepared key {id}");
+            }
             print(config, "prepared_projection", trial, &sample);
             let sample = time_trial(&ids, |id| {
                 let found = table.with_row(&[Int64(*id)], |row| {
-                    row.get(1).map(|value| {
-                        black_box(value);
-                    })
+                    let owner = row.get(1)?;
+                    assert_eq!(row.get(0)?, Int64(*id), "row identity");
+                    assert_eq!(owner, Text(OWNER), "projected value");
+                    black_box(owner);
+                    Ok(())
                 })?;
                 assert_eq!(found.is_some(), id % 2 == 0);
                 Ok::<_, RelationalError>(())
             })?;
             print(config, "typed_projection", trial, &sample);
             let sample = time_trial(&ids, |id| {
-                black_box(table.get(&[Int64(*id)])?);
+                let row = table.get(&[Int64(*id)])?;
+                match &row {
+                    Some(values) => {
+                        assert!(id % 2 == 0, "absent id {id} returned a row");
+                        assert_eq!(values[0].as_ref(), Int64(*id), "row identity");
+                    }
+                    None => assert!(id % 2 != 0, "missing id {id}"),
+                }
+                black_box(row);
                 Ok::<_, RelationalError>(())
             })?;
             print(config, "owned_point", trial, &sample);
             let sample = time_trial(&queries.scans, |(low, high)| {
-                let low = [Int64(i64::from(u32::from_be_bytes(*low)))];
-                let high = [Int64(i64::from(u32::from_be_bytes(*high)))];
+                let (lo, hi) = (
+                    i64::from(u32::from_be_bytes(*low)),
+                    i64::from(u32::from_be_bytes(*high)),
+                );
+                let low = [Int64(lo)];
+                let high = [Int64(hi)];
                 let mut scan = table.scan(Included(&low), Excluded(&high))?;
                 let mut count = 0;
+                let mut previous = None;
                 while let Some(row) = scan.next_row()? {
+                    let ValueRef::Int64(id) = row.get(0)? else {
+                        panic!("scan returned a non-integer key");
+                    };
+                    assert!((lo..hi).contains(&id), "scan bound");
+                    assert!(previous.is_none_or(|p| p < id), "scan order");
+                    previous = Some(id);
                     black_box(row.get(1)?);
                     count += 1;
                 }
@@ -106,7 +134,9 @@ pub(super) fn run(
             })?;
             print(config, "range_projection", trial, &sample);
             let sample = time_trial(&table_open, |_| {
-                black_box(tx.open_table("public", "accounts")?);
+                let opened = tx.open_table("public", "accounts")?;
+                assert_eq!(opened.definition().id(), table.definition().id());
+                black_box(opened);
                 Ok::<_, RelationalError>(())
             })?;
             print(config, "open_table", trial, &sample);

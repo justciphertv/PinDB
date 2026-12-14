@@ -815,3 +815,61 @@ fn dependency_checks_preserve_group_order_without_claiming_the_dependency_key() 
     assert!(tx.checked.is_empty());
     assert_eq!(tx.bytes, 0);
 }
+
+#[test]
+fn check_keys_already_in_the_overlay_are_counted_once() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig {
+        max_write_keys: 2,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 128, start, config).unwrap();
+
+    // "table" is both a written key and the commit-time check: two distinct keys.
+    let mut tx = db.begin_write().unwrap();
+    tx.put(b"table", b"ddl").unwrap();
+    tx.apply(
+        Writes::from([(b"row".to_vec(), Some(b"r".to_vec()))]),
+        Some(b"table".to_vec()),
+    )
+    .unwrap();
+    tx.put(b"table", b"ddl2").unwrap();
+    tx.put(b"row", b"r2").unwrap();
+    assert!(matches!(
+        tx.put(b"extra", b"x"),
+        Err(DatabaseError::WriteLimit)
+    ));
+
+    // A check-only key holds a slot, and writing it later does not take another.
+    let mut tx = db.begin_write().unwrap();
+    tx.apply(
+        Writes::from([(b"a".to_vec(), Some(b"1".to_vec()))]),
+        Some(b"b".to_vec()),
+    )
+    .unwrap();
+    tx.put(b"b", b"2").unwrap();
+    assert!(matches!(tx.put(b"c", b"3"), Err(DatabaseError::WriteLimit)));
+    assert!(matches!(
+        tx.apply(Writes::from([(b"c".to_vec(), Some(b"3".to_vec()))]), None),
+        Err(DatabaseError::WriteLimit)
+    ));
+}
+
+#[test]
+fn check_keys_already_in_the_overlay_are_charged_bytes_once() {
+    let (main, wal, start) = files();
+    // "table"=ddl (8) + "row"=r (4) is exactly the limit; a second charge for "table" would exceed it.
+    let config = TransactionConfig {
+        max_write_bytes: 12,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 128, start, config).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.put(b"table", b"ddl").unwrap();
+    tx.apply(
+        Writes::from([(b"row".to_vec(), Some(b"r".to_vec()))]),
+        Some(b"table".to_vec()),
+    )
+    .unwrap();
+    assert!(matches!(tx.put(b"x", b""), Err(DatabaseError::WriteLimit)));
+}

@@ -149,7 +149,7 @@ impl RowLayout {
     }
 
     /// Encodes format 1 regardless of elision, for compatibility tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn encode_legacy(&self, values: &[ValueRef<'_>]) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.encode_format(values, &mut bytes, false)?;
@@ -382,5 +382,34 @@ impl<'a> RowRef<'a> {
             .into_iter()
             .map(|index| self.get(index).map(ValueRef::to_owned))
             .collect()
+    }
+}
+
+/// Fuzzing hooks for catalog encodings. `catalog` is private to this module, so
+/// its functions are reached through inherent methods on [`Table`].
+#[cfg(feature = "fuzzing")]
+impl super::Table {
+    pub(crate) fn fuzz_decode(bytes: &[u8]) -> Result<Self> {
+        super::catalog::decode_table(bytes)
+    }
+
+    pub(crate) fn fuzz_encode(&self) -> Result<Vec<u8>> {
+        super::catalog::encode_table(self)
+    }
+
+    pub(crate) fn fuzz_meta(identity: [u8; 16], next: u64) -> Vec<u8> {
+        super::catalog::meta(identity, next)
+    }
+
+    pub(crate) fn fuzz_next_id(bytes: &[u8], identity: [u8; 16]) -> Result<u64> {
+        super::catalog::next_id(bytes, identity)
+    }
+
+    pub(crate) fn fuzz_name(bytes: &[u8]) -> Result<&str> {
+        super::catalog::catalog_name(bytes)
+    }
+
+    pub(crate) fn fuzz_id_value(bytes: &[u8]) -> Result<u64> {
+        super::catalog::id_value(bytes)
     }
 }

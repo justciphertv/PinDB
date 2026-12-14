@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
+
 use super::types::{MAX_COLUMNS, decode_value, identifier};
 use super::{
     Column, DataType, Error, Result, RowLayout, TableDefinition, TableId, Value, ValueRef,
 };
 use crate::btree::MAX_VALUE_SIZE;
+use crate::database::{ReadTransaction, WriteTransaction};
+
+/// Retained descriptors per table id. Older definitions are evicted first.
+pub(crate) const MAX_VERSIONS_PER_TABLE: usize = 4;
+/// Retained descriptors across all tables. Reaching the bound clears the cache.
+pub(crate) const MAX_CACHED_DESCRIPTORS: usize = 1024;
 
 pub(crate) const META: &[u8] = &[0];
 pub(crate) const SCHEMA_TAG: u8 = 1;
@@ -111,19 +122,144 @@ pub(crate) fn schema_id(
     Ok(SchemaId(id_value(&value)?))
 }
 
-pub(crate) fn table(
-    get: &impl Fn(&[u8]) -> Result<Option<Vec<u8>>>,
+/// Read access to one MVCC snapshot or write overlay, without copying values.
+pub(crate) trait CatalogSnapshot {
+    fn value_with<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> T) -> Result<Option<T>>;
+}
+
+impl CatalogSnapshot for ReadTransaction {
+    fn value_with<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> T) -> Result<Option<T>> {
+        Ok(self.with_value(key, read)?)
+    }
+}
+
+impl CatalogSnapshot for WriteTransaction {
+    fn value_with<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> T) -> Result<Option<T>> {
+        Ok(self.with_value(key, read)?)
+    }
+}
+
+/// Validated, immutable table descriptors. A cached entry is used only when its
+/// stored bytes are exactly the TABLE_TAG record visible to the caller, so the
+/// result is always what `decode_table` would produce for that snapshot.
+#[derive(Default)]
+pub(crate) struct DescriptorCache {
+    entries: RwLock<HashMap<u64, Vec<Entry>>>,
+}
+
+struct Entry {
+    bytes: Box<[u8]>,
+    table: Arc<Table>,
+}
+
+enum Probe {
+    Hit(Arc<Table>),
+    Miss(Vec<u8>),
+}
+
+impl DescriptorCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// A poisoned lock is treated as a miss.
+    fn lookup(&self, id: u64, bytes: &[u8]) -> Option<Arc<Table>> {
+        let entries = self.entries.read().ok()?;
+        entries
+            .get(&id)?
+            .iter()
+            .find(|entry| *entry.bytes == *bytes)
+            .map(|entry| Arc::clone(&entry.table))
+    }
+
+    /// A poisoned lock is treated as a skipped insert.
+    fn insert(&self, id: u64, bytes: &[u8], table: &Arc<Table>) {
+        let Ok(mut entries) = self.entries.write() else {
+            return;
+        };
+        if entries
+            .get(&id)
+            .is_some_and(|list| list.iter().any(|entry| *entry.bytes == *bytes))
+        {
+            return;
+        }
+        if entries.values().map(Vec::len).sum::<usize>() >= MAX_CACHED_DESCRIPTORS {
+            entries.clear();
+        }
+        let list = entries.entry(id).or_default();
+        if list.len() >= MAX_VERSIONS_PER_TABLE {
+            list.remove(0);
+        }
+        list.push(Entry {
+            bytes: bytes.into(),
+            table: Arc::clone(table),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn versions(&self, id: u64) -> usize {
+        self.entries
+            .read()
+            .map_or(0, |entries| entries.get(&id).map_or(0, Vec::len))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+            .read()
+            .map_or(0, |entries| entries.values().map(Vec::len).sum())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, id: u64, bytes: &[u8], table: Arc<Table>) {
+        self.insert(id, bytes, &table);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&self) {
+        let cache = std::panic::AssertUnwindSafe(&self.entries);
+        let _ = std::panic::catch_unwind(move || {
+            let _guard = cache.write();
+            panic!("poison descriptor cache");
+        });
+    }
+}
+
+/// Resolves a table name to a validated descriptor, reusing a cached one when
+/// the snapshot's TABLE_TAG bytes match exactly.
+pub(crate) fn table_cached<S: CatalogSnapshot>(
+    snapshot: &S,
+    cache: &DescriptorCache,
     schema: &str,
     name: &str,
-) -> Result<Table> {
-    let schema = schema_id(get, schema)?;
+) -> Result<Arc<Table>> {
+    let schema = SchemaId(
+        snapshot
+            .value_with(&name_key(vec![SCHEMA_TAG], schema)?, id_value)?
+            .ok_or(Error::NotFound)??,
+    );
     let key = name_key(object_key(NAME_TAG, schema.0), name)?;
-    let id = TableId(id_value(&get(&key)?.ok_or(Error::NotFound)?)?);
-    let bytes =
-        get(&object_key(TABLE_TAG, id.0))?.ok_or(Error::Corrupt("missing table definition"))?;
-    let table = decode_table(&bytes)?;
+    let id = TableId(
+        snapshot
+            .value_with(&key, id_value)?
+            .ok_or(Error::NotFound)??,
+    );
+    let probe = snapshot
+        .value_with(&object_key(TABLE_TAG, id.0), |bytes| {
+            cache
+                .lookup(id.0, bytes)
+                .map_or_else(|| Probe::Miss(bytes.to_vec()), Probe::Hit)
+        })?
+        .ok_or(Error::Corrupt("missing table definition"))?;
+    let (table, fresh) = match probe {
+        Probe::Hit(table) => (table, None),
+        Probe::Miss(bytes) => (Arc::new(decode_table(&bytes)?), Some(bytes)),
+    };
     if table.id != id || table.schema != schema || table.name != name {
         return Err(Error::Corrupt("table name mapping"));
+    }
+    if let Some(bytes) = fresh {
+        cache.insert(id.0, &bytes, &table);
     }
     Ok(table)
 }

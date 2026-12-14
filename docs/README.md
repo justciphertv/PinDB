@@ -82,7 +82,9 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 - **Cache policy comparison.** The new `--relational-cache-compare` mode alternates the direct-mapped and four-way caches within each trial. Four-way was **3–11% faster** when the working set overflowed the pool, but **14.7% slower** on the 64 MiB mixed replay with 37.5% more misses. Direct mapping remains the default.
 - **Typed product and event fixtures.** Products reached **525,621 typed projections/s** and **14.3 million scanned rows/s** at one million rows. Events with composite keys and BLOBs of up to 512 bytes reached **64,586 projections/s**.
 - **Main-file byte attribution.** The one-million-account tree used 70.7 MB across 8,630 pages with 89.25% leaf occupancy. Encoded rows took 39.0 MB, table prefixes 9.0 MB and key fields 8.0 MB. Future layout work should target payload and key size before the split policy.
-- **Row format 2.** Leading fixed-width primary-key columns are no longer stored in the row and are rebuilt from the key. The account row shrank from 39 to 31 bytes and the one-million-row file from 70.7 MB to 61.3 MB (−13.3%). Point projections were about 2% faster, with 6.1% fewer pool misses at 16 MiB. Opening a table costs about 240 ns more. Format 1 rows remain readable. [Details](RELATIONAL_PROFILE.md#row-format-2-primary-key-elision)
+- **Row format 2.** Leading fixed-width primary-key columns are no longer stored in the row and are rebuilt from the key. The account row shrank from 39 to 31 bytes and the one-million-row file from 70.7 MB to 61.3 MB (−13.3%). Point projections were about 2% faster, with 6.1% fewer pool misses at 16 MiB. Format 1 rows remain readable. [Details](RELATIONAL_PROFILE.md#row-format-2-primary-key-elision)
+- **Table descriptor cache.** Validated, immutable table descriptors are now reused across opens, keyed by table id and checked against the exact stored catalog bytes, so older snapshots still see their own schema. `open_table` fell from **2,032 ns to 1,084 ns (−46.6%)** with 100,000 rows on NVMe, recovering the row format 2 open cost. No persisted format changed. [Details](RELATIONAL_PROFILE.md)
+- **Durable commit latency depends on the device.** Durable updates measured about **1.5 ms p50** on the internal NVMe SSD and **67–75 ms p50** on the USB hard drive, because each commit issues two flushes. Compare durable timings only on the same device. [Benchmarking rules](benchmarking.md)
 
 [Projection and cache profile](RELATIONAL_PROFILE.md) · [Product and event fixtures](RELATIONAL_PERFORMANCE.md#product-and-event-fixtures) · [Paired cache timings](../benchmarks/raw/relational-cache-paired)
 
@@ -165,6 +167,8 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
 The Phase 10 Windows run passed **182 default tests**, **183 direct-journal tests**, **183 all-features tests**, and **five compile-fail doctests**. Modeled recovery tests cut across catalog bootstrap, WAL append, journal writes, and tree publication. Formatting and Clippy with warnings denied passed. [Validation evidence](RELATIONAL_PERFORMANCE.md#qualification) At revision `83a7213`, the default Windows suite passed **185 tests**, and formatting and warnings-denied Clippy passed.
 
+After the Phase 10 audit, the default Windows suite passed **228 tests**: 204 core library, 5 B+ tree model, 11 decoder corruption, 3 in other crates and 5 doctests. The all-features suite passed **229**. Formatting and warnings-denied Clippy passed. The 10 decoder fuzz targets are recorded in [FUZZING.md](FUZZING.md), and the audit in [PHASE10_AUDIT.md](PHASE10_AUDIT.md).
+
 The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 10 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
 
 ## Development status
@@ -200,9 +204,9 @@ PinDB is in active development. The storage and native relational APIs are avail
 | Write amplification | **In development.** Measure random batches and checkpoint traffic. |
 | Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
 | Transaction isolation | **Implemented for key-value transactions.** Qualify snapshot isolation under sustained histories and integrate with future SQL operators. |
-| Relational foundation | **Implemented.** Native tables, typed data, and snapshot-visible schema changes. |
-| SQL execution and query optimization | **Planned.** Build parsing, planning, execution, and conformance coverage. |
-| Production qualification | **Unverified.** Expand recovery, compatibility, and platform validation. |
+| Relational foundation | **Implemented and audited.** Native tables, typed data, and snapshot-visible schema changes. The [Phase 10 audit](PHASE10_AUDIT.md) found no critical issue; composite-key prefix scans, bootstrap repair and reserved catalog keys remain open. |
+| SQL execution and query optimization | **Next (Phase 11).** Start with composite-key prefix scans, then parsing, planning, execution, and conformance against SQLite. |
+| Production qualification | **Unverified.** Physical power-loss testing and Linux and macOS runtime suites remain open. Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
 | Developer ecosystem | **Planned.** Stabilize the native API and develop tooling and language bindings. |
 
 ## Security

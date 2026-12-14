@@ -17,6 +17,18 @@ cargo run --release -p pincore --example pinbench --locked --offline -- --mixed 
 
 Set `PINBENCH_WORK_DIR` to an existing directory on the desired benchmark volume. The benchmark creates and removes its uniquely named scratch database there. Larger seed batches affect fixture construction only. Randomized insertion uses the default seed-batch limit. The cold-engine mode reopens before timing, so its node cache starts empty. OS file pages can still be warm after fixture construction and reopen validation.
 
+## Benchmark integrity rules
+
+These rules apply to every result reported from Phase 10 onward.
+
+- **Record the device.** Run `pwsh -NoProfile -File benchmarks/bench-env.ps1 -WorkDir <dir> -MinFreeGiB <n> > env.csv` before each run and save the output next to the raw CSVs. The script records drive, filesystem, model, bus, media type, free space, OS and CPU.
+- **Check free space first.** The script exits with code 2 when the volume has less free space than the floor. Size the floor to the run: a one-million-row relational file is about 61 MB plus WAL and scratch, and the paired cache mode keeps two copies.
+- **Compare durable commits only on equivalent storage.** Each durable commit flushes twice (WAL, then recovery journal), so flush cost dominates. On this workstation the internal NVMe drive measured 1.49–1.50 ms p50 per durable update, and the USB hard drive measured 66.7–74.7 ms. Read and CPU-bound results are much less sensitive to the device.
+- **Name the cache state precisely.** "Empty engine cache" means PinDB's node cache was emptied by a reopen. The OS page cache is still warm after fixture construction, so `first_pass` and `--cold-engine-cache` results measure pool misses and decoding, not disk reads. Don't call them "cold" without dropping the OS cache.
+- **Verify results, not just counts.** Relational timed loops check returned values: point reads check the row's primary key and projected value, absent keys must return nothing, range scans check bounds and ascending order, and `open_table` checks the table ID. The checks run inside the timed loops, so they slightly lower reported throughput. When an A/B baseline predates these checks, say so.
+- **Keep raw evidence.** Commit stdout CSV, stderr counters and `env.csv` under `benchmarks/raw/<study>/`, one file per trial or side.
+- **Balance A/B order.** Alternate baseline and candidate runs, use an even number of trials in paired modes, and report paired medians. Direct-mapped caching remains the default; changing it needs paired evidence across 16 and 64 MiB and both point patterns.
+
 PinBench writes CSV to stdout, and WAL mode writes cumulative read-cache counts to stderr for warmup and timed reads together. Percentiles use nearest rank. Calculate throughput per trial from operation count divided by elapsed seconds, then aggregate trials by median. Write latency uses a transaction as its unit. A mixed cycle includes a durable update, a point lookup, a scan, and WAL rotation after every 50 commits. Setup and final reopen are outside its timed cycles.
 
 ## Storage accounting

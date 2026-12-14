@@ -118,7 +118,7 @@ fn read_field<const WIDTH: usize>(image: &PageImage, offset: usize) -> Result<[u
         .ok_or(Error::Corruption("truncated page header"))
 }
 
-fn page_checksum(image: &PageImage) -> u32 {
+pub(crate) fn page_checksum(image: &PageImage) -> u32 {
     let crc = update_crc(u32::MAX, &image[..CHECKSUM_OFFSET]);
     !update_crc(crc, &image[HEADER_SIZE..])
 }

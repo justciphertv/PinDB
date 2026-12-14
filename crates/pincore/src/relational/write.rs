@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-use std::{collections::BTreeMap, ops::Bound};
+use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 
 use super::catalog::{
-    self, DROPPED_TAG, META, NAME_TAG, SCHEMA_TAG, TABLE_TAG, name_key, object_key,
+    self, DROPPED_TAG, DescriptorCache, META, NAME_TAG, SCHEMA_TAG, TABLE_TAG, name_key, object_key,
 };
 use super::{
     Column, Error, PrimaryKey, Result, RowLayout, RowRef, SchemaId, Table, TableDefinition,
@@ -22,6 +22,7 @@ pub struct RelationalWrite<'a> {
     handle: WriteHandle<'a>,
     identity: [u8; 16],
     config: TransactionConfig,
+    cache: Arc<DescriptorCache>,
 }
 
 impl RelationalWrite<'static> {
@@ -29,11 +30,13 @@ impl RelationalWrite<'static> {
         transaction: WriteTransaction,
         identity: [u8; 16],
         config: TransactionConfig,
+        cache: Arc<DescriptorCache>,
     ) -> Self {
         Self {
             handle: WriteHandle::Owned(transaction),
             identity,
             config,
+            cache,
         }
     }
 
@@ -68,11 +71,13 @@ impl RelationalWrite<'_> {
         run: impl FnOnce(&mut RelationalWrite<'_>) -> Result<T>,
     ) -> Result<T> {
         let (identity, config) = (self.identity, self.config);
+        let cache = Arc::clone(&self.cache);
         let mut savepoint = self.tx_mut().savepoint();
         let result = run(&mut RelationalWrite {
             handle: WriteHandle::Borrowed(savepoint.transaction_mut()),
             identity,
             config,
+            cache,
         });
         if result.is_ok() {
             savepoint.release();
@@ -141,8 +146,8 @@ impl RelationalWrite<'_> {
         Ok(())
     }
 
-    fn table(&self, schema: &str, name: &str) -> Result<Table> {
-        catalog::table(&|k| Ok(self.tx().get(k)?), schema, name)
+    fn table(&self, schema: &str, name: &str) -> Result<Arc<Table>> {
+        catalog::table_cached(self.tx(), &self.cache, schema, name)
     }
 
     pub fn open_table(&mut self, schema: &str, name: &str) -> Result<WriteTable<'_>> {
@@ -156,7 +161,8 @@ impl RelationalWrite<'_> {
     }
 
     pub fn rename_table(&mut self, schema: &str, name: &str, new_name: &str) -> Result<()> {
-        let mut table = self.table(schema, name)?;
+        // Shared descriptors are immutable: DDL edits an owned copy.
+        let mut table = Arc::unwrap_or_clone(self.table(schema, name)?);
         let from = name_key(object_key(NAME_TAG, table.schema.0), name)?;
         let to = name_key(object_key(NAME_TAG, table.schema.0), new_name)?;
         if from == to {
@@ -182,7 +188,8 @@ impl RelationalWrite<'_> {
 
     /// Appends a column with a constant default or nullable historical projection.
     pub fn add_column(&mut self, schema: &str, name: &str, column: Column) -> Result<()> {
-        let mut table = self.table(schema, name)?;
+        // Shared descriptors are immutable: DDL edits an owned copy.
+        let mut table = Arc::unwrap_or_clone(self.table(schema, name)?);
         column.missing()?;
         let mut extra = table.layout.definition().clone();
         extra.columns.push(column);
@@ -269,7 +276,7 @@ impl RelationalWrite<'_> {
 }
 
 pub struct WriteTable<'tx> {
-    table: Table,
+    table: Arc<Table>,
     identity: [u8; 16],
     config: TransactionConfig,
     tx: &'tx mut WriteTransaction,

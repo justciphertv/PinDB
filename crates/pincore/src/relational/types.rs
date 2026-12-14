@@ -343,3 +343,11 @@ pub(crate) fn identifier(name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "fuzzing")]
+impl DataType {
+    /// Fuzzing hook: decodes one stored value of this type.
+    pub(crate) fn fuzz_decode(self, bytes: &[u8]) -> Result<ValueRef<'_>> {
+        decode_value(self, bytes)
+    }
+}

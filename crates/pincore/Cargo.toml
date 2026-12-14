@@ -10,6 +10,7 @@ publish = false
 
 [features]
 windows-direct-journal = []
+fuzzing = []
 force-portable-crc32c = []
 
 [dependencies]

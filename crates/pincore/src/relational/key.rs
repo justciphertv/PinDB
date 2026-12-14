@@ -133,3 +133,21 @@ pub(crate) fn bounds(
 pub(crate) fn as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
     bound.as_ref().map(Vec::as_slice)
 }
+
+#[cfg(feature = "fuzzing")]
+impl PrimaryKey {
+    /// Fuzzing hook: encodes a primary key from its components in key order.
+    pub(crate) fn fuzz_encode(
+        id: TableId,
+        database_id: [u8; 16],
+        definition: &TableDefinition,
+        components: &[ValueRef<'_>],
+    ) -> Result<Self> {
+        encode(
+            id,
+            database_id,
+            definition,
+            components.iter().copied().map(Ok),
+        )
+    }
+}

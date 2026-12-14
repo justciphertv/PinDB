@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+use super::catalog::MAX_VERSIONS_PER_TABLE;
 use super::*;
+use crate::{
+    database::TransactionConfig,
+    file_pages::tests::TempFile,
+    wal::WalIdentity,
+    wal_file::{WalPosition, WalStart},
+};
+use std::sync::Arc;
 
 fn key_of(layout: &RowLayout, values: &[ValueRef<'_>]) -> PrimaryKey {
     let definition = layout.definition();
@@ -320,6 +328,86 @@ fn hand_built_format_one_row_decodes_with_eligible_layout() {
 }
 
 #[test]
+fn unknown_row_format_bytes_are_unsupported_for_every_layout() {
+    let elided = accounts_layout();
+    let plain = RowLayout::new(
+        TableDefinition::new(
+            vec![
+                Column::new("label", DataType::Text),
+                Column::new("id", DataType::Int64),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+    );
+    let cases = [
+        (
+            &elided,
+            vec![
+                ValueRef::Int64(5),
+                ValueRef::Text("account-holder-0"),
+                ValueRef::Int64(10_000),
+                ValueRef::Int16(1),
+            ],
+        ),
+        (&plain, vec![ValueRef::Text("first"), ValueRef::Int64(-3)]),
+    ];
+    for (layout, values) in cases {
+        let key = key_of(layout, &values);
+        let valid = layout.encode(&values).unwrap();
+        assert!(layout.decode(key.as_bytes(), &valid).is_ok());
+        for format in [0_u8, 3, 255] {
+            let mut bytes = valid.clone();
+            bytes[0] = format;
+            assert!(
+                matches!(
+                    layout.decode(key.as_bytes(), &bytes),
+                    Err(Error::UnsupportedFormat(found)) if found == u16::from(format)
+                ),
+                "format {format}"
+            );
+        }
+        assert!(matches!(
+            layout.decode(key.as_bytes(), &[]),
+            Err(Error::Corrupt(_))
+        ));
+    }
+    // Format 2 (elided key) is unknown to a layout with no elidable key column.
+    let mut bytes = plain
+        .encode(&[ValueRef::Text("first"), ValueRef::Int64(-3)])
+        .unwrap();
+    bytes[0] = 2;
+    let key = key_of(&plain, &[ValueRef::Text("first"), ValueRef::Int64(-3)]);
+    assert!(matches!(
+        plain.decode(key.as_bytes(), &bytes),
+        Err(Error::UnsupportedFormat(2))
+    ));
+}
+
+#[test]
+fn unknown_table_descriptor_format_is_unsupported() {
+    let table = Table {
+        id: TableId(2),
+        schema: SchemaId(1),
+        name: "items".into(),
+        layout: RowLayout::new(items_definition()),
+    };
+    let valid = catalog::encode_table(&table).unwrap();
+    assert!(catalog::decode_table(&valid).is_ok());
+    for format in [0_u8, 2, 255] {
+        let mut bytes = valid.clone();
+        bytes[0] = format;
+        assert!(
+            matches!(
+                catalog::decode_table(&bytes),
+                Err(Error::UnsupportedFormat(found)) if found == u16::from(format)
+            ),
+            "format {format}"
+        );
+    }
+}
+
+#[test]
 fn packed_row_rejects_short_keys_and_null_elided_columns() {
     let layout = accounts_layout();
     let values = [
@@ -426,4 +514,269 @@ fn packed_rows_follow_schema_evolution() {
     let row = evolved.decode(key.as_bytes(), &new_bytes).unwrap();
     assert_eq!(row.stored_schema_version(), 2);
     assert_eq!(row.get(2).unwrap(), ValueRef::Text("late"));
+}
+
+fn catalog_files() -> (TempFile, TempFile, WalStart) {
+    let tree = TempFile::new();
+    let mut wal = TempFile::new();
+    wal.track_extra(wal.path.with_file_name("pages.pin.boundary"));
+    wal.track_extra(wal.path.with_file_name("pages.pin.alternate"));
+    (
+        tree,
+        wal,
+        WalStart {
+            identity: WalIdentity {
+                database_id: [23; 16],
+                epoch: 1,
+            },
+            position: WalPosition {
+                first_lsn: 1,
+                commit_sequence: 1,
+            },
+        },
+    )
+}
+
+fn catalog_database(tree: &TempFile, wal: &TempFile, start: WalStart) -> RelationalDatabase {
+    RelationalDatabase::create(
+        &tree.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap()
+}
+
+fn items_definition() -> TableDefinition {
+    TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("name", DataType::Text),
+        ],
+        vec![0],
+    )
+    .unwrap()
+}
+
+fn create_items(db: &RelationalDatabase) {
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table("public", "items", items_definition())
+        .unwrap();
+    tx.open_table("public", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(1), ValueRef::Text("old")])
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+fn column_count(table: &ReadTable<'_>) -> usize {
+    table.definition().layout().definition().columns().len()
+}
+
+#[test]
+fn descriptors_are_shared_within_and_across_unchanged_snapshots() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let first = db.begin_read().unwrap();
+    let a = first.open_table("public", "items").unwrap();
+    let b = first.open_table("public", "items").unwrap();
+    assert!(Arc::ptr_eq(a.descriptor(), b.descriptor()));
+    let second = db.begin_read().unwrap();
+    let c = second.open_table("public", "items").unwrap();
+    assert!(Arc::ptr_eq(a.descriptor(), c.descriptor()));
+}
+
+#[test]
+fn historical_snapshots_keep_their_own_descriptor() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let before = db.begin_read().unwrap();
+    let old_handle = before.open_table("public", "items").unwrap();
+    assert_eq!(column_count(&old_handle), 2);
+
+    let mut ddl = db.begin_write().unwrap();
+    ddl.add_column(
+        "public",
+        "items",
+        Column::new("size", DataType::Int16).with_default(Value::Int16(7)),
+    )
+    .unwrap();
+    ddl.commit().unwrap();
+    db.checkpoint().unwrap();
+
+    let after = db.begin_read().unwrap();
+    let new_handle = after.open_table("public", "items").unwrap();
+    assert_eq!(column_count(&new_handle), 3);
+    assert_eq!(new_handle.definition().layout().schema_version(), 2);
+    assert_eq!(
+        new_handle.get(&[ValueRef::Int64(1)]).unwrap().unwrap(),
+        vec![Value::Int64(1), Value::Text("old".into()), Value::Int16(7)]
+    );
+    assert!(!Arc::ptr_eq(
+        old_handle.descriptor(),
+        new_handle.descriptor()
+    ));
+
+    // The pre-commit snapshot still resolves its own schema, even when opened after the commit.
+    let late = before.open_table("public", "items").unwrap();
+    assert_eq!(column_count(&late), 2);
+    assert_eq!(late.definition().layout().schema_version(), 1);
+    assert_eq!(
+        late.get(&[ValueRef::Int64(1)]).unwrap().unwrap(),
+        vec![Value::Int64(1), Value::Text("old".into())]
+    );
+    let again = before.open_table("public", "items").unwrap();
+    assert_eq!(column_count(&again), 2);
+    assert!(Arc::ptr_eq(old_handle.descriptor(), again.descriptor()));
+    assert!(Arc::ptr_eq(late.descriptor(), again.descriptor()));
+}
+
+#[test]
+fn recreated_table_gets_a_new_descriptor_and_old_snapshots_keep_theirs() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let old = db.begin_read().unwrap();
+    let old_handle = old.open_table("public", "items").unwrap();
+    let old_id = old_handle.definition().id();
+
+    let mut ddl = db.begin_write().unwrap();
+    ddl.drop_table("public", "items").unwrap();
+    ddl.create_table("public", "items", items_definition())
+        .unwrap();
+    ddl.commit().unwrap();
+    db.checkpoint().unwrap();
+
+    let now = db.begin_read().unwrap();
+    let new_handle = now.open_table("public", "items").unwrap();
+    assert_ne!(new_handle.definition().id(), old_id);
+    assert!(!Arc::ptr_eq(
+        old_handle.descriptor(),
+        new_handle.descriptor()
+    ));
+    assert!(new_handle.get(&[ValueRef::Int64(1)]).unwrap().is_none());
+
+    let reopened = old.open_table("public", "items").unwrap();
+    assert_eq!(reopened.definition().id(), old_id);
+    assert!(Arc::ptr_eq(reopened.descriptor(), old_handle.descriptor()));
+    assert!(old_handle.get(&[ValueRef::Int64(1)]).unwrap().is_some());
+}
+
+#[test]
+fn descriptor_versions_per_table_are_bounded() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let id = {
+        let read = db.begin_read().unwrap();
+        read.open_table("public", "items")
+            .unwrap()
+            .definition()
+            .id()
+            .get()
+    };
+    let rounds = MAX_VERSIONS_PER_TABLE + 3;
+    for round in 0..rounds {
+        let mut ddl = db.begin_write().unwrap();
+        ddl.add_column(
+            "public",
+            "items",
+            Column::new(format!("extra{round}"), DataType::Int16)
+                .with_default(Value::Int16(round as i16)),
+        )
+        .unwrap();
+        ddl.commit().unwrap();
+        db.checkpoint().unwrap();
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("public", "items").unwrap();
+        assert_eq!(column_count(&table), 3 + round);
+        assert!(db.descriptor_cache().versions(id) <= MAX_VERSIONS_PER_TABLE);
+    }
+    assert_eq!(db.descriptor_cache().versions(id), MAX_VERSIONS_PER_TABLE);
+}
+
+#[test]
+fn descriptor_cache_total_is_bounded_and_poisoning_is_a_miss() {
+    let table = Arc::new(Table {
+        id: TableId(2),
+        schema: SchemaId(1),
+        name: "items".into(),
+        layout: RowLayout::new(items_definition()),
+    });
+    let cache = catalog::DescriptorCache::new();
+    for id in 2..2 + catalog::MAX_CACHED_DESCRIPTORS as u64 {
+        cache.insert_for_test(id, &id.to_le_bytes(), Arc::clone(&table));
+    }
+    assert_eq!(cache.len(), catalog::MAX_CACHED_DESCRIPTORS);
+    cache.insert_for_test(u64::MAX, b"overflow", Arc::clone(&table));
+    assert_eq!(cache.len(), 1);
+
+    cache.poison_for_test();
+    cache.insert_for_test(9, b"poisoned", Arc::clone(&table));
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.versions(9), 0);
+}
+
+#[test]
+fn poisoned_database_cache_falls_back_to_decoding() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let read = db.begin_read().unwrap();
+    let first = read.open_table("public", "items").unwrap();
+    db.descriptor_cache().poison_for_test();
+    let again = read.open_table("public", "items").unwrap();
+    assert_eq!(again.definition().name(), "items");
+    assert_eq!(column_count(&again), 2);
+    assert!(!Arc::ptr_eq(first.descriptor(), again.descriptor()));
+    assert_eq!(
+        again.get(&[ValueRef::Int64(1)]).unwrap().unwrap(),
+        vec![Value::Int64(1), Value::Text("old".into())]
+    );
+}
+
+#[test]
+fn cached_descriptor_with_different_bytes_is_never_returned() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let read = db.begin_read().unwrap();
+    let real = read.open_table("public", "items").unwrap();
+    let id = real.definition().id().get();
+    let impostor = Table {
+        id: TableId(id),
+        schema: SchemaId(1),
+        name: "impostor".into(),
+        layout: RowLayout::new(
+            TableDefinition::new(vec![Column::new("id", DataType::Int64)], vec![0]).unwrap(),
+        ),
+    };
+    db.descriptor_cache()
+        .insert_for_test(id, b"not the stored record", Arc::new(impostor));
+
+    let reopened = read.open_table("public", "items").unwrap();
+    assert_eq!(reopened.definition().name(), "items");
+    assert_eq!(column_count(&reopened), 2);
+    assert!(Arc::ptr_eq(reopened.descriptor(), real.descriptor()));
+}
+
+#[test]
+fn write_ddl_edits_an_owned_copy_of_a_shared_descriptor() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let read = db.begin_read().unwrap();
+    let shared = read.open_table("public", "items").unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.rename_table("public", "items", "renamed").unwrap();
+    tx.commit().unwrap();
+    db.checkpoint().unwrap();
+    assert_eq!(shared.definition().name(), "items");
+    let now = db.begin_read().unwrap();
+    let renamed = now.open_table("public", "renamed").unwrap();
+    assert_eq!(renamed.definition().name(), "renamed");
+    assert_eq!(renamed.definition().id(), shared.definition().id());
 }

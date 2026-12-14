@@ -525,3 +525,396 @@ fn inline_i64_lookup_matches_prepared_keys_at_signed_boundaries() {
         Err(Error::TypeMismatch)
     ));
 }
+
+fn items_with_rows(db: &RelationalDatabase) {
+    let mut tx = db.begin_write().unwrap();
+    tx.create_schema("app").unwrap();
+    tx.create_table("app", "items", definition()).unwrap();
+    {
+        let mut table = tx.open_table("app", "items").unwrap();
+        table
+            .insert(&[ValueRef::Int64(1), ValueRef::Text("one")])
+            .unwrap();
+        table
+            .insert(&[ValueRef::Int64(2), ValueRef::Text("two")])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+fn rows_by_id(db: &RelationalDatabase) -> Vec<Option<Vec<Value>>> {
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("app", "items").unwrap();
+    [1, 2, 3]
+        .into_iter()
+        .map(|id| table.get(&[ValueRef::Int64(id)]).unwrap())
+        .collect()
+}
+
+#[test]
+fn ddl_and_dml_on_one_table_share_the_exact_write_key_limit() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig {
+        max_write_keys: 4,
+        ..TransactionConfig::default()
+    };
+    let db = RelationalDatabase::create(&tree.path, &wal.path, 256, start, config).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table("public", "items", definition()).unwrap();
+    tx.commit().unwrap();
+
+    // The descriptor key is written once by DDL and checked by each row write: four keys total.
+    let mut tx = db.begin_write().unwrap();
+    tx.add_column(
+        "public",
+        "items",
+        Column::new("size", DataType::Int16).with_default(Value::Int16(7)),
+    )
+    .unwrap();
+    {
+        let mut table = tx.open_table("public", "items").unwrap();
+        for id in 1..=3 {
+            table
+                .insert(&[
+                    ValueRef::Int64(id),
+                    ValueRef::Text("row"),
+                    ValueRef::Int16(id as i16),
+                ])
+                .unwrap();
+        }
+        assert!(matches!(
+            table.insert(&[
+                ValueRef::Int64(4),
+                ValueRef::Text("over"),
+                ValueRef::Int16(4)
+            ]),
+            Err(Error::Storage(DatabaseError::WriteLimit))
+        ));
+    }
+    tx.commit().unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "items").unwrap();
+    assert_eq!(
+        table.get(&[ValueRef::Int64(3)]).unwrap().unwrap(),
+        vec![Value::Int64(3), Value::Text("row".into()), Value::Int16(3)]
+    );
+    assert!(table.get(&[ValueRef::Int64(4)]).unwrap().is_none());
+}
+
+#[test]
+fn update_moving_onto_an_occupied_key_is_rejected_and_changes_nothing() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    items_with_rows(&db);
+    let before = rows_by_id(&db);
+    let mut tx = db.begin_write().unwrap();
+    {
+        let mut table = tx.open_table("app", "items").unwrap();
+        assert!(matches!(
+            table.update(
+                &[ValueRef::Int64(1)],
+                &[ValueRef::Int64(2), ValueRef::Text("moved")]
+            ),
+            Err(Error::DuplicateKey)
+        ));
+        assert_eq!(
+            table.get(&[ValueRef::Int64(1)]).unwrap().unwrap(),
+            vec![Value::Int64(1), Value::Text("one".into())]
+        );
+        assert_eq!(
+            table.get(&[ValueRef::Int64(2)]).unwrap().unwrap(),
+            vec![Value::Int64(2), Value::Text("two".into())]
+        );
+    }
+    tx.commit().unwrap();
+    assert_eq!(rows_by_id(&db), before);
+}
+
+#[test]
+fn update_of_a_missing_row_is_not_found_and_inserts_nothing() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    items_with_rows(&db);
+    let before = rows_by_id(&db);
+    let mut tx = db.begin_write().unwrap();
+    let mut table = tx.open_table("app", "items").unwrap();
+    assert!(matches!(
+        table.update(
+            &[ValueRef::Int64(3)],
+            &[ValueRef::Int64(3), ValueRef::Text("late")]
+        ),
+        Err(Error::NotFound)
+    ));
+    assert!(table.get(&[ValueRef::Int64(3)]).unwrap().is_none());
+    drop(table);
+    tx.commit().unwrap();
+    assert_eq!(rows_by_id(&db), before);
+}
+
+#[test]
+fn single_row_insert_of_an_existing_key_is_duplicate_and_keeps_the_row() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    items_with_rows(&db);
+    let before = rows_by_id(&db);
+    let mut tx = db.begin_write().unwrap();
+    let mut table = tx.open_table("app", "items").unwrap();
+    assert!(matches!(
+        table.insert(&[ValueRef::Int64(1), ValueRef::Text("duplicate")]),
+        Err(Error::DuplicateKey)
+    ));
+    drop(table);
+    tx.commit().unwrap();
+    assert_eq!(rows_by_id(&db), before);
+}
+
+#[test]
+fn concurrent_ddl_on_one_table_first_committer_wins() {
+    type Stage = fn(&mut RelationalWrite<'static>);
+    let cases: [(&str, Stage, Stage); 2] = [
+        (
+            "add_column then rename",
+            |tx| {
+                tx.add_column(
+                    "app",
+                    "items",
+                    Column::new("size", DataType::Int16).with_default(Value::Int16(7)),
+                )
+                .unwrap()
+            },
+            |tx| tx.rename_table("app", "items", "renamed").unwrap(),
+        ),
+        (
+            "drop then add_column",
+            |tx| {
+                tx.drop_table("app", "items").unwrap();
+            },
+            |tx| {
+                tx.add_column(
+                    "app",
+                    "items",
+                    Column::new("size", DataType::Int16).with_default(Value::Int16(7)),
+                )
+                .unwrap()
+            },
+        ),
+    ];
+    for (label, first, second) in cases {
+        let (tree, wal, start) = files();
+        let db = database(&tree, &wal, start);
+        setup(&db);
+        let mut a = db.begin_write().unwrap();
+        let mut b = db.begin_write().unwrap();
+        first(&mut a);
+        second(&mut b);
+        a.commit().unwrap();
+        assert!(
+            matches!(b.commit(), Err(Error::Storage(DatabaseError::Conflict))),
+            "{label}"
+        );
+        // Only the first committer's schema is visible.
+        let now = db.begin_read().unwrap();
+        if label.starts_with("add_column") {
+            let table = now.open_table("app", "items").unwrap();
+            assert_eq!(table.definition().layout().schema_version(), 2, "{label}");
+            assert_eq!(column_names(&table), vec!["id", "name", "size"], "{label}");
+            assert!(matches!(
+                now.open_table("app", "renamed"),
+                Err(Error::NotFound)
+            ));
+        } else {
+            assert!(matches!(
+                now.open_table("app", "items"),
+                Err(Error::NotFound)
+            ));
+        }
+    }
+}
+
+fn column_names(table: &ReadTable<'_>) -> Vec<String> {
+    table
+        .definition()
+        .layout()
+        .definition()
+        .columns()
+        .iter()
+        .map(|column| column.name().to_owned())
+        .collect()
+}
+
+#[test]
+fn dml_committed_ahead_of_ddl_is_allowed_by_the_documented_order() {
+    // docs/SCHEMA_MANAGEMENT.md: "DML ahead of DDL can commit in that order."
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let mut ddl = db.begin_write().unwrap();
+    let mut dml = db.begin_write().unwrap();
+    dml.open_table("app", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(2), ValueRef::Text("dml")])
+        .unwrap();
+    dml.commit().unwrap();
+    ddl.add_column(
+        "app",
+        "items",
+        Column::new("size", DataType::Int16).with_default(Value::Int16(7)),
+    )
+    .unwrap();
+    ddl.commit().unwrap();
+
+    let now = db.begin_read().unwrap();
+    let table = now.open_table("app", "items").unwrap();
+    assert_eq!(table.definition().layout().schema_version(), 2);
+    assert_eq!(
+        table.get(&[ValueRef::Int64(2)]).unwrap().unwrap(),
+        vec![Value::Int64(2), Value::Text("dml".into()), Value::Int16(7)]
+    );
+}
+
+#[test]
+fn stale_upsert_update_and_delete_conflict_with_concurrent_ddl() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let mut upsert = db.begin_write().unwrap();
+    let mut update = db.begin_write().unwrap();
+    let mut delete = db.begin_write().unwrap();
+    upsert
+        .open_table("app", "items")
+        .unwrap()
+        .upsert(&[ValueRef::Int64(1), ValueRef::Text("upserted")])
+        .unwrap();
+    update
+        .open_table("app", "items")
+        .unwrap()
+        .update(
+            &[ValueRef::Int64(1)],
+            &[ValueRef::Int64(1), ValueRef::Text("updated")],
+        )
+        .unwrap();
+    assert!(
+        delete
+            .open_table("app", "items")
+            .unwrap()
+            .delete(&[ValueRef::Int64(1)])
+            .unwrap()
+    );
+    let mut ddl = db.begin_write().unwrap();
+    ddl.add_column(
+        "app",
+        "items",
+        Column::new("size", DataType::Int16).with_default(Value::Int16(7)),
+    )
+    .unwrap();
+    ddl.commit().unwrap();
+    for (label, tx) in [("upsert", upsert), ("update", update), ("delete", delete)] {
+        assert!(
+            matches!(tx.commit(), Err(Error::Storage(DatabaseError::Conflict))),
+            "{label}"
+        );
+    }
+    let now = db.begin_read().unwrap();
+    assert_eq!(
+        now.open_table("app", "items")
+            .unwrap()
+            .get(&[ValueRef::Int64(1)])
+            .unwrap()
+            .unwrap(),
+        vec![Value::Int64(1), Value::Text("old".into()), Value::Int16(7)]
+    );
+}
+
+#[test]
+fn unknown_stored_row_format_is_unsupported_on_read() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let row_key = {
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("app", "items").unwrap();
+        table
+            .prepare_key(&[ValueRef::Int64(1)])
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    };
+    db.shutdown().unwrap();
+    let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let mut tx = raw.begin_write().unwrap();
+    tx.put(&row_key, &[3, 1, 0]).unwrap();
+    tx.commit().unwrap();
+    raw.shutdown().unwrap();
+    let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("app", "items").unwrap();
+    assert!(matches!(
+        table.get(&[ValueRef::Int64(1)]),
+        Err(Error::UnsupportedFormat(3))
+    ));
+}
+
+#[test]
+fn unknown_table_descriptor_format_is_unsupported_on_open() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let id = db
+        .begin_read()
+        .unwrap()
+        .open_table("app", "items")
+        .unwrap()
+        .definition()
+        .id()
+        .get();
+    db.shutdown().unwrap();
+    let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let mut tx = raw.begin_write().unwrap();
+    tx.put(&catalog::object_key(catalog::TABLE_TAG, id), &[2, 0])
+        .unwrap();
+    tx.commit().unwrap();
+    raw.shutdown().unwrap();
+    let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    assert!(matches!(
+        db.begin_read().unwrap().open_table("app", "items"),
+        Err(Error::UnsupportedFormat(2))
+    ));
+}
+
+#[test]
+fn wal_identity_mismatch_is_rejected_by_storage_before_the_catalog() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    db.shutdown().unwrap();
+    let mut other = start;
+    other.identity.database_id = [18; 16];
+    // Pinned as observed: the tree and WAL binding check fires before catalog identity.
+    let Err(error) = RelationalDatabase::open(&tree.path, &wal.path, 256, other, config) else {
+        panic!("mismatched WAL identity opened");
+    };
+    assert!(matches!(error, Error::Storage(_)));
+    assert!(format!("{error:?}").contains("tree and WAL binding mismatch"));
+}
+
+#[test]
+fn catalog_identity_disagreeing_with_the_wal_reports_corrupt_identity() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    db.shutdown().unwrap();
+    // Storage binds to `start`, so only the catalog marker carries the foreign identity.
+    let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let mut tx = raw.begin_write().unwrap();
+    tx.put(catalog::META, &catalog::meta([18; 16], 5)).unwrap();
+    tx.commit().unwrap();
+    raw.shutdown().unwrap();
+    assert!(matches!(
+        RelationalDatabase::open(&tree.path, &wal.path, 256, start, config),
+        Err(Error::Corrupt("catalog database identity"))
+    ));
+}

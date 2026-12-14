@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-use std::{ops::Bound, path::Path};
+use std::{ops::Bound, path::Path, sync::Arc};
 
-use super::catalog::{self, META, NAME_TAG, PUBLIC, SCHEMA_TAG};
+use super::catalog::{self, DescriptorCache, META, NAME_TAG, PUBLIC, SCHEMA_TAG};
 use super::{Error, PrimaryKey, Result, RowRef, SchemaId, Table, Value, ValueRef, key};
 use crate::database::{Database, ReadCursor, ReadTransaction, TransactionConfig, TransactionStats};
 use crate::wal_file::{WalCheckpoint, WalStart};
@@ -14,6 +14,7 @@ pub struct RelationalDatabase {
     storage: Database,
     identity: [u8; 16],
     config: TransactionConfig,
+    cache: Arc<DescriptorCache>,
 }
 
 impl RelationalDatabase {
@@ -38,6 +39,7 @@ impl RelationalDatabase {
             storage,
             identity,
             config,
+            cache: Arc::new(DescriptorCache::new()),
         })
     }
 
@@ -84,6 +86,7 @@ impl RelationalDatabase {
             storage,
             identity,
             config,
+            cache: Arc::new(DescriptorCache::new()),
         })
     }
 
@@ -95,6 +98,7 @@ impl RelationalDatabase {
         Ok(RelationalRead {
             transaction: self.storage.begin_read()?,
             identity: self.identity,
+            cache: Arc::clone(&self.cache),
         })
     }
 
@@ -103,7 +107,13 @@ impl RelationalDatabase {
             self.storage.begin_write()?,
             self.identity,
             self.config,
+            Arc::clone(&self.cache),
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn descriptor_cache(&self) -> &DescriptorCache {
+        &self.cache
     }
 
     pub fn checkpoint(&self) -> Result<Option<WalCheckpoint>> {
@@ -123,10 +133,11 @@ impl RelationalDatabase {
     }
 }
 
-/// A read-only MVCC snapshot. Opened tables reuse a decoded schema in this snapshot.
+/// A read-only MVCC snapshot. Opened tables share validated descriptors with the database.
 pub struct RelationalRead {
     transaction: ReadTransaction,
     identity: [u8; 16],
+    cache: Arc<DescriptorCache>,
 }
 
 impl RelationalRead {
@@ -139,7 +150,7 @@ impl RelationalRead {
     }
 
     pub fn open_table(&self, schema: &str, name: &str) -> Result<ReadTable<'_>> {
-        let table = catalog::table(&|k| Ok(self.transaction.get(k)?), schema, name)?;
+        let table = catalog::table_cached(&self.transaction, &self.cache, schema, name)?;
         Ok(ReadTable {
             table,
             transaction: &self.transaction,
@@ -191,13 +202,18 @@ impl RelationalRead {
 }
 
 pub struct ReadTable<'tx> {
-    table: Table,
+    table: Arc<Table>,
     transaction: &'tx ReadTransaction,
     identity: [u8; 16],
 }
 
 impl ReadTable<'_> {
     pub fn definition(&self) -> &Table {
+        &self.table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn descriptor(&self) -> &Arc<Table> {
         &self.table
     }
 

@@ -731,6 +731,16 @@ impl WriteTransaction {
         self.read.commit_sequence()
     }
 
+    /// Distinct keys held by the overlay or a commit-time check, each counted once.
+    fn key_count(&self) -> usize {
+        self.writes.len()
+            + self
+                .checked
+                .iter()
+                .filter(|key| !self.writes.contains_key(key.as_slice()))
+                .count()
+    }
+
     pub fn put(&mut self, key: &[u8], bytes: &[u8]) -> Result<(), DatabaseError> {
         self.set(key, Some(bytes))
     }
@@ -746,10 +756,15 @@ impl WriteTransaction {
             return Err(DatabaseError::WriteLimit);
         }
         let prior = self.writes.get(key);
-        if prior.is_none() && self.writes.len() + self.checked.len() >= config.max_write_keys {
+        let known = prior.is_some() || self.checked.contains(key);
+        if !known && self.key_count() >= config.max_write_keys {
             return Err(DatabaseError::WriteLimit);
         }
-        let old = prior.map_or(0, |value| key.len() + value.as_ref().map_or(0, Vec::len));
+        let old = match prior {
+            Some(value) => key.len() + value.as_ref().map_or(0, Vec::len),
+            None if self.checked.contains(key) => key.len(),
+            None => 0,
+        };
         let bytes = (self.bytes - old)
             .checked_add(key.len() + len)
             .ok_or(DatabaseError::WriteLimit)?;
@@ -770,26 +785,30 @@ impl WriteTransaction {
         let config = self.read.shared.config;
         let check = check.filter(|key| !self.checked.contains(key));
         let mut bytes = self.bytes;
-        let mut count = self.writes.len() + self.checked.len();
-        if let Some(key) = &check {
-            bytes = bytes
-                .checked_add(key.len())
-                .ok_or(DatabaseError::WriteLimit)?;
-            count += 1;
-        }
+        let mut count = self.key_count();
         for (key, value) in &writes {
             let len = value.as_ref().map_or(0, Vec::len);
             if key.len() > MAX_KEY_SIZE || len > MAX_VALUE_SIZE {
                 return Err(DatabaseError::WriteLimit);
             }
-            if let Some(old) = self.writes.get(key) {
-                bytes -= key.len() + old.as_ref().map_or(0, Vec::len);
-            } else {
-                count += 1;
+            match self.writes.get(key) {
+                Some(old) => bytes -= key.len() + old.as_ref().map_or(0, Vec::len),
+                None if self.checked.contains(key) => bytes -= key.len(),
+                None => count += 1,
             }
             bytes = bytes
                 .checked_add(key.len() + len)
                 .ok_or(DatabaseError::WriteLimit)?;
+        }
+        // A check key already in the overlay or the batch is charged by that entry.
+        if let Some(key) = &check
+            && !self.writes.contains_key(key.as_slice())
+            && !writes.contains_key(key.as_slice())
+        {
+            bytes = bytes
+                .checked_add(key.len())
+                .ok_or(DatabaseError::WriteLimit)?;
+            count += 1;
         }
         if bytes > config.max_write_bytes || count > config.max_write_keys {
             return Err(DatabaseError::WriteLimit);

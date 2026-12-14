@@ -109,6 +109,24 @@ Pool misses on the same-snapshot replay fell from 16,183 to 15,203 (−6.1%), an
 
 The A/B work directory was on a USB-attached 12 TB hard drive, so its durable-update latency (about 75 ms p50) reflects that device's flush cost, not the commit path. Each commit issues two flushes, one for the WAL and one for the recovery journal. On 2026-12-13 the same build ran the 100,000-row fixture twice per drive. Durable updates measured 1.49 and 1.50 ms p50 (2.22 and 2.14 ms p99) on the internal NVMe SSD, and 66.7 and 74.7 ms p50 on the USB hard drive. The SSD result matches the 1.37–1.63 ms p50 range in the Phase 10 runs. Compare durable latency only between runs on the same device.
 
+## Table descriptor cache
+
+`open_table` used to decode the table's catalog record and rebuild its row layout, including the format 2 elided-column offsets, on every call. A per-database descriptor cache now keeps validated, immutable `Arc<Table>` descriptors keyed by table ID. A lookup hits only when the catalog record bytes in the caller's snapshot exactly match the cached bytes, so renames, column additions and older snapshots each get the descriptor their own snapshot implies, and nothing needs invalidating. Each table keeps at most four versions, and the cache holds at most 1,024 entries. The on-disk format is unchanged.
+
+Four alternating baseline/cache process pairs, three trials each (12 samples per side), were measured on 100,000 rows with a 16 MiB pool on the internal NVMe drive (`env.csv` records the device). The baseline is `65ed75d`. Values are medians per operation.
+
+| Workload | Baseline ns/op | Cached ns/op | Change |
+|---|---:|---:|---:|
+| Open table | 2,032 | 1,084 | **−46.6%** |
+| Typed projection | 639 | 633 | −1.0% |
+| Prepared projection | 678 | 648 | −4.3% |
+| Decoded projection, same snapshot | 632 | 625 | −1.0% |
+| Owned point | 727 | 732 | +0.7% |
+| 32-row range projection | 3,297 | 3,343 | +1.4% |
+| Durable update | 1,643,412 | 1,550,688 | −5.6% (fsync noise) |
+
+Open table saves about 950 ns per call, more than the 240 ns that row format 2 added. Changes below about 5% on the other workloads are within run-to-run variation. The cached build also checks returned values, row identities and scan order inside the timed loops, which the baseline harness didn't, so its numbers are slightly conservative. [Raw runs](../benchmarks/raw/descriptor-cache)
+
 ## Reproduction
 
 Run from the repository root using a new output path for each capture. PinBench writes timings to stdout and fixture, WAL and projection-cache counters to stderr. Counter fields are `workload,trial,hits,misses,leaf_loads,internal_loads`. Only the density CSV is archived from the captured database.
