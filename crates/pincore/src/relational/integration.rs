@@ -425,3 +425,58 @@ fn composite_keys_preserve_tuple_order_and_namespace_boundaries() {
     assert!(keys.last().unwrap().as_bytes() < key::fence(TableId(2)).as_slice());
     assert_eq!(key::fence(TableId(2)), key::prefix(TableId(3)));
 }
+
+#[test]
+fn randomized_relational_transactions_match_ordered_reference_model() {
+    use std::collections::BTreeMap;
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table("public", "model", definition()).unwrap();
+    tx.commit().unwrap();
+    let mut model = BTreeMap::new();
+    let mut state = 123_555_u64;
+    for step in 0..24 {
+        let mut tx = db.begin_write().unwrap();
+        let mut staged = model.clone();
+        let previous = db.begin_read().unwrap();
+        {
+            let mut table = tx.open_table("public", "model").unwrap();
+            for _ in 0..45 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let id = ((state >> 32) % 130) as i64 - 65;
+                let text = if state & 8 == 0 { "hello" } else { "κ" };
+                if state & 3 == 0 {
+                    assert_eq!(
+                        table.delete(&[ValueRef::Int64(id)]).unwrap(),
+                        staged.remove(&id).is_some()
+                    );
+                } else {
+                    table
+                        .upsert(&[ValueRef::Int64(id), ValueRef::Text(text)])
+                        .unwrap();
+                    staged.insert(id, text);
+                }
+            }
+        }
+        if step % 7 == 0 {
+            tx.rollback();
+        } else {
+            tx.commit().unwrap();
+        }
+        let old = previous.open_table("public", "model").unwrap();
+        let mut cursor = old.scan(Unbounded, Unbounded).unwrap();
+        for (id, text) in &model {
+            let row = cursor.next_row().unwrap().unwrap();
+            assert_eq!(row.get(0).unwrap(), ValueRef::Int64(*id));
+            assert_eq!(row.get(1).unwrap(), ValueRef::Text(text));
+        }
+        assert!(cursor.next_row().unwrap().is_none());
+        if step % 7 != 0 {
+            model = staged;
+        }
+        if step % 5 == 0 {
+            db.checkpoint().unwrap();
+        }
+    }
+}

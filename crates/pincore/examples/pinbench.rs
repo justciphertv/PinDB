@@ -31,6 +31,9 @@ use pincore::{
 };
 use pindb_types::Result;
 
+#[path = "support/relational.rs"]
+mod relational;
+
 const SEED: u64 = 91_731;
 const VALUE_BYTES: usize = 64;
 const SCAN_ROWS: u32 = 32;
@@ -251,9 +254,21 @@ fn print_trial(
     sample: &Trial,
     writes: Option<WriteSample>,
 ) {
+    print_trial_with_value_size(backend, name, trial, rows, VALUE_BYTES, sample, writes);
+}
+
+fn print_trial_with_value_size(
+    backend: &str,
+    name: &str,
+    trial: usize,
+    rows: u32,
+    value_bytes: usize,
+    sample: &Trial,
+    writes: Option<WriteSample>,
+) {
     let latencies = &sample.latencies;
     print!(
-        "{backend},{name},{trial},{SEED},{rows},{VALUE_BYTES},{},{},{},{},{},{}",
+        "{backend},{name},{trial},{SEED},{rows},{value_bytes},{},{},{},{},{},{}",
         latencies.len(),
         sample.elapsed_ns,
         percentile(latencies, 50),
@@ -1458,6 +1473,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         DeltaCycle,
         ScanAdmission,
         Transactions,
+        Relational,
     }
 
     let mut mode = None;
@@ -1478,6 +1494,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 coalescing =
                     std::time::Duration::from_micros(u64::from(numeric_argument(&mut args)?));
             }
+            Some("--relational") if mode.is_none() => mode = Some(Mode::Relational),
             Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
             Some("--storage") if mode.is_none() => mode = Some(Mode::Storage),
             Some("--checksum") if mode.is_none() => mode = Some(Mode::Checksum),
@@ -1537,9 +1554,12 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     if cache_mib.is_some() || cache_policy != BufferPoolPolicy::Direct {
         if !matches!(
             mode,
-            Some(Mode::Wal | Mode::ScanAdmission | Mode::Transactions)
+            Some(Mode::Wal | Mode::ScanAdmission | Mode::Transactions | Mode::Relational)
         ) {
-            return Err("cache settings require --wal, --scan-admission, or --transactions".into());
+            return Err(
+                "cache settings require --wal, --scan-admission, --transactions, or --relational"
+                    .into(),
+            );
         }
         let mut pool = BufferPoolConfig {
             policy: cache_policy,
@@ -1565,7 +1585,11 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         return Err("--cold-engine-cache requires --wal --reads-only and one trial".into());
     }
     if ((borrowed || reads_only) && !matches!(mode, Some(Mode::Wal)))
-        || (readers != 1 && !matches!(mode, Some(Mode::Wal | Mode::Transactions)))
+        || (readers != 1
+            && !matches!(
+                mode,
+                Some(Mode::Wal | Mode::Transactions | Mode::Relational)
+            ))
     {
         return Err("invalid read options for the selected mode".into());
     }
@@ -1615,6 +1639,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         "slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns"
     ));
     match mode {
+        Some(Mode::Relational) => relational::run(config, &queries)?,
         Some(Mode::Wal) => run_wal(config, &queries, borrowed, reads_only)?,
         Some(Mode::Queue) => run_queue(config)?,
         Some(Mode::Transactions) => {

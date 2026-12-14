@@ -703,3 +703,140 @@ fn commit_group_enforces_batch_count_and_skips_empty_groups() {
     drop(writer);
     assert!(source.capture() == before);
 }
+
+#[test]
+fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
+    use crate::{
+        database::TransactionConfig,
+        relational::{
+            Column, DataType, Error, RelationalDatabase, TableDefinition, Value, ValueRef,
+        },
+    };
+
+    let source = Files::new();
+    let target = Files::new();
+    let empty = Files::new();
+    drop(empty.create());
+    let empty = empty.capture();
+    let config = TransactionConfig::default();
+    let db =
+        RelationalDatabase::create(&source.tree.path, &source.wal.path, CAPACITY, START, config)
+            .unwrap();
+    db.shutdown().unwrap();
+    let bootstrapped = source.capture();
+
+    let open = |repair| {
+        if repair {
+            RelationalDatabase::open_repairing_tail(
+                &target.tree.path,
+                &target.wal.path,
+                CAPACITY,
+                START,
+                config,
+            )
+        } else {
+            RelationalDatabase::open(&target.tree.path, &target.wal.path, CAPACITY, START, config)
+        }
+    };
+    for offset in [1, 64, bootstrapped.wal.len() - empty.wal.len() - 1] {
+        target.restore(&Images {
+            wal: bootstrapped.wal[..empty.wal.len() + offset].to_vec(),
+            ..empty.clone()
+        });
+        assert!(matches!(open(true), Err(Error::RawDatabase)));
+    }
+    target.restore(&Images {
+        wal: bootstrapped.wal.clone(),
+        ..empty
+    });
+    let recovered = open(false).unwrap();
+    assert_eq!(
+        recovered
+            .begin_read()
+            .unwrap()
+            .schema("public")
+            .unwrap()
+            .get(),
+        1
+    );
+    recovered.shutdown().unwrap();
+
+    let db = RelationalDatabase::open(&source.tree.path, &source.wal.path, CAPACITY, START, config)
+        .unwrap();
+    let def = TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("payload", DataType::Blob),
+        ],
+        vec![0],
+    )
+    .unwrap();
+    let mut initial = db.begin_write().unwrap();
+    initial.create_table("public", "old", def.clone()).unwrap();
+    initial.commit().unwrap();
+    db.shutdown().unwrap();
+    let before = source.capture();
+    let db = RelationalDatabase::open(&source.tree.path, &source.wal.path, CAPACITY, START, config)
+        .unwrap();
+    let mut change = db.begin_write().unwrap();
+    change.drop_table("public", "old").unwrap();
+    for table in ["one", "two"] {
+        change.create_table("public", table, def.clone()).unwrap();
+        let mut handle = change.open_table("public", table).unwrap();
+        for id in 1..=3 {
+            handle
+                .insert(&[ValueRef::Int64(id), ValueRef::Blob(&[77; 1792])])
+                .unwrap();
+        }
+    }
+    change.commit().unwrap();
+    db.shutdown().unwrap();
+    let after = source.capture();
+
+    let assert_catalog = |db: RelationalDatabase, committed: bool| {
+        let read = db.begin_read().unwrap();
+        assert_eq!(read.open_table("public", "old").is_ok(), !committed);
+        for name in ["one", "two"] {
+            let table = read.open_table("public", name);
+            if committed {
+                let table = table.unwrap();
+                let mut cursor = table.scan(Unbounded, Unbounded).unwrap();
+                for id in 1..=3 {
+                    let row = cursor.next_row().unwrap().unwrap().to_owned().unwrap();
+                    assert_eq!(row, [Value::Int64(id), Value::Blob(vec![77; 1792])]);
+                }
+                assert!(cursor.next_row().unwrap().is_none());
+            } else {
+                assert!(matches!(table, Err(Error::NotFound)));
+            }
+        }
+    };
+    let appended = after.wal.len() - before.wal.len();
+    for cut in [1, 64, PAGE_SIZE, appended - 1] {
+        target.restore(&Images {
+            wal: after.wal[..before.wal.len() + cut].to_vec(),
+            ..before.clone()
+        });
+        assert_catalog(open(true).unwrap(), false);
+    }
+    for cut in [0, 48, 96, PAGE_SIZE] {
+        target.restore(&Images {
+            wal: after.wal.clone(),
+            journal: torn_journal(&before.journal, &after.journal, cut),
+            ..before.clone()
+        });
+        assert_catalog(open(false).unwrap(), true);
+    }
+    for cut in [
+        1,
+        PAGE_SIZE - 1,
+        PAGE_SIZE + 31,
+        after.tree.len() - PAGE_SIZE - 1,
+    ] {
+        target.restore(&Images {
+            tree: written_prefix(&before.tree, &after.tree, PAGE_SIZE, cut),
+            ..after.clone()
+        });
+        assert_catalog(open(false).unwrap(), true);
+    }
+}

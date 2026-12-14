@@ -3,7 +3,11 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifdef PINBENCH_STANDALONE_SQLITE
+#include <sqlite3.h>
+#else
 #include <winsqlite/winsqlite3.h>
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -500,6 +504,95 @@ static void concurrent_workload(const char *path, LONGLONG frequency, int manage
         }
     }
 }
+static void relational_workload(sqlite3 *db, const char *path, LONGLONG frequency) {
+    static uint64_t durations[POINT_COUNT];
+    static unsigned points[POINT_COUNT];
+    static unsigned ranges[SCANS];
+    uint64_t random = 91731;
+    for (unsigned i = 0; i < POINT_COUNT; i++) points[i] = 2 * draw(&random, rows) + i % 2;
+    for (unsigned i = 0; i < SCANS; i++) ranges[i] = 2 * draw(&random, rows - SCAN_WIDTH + 1);
+    execute(db, "CREATE TABLE accounts(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,"
+                "balance_cents INTEGER NOT NULL,status INTEGER NOT NULL) STRICT");
+    sqlite3_stmt *insert = prepare(db, "INSERT INTO accounts VALUES(?1,'account-holder-0',10000,1)");
+    for (unsigned i = 0; i < rows; i++) {
+        if (i % 1024 == 0) execute(db, "BEGIN IMMEDIATE");
+        expect(db, sqlite3_bind_int64(insert, 1, 2 * (sqlite3_int64)i), SQLITE_OK, "seed id");
+        run(db, insert);
+        if (i % 1024 == 1023 || i + 1 == rows) execute(db, "COMMIT");
+        if (i % 32768 == 32767) checkpoint(db);
+    }
+    finish(db, insert);
+    LONGLONG began = now();
+    checkpoint(db);
+    WIN32_FILE_ATTRIBUTE_DATA file;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &file)) exit(1);
+    fprintf(stderr, "fixture,%u,%llu,%llu\n", rows,
+            ((unsigned long long)file.nFileSizeHigh << 32) | file.nFileSizeLow,
+            (unsigned long long)ns(now() - began, frequency));
+
+    sqlite3_stmt *verify = prepare(db, "SELECT id,owner FROM accounts ORDER BY id");
+    for (unsigned i = 0; i < rows; i++) {
+        expect(db, sqlite3_step(verify), SQLITE_ROW, "verify row");
+        assert(sqlite3_column_int64(verify, 0) == 2 * (sqlite3_int64)i);
+        assert(strcmp((const char *)sqlite3_column_text(verify, 1), "account-holder-0") == 0);
+    }
+    expect(db, sqlite3_step(verify), SQLITE_DONE, "verify fixture end");
+    finish(db, verify);
+
+    sqlite3_stmt *point_stmt = prepare(db, "SELECT owner FROM accounts WHERE id=?1");
+    sqlite3_stmt *range_stmt = prepare(db, "SELECT owner FROM accounts WHERE id>=?1 AND id<?2 ORDER BY id");
+    sqlite3_stmt *update = prepare(db, "UPDATE accounts SET balance_cents=?2 WHERE id=?1");
+    const unsigned updates = 100;
+    const unsigned trials = rows >= 1000000 ? 3 : TRIALS;
+    puts("backend,workload,trial,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,p999_ns,max_ns");
+    for (unsigned trial = 1; trial <= trials; trial++) {
+        execute(db, "BEGIN");
+        began = now();
+        for (unsigned i = 0; i < POINT_COUNT; i++) {
+            const LONGLONG op = now();
+            expect(db, sqlite3_bind_int64(point_stmt, 1, points[i]), SQLITE_OK, "bind id");
+            const int rc = sqlite3_step(point_stmt);
+            expect(db, rc, points[i] % 2 ? SQLITE_DONE : SQLITE_ROW, "point result");
+            if (rc == SQLITE_ROW) observed += sqlite3_column_text(point_stmt, 0)[0];
+            expect(db, sqlite3_reset(point_stmt), SQLITE_OK, "reset point");
+            durations[i] = ns(now() - op, frequency);
+        }
+        print_trial("typed_projection", trial, durations, POINT_COUNT, ns(now() - began, frequency));
+        began = now();
+        for (unsigned i = 0; i < SCANS; i++) {
+            const LONGLONG op = now();
+            expect(db, sqlite3_bind_int64(range_stmt, 1, ranges[i]), SQLITE_OK, "range start");
+            expect(db, sqlite3_bind_int64(range_stmt, 2, ranges[i] + 2 * SCAN_WIDTH), SQLITE_OK, "range end");
+            for (unsigned j = 0; j < SCAN_WIDTH; j++) {
+                expect(db, sqlite3_step(range_stmt), SQLITE_ROW, "range result");
+                observed += sqlite3_column_text(range_stmt, 0)[0];
+            }
+            expect(db, sqlite3_step(range_stmt), SQLITE_DONE, "range end");
+            expect(db, sqlite3_reset(range_stmt), SQLITE_OK, "reset range");
+            durations[i] = ns(now() - op, frequency);
+        }
+        print_trial("range_projection", trial, durations, SCANS, ns(now() - began, frequency));
+        execute(db, "COMMIT");
+    }
+    for (unsigned trial = 1; trial <= trials; trial++) {
+        began = now();
+        for (unsigned i = 0; i < updates; i++) {
+            const LONGLONG op = now();
+            execute(db, "BEGIN IMMEDIATE");
+            expect(db, sqlite3_bind_int64(update, 1, 2 * (sqlite3_int64)i), SQLITE_OK, "update id");
+            expect(db, sqlite3_bind_int(update, 2, 10000 + (int)trial), SQLITE_OK, "update balance");
+            run(db, update);
+            execute(db, "COMMIT");
+            durations[i] = ns(now() - op, frequency);
+        }
+        print_trial("durable_update", trial, durations, updates, ns(now() - began, frequency));
+    }
+    finish(db, point_stmt);
+    finish(db, range_stmt);
+    finish(db, update);
+}
+
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) return 2;
     if (argc == 4) {
@@ -512,6 +605,11 @@ int main(int argc, char **argv) {
     if (!QueryPerformanceFrequency(&frequency)) return 1;
     fprintf(stderr, "SQLite %s, %s\n", sqlite3_libversion(), sqlite3_sourceid());
     sqlite3 *db = open_db(argv[2], 1);
+    if (strcmp(argv[1], "--relational") == 0) {
+        relational_workload(db, argv[2], frequency.QuadPart);
+        expect(db, sqlite3_close(db), SQLITE_OK, "close relational fixture");
+        return 0;
+    }
     seed(db);
     const int snapshot = strcmp(argv[1], "--snapshot-reads") == 0;
     if (snapshot || strcmp(argv[1], "--reads") == 0 || strcmp(argv[1], "--reads-owned") == 0) {

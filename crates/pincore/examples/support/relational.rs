@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+use super::*;
+use pincore::relational::{
+    Column, DataType, Error as RelationalError, RelationalDatabase, TableDefinition,
+    ValueRef::{self, Int16, Int64, Text},
+};
+
+const OWNER: &str = "account-holder-0";
+const ROW_BYTES: usize = 39;
+
+fn definition() -> pincore::relational::Result<TableDefinition> {
+    TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("owner", DataType::Text),
+            Column::new("balance_cents", DataType::Int64),
+            Column::new("status", DataType::Int16),
+        ],
+        vec![0],
+    )
+}
+
+fn row(id: i64, balance: i64) -> [ValueRef<'static>; 4] {
+    [Int64(id), Text(OWNER), Int64(balance), Int16(1)]
+}
+
+fn print(config: Config, name: &str, trial: usize, sample: &Trial) {
+    print_trial_with_value_size(
+        "relational",
+        name,
+        trial,
+        config.rows,
+        ROW_BYTES,
+        sample,
+        None,
+    );
+}
+
+pub(super) fn run(config: Config, queries: &Workload) -> std::result::Result<(), Box<dyn Error>> {
+    let files = ScratchDatabase::new()?;
+    let max_pages = config.rows.div_ceil(32) as usize + 128;
+    let db_config = TransactionConfig {
+        buffer_pool: config.buffer_pool.unwrap_or_default(),
+        ..TransactionConfig::default()
+    };
+    let db =
+        RelationalDatabase::create(&files.tree, &files.wal, max_pages, files.start, db_config)?;
+    let mut ddl = db.begin_write()?;
+    ddl.create_table("public", "accounts", definition()?)?;
+    ddl.commit()?;
+    let seed_batch = config.seed_batch_rows.min(1024);
+    for start in (0..config.rows).step_by(seed_batch as usize) {
+        let mut tx = db.begin_write()?;
+        let records: Vec<_> = (start..(start + seed_batch).min(config.rows))
+            .map(|row_id| row(i64::from(row_id) * 2, 10_000))
+            .collect();
+        tx.open_table("public", "accounts")?
+            .insert_batch(records.iter().map(|row| row.as_slice()))?;
+        tx.commit()?;
+        if (start / seed_batch) % 32 == 31 {
+            db.checkpoint()?;
+        }
+    }
+    let checkpoint = Instant::now();
+    db.checkpoint()?;
+    db.rotate_wal()?;
+    eprintln!(
+        "fixture,{},{},{}",
+        config.rows,
+        fs::metadata(&files.tree)?.len(),
+        checkpoint.elapsed().as_nanos()
+    );
+
+    let start = files.start;
+    let ids: Vec<_> = queries
+        .lookups
+        .iter()
+        .map(|key| i64::from(u32::from_be_bytes(*key)))
+        .collect();
+    let raw_keys;
+    {
+        let tx = db.begin_read()?;
+        let table = tx.open_table("public", "accounts")?;
+        raw_keys = ids
+            .iter()
+            .map(|id| table.prepare_key(&[Int64(*id)]))
+            .collect::<pincore::relational::Result<Vec<_>>>()?;
+        let mut verify = table.scan(Unbounded, Unbounded)?;
+        for index in 0..config.rows {
+            let row = verify.next_row()?.expect("fixture row");
+            assert_eq!(row.get(0)?, Int64(i64::from(index) * 2));
+            assert_eq!(row.get(1)?, Text(OWNER));
+        }
+        assert!(verify.next_row()?.is_none());
+        let table_open = vec![(); config.lookups];
+        for trial in 1..=config.trials {
+            let sample = time_trial(&raw_keys, |key| {
+                let found = table.with_key(key, |row| {
+                    row.get(1).map(|value| {
+                        black_box(value);
+                    })
+                })?;
+                black_box(found);
+                Ok::<_, RelationalError>(())
+            })?;
+            print(config, "prepared_projection", trial, &sample);
+            let sample = time_trial(&ids, |id| {
+                let found = table.with_row(&[Int64(*id)], |row| {
+                    row.get(1).map(|value| {
+                        black_box(value);
+                    })
+                })?;
+                assert_eq!(found.is_some(), id % 2 == 0);
+                Ok::<_, RelationalError>(())
+            })?;
+            print(config, "typed_projection", trial, &sample);
+            let sample = time_trial(&ids, |id| {
+                black_box(table.get(&[Int64(*id)])?);
+                Ok::<_, RelationalError>(())
+            })?;
+            print(config, "owned_point", trial, &sample);
+            let sample = time_trial(&queries.scans, |(low, high)| {
+                let low = [Int64(i64::from(u32::from_be_bytes(*low)))];
+                let high = [Int64(i64::from(u32::from_be_bytes(*high)))];
+                let mut scan = table.scan(Included(&low), Excluded(&high))?;
+                let mut count = 0;
+                while let Some(row) = scan.next_row()? {
+                    black_box(row.get(1)?);
+                    count += 1;
+                }
+                assert_eq!(count, config.scan_rows);
+                Ok::<_, RelationalError>(())
+            })?;
+            print(config, "range_projection", trial, &sample);
+            let sample = time_trial(&table_open, |_| {
+                black_box(tx.open_table("public", "accounts")?);
+                Ok::<_, RelationalError>(())
+            })?;
+            print(config, "open_table", trial, &sample);
+        }
+    }
+
+    let changes: Vec<_> = (0..config.updates.min(config.rows as usize))
+        .map(|i| 2 * i as i64)
+        .collect();
+    for trial in 1..=config.trials {
+        let baseline = fs::metadata(&files.wal)?.len()
+            + fs::metadata(files.wal.with_file_name("wal.alternate"))?.len();
+        let sample = time_trial(&changes, |id| {
+            let mut tx = db.begin_write()?;
+            tx.open_table("public", "accounts")?
+                .update(&[Int64(*id)], &row(*id, 10_000 + trial as i64))?;
+            tx.commit()?;
+            Ok::<_, RelationalError>(())
+        })?;
+        let after = fs::metadata(&files.wal)?.len()
+            + fs::metadata(files.wal.with_file_name("wal.alternate"))?.len();
+        eprintln!(
+            "update_wal,{},{trial},{}",
+            changes.len(),
+            after.saturating_sub(baseline)
+        );
+        print(config, "durable_update", trial, &sample);
+    }
+    if config.readers > 1 {
+        let writers = config.readers.min(changes.len());
+        for trial in 1..=config.trials {
+            let (reads, _) = concurrent(&db, config, &ids, 0)?;
+            print(config, "concurrent_projection", trial, &reads);
+            let (reads, writes) = concurrent(&db, config, &ids, writers)?;
+            print(config, "mixed_projection", trial, &reads);
+            print(
+                config,
+                "mixed_commit",
+                trial,
+                &writes.expect("writers configured"),
+            );
+        }
+    }
+    db.shutdown()?;
+
+    // Same persisted row bytes and same prepared keys, with decoding removed.
+    let raw = Database::open(&files.tree, &files.wal, max_pages, start, db_config)?;
+    let tx = raw.begin_read()?;
+    for key in &raw_keys {
+        tx.with_value(key.as_bytes(), |bytes| {
+            black_box(bytes);
+        })?;
+    }
+    for trial in 1..=config.trials {
+        let sample = time_trial(&raw_keys, |key| {
+            tx.with_value(key.as_bytes(), |bytes| {
+                black_box(bytes);
+            })?;
+            Ok::<_, DatabaseError>(())
+        })?;
+        print(config, "storage_point_same_fixture", trial, &sample);
+    }
+    Ok(())
+}
+
+fn concurrent(
+    db: &RelationalDatabase,
+    config: Config,
+    ids: &[i64],
+    writers: usize,
+) -> pincore::relational::Result<(Trial, Option<Trial>)> {
+    let barrier = Barrier::new(config.readers + writers + 1);
+    let origin = std::sync::OnceLock::<Instant>::new();
+    thread::scope(|scope| {
+        let mut readers = Vec::new();
+        for _ in 0..config.readers {
+            readers.push(scope.spawn(|| {
+                // Every participant reaches the barrier even if setup fails.
+                let tx = db.begin_read();
+                barrier.wait();
+                let tx = tx?;
+                let table = tx.open_table("public", "accounts")?;
+                let mut sample = time_trial(ids, |id| {
+                    black_box(table.with_row(&[Int64(*id)], |row| {
+                        row.get(1).map(|value| {
+                            black_box(value);
+                        })
+                    })?);
+                    Ok::<_, RelationalError>(())
+                })?;
+                sample.elapsed_ns = origin.get().unwrap().elapsed().as_nanos();
+                Ok(sample)
+            }));
+        }
+        let changes = config.updates.min(config.rows as usize);
+        let mut commits = Vec::new();
+        for producer in 0..writers {
+            let barrier = &barrier;
+            let origin = &origin;
+            commits.push(scope.spawn(move || {
+                barrier.wait();
+                let keys: Vec<_> = (producer..changes)
+                    .step_by(writers)
+                    .map(|i| 2 * i as i64)
+                    .collect();
+                let mut sample = time_trial(&keys, |id| {
+                    let mut tx = db.begin_write()?;
+                    let mut table = tx.open_table("public", "accounts")?;
+                    let current = table
+                        .with_row(&[Int64(*id)], |row| match row.get(2)? {
+                            Int64(balance) => Ok(balance),
+                            _ => Err(RelationalError::TypeMismatch),
+                        })?
+                        .ok_or(RelationalError::NotFound)?;
+                    table.update(&[Int64(*id)], &row(*id, current + 1))?;
+                    tx.commit()?;
+                    Ok::<_, RelationalError>(())
+                })?;
+                sample.elapsed_ns = origin.get().unwrap().elapsed().as_nanos();
+                Ok(sample)
+            }));
+        }
+        origin.set(Instant::now()).unwrap();
+        barrier.wait();
+        let combine = |results: Vec<
+            std::thread::ScopedJoinHandle<'_, pincore::relational::Result<Trial>>,
+        >| {
+            let mut max_elapsed = 0;
+            let mut latencies = Vec::new();
+            for result in results {
+                let sample = result.join().unwrap()?;
+                max_elapsed = max_elapsed.max(sample.elapsed_ns);
+                latencies.extend(sample.latencies);
+            }
+            Ok::<_, RelationalError>(finish_trial(max_elapsed, latencies))
+        };
+        let reads = combine(readers)?;
+        let writes = if writers == 0 {
+            None
+        } else {
+            Some(combine(commits)?)
+        };
+        Ok((reads, writes))
+    })
+}

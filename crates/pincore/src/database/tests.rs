@@ -755,3 +755,63 @@ fn coalescing_rejects_windows_above_the_configured_ceiling() {
     .unwrap();
     assert_eq!(db.begin_read().unwrap().commit_sequence(), 0);
 }
+
+#[test]
+fn dependency_checks_preserve_group_order_without_claiming_the_dependency_key() {
+    let (tree, wal, start) = files();
+    let db = Database::create(
+        &tree.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut ddl = db.begin_write().unwrap();
+    ddl.put(b"table", b"changed").unwrap();
+    let dml = |key: &[u8]| {
+        let mut tx = db.begin_write().unwrap();
+        tx.apply(
+            Writes::from([(key.to_vec(), Some(b"row".to_vec()))]),
+            Some(b"table".to_vec()),
+        )
+        .unwrap();
+        tx
+    };
+    let request = |tx: WriteTransaction| WriteRequest {
+        snapshot: tx.read.pager,
+        id: tx.id,
+        writes: tx.writes,
+        checked: tx.checked,
+        reply: sync_channel(1).0,
+        submitted: None,
+    };
+    let ddl = request(ddl);
+    let a = request(dml(b"row-a"));
+    let b = request(dml(b"row-b"));
+    assert_eq!(
+        select_requests(&db.shared.read, &[ddl, a, b]).unwrap(),
+        vec![0]
+    );
+
+    let mut ddl = db.begin_write().unwrap();
+    ddl.put(b"table", b"changed").unwrap();
+    let a = request(dml(b"row-a"));
+    let b = request(dml(b"row-b"));
+    assert_eq!(
+        select_requests(&db.shared.read, &[a, b, request(ddl)]).unwrap(),
+        vec![0, 1, 2]
+    );
+
+    let mut tx = db.begin_write().unwrap();
+    tx.with_savepoint(|savepoint| {
+        savepoint.transaction_mut().apply(
+            Writes::from([(b"row".to_vec(), None)]),
+            Some(b"table".to_vec()),
+        )?;
+        Err::<(), _>(DatabaseError::Conflict)
+    })
+    .unwrap_err();
+    assert!(tx.checked.is_empty());
+    assert_eq!(tx.bytes, 0);
+}
