@@ -33,3 +33,5 @@ Use `with_value` for a borrowed point value and `scan` for a lending cursor. A l
 Future SQL operators can share the read transaction and keep point values or cursor rows borrowed during evaluation. The logical key overlay can represent table, index, and catalog changes in one atomic commit. Constraint enforcement and SQL savepoint names remain future work.
 
 [Isolation guarantees](TRANSACTION_ISOLATION.md) · [Resource limits](VERSION_RECLAMATION.md)
+
+To evaluate batching under sustained concurrent writers, use `Database::from_tree_coalesced(tree, config, Duration::from_micros(80), None)`. The window is opt-in and can be at most 250 µs. The fourth argument can carry the bounded profiling channel. A single ready write takes the immediate path. Evaluate CPU cost and tail latency against the default using your actual producer count. [Measured trade-offs](TRANSACTION_LATENCY_ANALYSIS.md#bounded-group-coalescing)

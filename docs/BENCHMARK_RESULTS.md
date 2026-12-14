@@ -376,3 +376,7 @@ Windows passed 167 default tests, 168 direct-journal tests, 168 all-features tes
 ## Shared commit tail follow-up
 
 Same-drain timing separates the current shared writer's commit phases. At eight direct-journal producers, WAL sync measured 1.28 ms at group p99 beside 4.9 µs for version publication and 5.8 µs for releasing request pins and triggered reclamation. The direct 90/10 mixed trace captured a 13.40 ms WAL sync followed by 14.51 ms of queue wait in the subsequent group. The first staging fork experiment is archived with its controls and was reverted. [Analysis](TRANSACTION_LATENCY_ANALYSIS.md#shared-coordinator-commit-phases) · [Raw data](../benchmarks/raw/shared-commit-tail/)
+
+## Commit coalescing follow-up
+
+At eight direct-journal producers, the optional 80 µs yielding window increased average group size from 4.11 to 6.44 and raised changed-transaction throughput from 3,907 to 5,129/s. Client p99 moved from 2.576 to 2.303 ms. In an unprofiled process probe, CPU per changed transaction increased 7.0%. Default admission remains immediate. The full report includes buffered variance, mixed traffic, lower producer counts, and the discarded parked-wait experiment. [Commit latency report](TRANSACTION_LATENCY_ANALYSIS.md#bounded-group-coalescing) · [Raw runs](../benchmarks/raw/commit-coalescing/)

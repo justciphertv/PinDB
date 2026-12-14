@@ -79,3 +79,30 @@ Client results also varied with profiling. The trace-enabled direct runs measure
 A trial removed the first staging fork in a group. In four-request drains, direct median staging moved from 92.8 to 95.8 µs and buffered staging moved from 95.7 to 94.5 µs. Client throughput and p99 improved in those separate runs, while the measured staging effect varied by group size and journal mode. The change was reverted. The raw archive preserves both candidate and control runs.
 
 Windows validation passed 168 default tests, 169 direct-journal tests, 169 all-features tests, and four lifetime doctests. The new test verifies that an undrained diagnostics channel cannot block durable commits and that a no-op leaves all persistence phases absent. Formatting and warnings-denied Clippy passed, including Linux x86-64, Linux ARM64, and macOS ARM64 cross-target checks.
+
+## Bounded group coalescing
+
+Engine revision `342bb66` adds a short opt-in yielding window at database construction. The default writer drains ready requests immediately. The comparison starts at `bc8d8aa`. When the first empty poll follows at least two requests, the worker yields and probes the FIFO again until the target window expires. The first maintenance barrier ends collection and stays next in queue. A single ready request commits immediately. The group cap, separate WAL records, journal barrier and response ordering still apply. The API limits the requested window to 250 µs. Scheduling can extend measured formation time beyond the target.
+
+On Windows x86-64 with the same 16,384-row dataset and eight synchronous producers, the final alternating repeat measured the following. Each row is the median of 50 client trials per mode and setting. Group size is averaged over the corresponding trace. Formation p99 pools worker groups. [Raw evidence](../benchmarks/raw/commit-coalescing/) · [Reproduction](benchmarking.md#commit-coalescing)
+
+| Journal | Requested window | Changed tx/s | Client p99 | Mean writes/group | Group formation p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Direct | Immediate | 3,907 | 2.576 ms | 4.11 | 1.2 µs |
+| Direct | 80 µs | 5,129 | 2.303 ms | 6.44 | 84.6 µs |
+| Direct | 200 µs | 4,716 | 2.361 ms | 6.51 | 202.3 µs |
+| Buffered | Immediate | 978 | 19.195 ms | 4.10 | 1.8 µs |
+| Buffered | 80 µs | 724 | 20.530 ms | 6.34 | 86.6 µs |
+| Buffered | 200 µs | 357 | 44.109 ms | 6.17 | 215.2 µs |
+
+The direct 80 µs repeat raised throughput by 31.3% and lowered p99 by 10.6%. The WAL sync itself did not get faster. Mean group size rose 56.7%, so fewer barriers served the same number of independently logged transactions. In the 90/10 direct mixed repeat, overall throughput rose from 39,125 to 43,645 operations/s and combined p99 moved from 2.435 to 2.447 ms. The 100-trial unprofiled process probe measured 106.67 µs of process CPU per changed transaction for immediate draining and 114.18 µs for 80 µs, including fixture and rotation work. The yielding loop may consume CPU while waiting.
+
+The first buffered screen favored 80 µs at eight writers, moving from 2,515 to 3,753 tx/s and from 4.065 to 2.960 ms p99. The buffered confirmation later encountered long persistence stalls and reversed that outcome. Buffered WAL sync p99 ranged from 21.86 to 76.25 ms across the three settings in that confirmation, and increasing the coalescing window did not stabilize it. In the separate buffered 90/10 repeat, the 80 µs window moved overall throughput from 23,645 to 29,749 operations/s and combined p99 from 3.933 to 3.618 ms. The process CPU probe for buffered writes moved from 126.20 to 147.24 µs per changed transaction.
+
+The one-producer screen saw essentially equal throughput with the 80 µs option in both journal modes. At two producers, throughput moved from 1,262 to 1,249 tx/s direct and 713 to 708 tx/s buffered. At 16 producers, the screening throughput moved from 6,348 to 8,271 tx/s direct and 4,141 to 6,188 tx/s buffered. These width checks were shorter than the eight-producer confirmation. The CPU cost and journal variability warrant keeping immediate admission as the default.
+
+An experimental parked wait used the same eligibility and an 80 µs timeout. Formation p99 reached 14.78 ms direct and 14.34 ms buffered on this host, and eight-writer client p99 reached about 16.5 ms in both modes. The parked variant was dropped. This result concerns the observed Windows scheduler behavior. The archived patch reproduces the experimental flag.
+
+New tests cover preserving the first maintenance barrier and rejecting a window above 250 µs. Existing commit visibility and modeled recovery coverage continued to pass. All timings use the storage-level shared manager. Adaptive tuning across platforms and latency under externally paced arrivals remain unmeasured.
+
+Windows passed 170 default tests, 171 direct-journal tests, 171 all-features tests, and four compile-fail doctests. Formatting and warnings-denied Clippy passed, including cross-target checks for Linux x86-64, Linux ARM64, and macOS ARM64. The parked patch was applied in a disposable checkout and its two targeted policy tests passed.

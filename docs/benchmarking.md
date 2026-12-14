@@ -122,3 +122,15 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 ```
 
 Compare client trials by taking the median throughput and median trial p99. For same-group attribution pool the recorded groups, rank by queue maximum plus service, and inspect the slowest 1% and their immediately preceding groups within each trial. The queue and service columns are worker-side measurements. [Raw evidence](../benchmarks/raw/shared-commit-tail/)
+
+## Commit coalescing
+
+The profiled client CSV goes to stdout and drain samples go to stderr. Compare the same journal mode and writer count. Alternate the run order and take medians over client trials. The `formation_ns` column starts when the coordinator dequeues the first request. The window starts only at the first eligible empty poll.
+
+```sh
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --transactions --readers 8 --transaction-mix 100 --trials 25 --transaction-profile
+cargo run --release -p pincore --example pinbench --locked --offline --features windows-direct-journal -- --transactions --readers 8 --transaction-mix 100 --trials 25 --transaction-profile --transaction-coalesce-us 80
+cargo run --release -p pincore --example pinbench --locked --offline -- --transactions --readers 8 --transaction-mix 10 --trials 3 --transaction-profile --transaction-coalesce-us 80
+```
+
+For the Windows CPU probe, omit `--transaction-profile`, use 100 trials, and wrap the release benchmark with `benchmarks/measure-windows.py`. Divide process user plus kernel time by the measured changed-transaction count. This includes fixture creation and WAL rotation. For the discarded parked comparison, apply the [archived experiment patch](../benchmarks/raw/commit-coalescing/parked-experiment.patch) with `git apply --unidiff-zero` in a disposable checkout. Build the release example and use `--transaction-park-us 80`. The matching yielding flag in that experiment is `--transaction-yield-us 80`. [Raw traces](../benchmarks/raw/commit-coalescing/)

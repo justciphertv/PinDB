@@ -1,0 +1,5 @@
+backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns
+transactional,historical_point,1,91731,128,64,2000,436800,200,200,200,5200,,,,,,,,,200
+retained_pages,accounted_history_bytes,history_full,checkpoint_ns,historical_page_reads,retained_after_drop,explicit_gc_entries,reclaim_ns,bytes_after_gc,wal_bytes,reopen_ns
+transactional,pinned_writer,1,91731,128,64,488,410553600,753900,1163700,2030100,4746700,,,,,,,,,4746700
+488,4187040,true,3310200,2001,456,912,642700,0,1919156,21333800

@@ -1,0 +1,131 @@
+--- a/crates/pincore/src/database.rs
++++ b/crates/pincore/src/database.rs
+@@ -14 +14 @@
+-        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
++        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel},
+@@ -172,0 +173,19 @@
++/// Experimental group formation options. The selected window is a target
++/// elapsed time from the first empty poll. A scheduled wakeup may exceed it.
++#[derive(Clone, Copy, Debug, Default)]
++pub enum CommitCoalescing {
++    #[default]
++    Immediate,
++    Yield(Duration),
++    Park(Duration),
++}
++
++impl CommitCoalescing {
++    fn window(self) -> Duration {
++        match self {
++            Self::Immediate => Duration::ZERO,
++            Self::Yield(window) | Self::Park(window) => window,
++        }
++    }
++}
++
+@@ -237 +256 @@
+-        Self::start(tree, config, None, Duration::ZERO)
++        Self::start(tree, config, None, CommitCoalescing::Immediate)
+@@ -247,8 +266,5 @@
+-        Self::start(tree, config, Some(samples), Duration::ZERO)
+-    }
+-
+-    /// Enables a short yielding window after the immediate drain has found
+-    /// at least two requests. The worker polls until the target elapsed window
+-    /// or until it encounters a maintenance barrier or reaches the group cap.
+-    /// The maximum configurable window is 250 microseconds. OS scheduling can
+-    /// stretch the observed time beyond the requested window.
++        Self::start(tree, config, Some(samples), CommitCoalescing::Immediate)
++    }
++
++    /// Experiments with a short coalescing window after an immediate drain
++    /// has already found at least two requests. One request commits immediately.
+@@ -258 +274 @@
+-        window: Duration,
++        coalescing: CommitCoalescing,
+@@ -261 +277 @@
+-        Self::start(tree, config, samples, window)
++        Self::start(tree, config, samples, coalescing)
+@@ -268 +284 @@
+-        window: Duration,
++        coalescing: CommitCoalescing,
+@@ -271 +287 @@
+-        if window > Duration::from_micros(250) {
++        if coalescing.window() > Duration::from_micros(250) {
+@@ -308 +324 @@
+-                    window,
++                    coalescing,
+@@ -941 +957 @@
+-    window: Duration,
++    coalescing: CommitCoalescing,
+@@ -950 +966 @@
+-                barrier = drain_group(&pending, &mut group, window);
++                barrier = drain_group(&pending, &mut group, coalescing);
+@@ -1020 +1036 @@
+-    window: Duration,
++    coalescing: CommitCoalescing,
+@@ -1022,0 +1039 @@
++    let window = coalescing.window();
+@@ -1029 +1046,2 @@
+-                if idle.elapsed() >= window {
++                let remaining = window.saturating_sub(idle.elapsed());
++                if remaining.is_zero() {
+@@ -1032,2 +1050,11 @@
+-                thread::yield_now();
+-                continue;
++                match coalescing {
++                    CommitCoalescing::Park(_) => match pending.recv_timeout(remaining) {
++                        Ok(command) => command,
++                        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
++                    },
++                    CommitCoalescing::Yield(_) => {
++                        thread::yield_now();
++                        continue;
++                    }
++                    CommitCoalescing::Immediate => break,
++                }
+--- a/crates/pincore/examples/pinbench.rs
++++ b/crates/pincore/examples/pinbench.rs
+@@ -25 +25 @@
+-    database::{CommitGroupSample, Database, DatabaseError, TransactionConfig},
++    database::{CommitCoalescing, CommitGroupSample, Database, DatabaseError, TransactionConfig},
+@@ -574 +574 @@
+-    coalescing: std::time::Duration,
++    coalescing: CommitCoalescing,
+@@ -1448 +1448 @@
+-    let mut coalescing = std::time::Duration::ZERO;
++    let mut coalescing = CommitCoalescing::Immediate;
+@@ -1474,0 +1475,11 @@
++            Some("--transaction-profile") => transaction_profile = true,
++            Some("--transaction-yield-us") if matches!(coalescing, CommitCoalescing::Immediate) => {
++                coalescing = CommitCoalescing::Yield(std::time::Duration::from_micros(u64::from(
++                    numeric_argument(&mut args)?,
++                )));
++            }
++            Some("--transaction-park-us") if matches!(coalescing, CommitCoalescing::Immediate) => {
++                coalescing = CommitCoalescing::Park(std::time::Duration::from_micros(u64::from(
++                    numeric_argument(&mut args)?,
++                )));
++            }
+@@ -1476,5 +1486,0 @@
+-            Some("--transaction-profile") => transaction_profile = true,
+-            Some("--transaction-coalesce-us") if coalescing.is_zero() => {
+-                coalescing =
+-                    std::time::Duration::from_micros(u64::from(numeric_argument(&mut args)?));
+-            }
+@@ -1579 +1585,2 @@
+-        || ((transaction_profile || !coalescing.is_zero()) && transaction_mix.is_none())
++        || ((transaction_profile || !matches!(coalescing, CommitCoalescing::Immediate))
++            && transaction_mix.is_none())
+--- a/crates/pincore/src/database/tests.rs
++++ b/crates/pincore/src/database/tests.rs
+@@ -716 +716,5 @@
+-    for window in [Duration::ZERO, Duration::from_micros(200)] {
++    for window in [
++        CommitCoalescing::Immediate,
++        CommitCoalescing::Yield(Duration::from_micros(200)),
++        CommitCoalescing::Park(Duration::from_micros(80)),
++    ] {
+@@ -742 +746 @@
+-        Duration::from_micros(251),
++        CommitCoalescing::Yield(Duration::from_micros(251)),

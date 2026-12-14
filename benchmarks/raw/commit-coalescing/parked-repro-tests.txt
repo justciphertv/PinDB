@@ -1,0 +1,10 @@
+   Compiling pindb-types v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-group-window-1797216129407\parked-repro\crates\pindb-types)
+   Compiling pincore v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-group-window-1797216129407\parked-repro\crates\pincore)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.98s
+     Running unittests src\lib.rs (target\debug\deps\pincore-c3f054d8604c8e51.exe)
+
+running 2 tests
+test database::tests::coalescing_stops_at_the_first_maintenance_barrier ... ok
+test database::tests::coalescing_rejects_windows_above_the_configured_ceiling ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 158 filtered out; finished in 0.03s
