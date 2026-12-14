@@ -305,6 +305,7 @@ fn submit(db: &Database, edit: WriteTransaction) -> Receiver<Result<CommitReceip
         snapshot: edit.read.pager,
         id: edit.id,
         writes: edit.writes,
+        checked: edit.checked,
         reply,
         submitted: None,
     }))
@@ -709,6 +710,7 @@ fn coalescing_stops_at_the_first_maintenance_barrier() {
             snapshot: edit.read.pager,
             id: edit.id,
             writes: edit.writes,
+            checked: edit.checked,
             reply: sync_channel(1).0,
             submitted: None,
         }

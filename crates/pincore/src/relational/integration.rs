@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+use super::*;
+use crate::{
+    database::{Database, DatabaseError, TransactionConfig},
+    file_pages::tests::TempFile,
+    wal::WalIdentity,
+    wal_file::{WalPosition, WalStart},
+};
+use std::ops::Bound::{Excluded, Included, Unbounded};
+
+fn files() -> (TempFile, TempFile, WalStart) {
+    let tree = TempFile::new();
+    let mut wal = TempFile::new();
+    wal.track_extra(wal.path.with_file_name("pages.pin.boundary"));
+    wal.track_extra(wal.path.with_file_name("pages.pin.alternate"));
+    (
+        tree,
+        wal,
+        WalStart {
+            identity: WalIdentity {
+                database_id: [17; 16],
+                epoch: 1,
+            },
+            position: WalPosition {
+                first_lsn: 1,
+                commit_sequence: 1,
+            },
+        },
+    )
+}
+
+fn definition() -> TableDefinition {
+    TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("name", DataType::Text),
+        ],
+        vec![0],
+    )
+    .unwrap()
+}
+
+fn database(tree: &TempFile, wal: &TempFile, start: WalStart) -> RelationalDatabase {
+    RelationalDatabase::create(
+        &tree.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap()
+}
+
+fn setup(db: &RelationalDatabase) {
+    let mut tx = db.begin_write().unwrap();
+    tx.create_schema("app").unwrap();
+    tx.create_table("app", "items", definition()).unwrap();
+    tx.create_table("public", "items", definition()).unwrap();
+    tx.open_table("app", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(1), ValueRef::Text("old")])
+        .unwrap();
+    tx.open_table("public", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(1), ValueRef::Text("other")])
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn catalog_bootstrap_reopens_and_does_not_reinitialize_raw_storage() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    let raw = Database::create(&tree.path, &wal.path, 256, start, config).unwrap();
+    raw.shutdown().unwrap();
+    assert!(matches!(
+        RelationalDatabase::open(&tree.path, &wal.path, 256, start, config),
+        Err(Error::RawDatabase)
+    ));
+    assert!(RelationalDatabase::create(&tree.path, &wal.path, 256, start, config).is_err());
+
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    db.shutdown().unwrap();
+    let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let read = db.begin_read().unwrap();
+    let mut schemas = Vec::new();
+    read.visit_schemas(|name, id| {
+        schemas.push((name.to_owned(), id.get()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(schemas, vec![("app".into(), 2), ("public".into(), 1)]);
+    let mut tables = Vec::new();
+    read.visit_tables("app", |name, id| {
+        tables.push((name.to_owned(), id.get()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(tables, vec![("items".into(), 3)]);
+    assert_eq!(
+        read.open_table("app", "items")
+            .unwrap()
+            .get(&[ValueRef::Int64(1)])
+            .unwrap()
+            .unwrap()[1],
+        Value::Text("old".into())
+    );
+}
+
+#[test]
+fn concurrent_ddl_and_dml_preserve_historical_schema() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let old = db.begin_read().unwrap();
+    let table = old.open_table("app", "items").unwrap();
+    let id = table.definition().id();
+    let mut stale = db.begin_write().unwrap();
+    stale
+        .open_table("app", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(2), ValueRef::Text("stale")])
+        .unwrap();
+    let mut ddl = db.begin_write().unwrap();
+    ddl.add_column(
+        "app",
+        "items",
+        Column::new("size", DataType::Int16).with_default(Value::Int16(7)),
+    )
+    .unwrap();
+    ddl.rename_table("app", "items", "renamed").unwrap();
+    ddl.commit().unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(Error::Storage(DatabaseError::Conflict))
+    ));
+    db.checkpoint().unwrap();
+
+    let now = db.begin_read().unwrap();
+    assert!(matches!(
+        now.open_table("app", "items"),
+        Err(Error::NotFound)
+    ));
+    let renamed = now.open_table("app", "renamed").unwrap();
+    assert_eq!(renamed.definition().id(), id);
+    assert_eq!(renamed.definition().layout().schema_version(), 2);
+    let fields = renamed.get(&[ValueRef::Int64(1)]).unwrap().unwrap();
+    assert_eq!(
+        fields,
+        vec![Value::Int64(1), Value::Text("old".into()), Value::Int16(7)]
+    );
+    assert_eq!(table.get(&[ValueRef::Int64(1)]).unwrap().unwrap().len(), 2);
+
+    let mut dropper = db.begin_write().unwrap();
+    assert_eq!(dropper.drop_table("app", "renamed").unwrap(), id);
+    dropper
+        .create_table("app", "renamed", definition())
+        .unwrap();
+    dropper.commit().unwrap();
+    let mut cleanup = db.begin_write().unwrap();
+    assert_eq!(cleanup.dropped_tables(None, 8).unwrap(), vec![id]);
+    assert_eq!(cleanup.purge_dropped(id, 8).unwrap(), 1);
+    assert_eq!(cleanup.purge_dropped(id, 8).unwrap(), 0);
+    cleanup.commit().unwrap();
+    db.checkpoint().unwrap();
+    assert_eq!(
+        renamed.get(&[ValueRef::Int64(1)]).unwrap().unwrap()[2],
+        Value::Int16(7)
+    );
+    let live = db.begin_read().unwrap();
+    let recreated = live.open_table("app", "renamed").unwrap();
+    assert_ne!(recreated.definition().id(), id);
+    assert!(recreated.get(&[ValueRef::Int64(1)]).unwrap().is_none());
+    assert!(matches!(
+        recreated.with_key(
+            &renamed.prepare_key(&[ValueRef::Int64(1)]).unwrap(),
+            |_| Ok(())
+        ),
+        Err(Error::InvalidDefinition(_))
+    ));
+    let unaffected = live.open_table("public", "items").unwrap();
+    let mut scan = unaffected.scan(Unbounded, Unbounded).unwrap();
+    assert_eq!(
+        scan.next_row().unwrap().unwrap().get(1).unwrap(),
+        ValueRef::Text("other")
+    );
+    assert!(scan.next_row().unwrap().is_none());
+}
+
+#[test]
+fn row_conflicts_are_granular_and_catalog_conflicts_are_atomic() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let mut a = db.begin_write().unwrap();
+    let mut b = db.begin_write().unwrap();
+    let mut c = db.begin_write().unwrap();
+    a.open_table("app", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(2), ValueRef::Text("a")])
+        .unwrap();
+    b.open_table("app", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(3), ValueRef::Text("b")])
+        .unwrap();
+    c.open_table("app", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(2), ValueRef::Text("c")])
+        .unwrap();
+    let before = db.begin_read().unwrap();
+    assert!(
+        before
+            .open_table("app", "items")
+            .unwrap()
+            .get(&[ValueRef::Int64(2)])
+            .unwrap()
+            .is_none()
+    );
+    a.commit().unwrap();
+    b.commit().unwrap();
+    assert!(matches!(
+        c.commit(),
+        Err(Error::Storage(DatabaseError::Conflict))
+    ));
+    let mut a = db.begin_write().unwrap();
+    let mut b = db.begin_write().unwrap();
+    a.create_table("app", "unique_name", definition()).unwrap();
+    b.create_table("app", "unique_name", definition()).unwrap();
+    a.commit().unwrap();
+    assert!(matches!(
+        b.commit(),
+        Err(Error::Storage(DatabaseError::Conflict))
+    ));
+}
+
+#[test]
+fn savepoints_and_failed_batches_leave_no_partial_changes() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let mut tx = db.begin_write().unwrap();
+    let result: Result<()> = tx.with_savepoint(|tx| {
+        tx.create_table("public", "rolled_back", definition())?;
+        tx.open_table("public", "items")?
+            .delete(&[ValueRef::Int64(1)])?;
+        Err(Error::NotFound)
+    });
+    assert!(matches!(result, Err(Error::NotFound)));
+    assert!(matches!(
+        tx.open_table("public", "rolled_back"),
+        Err(Error::NotFound)
+    ));
+    let mut table = tx.open_table("public", "items").unwrap();
+    let new = [ValueRef::Int64(-1), ValueRef::Text("new")];
+    let duplicate = [ValueRef::Int64(1), ValueRef::Text("duplicate")];
+    assert!(matches!(
+        table.insert_batch([new.as_slice(), duplicate.as_slice()]),
+        Err(Error::DuplicateKey)
+    ));
+    assert!(table.get(&new[..1]).unwrap().is_none());
+    table.update(&[ValueRef::Int64(1)], &new).unwrap();
+    assert_eq!(
+        table
+            .range(
+                Included(&[ValueRef::Int64(-1)]),
+                Excluded(&[ValueRef::Int64(1)]),
+                8
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(table.get(&[ValueRef::Int64(1)]).unwrap().is_none());
+    tx.rollback();
+    let read = db.begin_read().unwrap();
+    assert!(
+        read.open_table("public", "items")
+            .unwrap()
+            .get(&[ValueRef::Int64(1)])
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn retained_wal_recovers_torn_tree_with_catalog_and_cross_table_writes() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let mut tx = db.begin_write().unwrap();
+    tx.rename_table("app", "items", "renamed").unwrap();
+    tx.open_table("app", "renamed")
+        .unwrap()
+        .insert(&[ValueRef::Int64(38), ValueRef::Text("A")])
+        .unwrap();
+    tx.open_table("public", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(38), ValueRef::Text("B")])
+        .unwrap();
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tree.path)
+        .unwrap();
+    file.seek(SeekFrom::Start(crate::format::PAGE_SIZE as u64 + 127))
+        .unwrap();
+    file.write_all(&[0xba; 512]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let db = RelationalDatabase::open(
+        &tree.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let read = db.begin_read().unwrap();
+    assert!(matches!(
+        read.open_table("app", "items"),
+        Err(Error::NotFound)
+    ));
+    for (schema, table, label) in [("app", "renamed", "A"), ("public", "items", "B")] {
+        assert_eq!(
+            read.open_table(schema, table)
+                .unwrap()
+                .get(&[ValueRef::Int64(38)])
+                .unwrap()
+                .unwrap()[1],
+            Value::Text(label.into())
+        );
+    }
+}
+
+#[test]
+fn unsupported_catalog_version_and_corrupt_descriptor_are_explicit() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    db.shutdown().unwrap();
+    let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let mut tx = raw.begin_write().unwrap();
+    tx.put(&catalog::object_key(catalog::TABLE_TAG, 3), &[1, 2])
+        .unwrap();
+    tx.commit().unwrap();
+    raw.shutdown().unwrap();
+    let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    assert!(matches!(
+        db.begin_read().unwrap().open_table("app", "items"),
+        Err(Error::Corrupt(_))
+    ));
+    db.shutdown().unwrap();
+    let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let mut tx = raw.begin_write().unwrap();
+    let mut marker = catalog::meta(start.identity.database_id, 5);
+    marker[4] = 2;
+    tx.put(catalog::META, &marker).unwrap();
+    tx.commit().unwrap();
+    raw.shutdown().unwrap();
+    assert!(matches!(
+        RelationalDatabase::open(&tree.path, &wal.path, 256, start, config),
+        Err(Error::UnsupportedFormat(2))
+    ));
+}
+
+#[test]
+fn composite_keys_preserve_tuple_order_and_namespace_boundaries() {
+    use super::{TableId, key};
+    let def = TableDefinition::new(
+        vec![
+            Column::new("a", DataType::Int64),
+            Column::new("b", DataType::Blob),
+            Column::new("c", DataType::Text),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+    let mut state = 1234_u64;
+    let mut draw = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        state >> 32
+    };
+    let mut tuples = vec![(i64::MIN, vec![], ""), (i64::MAX, vec![0, 255], "é")];
+    for _ in 0..4000 {
+        let number = (draw() % 7) as i64 - 3;
+        let data = (0..draw() % 4)
+            .map(|_| [0, 1, 255][(draw() % 3) as usize])
+            .collect();
+        let text = ["", "\0", "a", "a\0", "aé"][(draw() % 5) as usize];
+        tuples.push((number, data, text));
+    }
+    tuples.sort();
+    let keys: Vec<_> = tuples
+        .iter()
+        .map(|(number, bytes, text)| {
+            key::encode(
+                TableId(2),
+                [0; 16],
+                &def,
+                [
+                    ValueRef::Int64(*number),
+                    ValueRef::Blob(bytes),
+                    ValueRef::Text(text),
+                ]
+                .into_iter()
+                .map(Ok),
+            )
+            .unwrap()
+        })
+        .collect();
+    for (values, keys) in tuples.windows(2).zip(keys.windows(2)) {
+        assert_eq!(
+            values[0].cmp(&values[1]),
+            keys[0].as_bytes().cmp(keys[1].as_bytes())
+        );
+    }
+    assert!(keys.last().unwrap().as_bytes() < key::fence(TableId(2)).as_slice());
+    assert_eq!(key::fence(TableId(2)), key::prefix(TableId(3)));
+}

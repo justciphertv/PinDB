@@ -7,10 +7,18 @@ use std::fmt;
 
 use crate::database::DatabaseError;
 
+mod catalog;
+mod database;
+mod key;
 mod row;
 mod types;
+mod write;
+pub use catalog::{SchemaId, Table};
+pub use database::{ReadTable, RelationalDatabase, RelationalRead, RowCursor};
+pub use key::{PrimaryKey, TableId};
 pub use row::{RowLayout, RowRef};
 pub use types::{Column, DataType, TableDefinition, Value, ValueRef};
+pub use write::{RelationalWrite, WriteTable};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -86,3 +94,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod integration;

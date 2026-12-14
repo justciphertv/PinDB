@@ -337,6 +337,7 @@ impl Database {
             read,
             id,
             writes: BTreeMap::new(),
+            checked: BTreeSet::new(),
             bytes: 0,
         })
     }
@@ -711,13 +712,14 @@ impl TreePager for SnapshotPager {
     }
 }
 
-type Writes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+pub(crate) type Writes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// A private key overlay on a registered read snapshot. Commit consumes it.
 pub struct WriteTransaction {
     read: ReadTransaction,
     id: u64,
     writes: Writes,
+    checked: BTreeSet<Vec<u8>>,
     bytes: usize,
 }
 
@@ -744,7 +746,7 @@ impl WriteTransaction {
             return Err(DatabaseError::WriteLimit);
         }
         let prior = self.writes.get(key);
-        if prior.is_none() && self.writes.len() >= config.max_write_keys {
+        if prior.is_none() && self.writes.len() + self.checked.len() >= config.max_write_keys {
             return Err(DatabaseError::WriteLimit);
         }
         let old = prior.map_or(0, |value| key.len() + value.as_ref().map_or(0, Vec::len));
@@ -755,6 +757,45 @@ impl WriteTransaction {
             return Err(DatabaseError::WriteLimit);
         }
         self.writes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Atomically stages a bounded relational operation and its catalog dependency.
+    pub(crate) fn apply(
+        &mut self,
+        writes: Writes,
+        check: Option<Vec<u8>>,
+    ) -> Result<(), DatabaseError> {
+        let config = self.read.shared.config;
+        let check = check.filter(|key| !self.checked.contains(key));
+        let mut bytes = self.bytes;
+        let mut count = self.writes.len() + self.checked.len();
+        if let Some(key) = &check {
+            bytes = bytes
+                .checked_add(key.len())
+                .ok_or(DatabaseError::WriteLimit)?;
+            count += 1;
+        }
+        for (key, value) in &writes {
+            let len = value.as_ref().map_or(0, Vec::len);
+            if key.len() > MAX_KEY_SIZE || len > MAX_VALUE_SIZE {
+                return Err(DatabaseError::WriteLimit);
+            }
+            if let Some(old) = self.writes.get(key) {
+                bytes -= key.len() + old.as_ref().map_or(0, Vec::len);
+            } else {
+                count += 1;
+            }
+            bytes = bytes
+                .checked_add(key.len() + len)
+                .ok_or(DatabaseError::WriteLimit)?;
+        }
+        if bytes > config.max_write_bytes || count > config.max_write_keys {
+            return Err(DatabaseError::WriteLimit);
+        }
+        self.writes.extend(writes);
+        self.checked.extend(check);
         self.bytes = bytes;
         Ok(())
     }
@@ -828,7 +869,7 @@ impl WriteTransaction {
 
     /// Opens a savepoint. Dropping it restores the bounded write overlay.
     pub fn savepoint(&mut self) -> WriteSavepoint<'_> {
-        let original = Some((self.writes.clone(), self.bytes));
+        let original = Some((self.writes.clone(), self.checked.clone(), self.bytes));
         WriteSavepoint {
             transaction: self,
             original,
@@ -855,7 +896,11 @@ impl WriteTransaction {
 
     pub fn commit(self) -> Result<CommitReceipt, DatabaseError> {
         let Self {
-            read, id, writes, ..
+            read,
+            id,
+            writes,
+            checked,
+            ..
         } = self;
         let ReadTransaction { pager, shared } = read;
         let db = Database { shared };
@@ -864,6 +909,7 @@ impl WriteTransaction {
             snapshot: pager,
             id,
             writes,
+            checked,
             reply,
             submitted: db.shared.profiled.then(Instant::now),
         }))?;
@@ -876,10 +922,14 @@ impl WriteTransaction {
 /// A single private rollback boundary borrowing its write transaction.
 pub struct WriteSavepoint<'a> {
     transaction: &'a mut WriteTransaction,
-    original: Option<(Writes, usize)>,
+    original: Option<(Writes, BTreeSet<Vec<u8>>, usize)>,
 }
 
 impl WriteSavepoint<'_> {
+    pub(crate) fn transaction_mut(&mut self) -> &mut WriteTransaction {
+        self.transaction
+    }
+
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), DatabaseError> {
         self.transaction.put(key, value)
     }
@@ -911,8 +961,9 @@ impl WriteSavepoint<'_> {
 
 impl Drop for WriteSavepoint<'_> {
     fn drop(&mut self) {
-        if let Some((writes, bytes)) = self.original.take() {
+        if let Some((writes, checked, bytes)) = self.original.take() {
             self.transaction.writes = writes;
+            self.transaction.checked = checked;
             self.transaction.bytes = bytes;
         }
     }
@@ -922,6 +973,7 @@ struct WriteRequest {
     snapshot: SnapshotPager,
     id: u64,
     writes: Writes,
+    checked: BTreeSet<Vec<u8>>,
     reply: SyncSender<Result<CommitReceipt, DatabaseError>>,
     submitted: Option<Instant>,
 }
@@ -1076,7 +1128,7 @@ fn select_requests(read: &ReadState, group: &[WriteRequest]) -> Result<Vec<usize
     let mut earlier = BTreeSet::new();
     let mut selected = Vec::new();
     for (index, request) in group.iter().enumerate() {
-        let conflict = request.writes.keys().any(|key| {
+        let conflict = request.writes.keys().chain(&request.checked).any(|key| {
             earlier.contains(key.as_slice())
                 || state
                     .keys

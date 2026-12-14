@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+use std::{ops::Bound, path::Path};
+
+use super::catalog::{self, META, NAME_TAG, PUBLIC, SCHEMA_TAG};
+use super::{Error, PrimaryKey, Result, RowRef, SchemaId, Table, Value, ValueRef, key};
+use crate::database::{Database, ReadCursor, ReadTransaction, TransactionConfig, TransactionStats};
+use crate::wal_file::{WalCheckpoint, WalStart};
+
+/// A shared database with a persistent relational catalog.
+#[derive(Clone)]
+pub struct RelationalDatabase {
+    storage: Database,
+    identity: [u8; 16],
+    config: TransactionConfig,
+}
+
+impl RelationalDatabase {
+    /// Creates new storage and commits its catalog in one durable transaction.
+    pub fn create(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+    ) -> Result<Self> {
+        let identity = start.identity.database_id;
+        let storage = Database::create(tree, wal, max_pages, start, config)?;
+        let mut bootstrap = storage.begin_write()?;
+        bootstrap.put(META, &catalog::meta(identity, 2))?;
+        bootstrap.put(
+            &catalog::name_key(vec![SCHEMA_TAG], PUBLIC)?,
+            &1_u64.to_le_bytes(),
+        )?;
+        bootstrap.commit()?;
+        Ok(Self {
+            storage,
+            identity,
+            config,
+        })
+    }
+
+    pub fn open(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+    ) -> Result<Self> {
+        Self::verify(
+            Database::open(tree, wal, max_pages, start, config)?,
+            start,
+            config,
+        )
+    }
+
+    /// Opens after repairing a provably unacknowledged WAL tail.
+    pub fn open_repairing_tail(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+    ) -> Result<Self> {
+        Self::verify(
+            Database::open_repairing_tail(tree, wal, max_pages, start, config)?,
+            start,
+            config,
+        )
+    }
+
+    fn verify(storage: Database, start: WalStart, config: TransactionConfig) -> Result<Self> {
+        let identity = start.identity.database_id;
+        let read = storage.begin_read()?;
+        read.with_value(META, |bytes| catalog::next_id(bytes, identity))?
+            .ok_or(Error::RawDatabase)??;
+        match catalog::schema_id(&|k| Ok(read.get(k)?), PUBLIC) {
+            Ok(SchemaId(1)) => {}
+            Ok(_) | Err(Error::NotFound) => return Err(Error::Corrupt("default schema")),
+            Err(error) => return Err(error),
+        }
+        Ok(Self {
+            storage,
+            identity,
+            config,
+        })
+    }
+
+    pub fn identity(&self) -> [u8; 16] {
+        self.identity
+    }
+
+    pub fn begin_read(&self) -> Result<RelationalRead> {
+        Ok(RelationalRead {
+            transaction: self.storage.begin_read()?,
+            identity: self.identity,
+        })
+    }
+
+    pub fn begin_write(&self) -> Result<super::RelationalWrite<'static>> {
+        Ok(super::RelationalWrite::new(
+            self.storage.begin_write()?,
+            self.identity,
+            self.config,
+        ))
+    }
+
+    pub fn checkpoint(&self) -> Result<Option<WalCheckpoint>> {
+        Ok(self.storage.checkpoint()?)
+    }
+
+    pub fn rotate_wal(&self) -> Result<Option<WalStart>> {
+        Ok(self.storage.rotate_wal()?)
+    }
+
+    pub fn stats(&self) -> Result<TransactionStats> {
+        Ok(self.storage.stats()?)
+    }
+
+    pub fn shutdown(self) -> Result<()> {
+        Ok(self.storage.shutdown()?)
+    }
+}
+
+/// A read-only MVCC snapshot. Opened tables reuse a decoded schema in this snapshot.
+pub struct RelationalRead {
+    transaction: ReadTransaction,
+    identity: [u8; 16],
+}
+
+impl RelationalRead {
+    pub fn commit_sequence(&self) -> u64 {
+        self.transaction.commit_sequence()
+    }
+
+    pub fn schema(&self, name: &str) -> Result<SchemaId> {
+        catalog::schema_id(&|k| Ok(self.transaction.get(k)?), name)
+    }
+
+    pub fn open_table(&self, schema: &str, name: &str) -> Result<ReadTable<'_>> {
+        let table = catalog::table(&|k| Ok(self.transaction.get(k)?), schema, name)?;
+        Ok(ReadTable {
+            table,
+            transaction: &self.transaction,
+            identity: self.identity,
+        })
+    }
+
+    /// Visits schemas in name order without accumulating an unbounded list.
+    pub fn visit_schemas(&self, mut visit: impl FnMut(&str, SchemaId) -> Result<()>) -> Result<()> {
+        let mut cursor = self
+            .transaction
+            .scan(Bound::Included(&[SCHEMA_TAG]), Bound::Excluded(&[NAME_TAG]))?;
+        while let Some((key, value)) = cursor.next_entry()? {
+            visit(
+                catalog::catalog_name(&key[1..])?,
+                SchemaId(catalog::id_value(value)?),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Visits table names in one schema's snapshot.
+    pub fn visit_tables(
+        &self,
+        schema: &str,
+        mut visit: impl FnMut(&str, super::TableId) -> Result<()>,
+    ) -> Result<()> {
+        let id = self.schema(schema)?;
+        let start = catalog::object_key(NAME_TAG, id.0);
+        let end = catalog::object_key(
+            NAME_TAG,
+            id.0.checked_add(1)
+                .ok_or(Error::Corrupt("schema identifier"))?,
+        );
+        let mut cursor = self
+            .transaction
+            .scan(Bound::Included(&start), Bound::Excluded(&end))?;
+        while let Some((key, value)) = cursor.next_entry()? {
+            let name = key
+                .get(start.len()..)
+                .ok_or(Error::Corrupt("table name key"))?;
+            visit(
+                catalog::catalog_name(name)?,
+                super::TableId(catalog::id_value(value)?),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub struct ReadTable<'tx> {
+    table: Table,
+    transaction: &'tx ReadTransaction,
+    identity: [u8; 16],
+}
+
+impl ReadTable<'_> {
+    pub fn definition(&self) -> &Table {
+        &self.table
+    }
+
+    pub fn prepare_key(&self, values: &[ValueRef<'_>]) -> Result<PrimaryKey> {
+        key::encode(
+            self.table.id,
+            self.identity,
+            self.table.layout.definition(),
+            values.iter().copied().map(Ok),
+        )
+    }
+
+    pub fn with_row<T>(
+        &self,
+        values: &[ValueRef<'_>],
+        use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.with_key(&self.prepare_key(values)?, use_row)
+    }
+
+    /// Lends a row for the callback while its immutable storage is pinned.
+    ///
+    /// ```compile_fail
+    /// use pincore::relational::{ReadTable, ValueRef};
+    /// fn escape<'a>(table: &'a ReadTable<'_>) -> &'a str {
+    ///     table.with_row(&[ValueRef::Int64(1)], |row| {
+    ///         let ValueRef::Text(text) = row.get(1)? else { unreachable!() };
+    ///         Ok(text)
+    ///     }).unwrap().unwrap()
+    /// }
+    /// ```
+    pub fn with_key<T>(
+        &self,
+        key: &PrimaryKey,
+        use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if key.1 != self.identity || key.0.get(1..9) != Some(&self.table.id.0.to_be_bytes()) {
+            return Err(Error::InvalidDefinition(
+                "primary key belongs to another table",
+            ));
+        }
+        self.transaction
+            .with_value(key.as_bytes(), |value| {
+                use_row(self.table.layout.decode(value)?)
+            })?
+            .transpose()
+    }
+
+    pub fn get(&self, values: &[ValueRef<'_>]) -> Result<Option<Vec<Value>>> {
+        self.with_row(values, |row| row.to_owned())
+    }
+
+    pub fn scan(
+        &self,
+        lower: key::KeyBound<'_>,
+        upper: key::KeyBound<'_>,
+    ) -> Result<RowCursor<'_>> {
+        let (lower, upper) = key::bounds(
+            self.table.id,
+            self.identity,
+            self.table.layout.definition(),
+            lower,
+            upper,
+        )?;
+        Ok(RowCursor {
+            cursor: self
+                .transaction
+                .scan(key::as_slice(&lower), key::as_slice(&upper))?,
+            layout: &self.table.layout,
+        })
+    }
+}
+
+/// A lending cursor over rows in primary-key order.
+pub struct RowCursor<'a> {
+    cursor: ReadCursor<'a>,
+    layout: &'a super::RowLayout,
+}
+
+impl RowCursor<'_> {
+    pub fn next_row(&mut self) -> Result<Option<RowRef<'_>>> {
+        self.cursor
+            .next_entry()?
+            .map(|(_, value)| self.layout.decode(value))
+            .transpose()
+    }
+}
