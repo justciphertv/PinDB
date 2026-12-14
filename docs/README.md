@@ -75,6 +75,18 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 
 ## Performance at a glance
 
+### Latest updates
+
+- **Faster small-table lookups.** Tables with a single INT64 primary key now encode borrowed lookup keys in a stack buffer. Typed lookups at 16,384 rows rose **15.9%**, from 1.94 million/s to **2.25 million/s**. The one-million-row change (+2.1%) was within run-to-run noise.
+- **Projection costs little.** On one shared snapshot, decoded owner projections matched raw point reads: **791,249/s** versus **789,437/s** at one million rows with a 128 MiB pool. Shrinking the pool to 16 MiB cut throughput 8.7× through cache misses, so cache residency rather than row decoding limits large-table reads.
+- **Cache policy comparison.** The new `--relational-cache-compare` mode alternates the direct-mapped and four-way caches within each trial. Four-way was **3–11% faster** when the working set overflowed the pool, but **14.7% slower** on the 64 MiB mixed replay with 37.5% more misses. Direct mapping remains the default.
+- **Typed product and event fixtures.** Products reached **525,621 typed projections/s** and **14.3 million scanned rows/s** at one million rows. Events with composite keys and BLOBs of up to 512 bytes reached **64,586 projections/s**.
+- **Main-file byte attribution.** The one-million-account tree used 70.7 MB across 8,630 pages with 89.25% leaf occupancy. Encoded rows took 39.0 MB, table prefixes 9.0 MB and key fields 8.0 MB. Future layout work should target payload and key size before the split policy.
+
+[Projection and cache profile](RELATIONAL_PROFILE.md) · [Product and event fixtures](RELATIONAL_PERFORMANCE.md#product-and-event-fixtures) · [Paired cache timings](../benchmarks/raw/relational-cache-paired)
+
+### Phase results
+
 Phase 10 measured **1.79 million native account projections/s** and **395,257 32-row ranges/s** at 16,384 rows with a 16 MiB cache budget. SQLite 3.55.0 prepared SQL reached **2.90 million projections/s** and **279,139 ranges/s** on the same fixture. At ten million rows with a 128 MiB budget, PinDB achieved **94,469 projections/s** versus SQLite's **192,279/s**. [Phase 10 benchmark report](RELATIONAL_PERFORMANCE.md)
 
 Phase 9 shared snapshots measured **2.69 million point lookups/s** at 16,384 rows on one reader and **1.26 million/s** at one million rows with a 128 MiB pool in the final repeat. The same report records earlier slower runs, the cache settings, and the storage API versus prepared SQL distinction. [Phase 9 benchmark results](BENCHMARK_RESULTS.md#phase-9-transactional-storage)
@@ -150,7 +162,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 ```
 
-The Phase 10 Windows run passed **182 default tests**, **183 direct-journal tests**, **183 all-features tests**, and **five compile-fail doctests**. Modeled recovery tests cut across catalog bootstrap, WAL append, journal writes, and tree publication. Formatting and Clippy with warnings denied passed. [Validation evidence](RELATIONAL_PERFORMANCE.md#qualification)
+The Phase 10 Windows run passed **182 default tests**, **183 direct-journal tests**, **183 all-features tests**, and **five compile-fail doctests**. Modeled recovery tests cut across catalog bootstrap, WAL append, journal writes, and tree publication. Formatting and Clippy with warnings denied passed. [Validation evidence](RELATIONAL_PERFORMANCE.md#qualification) At revision `83a7213`, the default Windows suite passed **185 tests**, and formatting and warnings-denied Clippy passed.
 
 The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 10 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
 
@@ -163,6 +175,7 @@ PinDB is in active development. The storage and native relational APIs are avail
 - [Relational architecture and catalog](RELATIONAL_ARCHITECTURE.md)
 - [Typed table API and examples](RELATIONAL_API.md)
 - [Phase 10 performance and validation](RELATIONAL_PERFORMANCE.md)
+- [Relational projection, cache policy and storage profile](RELATIONAL_PROFILE.md)
 
 | Resource | Coverage |
 | --- | --- |
@@ -182,7 +195,7 @@ PinDB is in active development. The storage and native relational APIs are avail
 | Development area | Status and next work |
 | --- | --- |
 | Storage engine foundation | **Implemented.** Extend storage limits and preserve format compatibility. |
-| Scalable buffer pool | **In development.** Improve cache misses and evaluate larger working sets. |
+| Scalable buffer pool | **In development.** Paired trials kept direct mapping as the default. Next, reduce misses for working sets larger than the pool. |
 | Write amplification | **In development.** Measure random batches and checkpoint traffic. |
 | Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
 | Transaction isolation | **Implemented for key-value transactions.** Qualify snapshot isolation under sustained histories and integrate with future SQL operators. |
