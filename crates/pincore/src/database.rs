@@ -14,6 +14,7 @@ use std::{
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use pindb_types::{Error, PageGeneration, PageId};
@@ -27,7 +28,9 @@ use crate::{
     format::{PAGE_SIZE, decode_page},
     pager::{PageRef, TreePager},
     wal_file::{WalCheckpoint, WalFileError, WalStart},
-    wal_tree::{MAX_GROUP_COMMITS, WalMutation, WalTree, WalTreeError, WalWriteBatch},
+    wal_tree::{
+        MAX_GROUP_COMMITS, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError, WalWriteBatch,
+    },
 };
 
 mod pins;
@@ -141,6 +144,26 @@ pub struct TransactionStats {
     pub buffer_pool: BufferPoolStats,
 }
 
+/// Worker timings for one drained group. Samples may be dropped if the
+/// diagnostics receiver does not keep up. Unreached persistence phases are absent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommitGroupSample {
+    pub requests: usize,
+    pub first_transaction_id: u64,
+    pub max_queue_wait: Duration,
+    pub service: Duration,
+    /// True when a rejected preparation was retried as individual requests.
+    /// The phase durations then describe only the original attempt.
+    pub retried: bool,
+    pub history_reservation: Duration,
+    pub history_capture: Duration,
+    pub publication_gate_wait: Duration,
+    pub visibility: Duration,
+    /// Includes reclamation triggered by releasing request snapshots.
+    pub pin_release: Duration,
+    pub persistence: WalCommitPhaseTimings,
+}
+
 /// A cloneable handle to a database opened by one transaction coordinator.
 #[derive(Clone)]
 pub struct Database {
@@ -151,6 +174,7 @@ struct Shared {
     read: Arc<ReadState>,
     commands: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<()>>,
+    profiled: bool,
     config: TransactionConfig,
     next_id: AtomicU64,
 }
@@ -203,7 +227,25 @@ impl Database {
     }
 
     /// Transfers exclusive ownership of an initialized or recovered WalTree.
-    pub fn from_tree(mut tree: WalTree, config: TransactionConfig) -> Result<Self, DatabaseError> {
+    pub fn from_tree(tree: WalTree, config: TransactionConfig) -> Result<Self, DatabaseError> {
+        Self::start(tree, config, None)
+    }
+
+    /// Starts a database that sends optional commit timings to a bounded channel.
+    /// The worker never waits for the receiver.
+    pub fn from_tree_profiled(
+        tree: WalTree,
+        config: TransactionConfig,
+        samples: SyncSender<CommitGroupSample>,
+    ) -> Result<Self, DatabaseError> {
+        Self::start(tree, config, Some(samples))
+    }
+
+    fn start(
+        mut tree: WalTree,
+        config: TransactionConfig,
+        samples: Option<SyncSender<CommitGroupSample>>,
+    ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
         let (btree, file, sequence, pages) = tree.shared_read_parts()?;
         let cache = NodeCache::with_config(btree.root(), config.buffer_pool)
@@ -229,15 +271,25 @@ impl Database {
         });
         let (commands, pending) = sync_channel(config.max_pending_writes);
         let worker_read = Arc::clone(&read);
+        let profiled = samples.is_some();
         let worker = thread::Builder::new()
             .name("pincore-transactions".into())
-            .spawn(move || coordinate(tree, &worker_read, pending, config.max_history_bytes))
+            .spawn(move || {
+                coordinate(
+                    tree,
+                    &worker_read,
+                    pending,
+                    config.max_history_bytes,
+                    samples,
+                )
+            })
             .map_err(FilePageError::Io)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 read,
                 commands: Some(commands),
                 worker: Some(worker),
+                profiled,
                 config,
                 next_id: AtomicU64::new(1),
             }),
@@ -788,6 +840,7 @@ impl WriteTransaction {
             id,
             writes,
             reply,
+            submitted: db.shared.profiled.then(Instant::now),
         }))?;
         result
             .recv()
@@ -845,6 +898,7 @@ struct WriteRequest {
     id: u64,
     writes: Writes,
     reply: SyncSender<Result<CommitReceipt, DatabaseError>>,
+    submitted: Option<Instant>,
 }
 
 enum Command {
@@ -858,6 +912,7 @@ fn coordinate(
     read: &ReadState,
     pending: Receiver<Command>,
     history_limit: usize,
+    samples: Option<SyncSender<CommitGroupSample>>,
 ) {
     let mut barrier = None;
     loop {
@@ -875,36 +930,58 @@ fn coordinate(
                         Err(_) => break,
                     }
                 }
-                match commit_group(&mut tree, read, &group, history_limit) {
+                let started = samples.as_ref().map(|_| Instant::now());
+                let mut sample = started.map(|start| CommitGroupSample {
+                    requests: group.len(),
+                    first_transaction_id: group[0].id,
+                    max_queue_wait: group
+                        .iter()
+                        .filter_map(|request| request.submitted)
+                        .map(|submitted| start.saturating_duration_since(submitted))
+                        .max()
+                        .unwrap_or_default(),
+                    ..CommitGroupSample::default()
+                });
+                match commit_group(&mut tree, read, &group, history_limit, sample.as_mut()) {
                     Ok(outcomes) => {
                         for (request, outcome) in group.into_iter().zip(outcomes) {
                             let WriteRequest {
                                 snapshot, reply, ..
                             } = request;
-                            drop(snapshot);
+                            release_snapshot(snapshot, sample.as_mut());
                             let _ = reply.send(outcome);
                         }
                     }
                     Err(error) if group.len() == 1 => {
                         let request = group.pop().expect("single request");
-                        drop(request.snapshot);
+                        release_snapshot(request.snapshot, sample.as_mut());
                         let _ = request.reply.send(Err(error));
                     }
                     Err(_) => {
                         // The failed attempt did not append WAL. Resolve each
                         // accepted request independently in admission order.
+                        if let Some(sample) = &mut sample {
+                            sample.retried = true;
+                        }
                         for request in group {
                             let outcome = commit_group(
                                 &mut tree,
                                 read,
                                 std::slice::from_ref(&request),
                                 history_limit,
+                                None,
                             )
                             .and_then(|mut result| result.pop().expect("single outcome"));
-                            drop(request.snapshot);
+                            release_snapshot(request.snapshot, sample.as_mut());
                             let _ = request.reply.send(outcome);
                         }
                     }
+                }
+                if let (Some(samples), Some(started), Some(mut sample)) =
+                    (&samples, started, sample)
+                {
+                    sample.service = started.elapsed();
+                    let _ = samples.try_send(sample);
                 }
             }
             Some(Command::Checkpoint(reply)) => {
@@ -915,6 +992,16 @@ fn coordinate(
             }
             None => return,
         }
+    }
+}
+
+fn release_snapshot(snapshot: SnapshotPager, sample: Option<&mut CommitGroupSample>) {
+    if let Some(sample) = sample {
+        let start = Instant::now();
+        drop(snapshot);
+        sample.pin_release += start.elapsed();
+    } else {
+        drop(snapshot);
     }
 }
 
@@ -963,7 +1050,9 @@ fn commit_group(
     read: &ReadState,
     group: &[WriteRequest],
     limit: usize,
+    mut sample: Option<&mut CommitGroupSample>,
 ) -> Result<Outcomes, DatabaseError> {
+    let mut clock = sample.as_ref().map(|_| Instant::now());
     let selected = select_requests(read, group)?;
     let mut outcomes: Outcomes = group.iter().map(|_| Err(DatabaseError::Conflict)).collect();
     if selected.is_empty() {
@@ -992,6 +1081,9 @@ fn commit_group(
         .collect();
     let mut sequences = Vec::with_capacity(selected.len());
     let (wal, stage, _) = tree.prepare_shared_group(&batches, |seq| sequences.push(seq))?;
+    if let Some(sample) = &mut sample {
+        sample.persistence.staging = lap(&mut clock);
+    }
     let Some(end) = wal.last_sequence() else {
         for &index in &selected {
             outcomes[index] = Ok(CommitReceipt {
@@ -1020,6 +1112,9 @@ fn commit_group(
     let worst_case =
         key_charge.and_then(|keys| page_count.checked_mul(PAGE_CHARGE)?.checked_add(keys));
     let mut reservation = HistoryReservation::new(read, worst_case, limit, group.len())?;
+    if let Some(sample) = &mut sample {
+        sample.history_reservation = lap(&mut clock);
+    }
 
     let mut before = Vec::new();
     let mut keys = Vec::new();
@@ -1047,7 +1142,12 @@ fn commit_group(
         }
     }
 
-    let persisted = tree.publish_shared_group(wal, stage, |pager, stage| {
+    let mut io = WalCommitPhaseTimings::default();
+    if let Some(sample) = &mut sample {
+        sample.history_capture = lap(&mut clock);
+    }
+    let persist_timings = sample.as_ref().map(|_| &mut io);
+    let persisted = tree.publish_shared_group(wal, stage, persist_timings, |pager, stage| {
         // The physical page write and the visibility switch are indivisible
         // to page resolution and snapshot acquisition. WAL and journal I/O
         // already completed without taking this gate.
@@ -1055,9 +1155,16 @@ fn commit_group(
         let hook = read.publication_hook.lock().unwrap().take();
         #[cfg(test)]
         let fail = hook.is_some_and(|hook| (hook.before)());
+        let mut gate_clock = sample.as_ref().map(|_| Instant::now());
         let mut state = read.write()?;
+        if let Some(sample) = &mut sample {
+            sample.publication_gate_wait = lap(&mut gate_clock);
+        }
         state.cache.invalidate(stage.frames().map(|frame| frame.id));
         let result = pager.publish(stage);
+        if let Some(sample) = &mut sample {
+            sample.persistence.publication = Some(lap(&mut gate_clock));
+        }
         #[cfg(test)]
         let result = result.and_then(|()| {
             if fail {
@@ -1087,8 +1194,16 @@ fn commit_group(
             return Err(error);
         }
         reservation.armed = false;
+        if let Some(sample) = &mut sample {
+            sample.visibility = lap(&mut gate_clock);
+        }
         Ok(())
     });
+    if let Some(sample) = &mut sample {
+        sample.persistence.wal_append = io.wal_append;
+        sample.persistence.wal_sync = io.wal_sync;
+        sample.persistence.journal = io.journal;
+    }
 
     match persisted {
         Ok(()) => {
@@ -1121,6 +1236,12 @@ fn commit_group(
         }
     }
     Ok(outcomes)
+}
+
+fn lap(clock: &mut Option<Instant>) -> Duration {
+    let now = Instant::now();
+    let previous = clock.replace(now).expect("profiling start");
+    now.duration_since(previous)
 }
 
 /// The only writer can reserve at most one pending set. On pressure,

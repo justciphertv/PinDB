@@ -22,7 +22,7 @@ use std::{
 
 use pincore::{
     btree::{BTree, BufferPoolConfig, BufferPoolPolicy, Entry},
-    database::{Database, DatabaseError, TransactionConfig},
+    database::{CommitGroupSample, Database, DatabaseError, TransactionConfig},
     pager::MemoryPager,
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
@@ -570,21 +570,33 @@ fn run_transactions(
     mixed: Option<usize>,
     pressure: bool,
     scenarios: bool,
+    profile: bool,
 ) -> std::result::Result<(), Box<dyn Error>> {
     let files = ScratchDatabase::new()?;
     let (tree, _) = seed_wal(&files, config)?;
-    let db = Database::from_tree(
-        tree,
-        TransactionConfig {
-            buffer_pool: config.buffer_pool.unwrap_or_default(),
-            max_history_bytes: if pressure {
-                4 * 1024 * 1024
-            } else {
-                128 * 1024 * 1024
-            },
-            ..TransactionConfig::default()
+    let transaction_config = TransactionConfig {
+        buffer_pool: config.buffer_pool.unwrap_or_default(),
+        max_history_bytes: if pressure {
+            4 * 1024 * 1024
+        } else {
+            128 * 1024 * 1024
         },
-    )?;
+        ..TransactionConfig::default()
+    };
+    let (db, samples) = if profile {
+        // One drain emits at most one row, and there are at most
+        // lookups.len() drains before the trial's rotation barrier.
+        let (send, receive) = std::sync::mpsc::sync_channel(queries.lookups.len());
+        eprintln!(
+            "trial,requests,first_id,retried,queue_ns,service_ns,staging_ns,reservation_ns,capture_ns,wal_append_ns,wal_sync_ns,journal_ns,gate_wait_ns,tree_publish_ns,visibility_ns,pin_release_ns"
+        );
+        (
+            Database::from_tree_profiled(tree, transaction_config, send)?,
+            Some(receive),
+        )
+    } else {
+        (Database::from_tree(tree, transaction_config)?, None)
+    };
     if pressure {
         return run_version_pressure(db, &files, config);
     }
@@ -639,6 +651,16 @@ fn run_transactions(
                 &timed,
                 None,
             );
+            if let Some(samples) = &samples {
+                db.rotate_wal()?;
+                let mut reported = 0;
+                for sample in samples.try_iter() {
+                    reported += sample.requests;
+                    print_commit_sample(trial, sample);
+                }
+                assert_eq!(reported, writes.into_inner() + conflicts.into_inner());
+                continue;
+            }
             let stats = db.stats()?;
             eprintln!(
                 "{trial},{percent},{},{},{},{},{},{},{}",
@@ -718,6 +740,28 @@ fn run_transactions(
         stats.historical_page_reads
     );
     Ok(())
+}
+
+fn print_commit_sample(trial: usize, sample: CommitGroupSample) {
+    let phases = sample.persistence;
+    eprintln!(
+        "{trial},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        sample.requests,
+        sample.first_transaction_id,
+        sample.retried,
+        sample.max_queue_wait.as_nanos(),
+        sample.service.as_nanos(),
+        phases.staging.as_nanos(),
+        sample.history_reservation.as_nanos(),
+        sample.history_capture.as_nanos(),
+        csv_duration(phases.wal_append),
+        csv_duration(phases.wal_sync),
+        csv_duration(phases.journal),
+        sample.publication_gate_wait.as_nanos(),
+        csv_duration(phases.publication),
+        sample.visibility.as_nanos(),
+        sample.pin_release.as_nanos(),
+    );
 }
 
 fn run_transaction_scenarios(
@@ -1395,6 +1439,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let mut cache_mib = None;
     let mut transaction_mix = None;
     let mut version_pressure = false;
+    let mut transaction_profile = false;
     let mut transaction_scenarios = false;
     let mut queue_profile_limit = None;
     let mut cache_policy = BufferPoolPolicy::Direct;
@@ -1421,6 +1466,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 transaction_mix = Some(numeric_argument(&mut args)? as usize)
             }
             Some("--version-pressure") => version_pressure = true,
+            Some("--transaction-profile") => transaction_profile = true,
             Some("--transaction-scenarios") => transaction_scenarios = true,
             Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
             Some("--storage") if mode.is_none() => mode = Some(Mode::Storage),
@@ -1520,6 +1566,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         || transaction_variants > 1
         || transaction_mix.is_some_and(|percent| percent > 100)
         || (transaction_scenarios && config.rows < 2)
+        || (transaction_profile && transaction_mix.is_none())
     {
         return Err("invalid transaction benchmark options".into());
     }
@@ -1562,9 +1609,11 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         Some(Mode::Queue) => run_queue(config)?,
         Some(Mode::Transactions) => {
             if let Some(percent) = transaction_mix {
-                eprintln!(
-                    "trial,write_percent,reads,writes,conflicts,retained_pages,history_bytes,cache_hits,cache_misses"
-                );
+                if !transaction_profile {
+                    eprintln!(
+                        "trial,write_percent,reads,writes,conflicts,retained_pages,history_bytes,cache_hits,cache_misses"
+                    );
+                }
                 if percent == 100 {
                     config.lookups = config.updates.next_multiple_of(config.readers);
                 }
@@ -1580,6 +1629,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 transaction_mix,
                 version_pressure,
                 transaction_scenarios,
+                transaction_profile,
             )?;
         }
         Some(Mode::Mixed) => run_mixed(config, &queries)?,

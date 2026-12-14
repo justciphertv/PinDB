@@ -139,7 +139,8 @@ pub struct WalCommitPhaseTimings {
     pub wal_sync: Option<Duration>,
     /// Journal flush or direct write-through.
     pub journal: Option<Duration>,
-    /// Writes the prepared tree images. Cache invalidation precedes this span.
+    /// Writes the prepared tree images. The shared coordinator also includes
+    /// invalidating its committed read cache.
     pub publication: Option<Duration>,
 }
 
@@ -929,11 +930,28 @@ impl WalTree {
         &mut self,
         group: PreparedWalGroup,
         stage: PreparedStage,
+        timings: Option<&mut WalCommitPhaseTimings>,
         publish: impl FnOnce(&mut FilePager, PreparedStage) -> Result<(), FilePageError>,
     ) -> Result<(), WalTreeError> {
-        let appended = self.wal.append_group_with_sync(group, File::sync_all);
-        if let Some(commit) = self.require_append(appended)? {
-            self.publish_committed(commit, stage, RecoveryJournal::advance, publish)?;
+        if let Some(timings) = timings {
+            let start = Instant::now();
+            let appended = self
+                .wal
+                .append_group_with_sync(group, |file| timed_sync(file, &mut timings.wal_sync));
+            timings.wal_append = Some(start.elapsed());
+            if let Some(commit) = self.require_append(appended)? {
+                self.publish_committed(
+                    commit,
+                    stage,
+                    |journal, boundary| journal.advance_profiled(boundary, &mut timings.journal),
+                    publish,
+                )?;
+            }
+        } else {
+            let appended = self.wal.append_group_with_sync(group, File::sync_all);
+            if let Some(commit) = self.require_append(appended)? {
+                self.publish_committed(commit, stage, RecoveryJournal::advance, publish)?;
+            }
         }
         Ok(())
     }

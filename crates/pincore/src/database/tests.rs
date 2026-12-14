@@ -306,6 +306,7 @@ fn submit(db: &Database, edit: WriteTransaction) -> Receiver<Result<CommitReceip
         id: edit.id,
         writes: edit.writes,
         reply,
+        submitted: None,
     }))
     .unwrap();
     result
@@ -645,4 +646,48 @@ fn old_snapshot_in_another_shard_blocks_reclamation() {
         db.begin_read().unwrap().get(b"key").unwrap().unwrap(),
         b"new"
     );
+}
+
+#[test]
+fn commit_profile_is_bounded_and_preserves_durable_and_noop_outcomes() {
+    let (main, wal, start) = files();
+    let tree = WalTree::create(&main.path, &wal.path, 256, start).unwrap();
+    let (send, receive) = sync_channel(1);
+    let db = Database::from_tree_profiled(tree, TransactionConfig::default(), send).unwrap();
+
+    let mut first = db.begin_write().unwrap();
+    first.put(b"key", b"first").unwrap();
+    let id = first.transaction_id();
+    assert!(first.commit().unwrap().commit_sequence.is_some());
+
+    // The channel is full while a second write completes.
+    let mut second = db.begin_write().unwrap();
+    second.put(b"key", b"second").unwrap();
+    assert!(second.commit().unwrap().commit_sequence.is_some());
+    db.checkpoint().unwrap();
+    let sample = receive.try_recv().unwrap();
+    assert_eq!(sample.first_transaction_id, id);
+    assert_eq!(sample.requests, 1);
+    assert!(!sample.retried);
+    let phases = sample.persistence;
+    let wal_append = phases.wal_append.unwrap();
+    assert!(phases.wal_sync.unwrap() <= wal_append);
+    let measured = phases.staging
+        + wal_append
+        + phases.journal.unwrap()
+        + phases.publication.unwrap()
+        + sample.visibility
+        + sample.pin_release;
+    assert!(sample.service >= measured);
+    assert!(receive.try_recv().is_err());
+
+    let mut noop = db.begin_write().unwrap();
+    noop.put(b"key", b"second").unwrap();
+    assert!(noop.commit().unwrap().commit_sequence.is_none());
+    db.checkpoint().unwrap();
+    let phases = receive.try_recv().unwrap().persistence;
+    assert!(phases.wal_append.is_none());
+    assert!(phases.wal_sync.is_none());
+    assert!(phases.journal.is_none());
+    assert!(phases.publication.is_none());
 }
