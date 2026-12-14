@@ -1357,6 +1357,16 @@ fn print_storage_phase(
     );
 }
 
+fn capture_tree(source: &std::path::Path, destination: &std::path::Path) -> io::Result<()> {
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    io::copy(&mut input, &mut output)?;
+    Ok(())
+}
+
 fn run_storage(
     config: Config,
     capture: Option<PathBuf>,
@@ -1400,12 +1410,7 @@ fn run_storage(
     assert_eq!(tree.validate()?.entries, capacity);
     if let Some(capture) = capture {
         drop(tree);
-        let mut input = fs::File::open(&files.tree)?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(capture)?;
-        io::copy(&mut input, &mut output)?;
+        capture_tree(&files.tree, &capture)?;
         tree = WalTree::open(&files.tree, &files.wal, capacity, files.start)?;
     }
 
@@ -1631,8 +1636,8 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         }
         return run_storage(config, capture);
     }
-    if capture.is_some() {
-        return Err("--capture-tree requires --storage".into());
+    if capture.is_some() && !matches!(mode, Some(Mode::Relational)) {
+        return Err("--capture-tree requires --storage or --relational".into());
     }
     if (!reads_only
         && matches!(mode, Some(Mode::Wal | Mode::Mixed))
@@ -1651,7 +1656,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         "slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns"
     ));
     match mode {
-        Some(Mode::Relational) => relational::run(config, &queries)?,
+        Some(Mode::Relational) => relational::run(config, &queries, capture)?,
         Some(Mode::RelationalFixtures) => relational_fixtures::run(config, &queries)?,
         Some(Mode::Wal) => run_wal(config, &queries, borrowed, reads_only)?,
         Some(Mode::Queue) => run_queue(config)?,

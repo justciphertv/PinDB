@@ -38,7 +38,11 @@ fn print(config: Config, name: &str, trial: usize, sample: &Trial) {
     );
 }
 
-pub(super) fn run(config: Config, queries: &Workload) -> std::result::Result<(), Box<dyn Error>> {
+pub(super) fn run(
+    config: Config,
+    queries: &Workload,
+    capture: Option<PathBuf>,
+) -> std::result::Result<(), Box<dyn Error>> {
     let files = ScratchDatabase::new()?;
     let max_pages = config.rows.div_ceil(32) as usize + 128;
     let db_config = TransactionConfig {
@@ -80,9 +84,11 @@ pub(super) fn run(config: Config, queries: &Workload) -> std::result::Result<(),
         .map(|key| i64::from(u32::from_be_bytes(*key)))
         .collect();
     let raw_keys;
+    let layout;
     {
         let tx = db.begin_read()?;
         let table = tx.open_table("public", "accounts")?;
+        layout = table.definition().layout().clone();
         raw_keys = ids
             .iter()
             .map(|id| table.prepare_key(&[Int64(*id)]))
@@ -179,9 +185,15 @@ pub(super) fn run(config: Config, queries: &Workload) -> std::result::Result<(),
             );
         }
     }
+    if capture.is_some() {
+        db.checkpoint()?;
+    }
     db.shutdown()?;
+    if let Some(destination) = capture {
+        capture_tree(&files.tree, &destination)?;
+    }
 
-    // Same persisted row bytes and same prepared keys, with decoding removed.
+    // Alternate order to compare decoding against the same warmed snapshot.
     let raw = Database::open(&files.tree, &files.wal, max_pages, start, db_config)?;
     let tx = raw.begin_read()?;
     for key in &raw_keys {
@@ -190,13 +202,39 @@ pub(super) fn run(config: Config, queries: &Workload) -> std::result::Result<(),
         })?;
     }
     for trial in 1..=config.trials {
-        let sample = time_trial(&raw_keys, |key| {
-            tx.with_value(key.as_bytes(), |bytes| {
-                black_box(bytes);
+        let mut variants = [false, true];
+        variants.rotate_left(trial % 2);
+        for decode in variants {
+            let label = if decode {
+                "decoded_projection_same_snapshot"
+            } else {
+                "storage_point_same_fixture"
+            };
+            let before = raw.stats()?.buffer_pool;
+            let sample = time_trial(&raw_keys, |key| {
+                if decode {
+                    tx.with_value(key.as_bytes(), |bytes| {
+                        black_box(layout.decode(bytes)?.get(1)?);
+                        Ok::<_, RelationalError>(())
+                    })?
+                    .transpose()?;
+                } else {
+                    tx.with_value(key.as_bytes(), |bytes| {
+                        black_box(bytes);
+                    })?;
+                }
+                Ok::<_, RelationalError>(())
             })?;
-            Ok::<_, DatabaseError>(())
-        })?;
-        print(config, "storage_point_same_fixture", trial, &sample);
+            let after = raw.stats()?.buffer_pool;
+            eprintln!(
+                "projection_cache,{label},{trial},{},{},{},{}",
+                after.reads.hits - before.reads.hits,
+                after.reads.misses - before.reads.misses,
+                after.leaf_loads - before.leaf_loads,
+                after.internal_loads - before.internal_loads
+            );
+            print(config, label, trial, &sample);
+        }
     }
     Ok(())
 }
