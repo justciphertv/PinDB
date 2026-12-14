@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Typed relational data over the shared PinCore transaction manager.
+
+use std::fmt;
+
+use crate::database::DatabaseError;
+
+mod row;
+mod types;
+pub use row::{RowLayout, RowRef};
+pub use types::{Column, DataType, TableDefinition, Value, ValueRef};
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    Storage(DatabaseError),
+    InvalidName,
+    InvalidDefinition(&'static str),
+    TypeMismatch,
+    NullRequired,
+    IntegerOverflow,
+    FieldCount,
+    ColumnOutOfRange,
+    KeyTooLarge,
+    RowTooLarge,
+    CatalogTooLarge,
+    DuplicateKey,
+    AlreadyExists,
+    NotFound,
+    RawDatabase,
+    Corrupt(&'static str),
+    UnsupportedFormat(u16),
+    IdExhausted,
+    LimitExceeded,
+}
+
+impl From<DatabaseError> for Error {
+    fn from(error: DatabaseError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(error) => error.fmt(f),
+            Self::InvalidName => f.write_str("invalid or reserved identifier"),
+            Self::InvalidDefinition(reason) => write!(f, "invalid definition: {reason}"),
+            Self::Corrupt(reason) => write!(f, "corrupt relational record: {reason}"),
+            Self::UnsupportedFormat(version) => {
+                write!(f, "unsupported relational format {version}")
+            }
+            other => f.write_str(match other {
+                Self::TypeMismatch => "value has the wrong type",
+                Self::NullRequired => "column requires a non-null value",
+                Self::IntegerOverflow => "integer does not fit the requested type",
+                Self::FieldCount => "incorrect row or key field count",
+                Self::ColumnOutOfRange => "column does not exist",
+                Self::KeyTooLarge => "encoded primary key exceeds the storage limit",
+                Self::RowTooLarge => "encoded row exceeds the storage limit",
+                Self::CatalogTooLarge => "encoded definition exceeds the storage limit",
+                Self::DuplicateKey => "primary key already exists",
+                Self::AlreadyExists => "catalog object already exists",
+                Self::NotFound => "relational object or row does not exist",
+                Self::RawDatabase => "relational catalog marker is missing",
+                Self::IdExhausted => "catalog object identifiers exhausted",
+                Self::LimitExceeded => "relational operation exceeds its configured limit",
+                _ => unreachable!(),
+            }),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests;

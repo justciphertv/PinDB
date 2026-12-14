@@ -10,6 +10,7 @@ pub mod file_pages;
 pub mod format;
 pub mod pager;
 pub mod recovery_boundary;
+pub mod relational;
 pub mod slotted;
 pub mod wal;
 mod wal_delta;
