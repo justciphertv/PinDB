@@ -42,3 +42,7 @@ Each compact record requires a full frame in its checkpoint replay suffix as an 
 ## Phase 9 shared transactions
 
 The page, journal and WAL byte layouts are unchanged by the transaction manager. Page generations continue to identify allocation lifetimes. Existing WAL commit sequences supply the shared read visibility boundaries. Historical before-images and conflict metadata are scoped to active handles and require no migration or recovery. Earlier readers can still read the stable full-image format. The existing explicit compatibility restrictions on experimental compact WAL continue to apply. [Shared publication protocol](WAL_ARCHITECTURE.md#shared-transactional-publication)
+
+## Phase 10 relational records
+
+Phase 10 keeps existing page, WAL, and recovery-journal framing. It introduces separately versioned catalog and row payloads inside PinCore records. Relational databases carry a format-1 marker bound to the database identity. Opening a raw database through the relational API requires explicit migration tooling, which remains future work. Older raw engines can still read structurally compatible PinCore files and lack the relational invariants. Operate relational file sets through the typed API. [Catalog layout](CATALOG_ARCHITECTURE.md) · [Rows](ROW_FORMAT.md) · [Keys](KEY_ENCODING.md)

@@ -380,3 +380,7 @@ Same-drain timing separates the current shared writer's commit phases. At eight 
 ## Commit coalescing follow-up
 
 At eight direct-journal producers, the optional 80 µs yielding window increased average group size from 4.11 to 6.44 and raised changed-transaction throughput from 3,907 to 5,129/s. Client p99 moved from 2.576 to 2.303 ms. In an unprofiled process probe, CPU per changed transaction increased 7.0%. Default admission remains immediate. The full report includes buffered variance, mixed traffic, lower producer counts, and the discarded parked-wait experiment. [Commit latency report](TRANSACTION_LATENCY_ANALYSIS.md#bounded-group-coalescing) · [Raw runs](../benchmarks/raw/commit-coalescing/)
+
+## Phase 10 native relational API
+
+PinBench runs typed account rows against PinDB's native Rust API, then reads identical persisted keys through raw shared snapshots. A standalone SQLite build runs prepared SQL over the same logical accounts. See the [full Phase 10 report](RELATIONAL_PERFORMANCE.md) for figures, storage and WAL metrics, and reproduction commands. Historical measurements above retain their original fixtures and durability configurations.

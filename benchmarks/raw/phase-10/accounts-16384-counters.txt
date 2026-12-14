@@ -1,0 +1,8 @@
+fixture,16384,1163264,9178300
+update_wal,100,1,827200
+update_wal,100,2,827200
+update_wal,100,3,827200
+update_wal,100,4,827200
+update_wal,100,5,827200
+update_wal,100,6,827200
+update_wal,100,7,827200

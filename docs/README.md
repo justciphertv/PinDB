@@ -2,7 +2,7 @@
   <img src="branding/banner.svg" alt="PinDB logo" width="880">
 
   <h1>Embedded database infrastructure in Rust</h1>
-  <p>PinDB runs in-process. Its current milestone is PinCore, an ordered key-value storage engine by Hive Foundry LLC.</p>
+  <p>PinDB runs in-process. It provides transactional, typed tables over the PinCore storage engine by Hive Foundry LLC.</p>
 
   <a href="../rust-toolchain.toml"><img src="branding/rust.svg" alt="Pinned Rust 1.98.1"></a>
   <a href="../LICENSE"><img src="branding/license.svg" alt="Mozilla Public License 2.0"></a>
@@ -20,7 +20,7 @@
 
 ## Overview
 
-PinCore is a dependency-free Rust library for local data. It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The SQL layer and public database API are planned.
+PinCore is a dependency-free Rust library for local data. It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. SQL execution is planned. [Relational API](RELATIONAL_API.md)
 
 ## Getting started
 
@@ -50,11 +50,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Use native tables
+
+Create and query typed tables using the [native Rust API example](RELATIONAL_API.md). The same shared transaction owns schema and row changes.
+
 ### Run PinBench
 
 ```sh
 # Borrowed reads from a WAL-backed tree
 cargo run --release -p pincore --example pinbench --locked --offline -- --wal --borrowed --reads-only
+
+# Native table smoke test
+cargo run --release -p pincore --example pinbench --locked --offline -- --relational --smoke
 
 # Commit queue with 1, 2, and 8 producers
 cargo run --release -p pincore --example pinbench --locked --offline -- --queue --smoke
@@ -67,6 +74,8 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 ```
 
 ## Performance at a glance
+
+Phase 10 measured **1.79 million native account projections/s** and **395,257 32-row ranges/s** at 16,384 rows with a 16 MiB cache budget. SQLite 3.55.0 prepared SQL reached **2.90 million projections/s** and **279,139 ranges/s** on the same fixture. At ten million rows with a 128 MiB budget, PinDB achieved **94,469 projections/s** versus SQLite's **192,279/s**. [Phase 10 benchmark report](RELATIONAL_PERFORMANCE.md)
 
 Phase 9 shared snapshots measured **2.69 million point lookups/s** at 16,384 rows on one reader and **1.26 million/s** at one million rows with a 128 MiB pool in the final repeat. The same report records earlier slower runs, the cache settings, and the storage API versus prepared SQL distinction. [Phase 9 benchmark results](BENCHMARK_RESULTS.md#phase-9-transactional-storage)
 
@@ -111,6 +120,8 @@ In the historical runs above, SQLite led point lookup throughput at one million 
   <img src="branding/architecture.svg" width="640" alt="Implemented PinCore paths. Writes enter a bounded queue and group commit stages B+ tree pages. Committed readers use a validated node cache. Both use slotted pages and generation-aware allocation. Commit syncs the WAL, records the journal boundary, then publishes pages. Checkpoint syncs the tree before WAL retirement.">
 </p>
 
+The relational layer stores table definitions and ordered row namespaces in one B+ tree. It validates schema dependencies before commit and resolves historical descriptors through MVCC. [Relational architecture](RELATIONAL_ARCHITECTURE.md)
+
 The shared database handle provides repeatable snapshots and private write transactions over PinCore. Concurrent readers resolve committed page versions while one writer stages and publishes durable groups. A snapshot can remain active through checkpointing and WAL rotation. The SQL compiler, executor, query optimization and language bindings remain in the roadmap. [Architecture specification](pindb.md#4-system-architecture) · [Committed read cache decision](adr/0003-committed-read-cache.md)
 
 ## Capabilities
@@ -124,6 +135,7 @@ The shared database handle provides repeatable snapshots and private write trans
 | Data integrity | Implemented | CRC32C, page identity and generation checks, and structural tree validation. |
 | Performance | Implemented | Bounded node cache, borrowed reads, group commit, and PinBench. |
 | Windows direct journal | Experimental | Opt-in aligned, unbuffered journal writes on Windows. |
+| Native relational API | Implemented | Catalog, typed tables, transactional DDL, binary rows, composite primary keys and range scans. |
 | SQL and query execution | Planned | Parser, planner, executor, and SQL conformance. |
 | Platform support | Unverified | Windows runtime checks passed locally. Linux and macOS cross-target checks passed. Native runtime verification remains open on those platforms. |
 
@@ -138,15 +150,19 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 ```
 
-The Phase 9 Windows run passed **164 default tests**, **165 direct-journal tests**, **165 all-features tests**, and **four compile-fail doctests**. It covers concurrent publication, long-lived snapshots, version reclamation, stale-key conflicts, and modeled recovery of a torn root with compact WAL. Formatting and Clippy with warnings denied also passed. [Validation evidence](BENCHMARK_RESULTS.md#phase-9-validation)
+The Phase 10 Windows run passed **182 default tests**, **183 direct-journal tests**, **183 all-features tests**, and **five compile-fail doctests**. Modeled recovery tests cut across catalog bootstrap, WAL append, journal writes, and tree publication. Formatting and Clippy with warnings denied passed. [Validation evidence](RELATIONAL_PERFORMANCE.md#qualification)
 
-The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 9 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
+The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 10 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
 
 ## Development status
 
-PinDB is in active development. PinCore is available for engineering evaluation. Production deployment should wait for durability and concurrency qualification, a stable compatibility contract, and SQL conformance testing.
+PinDB is in active development. The storage and native relational APIs are available for engineering evaluation. Production deployment should wait for durability and concurrency qualification, a stable compatibility contract, and SQL conformance testing.
 
 ## Documentation
+
+- [Relational architecture and catalog](RELATIONAL_ARCHITECTURE.md)
+- [Typed table API and examples](RELATIONAL_API.md)
+- [Phase 10 performance and validation](RELATIONAL_PERFORMANCE.md)
 
 | Resource | Coverage |
 | --- | --- |
@@ -170,9 +186,10 @@ PinDB is in active development. PinCore is available for engineering evaluation.
 | Write amplification | **In development.** Measure random batches and checkpoint traffic. |
 | Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
 | Transaction isolation | **Implemented for key-value transactions.** Qualify snapshot isolation under sustained histories and integrate with future SQL operators. |
+| Relational foundation | **Implemented.** Native tables, typed data, and snapshot-visible schema changes. |
 | SQL execution and query optimization | **Planned.** Build parsing, planning, execution, and conformance coverage. |
 | Production qualification | **Unverified.** Expand recovery, compatibility, and platform validation. |
-| Developer ecosystem | **Planned.** Develop the public API, tooling, and language bindings. |
+| Developer ecosystem | **Planned.** Stabilize the native API and develop tooling and language bindings. |
 
 ## Security
 

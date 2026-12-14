@@ -63,3 +63,13 @@ The first 4 MiB sweep hit a full system drive. The repeated run used fresh scrat
 - Compared immediate drains with short yielding and parked windows under concurrent durable writers. The controlled direct-journal repeat favored an 80 µs yielding window. Enabled it as an opt-in construction option with immediate draining as the default.
 - Rejected an 80 µs parked wait after the measured formation tail reached about 15 ms. Archived its standalone reproduction patch.
 - Measured CPU, mixed traffic, and low-width behavior. Preserved FIFO maintenance barriers and per-transaction WAL records. [Results](TRANSACTION_LATENCY_ANALYSIS.md#bounded-group-coalescing)
+
+## Phase 10 relational foundation
+
+| Revision | Change | Evidence |
+| --- | --- | --- |
+| `1b0f803` | Starting Phase 9 checkpoint | Archived raw and snapshot baselines |
+| `c46556e` | Native value validation and versioned binary rows | Round trips, malformed frames, bounds, floats and projection |
+| `5590208` | Namespaced catalog, DDL, typed CRUD and schema validation | Stale DML rejection, rollback, historical schema and torn-page replay |
+
+The shared tree and immutable table descriptors reuse existing storage and avoid catalog lookup on every row access. Prepared primary keys avoid key encoding per operation. A separate tree per table, eager row migration and a process-wide metadata cache were evaluated as designs and deferred. [Performance and limitations](RELATIONAL_PERFORMANCE.md)

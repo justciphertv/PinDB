@@ -29,3 +29,7 @@ An active transaction can read and stage changes privately. Dropping it or calli
 A write ID is unique within its manager lifetime. The logical WAL ID used by new shared-manager commits is assigned from the persisted commit sequence. Opening a tree derives visibility from the recovery journal. No new persisted counters are required. Checked counters report exhaustion. Page generations belong to allocation lifetimes and remain independent of commit ordering.
 
 [Public API](TRANSACTION_API.md) · [Isolation](TRANSACTION_ISOLATION.md) · [Publication and recovery](WAL_ARCHITECTURE.md)
+
+## Relational schema dependencies
+
+Relational writes stage row mutations and an exact catalog descriptor dependency. Accepted group members contribute written keys to the set checked by later group members. Dependency keys use the same snapshot-age validation as writes and do not become writes or history entries themselves. This retains independent row writers within one table and rejects DML that would publish after an incompatible DDL observed only in its old snapshot. Dependencies count toward overlay limits and are restored with savepoints. [Schema management](SCHEMA_MANAGEMENT.md)

@@ -145,6 +145,8 @@ The baseline supports one owning process per database file set, many connections
 
 ## 4. System architecture
 
+Phase 10 implements the native relational API over PinCore's shared tree and transaction manager. Typed rows, catalog records, and primary keys have explicit relational formats. The diagrams below also describe future SQL and product layers. [Relational architecture](RELATIONAL_ARCHITECTURE.md) · [Native API](RELATIONAL_API.md)
+
 ```text
 Applications (Rust / C ABI / optional language bindings)
 PinCLI                              PinStudio

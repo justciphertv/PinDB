@@ -1,0 +1,13 @@
+Engine source 5590208
+Validation and PinBench source c80a779
+Baseline 1b0f803
+
+Windows 10.0.26200 x86-64
+Intel Core i9-9900K, 16 logical CPUs, 25,105,420 KiB visible RAM
+C: NTFS, INTEL SSDPEKNW010T8 NVMe
+Rust 1.98.1 (48a229cea 2026-09-01), LLVM 22.1.8, x86_64-pc-windows-msvc
+Standalone SQLite 3.55.0, source identity in sqlite-accounts-*-counters.txt
+
+Runtime verification ran on Windows. WSL2 start failed with HCS_E_HYPERV_NOT_INSTALLED.
+Linux x86-64, Linux ARM64, and macOS ARM64 received cross-target Clippy checks only.
+The docs/RELATIONAL_API.md Rust example compiled against the workspace with cargo check.

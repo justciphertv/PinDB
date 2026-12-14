@@ -1,0 +1,3 @@
+sampled_peak_working_set_bytes,8671232
+last_sampled_cpu_seconds,0.265625
+wal_size_after_updates,5751232

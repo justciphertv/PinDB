@@ -134,3 +134,32 @@ cargo run --release -p pincore --example pinbench --locked --offline -- --transa
 ```
 
 For the Windows CPU probe, omit `--transaction-profile`, use 100 trials, and wrap the release benchmark with `benchmarks/measure-windows.py`. Divide process user plus kernel time by the measured changed-transaction count. This includes fixture creation and WAL rotation. For the discarded parked comparison, apply the [archived experiment patch](../benchmarks/raw/commit-coalescing/parked-experiment.patch) with `git apply --unidiff-zero` in a disposable checkout. Build the release example and use `--transaction-park-us 80`. The matching yielding flag in that experiment is `--transaction-yield-us 80`. [Raw traces](../benchmarks/raw/commit-coalescing/)
+
+## Phase 10 typed table workload
+
+From the repository root, direct stdout to a CSV and stderr to a separate counters file. Use 16 MiB for 16,384 and 100,000 rows and 128 MiB for the one-million and ten-million runs. The smaller runs used seven trials and the larger ones used three.
+
+```powershell
+cargo build --release -p pincore --example pinbench --locked --offline
+target/release/examples/pinbench.exe --relational --rows 16384 --cache-mib 16 --seed-batch-rows 1024 --trials 7
+target/release/examples/pinbench.exe --relational --rows 16384 --cache-mib 16 --seed-batch-rows 1024 --trials 5 --readers 8
+target/release/examples/pinbench.exe --relational --rows 1000000 --cache-mib 128 --seed-batch-rows 1024 --trials 3
+```
+
+Set `PINBENCH_WORK_DIR` to a directory on the measured volume. SQLite requires a fresh database path. Build the Windows C harness from a Visual Studio x64 developer command prompt. Set `SQLITE_SDK` to a directory containing the standalone import library and make the corresponding DLL available beside the executable. Windows SDK declarations can link to the standalone import library. With a standalone header, define `PINBENCH_STANDALONE_SQLITE` and add the header directory to the compiler include paths.
+
+```bat
+cl /nologo /O2 /W4 /WX /std:c17 benchmarks\sqlite-reference.c "%SQLITE_SDK%\sqlite3.lib" /Fe:sqlite-reference.exe
+set PINBENCH_SQLITE_CACHE_KIB=16384
+sqlite-reference.exe --relational C:\temp\fresh-accounts-reference.db 16384
+```
+
+Run the Phase 9 comparison commands on both revisions to reproduce the existing-path samples. Run them separately from the typed fixture.
+
+```powershell
+target/release/examples/pinbench.exe --wal --borrowed --reads-only
+target/release/examples/pinbench.exe --transactions
+target/release/examples/pinbench.exe --transactions --transaction-mix 100 --readers 8 --trials 11
+```
+
+The archived evidence includes fixture size and final checkpoint timing, resulting WAL length, per-trial latency distributions, and process CPU time snapshots. [Phase 10 data](../benchmarks/raw/phase-10) · [Performance report](RELATIONAL_PERFORMANCE.md)
