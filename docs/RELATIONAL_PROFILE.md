@@ -107,6 +107,8 @@ Four alternating baseline/format-2 process pairs ran at 16 MiB with one trial ea
 
 Pool misses on the same-snapshot replay fell from 16,183 to 15,203 (−6.1%), and leaf loads fell from 15,516 to 14,692. The open-table regression, about 240 ns per open, comes from computing the elided-column offsets when the layout is built. Durable updates are dominated by fsync and are unchanged within noise. [Raw A/B runs](../benchmarks/raw/row-format-v2)
 
+The A/B work directory was on a USB-attached 12 TB hard drive, so its durable-update latency (about 75 ms p50) reflects that device's flush cost, not the commit path. Each commit issues two flushes, one for the WAL and one for the recovery journal. On 2026-12-13 the same build ran the 100,000-row fixture twice per drive. Durable updates measured 1.49 and 1.50 ms p50 (2.22 and 2.14 ms p99) on the internal NVMe SSD, and 66.7 and 74.7 ms p50 on the USB hard drive. The SSD result matches the 1.37–1.63 ms p50 range in the Phase 10 runs. Compare durable latency only between runs on the same device.
+
 ## Reproduction
 
 Run from the repository root using a new output path for each capture. PinBench writes timings to stdout and fixture, WAL and projection-cache counters to stderr. Counter fields are `workload,trial,hits,misses,leaf_loads,internal_loads`. Only the density CSV is archived from the captured database.
