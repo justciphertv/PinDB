@@ -1601,7 +1601,8 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     if !warmup && (!matches!(mode, Some(Mode::Wal)) || config.trials != 1 || !reads_only) {
         return Err("--cold-engine-cache requires --wal --reads-only and one trial".into());
     }
-    if ((borrowed || reads_only) && !matches!(mode, Some(Mode::Wal)))
+    if (borrowed && !matches!(mode, Some(Mode::Wal)))
+        || (reads_only && !matches!(mode, Some(Mode::Wal | Mode::Relational)))
         || (readers != 1
             && !matches!(
                 mode,
@@ -1656,7 +1657,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         "slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns"
     ));
     match mode {
-        Some(Mode::Relational) => relational::run(config, &queries, capture)?,
+        Some(Mode::Relational) => relational::run(config, &queries, capture, reads_only)?,
         Some(Mode::RelationalFixtures) => relational_fixtures::run(config, &queries)?,
         Some(Mode::Wal) => run_wal(config, &queries, borrowed, reads_only)?,
         Some(Mode::Queue) => run_queue(config)?,

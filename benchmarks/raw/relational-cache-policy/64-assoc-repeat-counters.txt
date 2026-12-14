@@ -1,0 +1,12 @@
+fixture,1000000,70696960,15974600
+projection_pool,Associative,8065,66796842
+projection_cache,decoded_projection_same_snapshot,1,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,1,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,2,38259,1741,1741,0
+projection_cache,decoded_projection_same_snapshot,2,38259,1741,1741,0
+projection_cache,decoded_projection_same_snapshot,3,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,3,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,4,38259,1741,1741,0
+projection_cache,decoded_projection_same_snapshot,4,38259,1741,1741,0
+projection_cache,decoded_projection_same_snapshot,5,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,5,38259,1741,1741,0

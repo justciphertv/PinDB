@@ -1,0 +1,16 @@
+fixture,1000000,70696960,30369700
+update_wal,100,1,827200
+update_wal,100,2,827200
+update_wal,100,3,827200
+update_wal,100,4,827200
+update_wal,100,5,827200
+projection_cache,decoded_projection_same_snapshot,1,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,1,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,2,38259,1741,1741,0
+projection_cache,decoded_projection_same_snapshot,2,38259,1741,1741,0
+projection_cache,decoded_projection_same_snapshot,3,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,3,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,4,38259,1741,1741,0
+projection_cache,decoded_projection_same_snapshot,4,38259,1741,1741,0
+projection_cache,decoded_projection_same_snapshot,5,38259,1741,1741,0
+projection_cache,storage_point_same_fixture,5,38259,1741,1741,0

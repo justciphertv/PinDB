@@ -42,6 +42,7 @@ pub(super) fn run(
     config: Config,
     queries: &Workload,
     capture: Option<PathBuf>,
+    reads_only: bool,
 ) -> std::result::Result<(), Box<dyn Error>> {
     let files = ScratchDatabase::new()?;
     let max_pages = config.rows.div_ceil(32) as usize + 128;
@@ -148,41 +149,24 @@ pub(super) fn run(
         }
     }
 
-    let changes: Vec<_> = (0..config.updates.min(config.rows as usize))
-        .map(|i| 2 * i as i64)
-        .collect();
-    for trial in 1..=config.trials {
-        let baseline = fs::metadata(&files.wal)?.len()
-            + fs::metadata(files.wal.with_file_name("wal.alternate"))?.len();
-        let sample = time_trial(&changes, |id| {
-            let mut tx = db.begin_write()?;
-            tx.open_table("public", "accounts")?
-                .update(&[Int64(*id)], &row(*id, 10_000 + trial as i64))?;
-            tx.commit()?;
-            Ok::<_, RelationalError>(())
-        })?;
-        let after = fs::metadata(&files.wal)?.len()
-            + fs::metadata(files.wal.with_file_name("wal.alternate"))?.len();
-        eprintln!(
-            "update_wal,{},{trial},{}",
-            changes.len(),
-            after.saturating_sub(baseline)
-        );
-        print(config, "durable_update", trial, &sample);
+    if !reads_only {
+        run_updates(&db, config, &files)?;
     }
     if config.readers > 1 {
-        let writers = config.readers.min(changes.len());
+        let writers = config.readers.min(config.updates).min(config.rows as usize);
         for trial in 1..=config.trials {
             let (reads, _) = concurrent(&db, config, &ids, 0)?;
             print(config, "concurrent_projection", trial, &reads);
-            let (reads, writes) = concurrent(&db, config, &ids, writers)?;
-            print(config, "mixed_projection", trial, &reads);
-            print(
-                config,
-                "mixed_commit",
-                trial,
-                &writes.expect("writers configured"),
-            );
+            if !reads_only {
+                let (reads, writes) = concurrent(&db, config, &ids, writers)?;
+                print(config, "mixed_projection", trial, &reads);
+                print(
+                    config,
+                    "mixed_commit",
+                    trial,
+                    &writes.expect("writers configured"),
+                );
+            }
         }
     }
     if capture.is_some() {
@@ -195,6 +179,11 @@ pub(super) fn run(
 
     // Alternate order to compare decoding against the same warmed snapshot.
     let raw = Database::open(&files.tree, &files.wal, max_pages, start, db_config)?;
+    let pool = raw.stats()?.buffer_pool;
+    eprintln!(
+        "projection_pool,{:?},{},{}",
+        db_config.buffer_pool.policy, pool.capacity_pages, pool.accounted_capacity_bytes
+    );
     let tx = raw.begin_read()?;
     for key in &raw_keys {
         tx.with_value(key.as_bytes(), |bytes| {
@@ -235,6 +224,36 @@ pub(super) fn run(
             );
             print(config, label, trial, &sample);
         }
+    }
+    Ok(())
+}
+
+fn run_updates(
+    db: &RelationalDatabase,
+    config: Config,
+    files: &ScratchDatabase,
+) -> std::result::Result<(), Box<dyn Error>> {
+    let changes: Vec<_> = (0..config.updates.min(config.rows as usize))
+        .map(|i| 2 * i as i64)
+        .collect();
+    for trial in 1..=config.trials {
+        let baseline = fs::metadata(&files.wal)?.len()
+            + fs::metadata(files.wal.with_file_name("wal.alternate"))?.len();
+        let sample = time_trial(&changes, |id| {
+            let mut tx = db.begin_write()?;
+            tx.open_table("public", "accounts")?
+                .update(&[Int64(*id)], &row(*id, 10_000 + trial as i64))?;
+            tx.commit()?;
+            Ok::<_, RelationalError>(())
+        })?;
+        let after = fs::metadata(&files.wal)?.len()
+            + fs::metadata(files.wal.with_file_name("wal.alternate"))?.len();
+        eprintln!(
+            "update_wal,{},{trial},{}",
+            changes.len(),
+            after.saturating_sub(baseline)
+        );
+        print(config, "durable_update", trial, &sample);
     }
     Ok(())
 }

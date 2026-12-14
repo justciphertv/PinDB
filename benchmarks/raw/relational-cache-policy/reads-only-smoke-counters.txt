@@ -1,0 +1,4 @@
+fixture,128,16384,5223200
+projection_pool,Direct,513,4251178
+projection_cache,decoded_projection_same_snapshot,1,0,0,0,0
+projection_cache,storage_point_same_fixture,1,0,0,0,0

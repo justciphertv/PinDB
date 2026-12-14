@@ -16,6 +16,7 @@ def analyze(path, size, relational=False):
                   leaf_key_bytes=0, leaf_value_bytes=0, interior_key_bytes=0,
                   child_ref_bytes=0, contiguous_free_bytes=0, fragmented_bytes=0)
     occupancy = []
+    leaf_free = interior_free = 0
     relation = dict(catalog_entries=0, catalog_leaf_key_bytes=0,
                     catalog_leaf_value_bytes=0, row_entries=0,
                     row_namespace_bytes=0, row_primary_key_bytes=0, row_value_bytes=0)
@@ -60,19 +61,25 @@ def analyze(path, size, relational=False):
                 assert kind == 2
                 counts["interior_key_bytes"] += key_bytes
                 counts["child_ref_bytes"] += length - key_bytes - 2
-        counts["contiguous_free_bytes"] += heap - (8 + 4 * slots)
+        free_bytes = heap - (8 + 4 * slots)
+        counts["contiguous_free_bytes"] += free_bytes
         counts["fragmented_bytes"] += len(area) - heap - live
         if kind == 1:
             counts["entries"] += slots
             counts["leaf_pages"] += 1
+            leaf_free += free_bytes
             occupancy.append((live + 4 * slots) / capacity)
         else:
             counts["interior_pages"] += 1
+            interior_free += free_bytes
     counts["fixed_node_bytes"] = 64 * (counts["leaf_pages"] + counts["interior_pages"])
     counts["binding_bytes"] = size
     counts["free_slot_bytes"] = counts["free_pages"] * size
     accounted = sum(value for key, value in counts.items() if key.endswith("_bytes") and key != "tree_file_bytes")
     assert accounted == file_bytes, (accounted, file_bytes)
+    # These subtotals are already included in contiguous_free_bytes.
+    counts.update(leaf_contiguous_free_bytes=leaf_free,
+                  interior_contiguous_free_bytes=interior_free)
     if relational:
         if not marker:
             raise ValueError("expected a revision-1 relational catalog marker")
