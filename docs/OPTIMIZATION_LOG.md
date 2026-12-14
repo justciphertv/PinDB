@@ -73,3 +73,7 @@ The first 4 MiB sweep hit a full system drive. The repeated run used fresh scrat
 | `5590208` | Namespaced catalog, DDL, typed CRUD and schema validation | Stale DML rejection, rollback, historical schema and torn-page replay |
 
 The shared tree and immutable table descriptors reuse existing storage and avoid catalog lookup on every row access. Prepared primary keys avoid key encoding per operation. A separate tree per table, eager row migration and a process-wide metadata cache were evaluated as designs and deferred. [Performance and limitations](RELATIONAL_PERFORMANCE.md)
+
+## Relational profile follow-up
+
+Paired snapshot reads found that pool capacity dominated decoded projection on the million-account fixture. The same fixture attributed 17 MB to leaf row keys and measured 89.25% mean leaf occupancy. Single-INT64 typed lookup now avoids a heap allocation and improved the 16,384-row test 15.9%. The file format stays unchanged. [Method and evidence](RELATIONAL_PROFILE.md)

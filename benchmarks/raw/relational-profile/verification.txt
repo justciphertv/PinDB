@@ -1,0 +1,440 @@
+    Checking pindb-types v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-profile-1797222633615\crates\pindb-types)
+    Checking pincore v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-profile-1797222633615\crates\pincore)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.28s
+   Compiling pindb-types v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-profile-1797222633615\crates\pindb-types)
+   Compiling pincore v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-profile-1797222633615\crates\pincore)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.03s
+     Running unittests src\lib.rs (target\debug\deps\pincore-c3f054d8604c8e51.exe)
+
+running 173 tests
+test btree::tests::borrowing_defers_when_the_replacement_separator_overflows ... ok
+test btree::tests::empty_tree_reads_nothing_and_validates ... ok
+test btree::tests::buffer_pool_respects_capacity_and_preserves_a_pinned_page ... ok
+test btree::tests::enforces_documented_key_and_value_limits ... ok
+test btree::tests::insert_upserts_and_delete_returns_previous_values ... ok
+test btree::tests::delete_with_a_corrupt_sibling_leaves_the_record_intact ... ok
+test btree::tests::deleting_a_nonfinal_entry_skips_unrelated_leaves ... ok
+test btree::tests::leaf_merge_accounts_for_every_byte_and_slot ... ok
+test btree::tests::concurrent_buffer_pool_misses_share_one_page_read ... ok
+test btree::tests::last_delete_reclaims_preexisting_empty_leaves ... ok
+test btree::tests::root_split_uses_reclaimed_slots ... ok
+test btree::tests::interior_root_counts_inserts_replacements_and_deletes ... ok
+test btree::tests::full_interior_sibling_can_lend_in_either_direction ... ok
+test btree::tests::cache_collision_keeps_the_root_resident ... ok
+test btree::tests::pager_exhaustion_fails_before_modifying_the_tree ... ok
+test btree::tests::file_tree_readers_share_the_cursor_safely ... ok
+test btree::tests::corrupt_nodes_are_reported_not_trusted ... ok
+test btree::tests::file_tree_mutation_errors_invalidate_only_after_a_write ... ok
+test btree::tests::file_tree_rejects_allocated_pages_outside_the_tree ... ok
+test btree::tests::file_tree_rejects_impossible_height_before_descending ... ok
+test btree::tests::range_scans_honor_inclusive_exclusive_and_inverted_bounds ... ok
+test database::tests::coalescing_stops_at_the_first_maintenance_barrier ... ok
+test btree::tests::streaming_scan_validates_rows_without_admitting_cold_siblings ... ok
+test btree::tests::scans_stay_correct_across_emptied_leaves ... ok
+test database::tests::borrowed_point_can_reenter_writer_without_invalidating_its_bytes ... ok
+test database::tests::dependency_checks_preserve_group_order_without_claiming_the_dependency_key ... ok
+test database::tests::concurrent_admission_enforces_the_exact_configured_limit ... ok
+test database::tests::coalescing_rejects_windows_above_the_configured_ceiling ... ok
+test btree::tests::splits_leaves_and_interiors_and_grows_the_root_in_place ... ok
+test database::tests::commit_profile_is_bounded_and_preserves_durable_and_noop_outcomes ... ok
+test database::tests::bounded_history_rejects_before_wal_and_releases_after_last_old_reader ... ok
+test database::tests::old_snapshot_in_another_shard_blocks_reclamation ... ok
+test file_pager::tests::fork_shares_unchanged_images_and_isolates_writes ... ok
+test database::tests::oversized_reservation_pauses_only_new_snapshots_without_external_pins ... ok
+test database::tests::first_committer_wins_even_through_aba_but_disjoint_writes_can_skew ... ok
+test database::tests::short_snapshot_registration_and_release_do_not_take_the_history_gate ... ok
+test file_pager::tests::read_with_checks_generation_in_file_and_private_stage ... ok
+test file_pager::tests::stage_limit_invalidates_partial_tree_mutations ... ok
+test file_pager::tests::stage_reuses_freed_slots_with_one_final_frame_per_id ... ok
+test file_pages::tests::failed_append_does_not_publish_a_page_and_requires_reopen ... ok
+test database::tests::savepoint_rollback_and_ordered_overlay_keep_private_writes ... ok
+test file_pager::tests::staged_tree_drain_exports_tombstones_accepted_by_the_wal ... ok
+test file_pages::tests::positioned_reader_retries_short_and_interrupted_reads ... ok
+test file_pages::tests::reopening_detects_a_torn_overwrite_even_when_length_is_aligned ... ok
+test file_pages::tests::short_and_interrupted_transfers_are_retried_and_sync_errors_stop_access ... ok
+test file_pages::tests::truncated_files_and_checksum_failures_are_reported ... ok
+test file_pager::tests::exhausted_slots_are_retired_across_reopen ... ok
+test file_pager::tests::reopen_rejects_bad_images_and_capacity_below_physical_slots ... ok
+test btree::tests::file_tree_reopens_and_reuses_pages_after_deletion ... ok
+test format::tests::crc32c_matches_standard_check_value ... ok
+test file_pager::tests::staged_root_split_reads_its_updates_and_leaves_the_file_unchanged ... ok
+test format::tests::decoder_rejects_bad_lengths_and_stale_identity ... ok
+test format::tests::decoder_rejects_corrupt_header_payload_and_padding ... ok
+test format::tests::free_slots_require_empty_payload_and_a_nonzero_generation ... ok
+test format::tests::page_handles_empty_and_full_payloads ... ok
+test format::tests::page_round_trips_with_pinned_geometry ... ok
+test pager::tests::exhausted_slot_is_retired_without_blocking_other_allocations ... ok
+test pager::tests::failed_allocation_keeps_the_free_list_intact ... ok
+test database::tests::durable_publication_failure_is_unknown_and_recovers_without_versions ... ok
+test pager::tests::failures_preserve_existing_pages_and_available_slots ... ok
+test pager::tests::freed_pages_reject_access_and_double_free ... ok
+test pager::tests::freed_slots_are_reused_last_in_first_out_with_a_new_generation ... ok
+test database::tests::snapshot_during_durable_group_observes_only_whole_publications ... ok
+test pager::tests::writes_and_frees_reject_a_corrupt_page ... ok
+test pager::tests::pager_allocates_reads_and_rewrites_pages_independently ... ok
+test file_pager::tests::reopening_rebuilds_free_slots_in_identifier_order ... ok
+test file_pages::tests::file_is_exclusively_locked_and_pages_reopen_at_stable_offsets ... ok
+test pager::tests::rejects_missing_pages_and_impossible_reservations ... ok
+test pager::tests::stale_references_never_reach_reused_pages ... ok
+test pager::tests::capacity_counts_live_pages_so_reuse_keeps_the_pager_bounded ... ok
+test file_pages::tests::lock_excludes_a_separate_process ... ok
+test format::tests::crc32c_matches_bitwise_reference_across_chunks_and_split_updates ... ok
+test database::tests::snapshots_isolate_updates_and_checkpoints ... ok
+test file_pager::tests::freed_slots_and_new_generations_survive_reopen ... ok
+test format::tests::runtime_crc_matches_portable_for_unaligned_incremental_input ... ok
+test relational::integration::composite_keys_preserve_tuple_order_and_namespace_boundaries ... ok
+test recovery_boundary::tests::boundary_is_empty_initially_and_survives_reopen ... ok
+test relational::tests::malformed_rows_and_native_values ... ok
+test relational::tests::type_and_row_contract ... ok
+test slotted::tests::compaction_preserves_order_and_scrubs_free_space ... ok
+test slotted::tests::decoder_rejects_corrupt_headers_and_directories ... ok
+test slotted::tests::decoder_rejects_every_single_bit_flip_in_header_and_directory ... ok
+test slotted::tests::delete_creates_fragments_that_insert_reclaims_by_compaction ... ok
+test slotted::tests::insert_get_and_encoded_layout ... ok
+test slotted::tests::new_area_has_pinned_empty_layout ... ok
+test recovery_boundary::tests::valid_slots_with_conflicting_generations_are_rejected ... ok
+test recovery_boundary::tests::interrupted_update_preserves_the_preceding_boundary ... ok
+test slotted::tests::records_that_do_not_fit_leave_the_page_unchanged ... ok
+test slotted::tests::update_in_place_shrinks_and_relocates_growth ... ok
+test wal::tests::commit_marker_rejects_a_different_valid_image_for_the_same_slot ... ok
+test wal::tests::encoder_rejects_invalid_order_identity_and_lsn_range ... ok
+test wal::tests::committed_batched_images_round_trip_and_leave_following_bytes ... ok
+test wal::tests::invalid_complete_records_are_corruption ... ok
+test wal::tests::malformed_complete_headers_and_frames_fail_even_at_the_tail ... ok
+test wal_delta::tests::compact_frame_rejects_missing_wrong_and_malformed_anchors ... ok
+test slotted::tests::random_operations_match_a_vector_model ... ok
+test wal::tests::every_proper_prefix_of_a_valid_batch_is_incomplete ... ok
+test wal_file::tests::ambiguous_checkpoint_sync_and_all_partial_records_fail_closed ... ok
+test wal_file::tests::failed_sync_leaves_an_unknown_commit_and_blocks_the_writer ... ok
+test database::tests::compact_wal_recovers_torn_root_without_snapshot_history ... ok
+test wal_file::tests::partial_append_poisoning_keeps_the_untrusted_tail ... ok
+test recovery_boundary::tests::recorded_boundary_rejects_an_older_valid_wal_prefix ... ok
+test wal_file::tests::final_representable_commit_reopens_with_exhausted_position ... ok
+test relational::integration::inline_i64_lookup_matches_prepared_keys_at_signed_boundaries ... ok
+test wal_file::tests::append_and_reopen_preserve_the_next_commit_position ... ok
+test wal_file::tests::reopen_rejects_wrong_start_incomplete_tail_and_valid_out_of_order_batch ... ok
+test relational::integration::savepoints_and_failed_batches_leave_no_partial_changes ... ok
+test wal_queue::tests::lone_request_completes_before_shutdown ... ok
+test wal_queue::tests::profiled_group_records_three_persistence_phases_and_skips_noops ... ok
+test relational::integration::concurrent_ddl_and_dml_preserve_historical_schema ... ok
+test relational::integration::row_conflicts_are_granular_and_catalog_conflicts_are_atomic ... ok
+test relational::integration::retained_wal_recovers_torn_tree_with_catalog_and_cross_table_writes ... ok
+test wal_queue::tests::profiled_queue_cap_preserves_order_and_reports_each_drain ... ok
+test wal_queue::tests::ambiguous_group_stops_queue_and_leaves_queued_work_unattempted ... ok
+test wal_queue::tests::queue_retries_only_individual_requests_after_group_staging_rejection ... ok
+test relational::integration::catalog_bootstrap_reopens_and_does_not_reinitialize_raw_storage ... ok
+test wal_tree::crash_matrix::commit_group_enforces_batch_count_and_skips_empty_groups ... ok
+test wal_tree::crash_matrix::commit_group_discards_all_staged_changes_on_error ... ok
+test wal_queue::tests::queue_is_bounded_and_drains_accepted_requests_in_order ... ok
+test wal_tree::tests::ambiguous_wal_error_never_publishes_main_pages ... ok
+test wal_file::tests::inspect_accepts_valid_prefixes_and_rejects_known_header_corruption ... ok
+test wal_tree::tests::batch_sync_profile_reports_published_commits_and_resets_for_no_op ... ok
+test relational::integration::unsupported_catalog_version_and_corrupt_descriptor_are_explicit ... ok
+test wal_tree::crash_matrix::compact_wal_group_keeps_individual_commit_positions ... ok
+test wal_tree::tests::checkpoint_skips_covered_batches_and_replays_later_commits ... ok
+test relational::integration::randomized_relational_transactions_match_ordered_reference_model ... ok
+test wal_tree::tests::empty_successor_requires_every_slot_of_its_checkpointed_base ... ok
+test wal_tree::tests::entire_wal_is_preflighted_before_repairing_a_torn_root ... ok
+test wal_tree::tests::identical_upsert_does_not_advance_commit_sequence ... ok
+test wal_tree::tests::borrowed_reads_follow_publication_and_snapshot_visibility ... ok
+test wal_tree::tests::failed_staging_leaves_the_log_and_tree_usable ... ok
+test wal_tree::tests::committed_splits_and_reclaims_reopen_after_clean_close ... ok
+test database::tests::old_cursor_remains_structurally_valid_through_contraction_reuse_and_rotation ... ok
+test wal_tree::tests::mismatched_file_pairs_are_rejected_without_touching_main ... ok
+test wal_tree::tests::missing_journal_and_old_bindings_fail_without_modifying_main ... ok
+test wal_tree::tests::journal_update_failure_defers_publication_to_recovery ... ok
+test database::tests::readers_and_writer_overlap_without_torn_visibility ... ok
+test wal_tree::crash_matrix::commit_group_retains_individual_records_and_detects_suffix_loss ... ok
+test wal_tree::tests::one_wal_trees_can_continue_writing ... ok
+test wal_tree::tests::read_snapshot_respects_entry_limit_and_refuses_a_poisoned_tree ... ok
+test wal_tree::tests::recovery_rejects_unbound_files_and_unlogged_partial_tails ... ok
+test wal_tree::tests::repair_keeps_the_log_when_the_tree_extent_cannot_be_recovered ... ok
+test wal_tree::tests::recovery_rejects_a_checkpoint_with_an_incorrect_extent ... ok
+test wal_tree::tests::recovery_rejects_a_tree_missing_checkpointed_slots ... ok
+test wal_tree::tests::read_snapshot_survives_later_commits_page_reuse_and_rotation ... ok
+test wal_tree::tests::repair_refuses_an_incomplete_acknowledged_commit ... ok
+test wal_tree::tests::publication_error_reports_the_logged_commit_and_stops_reads ... ok
+test wal_tree::tests::savepoint_cannot_nest_and_discards_a_panicking_callback ... ok
+test wal_tree::tests::interruption_at_either_side_of_rotation_reopens_the_selected_wal ... ok
+test wal_tree::tests::retry_rotation_finishes_interrupted_retirement_without_another_commit ... ok
+test wal_tree::tests::snapshot_revision_rejects_another_database_and_respects_recovery_required ... ok
+test wal_tree::tests::savepoint_discards_a_split_and_keeps_released_changes_in_one_commit ... ok
+test wal_tree::crash_matrix::recovery_replays_all_acknowledged_changes_from_only_the_checkpointed_tree ... ok
+test database::tests::randomized_snapshots_match_reference_maps_while_writer_changes_keys ... ok
+test wal_tree::tests::savepoint_discards_reuse_and_poison_from_a_failed_branch ... ok
+test wal_tree::tests::snapshot_revision_keeps_final_commit_readable_when_sequence_is_exhausted ... ok
+test wal_tree::tests::replay_repairs_a_torn_append_and_is_repeatable ... ok
+test wal_tree::tests::write_transaction_cannot_commit_after_a_caught_mutation_error ... ok
+test wal_tree::tests::write_batch_without_page_changes_does_not_advance_the_wal ... ok
+test wal_tree::tests::snapshot_revision_survives_no_op_checkpoint_rotation_and_reopen ... ok
+test wal_tree::tests::rotation_reclaims_the_retired_log_and_preserves_the_tree ... ok
+test wal_tree::tests::tree_open_rejects_rollback_to_an_older_complete_log ... ok
+test wal_tree::tests::write_transaction_can_read_staged_changes_before_committing ... ok
+test wal_tree::tests::write_transaction_rollback_discards_staged_changes ... ok
+test wal_tree::tests::write_batch_discards_a_staged_split_when_a_later_operation_fails ... ok
+test wal_tree::crash_matrix::anchored_deltas_recover_torn_tree_and_reset_at_checkpoint ... ok
+test wal_tree::tests::tail_repair_keeps_complete_batches_beyond_the_journal ... ok
+test wal_tree::tests::write_batch_commits_in_order_and_replays_a_split_as_one_commit ... ok
+test wal_tree::tests::ordered_inserts_pack_leaves_and_keep_recovery_compatible ... ok
+test wal_tree::crash_matrix::compact_wal_survives_interrupted_checkpoint_and_rotation ... ok
+test wal_tree::crash_matrix::relational_catalog_and_rows_recover_at_wal_and_publication_cuts ... ok
+test wal_tree::crash_matrix::rotation_survives_torn_headers_selectors_and_retirement_in_both_directions ... ok
+test wal_tree::crash_matrix::acknowledged_commits_survive_torn_split_reclaim_and_reuse ... ok
+
+test result: ok. 173 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.54s
+
+     Running tests\btree_model.rs (target\debug\deps\btree_model-4530262b62b97bfb.exe)
+
+running 5 tests
+test repeated_deep_deletion_reclaims_pages_under_a_fixed_budget ... ok
+test random_operations_match_btreemap_seed_1 ... ok
+test random_operations_match_btreemap_seed_3 ... ok
+test random_operations_match_btreemap_seed_2 ... ok
+test ascending_and_descending_loads_then_full_deletion ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s
+
+     Running unittests examples\pinbench.rs (target\debug\examples\pinbench-fa0471aff02c9181.exe)
+
+running 3 tests
+test tests::percentile_uses_nearest_rank ... ok
+test tests::seeded_workload_has_half_misses_and_fixed_width_scans ... ok
+test tests::write_workload_updates_distinct_existing_keys ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\pindb_types-50aa5b79e727704a.exe)
+
+running 2 tests
+test tests::generations_advance_until_exhausted ... ok
+test tests::page_ids_reject_zero_and_map_to_dense_indices ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling pincore v0.1.0 (C:\Users\ciphe\AppData\Local\Temp\pindb-profile-1797222633615\crates\pincore)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 33.99s
+     Running unittests src\lib.rs (target\debug\deps\pincore-365018207f646412.exe)
+
+running 174 tests
+test btree::tests::borrowing_defers_when_the_replacement_separator_overflows ... ok
+test btree::tests::empty_tree_reads_nothing_and_validates ... ok
+test btree::tests::concurrent_buffer_pool_misses_share_one_page_read ... ok
+test btree::tests::leaf_merge_accounts_for_every_byte_and_slot ... ok
+test btree::tests::insert_upserts_and_delete_returns_previous_values ... ok
+test btree::tests::delete_with_a_corrupt_sibling_leaves_the_record_intact ... ok
+test btree::tests::enforces_documented_key_and_value_limits ... ok
+test btree::tests::buffer_pool_respects_capacity_and_preserves_a_pinned_page ... ok
+test btree::tests::file_tree_mutation_errors_invalidate_only_after_a_write ... ok
+test btree::tests::last_delete_reclaims_preexisting_empty_leaves ... ok
+test btree::tests::deleting_a_nonfinal_entry_skips_unrelated_leaves ... ok
+test btree::tests::root_split_uses_reclaimed_slots ... ok
+test btree::tests::interior_root_counts_inserts_replacements_and_deletes ... ok
+test btree::tests::full_interior_sibling_can_lend_in_either_direction ... ok
+test btree::tests::pager_exhaustion_fails_before_modifying_the_tree ... ok
+test btree::tests::file_tree_readers_share_the_cursor_safely ... ok
+test btree::tests::corrupt_nodes_are_reported_not_trusted ... ok
+test btree::tests::cache_collision_keeps_the_root_resident ... ok
+test btree::tests::range_scans_honor_inclusive_exclusive_and_inverted_bounds ... ok
+test btree::tests::scans_stay_correct_across_emptied_leaves ... ok
+test btree::tests::streaming_scan_validates_rows_without_admitting_cold_siblings ... ok
+test btree::tests::file_tree_rejects_allocated_pages_outside_the_tree ... ok
+test btree::tests::file_tree_rejects_impossible_height_before_descending ... ok
+test btree::tests::splits_leaves_and_interiors_and_grows_the_root_in_place ... ok
+test btree::tests::file_tree_reopens_and_reuses_pages_after_deletion ... ok
+test database::tests::coalescing_stops_at_the_first_maintenance_barrier ... ok
+test database::tests::concurrent_admission_enforces_the_exact_configured_limit ... ok
+test database::tests::coalescing_rejects_windows_above_the_configured_ceiling ... ok
+test database::tests::borrowed_point_can_reenter_writer_without_invalidating_its_bytes ... ok
+test database::tests::dependency_checks_preserve_group_order_without_claiming_the_dependency_key ... ok
+test database::tests::commit_profile_is_bounded_and_preserves_durable_and_noop_outcomes ... ok
+test file_pager::tests::fork_shares_unchanged_images_and_isolates_writes ... ok
+test file_pager::tests::read_with_checks_generation_in_file_and_private_stage ... ok
+test file_pager::tests::exhausted_slots_are_retired_across_reopen ... ok
+test file_pager::tests::reopen_rejects_bad_images_and_capacity_below_physical_slots ... ok
+test database::tests::oversized_reservation_pauses_only_new_snapshots_without_external_pins ... ok
+test database::tests::first_committer_wins_even_through_aba_but_disjoint_writes_can_skew ... ok
+test file_pager::tests::stage_limit_invalidates_partial_tree_mutations ... ok
+test file_pager::tests::stage_reuses_freed_slots_with_one_final_frame_per_id ... ok
+test file_pages::tests::failed_append_does_not_publish_a_page_and_requires_reopen ... ok
+test file_pager::tests::staged_tree_drain_exports_tombstones_accepted_by_the_wal ... ok
+test file_pages::tests::lock_excludes_a_separate_process ... ok
+test file_pages::tests::positioned_reader_retries_short_and_interrupted_reads ... ok
+test file_pages::tests::reopening_detects_a_torn_overwrite_even_when_length_is_aligned ... ok
+test file_pages::tests::short_and_interrupted_transfers_are_retried_and_sync_errors_stop_access ... ok
+test file_pages::tests::truncated_files_and_checksum_failures_are_reported ... ok
+test database::tests::bounded_history_rejects_before_wal_and_releases_after_last_old_reader ... ok
+test database::tests::old_snapshot_in_another_shard_blocks_reclamation ... ok
+test database::tests::durable_publication_failure_is_unknown_and_recovers_without_versions ... ok
+test format::tests::crc32c_matches_standard_check_value ... ok
+test format::tests::decoder_rejects_bad_lengths_and_stale_identity ... ok
+test format::tests::page_handles_empty_and_full_payloads ... ok
+test format::tests::page_round_trips_with_pinned_geometry ... ok
+test format::tests::decoder_rejects_corrupt_header_payload_and_padding ... ok
+test format::tests::free_slots_require_empty_payload_and_a_nonzero_generation ... ok
+test pager::tests::capacity_counts_live_pages_so_reuse_keeps_the_pager_bounded ... ok
+test pager::tests::exhausted_slot_is_retired_without_blocking_other_allocations ... ok
+test pager::tests::failed_allocation_keeps_the_free_list_intact ... ok
+test pager::tests::freed_pages_reject_access_and_double_free ... ok
+test pager::tests::failures_preserve_existing_pages_and_available_slots ... ok
+test pager::tests::pager_allocates_reads_and_rewrites_pages_independently ... ok
+test pager::tests::freed_slots_are_reused_last_in_first_out_with_a_new_generation ... ok
+test pager::tests::rejects_missing_pages_and_impossible_reservations ... ok
+test pager::tests::writes_and_frees_reject_a_corrupt_page ... ok
+test pager::tests::stale_references_never_reach_reused_pages ... ok
+test file_pages::tests::file_is_exclusively_locked_and_pages_reopen_at_stable_offsets ... ok
+test file_pager::tests::freed_slots_and_new_generations_survive_reopen ... ok
+test file_pager::tests::staged_root_split_reads_its_updates_and_leaves_the_file_unchanged ... ok
+test format::tests::runtime_crc_matches_portable_for_unaligned_incremental_input ... ok
+test format::tests::crc32c_matches_bitwise_reference_across_chunks_and_split_updates ... ok
+test file_pager::tests::reopening_rebuilds_free_slots_in_identifier_order ... ok
+test relational::integration::composite_keys_preserve_tuple_order_and_namespace_boundaries ... ok
+test database::tests::short_snapshot_registration_and_release_do_not_take_the_history_gate ... ok
+test database::tests::savepoint_rollback_and_ordered_overlay_keep_private_writes ... ok
+test recovery_boundary::tests::boundary_is_empty_initially_and_survives_reopen ... ok
+test database::tests::snapshot_during_durable_group_observes_only_whole_publications ... ok
+test database::tests::compact_wal_recovers_torn_root_without_snapshot_history ... ok
+test recovery_boundary::tests::direct_journal_can_reopen_and_uses_existing_slot_layout ... ok
+test relational::tests::malformed_rows_and_native_values ... ok
+test relational::tests::type_and_row_contract ... ok
+test slotted::tests::compaction_preserves_order_and_scrubs_free_space ... ok
+test slotted::tests::decoder_rejects_corrupt_headers_and_directories ... ok
+test slotted::tests::decoder_rejects_every_single_bit_flip_in_header_and_directory ... ok
+test slotted::tests::delete_creates_fragments_that_insert_reclaims_by_compaction ... ok
+test slotted::tests::insert_get_and_encoded_layout ... ok
+test slotted::tests::new_area_has_pinned_empty_layout ... ok
+test slotted::tests::random_operations_match_a_vector_model ... ok
+test slotted::tests::records_that_do_not_fit_leave_the_page_unchanged ... ok
+test slotted::tests::update_in_place_shrinks_and_relocates_growth ... ok
+test wal::tests::commit_marker_rejects_a_different_valid_image_for_the_same_slot ... ok
+test wal::tests::committed_batched_images_round_trip_and_leave_following_bytes ... ok
+test wal::tests::encoder_rejects_invalid_order_identity_and_lsn_range ... ok
+test wal::tests::every_proper_prefix_of_a_valid_batch_is_incomplete ... ok
+test wal::tests::invalid_complete_records_are_corruption ... ok
+test wal::tests::malformed_complete_headers_and_frames_fail_even_at_the_tail ... ok
+test recovery_boundary::tests::valid_slots_with_conflicting_generations_are_rejected ... ok
+test wal_delta::tests::compact_frame_rejects_missing_wrong_and_malformed_anchors ... ok
+test database::tests::snapshots_isolate_updates_and_checkpoints ... ok
+test wal_file::tests::failed_sync_leaves_an_unknown_commit_and_blocks_the_writer ... ok
+test wal_file::tests::ambiguous_checkpoint_sync_and_all_partial_records_fail_closed ... ok
+test recovery_boundary::tests::interrupted_update_preserves_the_preceding_boundary ... ok
+test wal_file::tests::partial_append_poisoning_keeps_the_untrusted_tail ... ok
+test wal_file::tests::final_representable_commit_reopens_with_exhausted_position ... ok
+test wal_file::tests::inspect_accepts_valid_prefixes_and_rejects_known_header_corruption ... ok
+test wal_file::tests::append_and_reopen_preserve_the_next_commit_position ... ok
+test recovery_boundary::tests::recorded_boundary_rejects_an_older_valid_wal_prefix ... ok
+test relational::integration::inline_i64_lookup_matches_prepared_keys_at_signed_boundaries ... ok
+test wal_file::tests::reopen_rejects_wrong_start_incomplete_tail_and_valid_out_of_order_batch ... ok
+test relational::integration::savepoints_and_failed_batches_leave_no_partial_changes ... ok
+test relational::integration::concurrent_ddl_and_dml_preserve_historical_schema ... ok
+test relational::integration::row_conflicts_are_granular_and_catalog_conflicts_are_atomic ... ok
+test wal_queue::tests::profiled_group_records_three_persistence_phases_and_skips_noops ... ok
+test relational::integration::retained_wal_recovers_torn_tree_with_catalog_and_cross_table_writes ... ok
+test wal_queue::tests::lone_request_completes_before_shutdown ... ok
+test wal_queue::tests::profiled_queue_cap_preserves_order_and_reports_each_drain ... ok
+test wal_queue::tests::ambiguous_group_stops_queue_and_leaves_queued_work_unattempted ... ok
+test wal_queue::tests::queue_retries_only_individual_requests_after_group_staging_rejection ... ok
+test wal_queue::tests::queue_is_bounded_and_drains_accepted_requests_in_order ... ok
+test relational::integration::catalog_bootstrap_reopens_and_does_not_reinitialize_raw_storage ... ok
+test wal_tree::crash_matrix::commit_group_enforces_batch_count_and_skips_empty_groups ... ok
+test wal_tree::crash_matrix::commit_group_discards_all_staged_changes_on_error ... ok
+test relational::integration::randomized_relational_transactions_match_ordered_reference_model ... ok
+test relational::integration::unsupported_catalog_version_and_corrupt_descriptor_are_explicit ... ok
+test wal_tree::tests::ambiguous_wal_error_never_publishes_main_pages ... ok
+test wal_tree::crash_matrix::compact_wal_group_keeps_individual_commit_positions ... ok
+test wal_tree::tests::batch_sync_profile_reports_published_commits_and_resets_for_no_op ... ok
+test database::tests::old_cursor_remains_structurally_valid_through_contraction_reuse_and_rotation ... ok
+test database::tests::readers_and_writer_overlap_without_torn_visibility ... ok
+test wal_tree::tests::empty_successor_requires_every_slot_of_its_checkpointed_base ... ok
+test wal_tree::tests::entire_wal_is_preflighted_before_repairing_a_torn_root ... ok
+test wal_tree::tests::failed_staging_leaves_the_log_and_tree_usable ... ok
+test wal_tree::tests::checkpoint_skips_covered_batches_and_replays_later_commits ... ok
+test wal_tree::tests::identical_upsert_does_not_advance_commit_sequence ... ok
+test wal_tree::tests::borrowed_reads_follow_publication_and_snapshot_visibility ... ok
+test wal_tree::tests::committed_splits_and_reclaims_reopen_after_clean_close ... ok
+test wal_tree::crash_matrix::anchored_deltas_recover_torn_tree_and_reset_at_checkpoint ... ok
+test wal_tree::tests::read_snapshot_respects_entry_limit_and_refuses_a_poisoned_tree ... ok
+test wal_tree::tests::missing_journal_and_old_bindings_fail_without_modifying_main ... ok
+test wal_tree::tests::one_wal_trees_can_continue_writing ... ok
+test wal_tree::tests::mismatched_file_pairs_are_rejected_without_touching_main ... ok
+test wal_tree::crash_matrix::commit_group_retains_individual_records_and_detects_suffix_loss ... ok
+test wal_tree::tests::journal_update_failure_defers_publication_to_recovery ... ok
+test wal_tree::tests::publication_error_reports_the_logged_commit_and_stops_reads ... ok
+test wal_tree::tests::recovery_rejects_a_checkpoint_with_an_incorrect_extent ... ok
+test wal_tree::tests::repair_keeps_the_log_when_the_tree_extent_cannot_be_recovered ... ok
+test wal_tree::tests::recovery_rejects_a_tree_missing_checkpointed_slots ... ok
+test wal_tree::tests::read_snapshot_survives_later_commits_page_reuse_and_rotation ... ok
+test wal_tree::tests::recovery_rejects_unbound_files_and_unlogged_partial_tails ... ok
+test wal_tree::tests::repair_refuses_an_incomplete_acknowledged_commit ... ok
+test database::tests::randomized_snapshots_match_reference_maps_while_writer_changes_keys ... ok
+test wal_tree::tests::savepoint_cannot_nest_and_discards_a_panicking_callback ... ok
+test wal_tree::crash_matrix::compact_wal_survives_interrupted_checkpoint_and_rotation ... ok
+test wal_tree::crash_matrix::recovery_replays_all_acknowledged_changes_from_only_the_checkpointed_tree ... ok
+test wal_tree::tests::interruption_at_either_side_of_rotation_reopens_the_selected_wal ... ok
+test wal_tree::tests::snapshot_revision_keeps_final_commit_readable_when_sequence_is_exhausted ... ok
+test wal_tree::tests::savepoint_discards_a_split_and_keeps_released_changes_in_one_commit ... ok
+test wal_tree::tests::retry_rotation_finishes_interrupted_retirement_without_another_commit ... ok
+test wal_tree::tests::snapshot_revision_rejects_another_database_and_respects_recovery_required ... ok
+test wal_tree::tests::ordered_inserts_pack_leaves_and_keep_recovery_compatible ... ok
+test wal_tree::tests::savepoint_discards_reuse_and_poison_from_a_failed_branch ... ok
+test wal_tree::tests::replay_repairs_a_torn_append_and_is_repeatable ... ok
+test wal_tree::tests::snapshot_revision_survives_no_op_checkpoint_rotation_and_reopen ... ok
+test wal_tree::tests::rotation_reclaims_the_retired_log_and_preserves_the_tree ... ok
+test wal_tree::tests::write_batch_without_page_changes_does_not_advance_the_wal ... ok
+test wal_tree::tests::write_transaction_cannot_commit_after_a_caught_mutation_error ... ok
+test wal_tree::tests::write_batch_commits_in_order_and_replays_a_split_as_one_commit ... ok
+test wal_tree::tests::tail_repair_keeps_complete_batches_beyond_the_journal ... ok
+test wal_tree::tests::write_transaction_rollback_discards_staged_changes ... ok
+test wal_tree::tests::tree_open_rejects_rollback_to_an_older_complete_log ... ok
+test wal_tree::tests::write_transaction_can_read_staged_changes_before_committing ... ok
+test wal_tree::tests::write_batch_discards_a_staged_split_when_a_later_operation_fails ... ok
+test wal_tree::crash_matrix::relational_catalog_and_rows_recover_at_wal_and_publication_cuts ... ok
+test wal_tree::crash_matrix::rotation_survives_torn_headers_selectors_and_retirement_in_both_directions ... ok
+test wal_tree::crash_matrix::acknowledged_commits_survive_torn_split_reclaim_and_reuse ... ok
+
+test result: ok. 174 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.09s
+
+     Running tests\btree_model.rs (target\debug\deps\btree_model-1bec998b8c136797.exe)
+
+running 5 tests
+test repeated_deep_deletion_reclaims_pages_under_a_fixed_budget ... ok
+test random_operations_match_btreemap_seed_1 ... ok
+test random_operations_match_btreemap_seed_3 ... ok
+test random_operations_match_btreemap_seed_2 ... ok
+test ascending_and_descending_loads_then_full_deletion ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.15s
+
+     Running unittests examples\pinbench.rs (target\debug\examples\pinbench-eec15a5f764e4197.exe)
+
+running 3 tests
+test tests::percentile_uses_nearest_rank ... ok
+test tests::write_workload_updates_distinct_existing_keys ... ok
+test tests::seeded_workload_has_half_misses_and_fixed_width_scans ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\pindb_types-50aa5b79e727704a.exe)
+
+running 2 tests
+test tests::generations_advance_until_exhausted ... ok
+test tests::page_ids_reject_zero_and_map_to_dense_indices ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+   Doc-tests pincore
+
+running 5 tests
+test crates\pincore\src\wal_tree.rs - wal_tree::WalTree::scan (line 545) - compile fail ... ok
+test crates\pincore\src\database.rs - database::ReadTransaction::with_value (line 548) - compile fail ... ok
+test crates\pincore\src\database.rs - database::ReadTransaction::scan (line 567) - compile fail ... ok
+test crates\pincore\src\wal_tree.rs - wal_tree::WalTree::with_value (line 527) - compile fail ... ok
+test crates\pincore\src\relational\database.rs - relational::database::ReadTable<'_>::with_key (line 229) - compile fail ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+   Doc-tests pindb_types
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

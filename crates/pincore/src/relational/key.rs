@@ -16,11 +16,28 @@ impl TableId {
     }
 }
 
+fn namespace(id: TableId) -> [u8; 9] {
+    let mut bytes = [ROW_TAG; 9];
+    bytes[1..].copy_from_slice(&id.0.to_be_bytes());
+    bytes
+}
+
 pub(crate) fn prefix(id: TableId) -> Vec<u8> {
     let mut key = Vec::with_capacity(24);
-    key.push(ROW_TAG);
-    key.extend(id.0.to_be_bytes());
+    key.extend(namespace(id));
     key
+}
+
+fn ordered_i64(value: i64) -> [u8; 8] {
+    (value.cast_unsigned() ^ 0x8000_0000_0000_0000).to_be_bytes()
+}
+
+/// Encodes the same key as `encode` for a validated single INT64 column.
+pub(crate) fn single_i64(id: TableId, value: i64) -> [u8; 17] {
+    let mut bytes = [0; 17];
+    bytes[..9].copy_from_slice(&namespace(id));
+    bytes[9..].copy_from_slice(&ordered_i64(value));
+    bytes
 }
 
 pub(crate) fn fence(id: TableId) -> Vec<u8> {
@@ -54,9 +71,7 @@ pub(crate) fn encode<'a>(
             ValueRef::Int8(n) => key.push(n.cast_unsigned() ^ 0x80),
             ValueRef::Int16(n) => key.extend((n.cast_unsigned() ^ 0x8000).to_be_bytes()),
             ValueRef::Int32(n) => key.extend((n.cast_unsigned() ^ 0x8000_0000).to_be_bytes()),
-            ValueRef::Int64(n) => {
-                key.extend((n.cast_unsigned() ^ 0x8000_0000_0000_0000).to_be_bytes())
-            }
+            ValueRef::Int64(n) => key.extend(ordered_i64(n)),
             ValueRef::UInt64(n) => key.extend(n.to_be_bytes()),
             ValueRef::Text(s) => variable(&mut key, s.as_bytes())?,
             ValueRef::Blob(bytes) => variable(&mut key, bytes)?,

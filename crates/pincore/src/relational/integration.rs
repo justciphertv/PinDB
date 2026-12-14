@@ -480,3 +480,48 @@ fn randomized_relational_transactions_match_ordered_reference_model() {
         }
     }
 }
+
+#[test]
+fn inline_i64_lookup_matches_prepared_keys_at_signed_boundaries() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    let mut edit = db.begin_write().unwrap();
+    let definition = TableDefinition::new(
+        vec![
+            Column::new("label", DataType::Text),
+            Column::new("id", DataType::Int64),
+        ],
+        vec![1],
+    )
+    .unwrap();
+    edit.create_table("public", "items", definition).unwrap();
+    for id in [i64::MIN, -1, 0, i64::MAX] {
+        edit.open_table("public", "items")
+            .unwrap()
+            .insert(&[ValueRef::Text("value"), ValueRef::Int64(id)])
+            .unwrap();
+    }
+    edit.commit().unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "items").unwrap();
+    for id in [i64::MIN, -1, 0, 1, i64::MAX] {
+        let typed = [ValueRef::Int64(id)];
+        let prepared = table.prepare_key(&typed).unwrap();
+        assert_eq!(
+            prepared.as_bytes(),
+            key::single_i64(table.definition().id(), id)
+        );
+        let first = table
+            .with_row(&typed, |row| row.get(1).map(ValueRef::to_owned))
+            .unwrap();
+        let second = table
+            .with_key(&prepared, |row| row.get(1).map(ValueRef::to_owned))
+            .unwrap();
+        assert_eq!(first, (id != 1).then_some(Value::Int64(id)));
+        assert_eq!(first, second);
+    }
+    assert!(matches!(
+        table.with_row(&[ValueRef::UInt64(0)], |_| Ok(())),
+        Err(Error::TypeMismatch)
+    ));
+}

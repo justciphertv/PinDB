@@ -215,6 +215,12 @@ impl ReadTable<'_> {
         values: &[ValueRef<'_>],
         use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
+        let definition = self.table.layout.definition();
+        if let ([position], [value @ ValueRef::Int64(number)]) = (definition.primary_key(), values)
+        {
+            definition.columns()[*position].validate_value(*value)?;
+            return self.with_encoded(&key::single_i64(self.table.id, *number), use_row);
+        }
         self.with_key(&self.prepare_key(values)?, use_row)
     }
 
@@ -239,10 +245,16 @@ impl ReadTable<'_> {
                 "primary key belongs to another table",
             ));
         }
+        self.with_encoded(key.as_bytes(), use_row)
+    }
+
+    fn with_encoded<T>(
+        &self,
+        key: &[u8],
+        use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         self.transaction
-            .with_value(key.as_bytes(), |value| {
-                use_row(self.table.layout.decode(value)?)
-            })?
+            .with_value(key, |value| use_row(self.table.layout.decode(value)?))?
             .transpose()
     }
 
