@@ -163,3 +163,14 @@ target/release/examples/pinbench.exe --transactions --transaction-mix 100 --read
 ```
 
 The archived evidence includes fixture size and final checkpoint timing, resulting WAL length, per-trial latency distributions, and process CPU time snapshots. [Phase 10 data](../benchmarks/raw/phase-10) · [Performance report](RELATIONAL_PERFORMANCE.md)
+
+
+## Phase 10 product and event fixtures
+
+```powershell
+target/release/examples/pinbench.exe --relational-fixtures --rows 16384 --cache-mib 16 --seed-batch-rows 1024 --trials 3
+target/release/examples/pinbench.exe --relational-fixtures --rows 100000 --cache-mib 16 --seed-batch-rows 1024 --trials 3
+target/release/examples/pinbench.exe --relational-fixtures --rows 1000000 --cache-mib 128 --seed-batch-rows 1024 --trials 3
+```
+
+This mode reports fixed-point price, nullable text, composite keys and variable-length BLOB workloads. Stdout uses the PinBench CSV schema. The variable-size fixtures use zero in the `value_bytes` column. Stderr records each fixture's exact encoded row bytes and checkpointed main-file bytes. Seed operations count committed batches. Each full-scan operation walks the whole table.

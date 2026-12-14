@@ -84,16 +84,31 @@ All PinDB updates in these trials appended 8,272 WAL bytes per changed 8-byte ba
 
 Each reader executes the same 20,000-query point sequence in one snapshot. Producers collectively update 100 distinct balances. Read and write completion windows differ. These numbers describe an overlapping burst and do not represent a sustained fixed-ratio workload. SQLite concurrency was not repeated for this typed fixture.
 
+## Product and event fixtures
+
+Products combine an integer key, nullable variable-length name, integer price in cents, quantity and boolean status. Events use a composite `(event_type, id)` key, integer milliseconds and a BLOB of up to 512 bytes. Each fixture verifies stored fields before read timing. Batch setup uses up to 1,024 records per durable transaction. The CSV contains schema lookup, duplicate rejection, full scans, durable insert/update/delete, and table creation and rename.
+
+| Fixture | Rows | Typed projections/s | Full scan rows/s | Seed rows/s | Mean encoded row bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Products | 16,384 | 2,016,373 | 20,330,066 | 51,104 | 37.8 |
+| Events | 16,384 | 1,389,777 | 12,040,861 | 39,253 | 279.0 |
+| Products | 100,000 | 1,266,167 | 15,719,563 | 42,004 | 37.8 |
+| Events | 100,000 | 108,694 | 1,502,119 | 33,883 | 279.0 |
+| Products | 1,000,000 | 525,621 | 14,343,313 | 40,204 | 37.8 |
+| Events | 1,000,000 | 64,586 | 1,111,124 | 26,845 | 279.0 |
+
+The timed seed totals exclude data generation and checkpoints. Projection mixes hits and misses. Full scans report rows traversed per second from three complete scans. Creation has one sample per fixture and each trial supplies two rename samples, so those timings are best read as observations. SQLite was compared on accounts only.
+
 ## Qualification
 
 The native Windows runs passed 182 default tests, 183 direct-journal tests, 183 all-features tests, and five compile-fail lifetime doctests. Formatting and warnings-denied Clippy passed. Linux x86-64, Linux ARM64, and macOS ARM64 cross-target Clippy passed. WSL2 failed to start because its hypervisor was unavailable. Native Linux and macOS runs and physical power-loss qualification remain outstanding.
 
 The crash matrix now restarts relational databases from cuts in bootstrap, partial WAL append, journal writes, and publication of a multi-table commit spanning several tree pages. It checks both sides of the durability boundary and checks that complete recovered transactions expose all their rows and metadata. Other tests cover the existing compact-WAL recovery, catalog and row corruption, deterministic composite-key ordering, historical schema visibility under checkpointing and purge, failed batches and savepoints, exact schema dependencies inside commit groups, and a scoped randomized reference model. No dedicated fuzz campaign ran.
 
-No alternative row layout or separate-tree implementation was measured. The prepared-key experiment provided a small-fixture speedup without consistent large-fixture gains. Account benchmarks completed through ten million rows. The 100-million run was deferred because its ascending fixture would exceed available local disk capacity at the measured density. Product and event workloads, a sustained mixed-workload matrix, actual page occupancy under this workload, detailed allocation profiling, and matched SQLite concurrency remain unmeasured.
+No alternative row layout or separate-tree implementation was measured. The prepared-key experiment provided a small-fixture speedup without consistent large-fixture gains. Account benchmarks completed through ten million rows. The 100-million run was deferred because its ascending fixture would exceed available local disk capacity at the measured density. Relational performance under sustained mixed traffic, actual page occupancy, detailed allocation profiles, and SQLite concurrency remain unmeasured.
 
 ## Next development phase
 
-Use the typed API as the boundary for a future SQL binder and executor. Prioritize composite and variable-width fixtures, targeted profiling of large-database projection and cache misses, compact catalog-aware key and row encodings, and native platform validation. Secondary indexes and stronger constraints should carry their own transactional invariant and crash-recovery tests.
+Use the typed API as the boundary for a future SQL binder and executor. Prioritize sustained mixed traffic, targeted profiling of large-database projection and cache misses, compact catalog-aware key and row encodings, and native platform validation. Secondary indexes and stronger constraints should carry their own transactional invariant and crash-recovery tests.
 
 [Reproduction commands](benchmarking.md#phase-10-typed-table-workload) · [Raw timings, resource samples and test logs](../benchmarks/raw/phase-10)

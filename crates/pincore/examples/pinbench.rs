@@ -33,6 +33,8 @@ use pindb_types::Result;
 
 #[path = "support/relational.rs"]
 mod relational;
+#[path = "support/relational_fixtures.rs"]
+mod relational_fixtures;
 
 const SEED: u64 = 91_731;
 const VALUE_BYTES: usize = 64;
@@ -1474,6 +1476,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         ScanAdmission,
         Transactions,
         Relational,
+        RelationalFixtures,
     }
 
     let mut mode = None;
@@ -1493,6 +1496,9 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             Some("--transaction-coalesce-us") if coalescing.is_zero() => {
                 coalescing =
                     std::time::Duration::from_micros(u64::from(numeric_argument(&mut args)?));
+            }
+            Some("--relational-fixtures") if mode.is_none() => {
+                mode = Some(Mode::RelationalFixtures)
             }
             Some("--relational") if mode.is_none() => mode = Some(Mode::Relational),
             Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
@@ -1554,10 +1560,16 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     if cache_mib.is_some() || cache_policy != BufferPoolPolicy::Direct {
         if !matches!(
             mode,
-            Some(Mode::Wal | Mode::ScanAdmission | Mode::Transactions | Mode::Relational)
+            Some(
+                Mode::Wal
+                    | Mode::ScanAdmission
+                    | Mode::Transactions
+                    | Mode::Relational
+                    | Mode::RelationalFixtures
+            )
         ) {
             return Err(
-                "cache settings require --wal, --scan-admission, --transactions, or --relational"
+                "cache settings require --wal, --scan-admission, --transactions, --relational, or --relational-fixtures"
                     .into(),
             );
         }
@@ -1640,6 +1652,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     ));
     match mode {
         Some(Mode::Relational) => relational::run(config, &queries)?,
+        Some(Mode::RelationalFixtures) => relational_fixtures::run(config, &queries)?,
         Some(Mode::Wal) => run_wal(config, &queries, borrowed, reads_only)?,
         Some(Mode::Queue) => run_queue(config)?,
         Some(Mode::Transactions) => {

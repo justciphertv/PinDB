@@ -1,14 +1,14 @@
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
    Doc-tests pincore
 
 running 5 tests
 test crates\pincore\src\database.rs - database::ReadTransaction::with_value (line 548) - compile fail ... ok
-test crates\pincore\src\wal_tree.rs - wal_tree::WalTree::scan (line 545) - compile fail ... ok
 test crates\pincore\src\database.rs - database::ReadTransaction::scan (line 567) - compile fail ... ok
-test crates\pincore\src\wal_tree.rs - wal_tree::WalTree::with_value (line 527) - compile fail ... ok
+test crates\pincore\src\wal_tree.rs - wal_tree::WalTree::scan (line 545) - compile fail ... ok
 test crates\pincore\src\relational\database.rs - relational::database::ReadTable<'_>::with_key (line 223) - compile fail ... ok
+test crates\pincore\src\wal_tree.rs - wal_tree::WalTree::with_value (line 527) - compile fail ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
 
    Doc-tests pindb_types
 

@@ -1,0 +1,2 @@
+fixture,products,16384,618496,1138688
+fixture,events,16384,4571312,9101312
