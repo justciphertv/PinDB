@@ -571,6 +571,7 @@ fn run_transactions(
     pressure: bool,
     scenarios: bool,
     profile: bool,
+    coalescing: std::time::Duration,
 ) -> std::result::Result<(), Box<dyn Error>> {
     let files = ScratchDatabase::new()?;
     let (tree, _) = seed_wal(&files, config)?;
@@ -588,14 +589,17 @@ fn run_transactions(
         // lookups.len() drains before the trial's rotation barrier.
         let (send, receive) = std::sync::mpsc::sync_channel(queries.lookups.len());
         eprintln!(
-            "trial,requests,first_id,retried,queue_ns,service_ns,staging_ns,reservation_ns,capture_ns,wal_append_ns,wal_sync_ns,journal_ns,gate_wait_ns,tree_publish_ns,visibility_ns,pin_release_ns"
+            "trial,requests,first_id,retried,queue_ns,service_ns,staging_ns,reservation_ns,capture_ns,wal_append_ns,wal_sync_ns,journal_ns,gate_wait_ns,tree_publish_ns,visibility_ns,pin_release_ns,formation_ns"
         );
         (
-            Database::from_tree_profiled(tree, transaction_config, send)?,
+            Database::from_tree_coalesced(tree, transaction_config, coalescing, Some(send))?,
             Some(receive),
         )
     } else {
-        (Database::from_tree(tree, transaction_config)?, None)
+        (
+            Database::from_tree_coalesced(tree, transaction_config, coalescing, None)?,
+            None,
+        )
     };
     if pressure {
         return run_version_pressure(db, &files, config);
@@ -745,7 +749,7 @@ fn run_transactions(
 fn print_commit_sample(trial: usize, sample: CommitGroupSample) {
     let phases = sample.persistence;
     eprintln!(
-        "{trial},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{trial},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         sample.requests,
         sample.first_transaction_id,
         sample.retried,
@@ -761,6 +765,7 @@ fn print_commit_sample(trial: usize, sample: CommitGroupSample) {
         csv_duration(phases.publication),
         sample.visibility.as_nanos(),
         sample.pin_release.as_nanos(),
+        sample.formation.as_nanos(),
     );
 }
 
@@ -1440,6 +1445,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let mut transaction_mix = None;
     let mut version_pressure = false;
     let mut transaction_profile = false;
+    let mut coalescing = std::time::Duration::ZERO;
     let mut transaction_scenarios = false;
     let mut queue_profile_limit = None;
     let mut cache_policy = BufferPoolPolicy::Direct;
@@ -1466,8 +1472,12 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 transaction_mix = Some(numeric_argument(&mut args)? as usize)
             }
             Some("--version-pressure") => version_pressure = true,
-            Some("--transaction-profile") => transaction_profile = true,
             Some("--transaction-scenarios") => transaction_scenarios = true,
+            Some("--transaction-profile") => transaction_profile = true,
+            Some("--transaction-coalesce-us") if coalescing.is_zero() => {
+                coalescing =
+                    std::time::Duration::from_micros(u64::from(numeric_argument(&mut args)?));
+            }
             Some("--mixed") if mode.is_none() => mode = Some(Mode::Mixed),
             Some("--storage") if mode.is_none() => mode = Some(Mode::Storage),
             Some("--checksum") if mode.is_none() => mode = Some(Mode::Checksum),
@@ -1566,7 +1576,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         || transaction_variants > 1
         || transaction_mix.is_some_and(|percent| percent > 100)
         || (transaction_scenarios && config.rows < 2)
-        || (transaction_profile && transaction_mix.is_none())
+        || ((transaction_profile || !coalescing.is_zero()) && transaction_mix.is_none())
     {
         return Err("invalid transaction benchmark options".into());
     }
@@ -1630,6 +1640,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 version_pressure,
                 transaction_scenarios,
                 transaction_profile,
+                coalescing,
             )?;
         }
         Some(Mode::Mixed) => run_mixed(config, &queries)?,

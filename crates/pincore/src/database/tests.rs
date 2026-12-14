@@ -691,3 +691,65 @@ fn commit_profile_is_bounded_and_preserves_durable_and_noop_outcomes() {
     assert!(phases.journal.is_none());
     assert!(phases.publication.is_none());
 }
+
+#[test]
+fn coalescing_stops_at_the_first_maintenance_barrier() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let request = || {
+        let edit = db.begin_write().unwrap();
+        WriteRequest {
+            snapshot: edit.read.pager,
+            id: edit.id,
+            writes: edit.writes,
+            reply: sync_channel(1).0,
+            submitted: None,
+        }
+    };
+    for window in [Duration::ZERO, Duration::from_micros(200)] {
+        let (send, pending) = sync_channel(4);
+        let mut group = vec![request()];
+        let second = request();
+        let second_id = second.id;
+        send.send(Command::Write(second)).unwrap();
+        send.send(Command::Checkpoint(sync_channel(1).0)).unwrap();
+        let later = request();
+        let later_id = later.id;
+        send.send(Command::Write(later)).unwrap();
+
+        let barrier = drain_group(&pending, &mut group, window);
+        assert!(matches!(barrier, Some(Command::Checkpoint(_))));
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[1].id, second_id);
+        assert!(matches!(pending.try_recv(), Ok(Command::Write(r)) if r.id == later_id));
+    }
+}
+
+#[test]
+fn coalescing_rejects_windows_above_the_configured_ceiling() {
+    let (main, wal, start) = files();
+    let tree = WalTree::create(&main.path, &wal.path, 256, start).unwrap();
+    let result = Database::from_tree_coalesced(
+        tree,
+        TransactionConfig::default(),
+        Duration::from_micros(251),
+        None,
+    );
+    assert!(matches!(result, Err(DatabaseError::InvalidCommitWindow)));
+    let db = Database::open(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(db.begin_read().unwrap().commit_sequence(), 0);
+}

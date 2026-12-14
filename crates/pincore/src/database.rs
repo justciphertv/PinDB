@@ -11,7 +11,7 @@ use std::{
     sync::{
         Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -77,6 +77,7 @@ pub enum DatabaseError {
     TransactionLimit,
     WriteLimit,
     QueueFull,
+    InvalidCommitWindow,
     Closed,
     InUse,
     /// Reopen is required. The operation may already be durable.
@@ -93,6 +94,9 @@ impl fmt::Display for DatabaseError {
             Self::TransactionLimit => f.write_str("active transaction or identifier limit reached"),
             Self::WriteLimit => f.write_str("transaction write-set or range-result limit reached"),
             Self::QueueFull => f.write_str("transaction queue is full"),
+            Self::InvalidCommitWindow => {
+                f.write_str("commit coalescing window exceeds 250 microseconds")
+            }
             Self::Closed => f.write_str("transaction manager is closed"),
             Self::InUse => f.write_str("database still has live handles or transactions"),
             Self::OutcomeUnknown(Some(error)) => {
@@ -151,6 +155,8 @@ pub struct CommitGroupSample {
     pub requests: usize,
     pub first_transaction_id: u64,
     pub max_queue_wait: Duration,
+    /// Time from the first dequeued request to the end of the drain.
+    pub formation: Duration,
     pub service: Duration,
     /// True when a rejected preparation was retried as individual requests.
     /// The phase durations then describe only the original attempt.
@@ -228,7 +234,7 @@ impl Database {
 
     /// Transfers exclusive ownership of an initialized or recovered WalTree.
     pub fn from_tree(tree: WalTree, config: TransactionConfig) -> Result<Self, DatabaseError> {
-        Self::start(tree, config, None)
+        Self::start(tree, config, None, Duration::ZERO)
     }
 
     /// Starts a database that sends optional commit timings to a bounded channel.
@@ -238,15 +244,33 @@ impl Database {
         config: TransactionConfig,
         samples: SyncSender<CommitGroupSample>,
     ) -> Result<Self, DatabaseError> {
-        Self::start(tree, config, Some(samples))
+        Self::start(tree, config, Some(samples), Duration::ZERO)
+    }
+
+    /// Enables a short yielding window after the immediate drain has found
+    /// at least two requests. The worker polls until the target elapsed window
+    /// or until it encounters a maintenance barrier or reaches the group cap.
+    /// The maximum configurable window is 250 microseconds. OS scheduling can
+    /// stretch the observed time beyond the requested window.
+    pub fn from_tree_coalesced(
+        tree: WalTree,
+        config: TransactionConfig,
+        window: Duration,
+        samples: Option<SyncSender<CommitGroupSample>>,
+    ) -> Result<Self, DatabaseError> {
+        Self::start(tree, config, samples, window)
     }
 
     fn start(
         mut tree: WalTree,
         config: TransactionConfig,
         samples: Option<SyncSender<CommitGroupSample>>,
+        window: Duration,
     ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
+        if window > Duration::from_micros(250) {
+            return Err(DatabaseError::InvalidCommitWindow);
+        }
         let (btree, file, sequence, pages) = tree.shared_read_parts()?;
         let cache = NodeCache::with_config(btree.root(), config.buffer_pool)
             .map_err(FilePageError::from)?;
@@ -281,6 +305,7 @@ impl Database {
                     pending,
                     config.max_history_bytes,
                     samples,
+                    window,
                 )
             })
             .map_err(FilePageError::Io)?;
@@ -913,27 +938,21 @@ fn coordinate(
     pending: Receiver<Command>,
     history_limit: usize,
     samples: Option<SyncSender<CommitGroupSample>>,
+    window: Duration,
 ) {
     let mut barrier = None;
     loop {
         match barrier.take().or_else(|| pending.recv().ok()) {
             Some(Command::Write(first)) => {
                 let mut group = Vec::with_capacity(MAX_GROUP_COMMITS);
+                let drain_start = samples.as_ref().map(|_| Instant::now());
                 group.push(first);
-                while group.len() < MAX_GROUP_COMMITS {
-                    match pending.try_recv() {
-                        Ok(Command::Write(request)) => group.push(request),
-                        Ok(command) => {
-                            barrier = Some(command);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
+                barrier = drain_group(&pending, &mut group, window);
                 let started = samples.as_ref().map(|_| Instant::now());
                 let mut sample = started.map(|start| CommitGroupSample {
                     requests: group.len(),
                     first_transaction_id: group[0].id,
+                    formation: drain_start.map_or(Duration::ZERO, |received| start - received),
                     max_queue_wait: group
                         .iter()
                         .filter_map(|request| request.submitted)
@@ -993,6 +1012,35 @@ fn coordinate(
             None => return,
         }
     }
+}
+
+fn drain_group(
+    pending: &Receiver<Command>,
+    group: &mut Vec<WriteRequest>,
+    window: Duration,
+) -> Option<Command> {
+    let mut idle_since = None;
+    while group.len() < MAX_GROUP_COMMITS {
+        let command = match pending.try_recv() {
+            Ok(command) => command,
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) if group.len() >= 2 && !window.is_zero() => {
+                let idle = idle_since.get_or_insert_with(Instant::now);
+                if idle.elapsed() >= window {
+                    break;
+                }
+                thread::yield_now();
+                continue;
+            }
+            Err(TryRecvError::Empty) => break,
+        };
+        match command {
+            Command::Write(request) => group.push(request),
+            // Keep the first maintenance command as a FIFO barrier.
+            other => return Some(other),
+        }
+    }
+    None
 }
 
 fn release_snapshot(snapshot: SnapshotPager, sample: Option<&mut CommitGroupSample>) {
