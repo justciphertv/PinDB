@@ -82,6 +82,7 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 - **Cache policy comparison.** The new `--relational-cache-compare` mode alternates the direct-mapped and four-way caches within each trial. Four-way was **3–11% faster** when the working set overflowed the pool, but **14.7% slower** on the 64 MiB mixed replay with 37.5% more misses. Direct mapping remains the default.
 - **Typed product and event fixtures.** Products reached **525,621 typed projections/s** and **14.3 million scanned rows/s** at one million rows. Events with composite keys and BLOBs of up to 512 bytes reached **64,586 projections/s**.
 - **Main-file byte attribution.** The one-million-account tree used 70.7 MB across 8,630 pages with 89.25% leaf occupancy. Encoded rows took 39.0 MB, table prefixes 9.0 MB and key fields 8.0 MB. Future layout work should target payload and key size before the split policy.
+- **Row format 2.** Leading fixed-width primary-key columns are no longer stored in the row and are rebuilt from the key. The account row shrank from 39 to 31 bytes and the one-million-row file from 70.7 MB to 61.3 MB (−13.3%). Point projections were about 2% faster, with 6.1% fewer pool misses at 16 MiB. Opening a table costs about 240 ns more. Format 1 rows remain readable. [Details](RELATIONAL_PROFILE.md#row-format-2-primary-key-elision)
 
 [Projection and cache profile](RELATIONAL_PROFILE.md) · [Product and event fixtures](RELATIONAL_PERFORMANCE.md#product-and-event-fixtures) · [Paired cache timings](../benchmarks/raw/relational-cache-paired)
 

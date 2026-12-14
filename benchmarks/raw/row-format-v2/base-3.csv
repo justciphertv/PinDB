@@ -1,0 +1,9 @@
+backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns
+relational,prepared_projection,1,91731,1000000,39,20000,196290700,10300,19200,25800,213200,,,,,,,,,50900
+relational,typed_projection,1,91731,1000000,39,20000,195919900,10300,19100,25700,272300,,,,,,,,,41800
+relational,owned_point,1,91731,1000000,39,20000,195062700,10400,18700,24900,228100,,,,,,,,,34700
+relational,range_projection,1,91731,1000000,39,2000,28295600,12900,25200,32700,216000,,,,,,,,,85300
+relational,open_table,1,91731,1000000,39,20000,38143100,1800,2100,2600,22100,,,,,,,,,4400
+relational,durable_update,1,91731,1000000,39,100,7713504500,74989900,83469600,103383700,107673400,,,,,,,,,107673400
+relational,decoded_projection_same_snapshot,1,91731,1000000,39,20000,191892800,10300,18300,24400,231800,,,,,,,,,35100
+relational,storage_point_same_fixture,1,91731,1000000,39,20000,191540900,10200,18500,24700,210900,,,,,,,,,34900

@@ -5,6 +5,8 @@ use crate::btree::MAX_KEY_SIZE;
 use std::ops::Bound;
 
 const ROW_TAG: u8 = 0x20;
+/// Table tag plus the big-endian table identifier.
+pub(crate) const NAMESPACE_LEN: usize = 9;
 
 /// A stable catalog object identifier, scoped to one database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -16,8 +18,8 @@ impl TableId {
     }
 }
 
-fn namespace(id: TableId) -> [u8; 9] {
-    let mut bytes = [ROW_TAG; 9];
+fn namespace(id: TableId) -> [u8; NAMESPACE_LEN] {
+    let mut bytes = [ROW_TAG; NAMESPACE_LEN];
     bytes[1..].copy_from_slice(&id.0.to_be_bytes());
     bytes
 }
@@ -35,7 +37,7 @@ fn ordered_i64(value: i64) -> [u8; 8] {
 /// Encodes the same key as `encode` for a validated single INT64 column.
 pub(crate) fn single_i64(id: TableId, value: i64) -> [u8; 17] {
     let mut bytes = [0; 17];
-    bytes[..9].copy_from_slice(&namespace(id));
+    bytes[..NAMESPACE_LEN].copy_from_slice(&namespace(id));
     bytes[9..].copy_from_slice(&ordered_i64(value));
     bytes
 }

@@ -86,9 +86,26 @@ The captured one-million-account tree has 8,630 physical pages, including the bi
 | File binding, node headers, interior separators and child references, leaf catalog keys and values | 842,619 |
 | Total main file | 70,696,960 |
 
-The contiguous free-space subtotal consists of 7,469,839 bytes in leaves and 333,202 bytes in interior nodes. The account fixture has exactly 17 key bytes and 39 value bytes per row. [Page-space breakdown](../benchmarks/raw/relational-cache-policy/accounts-1m-page-space.csv)
+The contiguous free-space subtotal consists of 7,469,839 bytes in leaves and 333,202 bytes in interior nodes. The account fixture has exactly 17 key bytes and 39 value bytes per row under row format 1 (31 under format 2; see below). [Page-space breakdown](../benchmarks/raw/relational-cache-policy/accounts-1m-page-space.csv)
 
 The report attributes the extra bytes without changing the on-disk format. Removing the repeated account ID would require reconstructing that column from the key during row access. Shortening namespaces would change ordered key bytes and needs a separately versioned design. The occupancy result supports prioritizing payload and key layout over changing the ordered split policy for this fixture.
+
+## Row format 2: primary-key elision
+
+Row format 2 omits leading fixed-width primary-key columns from the stored row and rebuilds them from the tree key on read. Format 1 rows remain readable, and tables whose first key column is text or binary still write format 1. The account row shrinks from 39 to 31 encoded bytes. The one-million-row main file drops from 70,696,960 to 61,276,160 bytes (−13.3%).
+
+Four alternating baseline/format-2 process pairs ran at 16 MiB with one trial each. Gains are paired medians per operation.
+
+| Workload | Format 1 ns/op | Format 2 ns/op | Paired gain [range] |
+|---|---:|---:|---:|
+| Typed projection | 10,084 | 9,870 | +2.1% [+1.7, +2.4] |
+| Prepared projection | 10,005 | 9,873 | +2.5% [−0.5, +3.1] |
+| Decoded projection, same snapshot | 9,757 | 9,597 | +2.0% [+0.2, +3.3] |
+| Owned point | 9,972 | 10,025 | +1.0% [−5.1, +3.9] |
+| 32-row range projection | 14,380 | 14,378 | +0.1% [−1.5, +6.1] |
+| Open table | 1,956 | 2,193 | −11.7% [−22.1, −9.3] |
+
+Pool misses on the same-snapshot replay fell from 16,183 to 15,203 (−6.1%), and leaf loads fell from 15,516 to 14,692. The open-table regression, about 240 ns per open, comes from computing the elided-column offsets when the layout is built. Durable updates are dominated by fsync and are unchanged within noise. [Raw A/B runs](../benchmarks/raw/row-format-v2)
 
 ## Reproduction
 

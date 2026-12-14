@@ -294,18 +294,20 @@ impl WriteTable<'_> {
     }
 
     fn encode(&self, values: &[ValueRef<'_>]) -> Result<(Vec<u8>, Vec<u8>)> {
-        let bytes = self.table.layout.encode(values)?;
         let layout = &self.table.layout;
-        let row = layout.decode(&bytes)?;
+        let bytes = layout.encode(values)?;
+        let definition = layout.definition();
         let key = key::encode(
             self.table.id,
             self.identity,
-            layout.definition(),
-            layout
-                .definition()
+            definition,
+            definition
                 .primary_key()
                 .iter()
-                .map(|&i| row.get(i)),
+                .map(|&i| match values.get(i) {
+                    Some(value) => Ok(*value),
+                    None => definition.columns()[i].missing(),
+                }),
         )?;
         Ok((key.0, bytes))
     }
@@ -319,9 +321,10 @@ impl WriteTable<'_> {
         key: &[ValueRef<'_>],
         use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
+        let primary = self.key(key)?;
         self.tx
-            .with_value(self.key(key)?.as_bytes(), |value| {
-                use_row(self.table.layout.decode(value)?)
+            .with_value(primary.as_bytes(), |value| {
+                use_row(self.table.layout.decode(primary.as_bytes(), value)?)
             })?
             .transpose()
     }
@@ -346,7 +349,7 @@ impl WriteTable<'_> {
         self.tx
             .range(key::as_slice(&lower), key::as_slice(&upper), limit)?
             .into_iter()
-            .map(|(_, value)| self.table.layout.decode(&value)?.to_owned())
+            .map(|(key, value)| self.table.layout.decode(&key, &value)?.to_owned())
             .collect()
     }
 

@@ -1,0 +1,5 @@
+fixture,1000000,70696960,191289900
+update_wal,100,1,827200
+projection_pool,Direct,2017,16707306
+projection_cache,decoded_projection_same_snapshot,1,23817,16183,15516,667
+projection_cache,storage_point_same_fixture,1,23817,16183,15516,667

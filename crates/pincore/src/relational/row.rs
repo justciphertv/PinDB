@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-use super::{Error, Result, TableDefinition, Value, ValueRef, types::decode_value};
+use super::key::NAMESPACE_LEN;
+use super::{
+    Column, Error, Result, TableDefinition, Value, ValueRef,
+    types::{DataType, decode_value},
+};
 use crate::btree::MAX_VALUE_SIZE;
 
 const FORMAT: u8 = 1;
+/// Omits primary-key columns that are rebuilt from the B-tree key.
+const FORMAT_ELIDED: u8 = 2;
 const HEADER: usize = 2; // format and table-local append-only schema version
 
 #[derive(Clone, Debug)]
@@ -15,11 +21,68 @@ struct Slot {
     variable: bool,
 }
 
+/// A primary-key component at a static offset in the encoded key.
+#[derive(Clone, Copy, Debug)]
+struct KeyField {
+    offset: usize,
+    kind: DataType,
+}
+
 #[derive(Clone, Debug)]
 pub struct RowLayout {
     definition: TableDefinition,
     versions: Vec<usize>,
+    /// Format 1 slots: one per column.
     slots: Vec<Slot>,
+    /// Format 2 slots: elided columns have zero width.
+    packed: Vec<Slot>,
+    /// Per column, the key field that replaces it in format 2.
+    elided: Vec<Option<KeyField>>,
+    /// Minimum key length a format 2 row requires.
+    key_len: usize,
+}
+
+/// Width of a primary-key component with a static key offset.
+fn key_width(kind: DataType) -> Option<usize> {
+    match kind {
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt64 => kind.width(),
+        _ => None,
+    }
+}
+
+fn build_slots(columns: &[Column], skipped: &[bool]) -> Vec<Slot> {
+    let mut offset = 0;
+    let mut previous_var = None;
+    columns
+        .iter()
+        .zip(skipped)
+        .map(|(column, &skip)| {
+            let (width, variable) = if skip {
+                (0, false)
+            } else {
+                match column.data_type().width() {
+                    Some(width) => (width, false),
+                    None => (2, true),
+                }
+            };
+            let slot = Slot {
+                offset,
+                end: offset + width,
+                previous_var,
+                variable,
+            };
+            if variable {
+                previous_var = Some(offset);
+            }
+            offset = slot.end;
+            slot
+        })
+        .collect()
 }
 
 impl RowLayout {
@@ -29,30 +92,31 @@ impl RowLayout {
     }
 
     pub(crate) fn with_versions(definition: TableDefinition, versions: Vec<usize>) -> Self {
-        let mut offset = 0;
-        let mut previous_var = None;
-        let slots = definition
-            .columns
-            .iter()
-            .map(|column| {
-                let width = column.data_type().width();
-                let slot = Slot {
-                    offset,
-                    end: offset + width.unwrap_or(2),
-                    previous_var,
-                    variable: width.is_none(),
-                };
-                if slot.variable {
-                    previous_var = Some(offset);
-                }
-                offset = slot.end;
-                slot
-            })
-            .collect();
+        let columns = definition.columns();
+        // Only a leading run of fixed-width key components has a static key offset.
+        let mut elided = vec![None; columns.len()];
+        let mut key_len = NAMESPACE_LEN;
+        for &position in definition.primary_key() {
+            let kind = columns[position].data_type();
+            let Some(width) = key_width(kind) else {
+                break;
+            };
+            elided[position] = Some(KeyField {
+                offset: key_len,
+                kind,
+            });
+            key_len += width;
+        }
+        let skipped: Vec<bool> = elided.iter().map(Option::is_some).collect();
+        let slots = build_slots(columns, &vec![false; columns.len()]);
+        let packed = build_slots(columns, &skipped);
         Self {
             definition,
             versions,
             slots,
+            packed,
+            elided,
+            key_len,
         }
     }
 
@@ -66,6 +130,11 @@ impl RowLayout {
         &self.versions
     }
 
+    /// Whether writers omit at least one primary-key column from the row.
+    fn elides(&self) -> bool {
+        self.key_len > NAMESPACE_LEN
+    }
+
     pub fn encode(&self, values: &[ValueRef<'_>]) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.encode_into(values, &mut bytes)?;
@@ -73,14 +142,37 @@ impl RowLayout {
     }
 
     /// Encodes a prefix of columns and supplies defaults for omitted trailing columns.
-    /// On error the reusable output buffer retains its previous contents.
+    /// Layouts with elided primary-key columns write format 2. On error the reusable
+    /// output buffer retains its previous contents.
     pub fn encode_into(&self, values: &[ValueRef<'_>], bytes: &mut Vec<u8>) -> Result<()> {
-        let count = self.slots.len();
+        self.encode_format(values, bytes, self.elides())
+    }
+
+    /// Encodes format 1 regardless of elision, for compatibility tests.
+    #[cfg(test)]
+    pub(crate) fn encode_legacy(&self, values: &[ValueRef<'_>]) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.encode_format(values, &mut bytes, false)?;
+        Ok(bytes)
+    }
+
+    fn encode_format(
+        &self,
+        values: &[ValueRef<'_>],
+        bytes: &mut Vec<u8>,
+        packed: bool,
+    ) -> Result<()> {
+        let (format, slots) = if packed {
+            (FORMAT_ELIDED, &self.packed)
+        } else {
+            (FORMAT, &self.slots)
+        };
+        let count = slots.len();
         if values.len() > count {
             return Err(Error::FieldCount);
         }
         let fixed_start = HEADER + count.div_ceil(8);
-        let payload_start = fixed_start + self.slots[count - 1].end;
+        let payload_start = fixed_start + slots[count - 1].end;
         let mut total = payload_start;
         for (index, column) in self.definition.columns.iter().enumerate() {
             let value = match values.get(index) {
@@ -88,7 +180,7 @@ impl RowLayout {
                 None => column.missing()?,
             };
             column.validate_value(value)?;
-            if self.slots[index].variable {
+            if slots[index].variable {
                 total = total
                     .checked_add(value.encoded_len())
                     .ok_or(Error::RowTooLarge)?;
@@ -100,15 +192,18 @@ impl RowLayout {
 
         bytes.clear();
         bytes.resize(total, 0);
-        bytes[..HEADER].copy_from_slice(&[FORMAT, self.schema_version()]);
+        bytes[..HEADER].copy_from_slice(&[format, self.schema_version()]);
         let mut end = 0;
-        for (index, (column, slot)) in self.definition.columns.iter().zip(&self.slots).enumerate() {
+        for (index, (column, slot)) in self.definition.columns.iter().zip(slots).enumerate() {
             let value = match values.get(index) {
                 Some(value) => *value,
                 None => column.missing()?,
             };
             if value == ValueRef::Null {
                 bytes[HEADER + index / 8] |= 1 << (index % 8);
+            }
+            if packed && self.elided[index].is_some() {
+                continue;
             }
             let field = fixed_start + slot.offset..fixed_start + slot.end;
             if slot.variable {
@@ -124,7 +219,9 @@ impl RowLayout {
     }
 
     /// Validates framing and offsets. Boolean and UTF-8 values are checked on access.
-    pub fn decode<'a>(&'a self, bytes: &'a [u8]) -> Result<RowRef<'a>> {
+    /// Format 2 rebuilds elided primary-key columns from `key`, the full encoded B-tree
+    /// key. Format 1 ignores it.
+    pub fn decode<'a>(&'a self, key: &'a [u8], bytes: &'a [u8]) -> Result<RowRef<'a>> {
         if bytes.len() > MAX_VALUE_SIZE {
             return Err(Error::Corrupt("oversized row"));
         }
@@ -132,9 +229,17 @@ impl RowLayout {
             .first_chunk::<HEADER>()
             .copied()
             .ok_or(Error::Corrupt("short row header"))?;
-        if format != FORMAT {
-            return Err(Error::UnsupportedFormat(u16::from(format)));
-        }
+        let packed = match format {
+            FORMAT => false,
+            FORMAT_ELIDED if self.elides() => {
+                if key.len() < self.key_len {
+                    return Err(Error::Corrupt("short row key"));
+                }
+                true
+            }
+            _ => return Err(Error::UnsupportedFormat(u16::from(format))),
+        };
+        let slots = if packed { &self.packed } else { &self.slots };
         let slot = version
             .checked_sub(1)
             .ok_or(Error::Corrupt("zero row schema version"))?;
@@ -143,7 +248,8 @@ impl RowLayout {
             .get(usize::from(slot))
             .ok_or(Error::Corrupt("unknown row schema version"))?;
         let fixed_start = HEADER + count.div_ceil(8);
-        let body_end = fixed_start + self.slots[count - 1].end;
+        // Elided slots end where they start, so the last slot still bounds the fixed region.
+        let body_end = fixed_start + slots[count - 1].end;
         let fixed = bytes
             .get(fixed_start..body_end)
             .ok_or(Error::Corrupt("truncated fixed region"))?;
@@ -154,8 +260,11 @@ impl RowLayout {
             return Err(Error::Corrupt("reserved null bits"));
         }
         let mut prior = 0;
-        for (index, slot) in self.slots[..count].iter().enumerate() {
+        for (index, slot) in slots[..count].iter().enumerate() {
             let null = nulls[index / 8] & (1 << (index % 8)) != 0;
+            if null && packed && self.elided[index].is_some() {
+                return Err(Error::Corrupt("NULL in key-derived column"));
+            }
             if null && !self.definition.columns[index].is_nullable() {
                 return Err(Error::Corrupt("NULL in required column"));
             }
@@ -172,6 +281,9 @@ impl RowLayout {
         }
         Ok(RowRef {
             layout: self,
+            key,
+            slots,
+            packed,
             count,
             version,
             nulls,
@@ -185,8 +297,42 @@ fn offset(bytes: &[u8], at: usize) -> usize {
     usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
 }
 
+fn be<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| Error::Corrupt("invalid key width"))
+}
+
+/// Inverts the primary-key encoding in `key.rs` for one elided component.
+fn key_value<'a>(field: KeyField, key: &[u8]) -> Result<ValueRef<'a>> {
+    let width = key_width(field.kind).ok_or(Error::Corrupt("invalid key column"))?;
+    let bytes = key
+        .get(field.offset..field.offset + width)
+        .ok_or(Error::Corrupt("short row key"))?;
+    Ok(match field.kind {
+        DataType::Boolean => match bytes {
+            [0] => ValueRef::Boolean(false),
+            [1] => ValueRef::Boolean(true),
+            _ => return Err(Error::Corrupt("invalid key boolean")),
+        },
+        DataType::Int8 => ValueRef::Int8((u8::from_be_bytes(be(bytes)?) ^ 0x80).cast_signed()),
+        DataType::Int16 => ValueRef::Int16((u16::from_be_bytes(be(bytes)?) ^ 0x8000).cast_signed()),
+        DataType::Int32 => {
+            ValueRef::Int32((u32::from_be_bytes(be(bytes)?) ^ 0x8000_0000).cast_signed())
+        }
+        DataType::Int64 => {
+            ValueRef::Int64((u64::from_be_bytes(be(bytes)?) ^ 0x8000_0000_0000_0000).cast_signed())
+        }
+        DataType::UInt64 => ValueRef::UInt64(u64::from_be_bytes(be(bytes)?)),
+        _ => return Err(Error::Corrupt("invalid key column")),
+    })
+}
+
 pub struct RowRef<'a> {
     layout: &'a RowLayout,
+    key: &'a [u8],
+    slots: &'a [Slot],
+    packed: bool,
     count: usize,
     version: u8,
     nulls: &'a [u8],
@@ -212,7 +358,12 @@ impl<'a> RowRef<'a> {
         if self.nulls[index / 8] & (1 << (index % 8)) != 0 {
             return Ok(ValueRef::Null);
         }
-        let slot = &self.layout.slots[index];
+        if self.packed
+            && let Some(field) = self.layout.elided[index]
+        {
+            return key_value(field, self.key);
+        }
+        let slot = &self.slots[index];
         let bytes = if slot.variable {
             let start = slot.previous_var.map_or(0, |at| offset(self.fixed, at));
             &self.payload[start..offset(self.fixed, slot.offset)]

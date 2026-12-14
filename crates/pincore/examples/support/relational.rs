@@ -9,7 +9,7 @@ use pincore::relational::{
 };
 
 const OWNER: &str = "account-holder-0";
-const ROW_BYTES: usize = 39;
+const ROW_BYTES: usize = 31;
 
 fn definition() -> pincore::relational::Result<TableDefinition> {
     TableDefinition::new(
@@ -167,7 +167,7 @@ pub(super) fn run(
             let sample = time_trial(&raw_keys, |key| {
                 if decode {
                     tx.with_value(key.as_bytes(), |bytes| {
-                        black_box(layout.decode(bytes)?.get(1)?);
+                        black_box(layout.decode(key.as_bytes(), bytes)?.get(1)?);
                         Ok::<_, RelationalError>(())
                     })?
                     .transpose()?;

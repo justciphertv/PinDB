@@ -254,7 +254,7 @@ impl ReadTable<'_> {
         use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
         self.transaction
-            .with_value(key, |value| use_row(self.table.layout.decode(value)?))?
+            .with_value(key, |value| use_row(self.table.layout.decode(key, value)?))?
             .transpose()
     }
 
@@ -291,9 +291,9 @@ pub struct RowCursor<'a> {
 
 impl RowCursor<'_> {
     pub fn next_row(&mut self) -> Result<Option<RowRef<'_>>> {
-        self.cursor
-            .next_entry()?
-            .map(|(_, value)| self.layout.decode(value))
-            .transpose()
+        let Some((key, value)) = self.cursor.next_entry()? else {
+            return Ok(None);
+        };
+        self.layout.decode(key, value).map(Some)
     }
 }
