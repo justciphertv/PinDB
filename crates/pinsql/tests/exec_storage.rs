@@ -813,11 +813,19 @@ fn prepared_statement_detects_a_dropped_table() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnknownTable);
 
-    // A table recreated with the same shape is a new object: the statement rebinds and runs.
     accounts(&mut s);
     run(&mut s, "INSERT INTO accounts (id, score) VALUES (1, 4)");
     assert_eq!(
-        rows(s.execute_prepared(&mut stmt, &[Value::Int64(1)]).unwrap()),
+        s.execute_prepared(&mut stmt, &[Value::Int64(1)])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SchemaChanged
+    );
+    let mut fresh = s
+        .prepare("SELECT id, score FROM accounts WHERE id = ?")
+        .unwrap();
+    assert_eq!(
+        rows(s.execute_prepared(&mut fresh, &[Value::Int64(1)]).unwrap()),
         vec![vec![Value::Int64(1), Value::Int32(4)]]
     );
 }
@@ -1181,4 +1189,95 @@ fn prepared_statement_outlives_session_and_reuses_plan_after_reopen() {
     drop(session);
     reopened.shutdown().unwrap();
     drop(prepared);
+}
+
+#[test]
+fn projected_point_lookup_matches_the_general_path() {
+    let scratch = Scratch::new("point-projection");
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name) VALUES (1, 'first'), (2, NULL)",
+    );
+    let query = "SELECT name AS owner, id, name FROM accounts WHERE id = ?";
+    let general = format!("{query} AND TRUE");
+    let mut point = session.prepare(query).unwrap();
+    let mut scan = session.prepare(&general).unwrap();
+
+    for value in [
+        Value::Int64(1),
+        Value::Int32(2),
+        Value::Int64(3),
+        Value::Null,
+    ] {
+        let params = [value];
+        let expected = session.execute_prepared(&mut scan, &params).unwrap();
+        assert_eq!(
+            session.execute_prepared(&mut point, &params).unwrap(),
+            expected
+        );
+        assert_eq!(session.execute(query, &params).unwrap(), expected);
+    }
+    let invalid = [Value::Text("1".into())];
+    assert_eq!(
+        session
+            .execute_prepared(&mut point, &invalid)
+            .unwrap_err()
+            .kind(),
+        session
+            .execute_prepared(&mut scan, &invalid)
+            .unwrap_err()
+            .kind(),
+    );
+    drop(session);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn prepared_statement_cannot_access_a_different_database_with_matching_schema() {
+    let first = Scratch::new("prepared-identity-first");
+    let db = database(&first);
+    let mut setup = Session::new(&db);
+    accounts(&mut setup);
+    let mut statement = setup
+        .prepare("SELECT name FROM accounts WHERE id = ?")
+        .unwrap();
+    drop(setup);
+    db.shutdown().unwrap();
+
+    let second = Scratch::new("prepared-identity-second");
+    let other = RelationalDatabase::create(
+        second.0.join("tree.pin"),
+        second.0.join("pages.pin"),
+        512,
+        WalStart {
+            identity: WalIdentity {
+                database_id: [10; 16],
+                epoch: 1,
+            },
+            position: WalPosition {
+                first_lsn: 1,
+                commit_sequence: 1,
+            },
+        },
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut session = Session::new(&other);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name) VALUES (1, 'different database')",
+    );
+    assert_eq!(
+        session
+            .execute_prepared(&mut statement, &[Value::Int64(1)])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SchemaChanged,
+    );
+    drop(session);
+    other.shutdown().unwrap();
 }

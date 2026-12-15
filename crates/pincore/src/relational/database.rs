@@ -197,6 +197,11 @@ pub struct RelationalRead {
 }
 
 impl RelationalRead {
+    /// Persistent identity of the database that owns this snapshot.
+    pub fn database_identity(&self) -> [u8; 16] {
+        self.identity
+    }
+
     pub fn commit_sequence(&self) -> u64 {
         self.transaction.commit_sequence()
     }
@@ -268,8 +273,8 @@ impl ReadTable<'_> {
         &self.table
     }
 
-    #[cfg(test)]
-    pub(crate) fn descriptor(&self) -> &Arc<Table> {
+    /// Immutable table metadata independent of the lifetime of this snapshot.
+    pub fn descriptor(&self) -> &Arc<Table> {
         &self.table
     }
 

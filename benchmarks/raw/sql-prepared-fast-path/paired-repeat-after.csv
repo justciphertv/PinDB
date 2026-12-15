@@ -1,0 +1,21 @@
+# sqlbench (PinSQL Phase 11.9)
+# commit=1f4d3eb
+# os=windows arch=x86_64
+# work_dir=D:/[github]/PinDB/target/phase12-paired drive=D:
+# device=D: ST12000D USB HDD (prepared fast path candidate, sequential repeat)
+# cache_mib=16 rows=100000 trials=3 read_ops=10000 update_ops=1
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1037.2,900,2200
+range_read,raw_autocommit,100000,10000,6782.1,6600,11200
+point_read,raw_read_txn,100000,10000,1072.2,1000,1700
+range_read,raw_read_txn,100000,10000,14112.7,13900,18600
+update_one,raw_autocommit,100000,1,66551900.0,66551900,66551900
+point_read,relational_typed,100000,10000,3441.5,2400,6500
+range_read,relational_typed,100000,10000,16110.4,14300,32400
+update_one,relational_typed,100000,1,74881500.0,74881500,74881500
+point_read,sql_unprepared,100000,10000,8098.8,7800,11900
+range_read,sql_unprepared,100000,10000,28046.1,27600,37400
+update_one,sql_unprepared,100000,1,74888800.0,74888800,74888800
+point_read,sql_prepared,100000,10000,2978.2,2900,5600
+range_read,sql_prepared,100000,10000,23317.6,22600,37700
+update_one,sql_prepared,100000,1,74923600.0,74923600,74923600

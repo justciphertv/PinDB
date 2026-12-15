@@ -51,6 +51,11 @@ impl RelationalWrite<'static> {
 }
 
 impl RelationalWrite<'_> {
+    /// Persistent identity of the database that owns this transaction.
+    pub fn database_identity(&self) -> [u8; 16] {
+        self.identity
+    }
+
     fn tx(&self) -> &WriteTransaction {
         match &self.handle {
             WriteHandle::Owned(tx) => tx,
@@ -284,6 +289,11 @@ pub struct WriteTable<'tx> {
 
 impl WriteTable<'_> {
     pub fn definition(&self) -> &Table {
+        &self.table
+    }
+
+    /// Immutable table metadata independent of the lifetime of this transaction.
+    pub fn descriptor(&self) -> &Arc<Table> {
         &self.table
     }
 

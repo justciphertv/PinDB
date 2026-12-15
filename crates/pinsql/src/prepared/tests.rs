@@ -519,10 +519,12 @@ fn drop_table_is_an_error_not_a_stale_plan() {
         stmt.validated_plan(&mut cat).unwrap_err().kind(),
         ErrorKind::UnknownTable
     );
-    // Once the table is back with the same definition, the statement works again.
     cat.create_table("public", "accounts", accounts_definition())
         .unwrap();
-    assert_eq!(stmt.revalidate(&mut cat).unwrap(), Revalidation::Rebound);
+    assert_eq!(
+        stmt.revalidate(&mut cat).unwrap_err().kind(),
+        ErrorKind::SchemaChanged
+    );
 }
 
 #[test]
@@ -535,8 +537,11 @@ fn drop_and_recreate_is_detected_by_object_id() {
         .create_table("public", "accounts", accounts_definition())
         .unwrap();
     assert_ne!(new_id, old_id);
-    assert_eq!(stmt.revalidate(&mut cat).unwrap(), Revalidation::Rebound);
-    assert_eq!(stmt.dependencies()[0].table_id(), new_id);
+    assert_eq!(
+        stmt.revalidate(&mut cat).unwrap_err().kind(),
+        ErrorKind::SchemaChanged
+    );
+    assert_eq!(stmt.dependencies()[0].table_id(), old_id);
 }
 
 #[test]
@@ -590,17 +595,18 @@ fn invalidate_forces_a_rebind_that_reproduces_the_plan() {
 fn invalidate_with_a_failing_rebind_keeps_failing() {
     let mut cat = catalog();
     let mut stmt = prep(&mut cat, "SELECT id FROM accounts");
-    cat.drop_table("public", "accounts").unwrap();
+    cat.rename_table("public", "accounts", "ledger").unwrap();
     stmt.invalidate();
     assert_eq!(
         stmt.validated_plan(&mut cat).unwrap_err().kind(),
         ErrorKind::UnknownTable
     );
-    // The forced flag is still pending, so the next attempt also rebinds (and fails) rather than
-    // trusting the guards.
-    cat.create_table("public", "accounts", accounts_definition())
-        .unwrap();
-    assert!(stmt.validated_plan(&mut cat).is_ok());
+    assert_eq!(
+        stmt.validated_plan(&mut cat).unwrap_err().kind(),
+        ErrorKind::UnknownTable
+    );
+    cat.rename_table("public", "ledger", "accounts").unwrap();
+    assert_eq!(stmt.revalidate(&mut cat).unwrap(), Revalidation::Rebound);
 }
 
 #[test]

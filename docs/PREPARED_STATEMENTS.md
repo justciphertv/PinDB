@@ -1,8 +1,8 @@
 # Prepared statements
 
 A prepared statement is parsed once, bound and planned against a catalog, and then revalidated
-before each execution. This document describes the Phase 11.7 implementation in
-`crates/pinsql/src/prepared.rs`. Execution (Phase 11.8) is in `exec::Session`, which calls the same revalidation before it runs a plan; see SQL_ARCHITECTURE.md (Execution).
+before each execution. The implementation lives in `crates/pinsql/src/prepared.rs` and
+`exec::Session`. [Execution architecture](SQL_ARCHITECTURE.md#execution)
 
 For the pipeline see [SQL_ARCHITECTURE.md](SQL_ARCHITECTURE.md). For types, NULL and conversions see
 [SQL_SEMANTICS.md](SQL_SEMANTICS.md), especially "Parameters" and "Binder decisions".
@@ -122,10 +122,11 @@ statement is rebound from its stored AST against `catalog`:
 | Rebind fails for another bind reason (for example `SELECT *` no longer matches, or a column the statement names is gone) | `Err(SchemaChanged)`, with the binder's message |
 | Rebind succeeds but parameter slots differ (type, count or index) | `Err(SchemaChanged)` |
 | Rebind succeeds but a `SELECT`'s result columns differ (name, type or nullability, or count) | `Err(SchemaChanged)` |
+| Same name resolves to a replacement table, or a different persistent database is used | `Err(SchemaChanged)` for statements tied to the original table or database. |
 | Storage error during lookup or rebind | `Err(Engine)`, returned unchanged |
 
 A failed revalidation leaves the stored plan and guards untouched. The next call compares guards again,
-so a statement whose table is dropped keeps failing until the table exists again. `validated_plan`
+so a statement can still run against an older snapshot that sees the original table. `validated_plan`
 returns no plan on error, so an executor cannot run a plan that has not been checked against the
 catalog it runs on. A forced rebind that fails stays pending: the next call rebinds again.
 
@@ -135,11 +136,20 @@ catalog it runs on. A forced rebind that fails stays pending: the next call rebi
   shape, so it is `SchemaChanged`. The statement is not silently widened.
 - `SELECT id, name` after `ADD COLUMN`: the table's stamp changes (its fingerprint includes every
   column) but the result shape does not, so it is `Rebound`.
-- `DROP TABLE` then `CREATE TABLE` with the same name and definition: the `ObjectId` differs, so the
-  guard does not match and the statement is `Rebound` to the new table. A guard compares the id
-  as well as the names, so a recreated table is never mistaken for the original.
+- `DROP TABLE` then `CREATE TABLE` with the same name and definition: the `ObjectId` differs and
+  the existing statement returns `SchemaChanged`. Prepare a new statement to access the replacement.
+  The same rule protects prepared INSERT, UPDATE and DELETE.
 - `RENAME` removes the old name: `UnknownTable`. Renaming back restores the identical stamp, so the
   guard matches again and the result is `Unchanged`.
+
+### Reusing a validated table descriptor
+
+The native catalog caches immutable table descriptors. When the executing snapshot resolves
+the same descriptor, guard validation can compare its identity directly. A cache miss falls
+back to the exact schema fingerprint. Prepared plans retain their metadata without retaining
+a live snapshot or worker. A plain projection over a single-column primary-key equality can
+use the already opened table for a borrowed point read. Returned values and metadata still
+belong to the caller.
 
 ### Forced rebind
 

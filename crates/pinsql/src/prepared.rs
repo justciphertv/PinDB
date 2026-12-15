@@ -57,6 +57,7 @@ pub struct PreparedStatement {
     parameter_nullable: Vec<bool>,
     result_columns: Vec<ResultColumn>,
     invalidated: bool,
+    database_identity: Option<[u8; 16]>,
 }
 
 /// Parses `sql` once with `limits`, then binds and plans it against `catalog`.
@@ -83,6 +84,7 @@ pub(crate) fn prepare_parsed(
         parameter_nullable: compiled.parameter_nullable,
         result_columns: compiled.result_columns,
         invalidated: false,
+        database_identity: catalog.database_identity(),
     })
 }
 
@@ -143,10 +145,22 @@ impl PreparedStatement {
     /// * [`ErrorKind::Engine`] for a storage error. It is not a schema problem and is returned
     ///   unchanged.
     pub fn revalidate(&mut self, catalog: &mut dyn Catalog) -> Result<Revalidation> {
+        let database_identity = catalog.database_identity();
+        self.check_database(database_identity)?;
         if !self.invalidated && self.guards_match(catalog)? {
+            self.database_identity = self.database_identity.or(database_identity);
             return Ok(Revalidation::Unchanged);
         }
         let compiled = compile(&self.parsed, catalog).map_err(rebind_error)?;
+        for old in &self.guards {
+            if old.require_same_object && compiled.guards.iter().any(|new| old.was_replaced_by(new))
+            {
+                return Err(Error::new(
+                    ErrorKind::SchemaChanged,
+                    "table was replaced; prepare the statement again",
+                ));
+            }
+        }
         if compiled.plan.parameters != self.plan.parameters {
             return Err(Error::new(
                 ErrorKind::SchemaChanged,
@@ -179,12 +193,26 @@ impl PreparedStatement {
         self.invalidated = true;
     }
 
+    pub(crate) fn check_database(&self, identity: Option<[u8; 16]>) -> Result<()> {
+        if !self.guards.is_empty()
+            && let (Some(expected), Some(actual)) = (self.database_identity, identity)
+            && expected != actual
+        {
+            return Err(Error::new(
+                ErrorKind::SchemaChanged,
+                "statement belongs to a different database",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn needs_rebind(&self) -> bool {
+        self.invalidated
+    }
+
     fn guards_match(&self, catalog: &mut dyn Catalog) -> Result<bool> {
         for guard in &self.guards {
-            let current = catalog
-                .table(&guard.schema, &guard.name)?
-                .map(|table| table.stamp);
-            if current != guard.stamp {
+            if !catalog.matches_table_stamp(&guard.schema, &guard.name, guard.stamp.as_ref())? {
                 return Ok(false);
             }
         }
@@ -222,6 +250,7 @@ struct TableGuard {
     schema: String,
     name: String,
     stamp: Option<SchemaStamp>,
+    require_same_object: bool,
 }
 
 impl TableGuard {
@@ -230,7 +259,15 @@ impl TableGuard {
             schema: table.schema.clone(),
             name: table.name.clone(),
             stamp: Some(table.stamp.clone()),
+            require_same_object: true,
         }
+    }
+
+    fn was_replaced_by(&self, new: &Self) -> bool {
+        self.schema == new.schema
+            && self.name == new.name
+            && self.stamp.as_ref().map(SchemaStamp::table_id)
+                != new.stamp.as_ref().map(SchemaStamp::table_id)
     }
 
     /// Records whatever the catalog currently says about `schema.name`.
@@ -240,6 +277,7 @@ impl TableGuard {
             schema: schema.to_owned(),
             name: name.to_owned(),
             stamp,
+            require_same_object: false,
         })
     }
 }

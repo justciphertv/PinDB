@@ -1,0 +1,17 @@
+stage,ns_per_op,counted_ns_per_op,allocation_events_per_op,requested_bytes_per_op
+timer_and_key,1.0,1.0,0.00,0.00
+lexer,455.7,469.2,3.00,672.00
+parse_including_lexer,1208.5,1211.2,11.00,1957.00
+bind_including_catalog,3119.5,3340.8,28.00,1222.00
+bound_clone,1179.0,1363.0,15.00,814.00
+plan_including_bound_clone,1926.4,1978.4,20.00,1455.00
+validate_unchanged_schema,1220.0,1187.7,5.00,73.00
+check_parameter,5.7,5.4,0.00,0.00
+acquire_release_snapshot,61.3,63.7,0.00,0.00
+resolve_table,1146.9,1169.5,5.00,73.00
+owned_key_encoding,59.4,58.4,1.00,24.00
+point_borrowed_read,770.9,887.6,0.00,0.00
+point_owned_full_row,869.8,926.4,2.00,141.00
+point_borrowed_two_columns,787.8,855.8,1.00,13.00
+prepared_select,2573.7,2982.0,11.00,313.00
+unprepared_select,7887.2,8193.4,62.00,4311.00

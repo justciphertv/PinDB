@@ -3,7 +3,9 @@
 
 //! Output of the binder: resolved tables, typed expressions and bound statements.
 
-use pincore::relational::{Column, DataType, TableDefinition, TableId, Value, ValueRef};
+use std::{ptr, sync::Arc};
+
+use pincore::relational::{Column, DataType, Table, TableDefinition, TableId, Value, ValueRef};
 
 use crate::Span;
 use crate::ast::BinaryOp;
@@ -37,11 +39,20 @@ impl From<TableId> for ObjectId {
 /// allocates a new `table_id`). Prepared statements compare stamps to decide whether to rebind.
 /// The fingerprint is an exact canonical encoding of the table name, every column (name, type,
 /// nullability, default) and the primary-key positions, so equal stamps mean equal definitions.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SchemaStamp {
     table_id: ObjectId,
-    fingerprint: Box<[u8]>,
+    fingerprint: Arc<[u8]>,
+    descriptor: Option<Arc<Table>>,
 }
+
+impl PartialEq for SchemaStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.table_id == other.table_id && self.fingerprint == other.fingerprint
+    }
+}
+
+impl Eq for SchemaStamp {}
 
 impl SchemaStamp {
     pub fn table_id(&self) -> ObjectId {
@@ -50,6 +61,29 @@ impl SchemaStamp {
 
     pub fn fingerprint(&self) -> &[u8] {
         &self.fingerprint
+    }
+
+    pub(crate) fn shares_descriptor(&self, table: &Table) -> bool {
+        self.descriptor
+            .as_deref()
+            .is_some_and(|known| ptr::eq(known, table))
+    }
+
+    pub(crate) fn matches_definition(&self, table: &Table) -> bool {
+        if self.shares_descriptor(table) {
+            return true;
+        }
+        let id = table.id().into();
+        if self.table_id != id {
+            return false;
+        }
+        let definition = table.layout().definition();
+        let columns: Vec<_> = definition
+            .columns()
+            .iter()
+            .map(BoundColumn::from_column)
+            .collect();
+        *self == Self::new(id, table.name(), &columns, definition.primary_key())
     }
 
     pub(crate) fn new(
@@ -79,7 +113,8 @@ impl SchemaStamp {
         }
         Self {
             table_id,
-            fingerprint: out.into_boxed_slice(),
+            fingerprint: out.into(),
+            descriptor: None,
         }
     }
 }
@@ -183,6 +218,17 @@ impl BoundTableRef {
             columns,
             primary_key,
         }
+    }
+
+    pub(crate) fn from_descriptor(schema: &str, table: &Arc<Table>) -> Self {
+        let mut bound = Self::new(
+            schema,
+            table.name(),
+            table.id().into(),
+            table.layout().definition(),
+        );
+        bound.stamp.descriptor = Some(Arc::clone(table));
+        bound
     }
 
     pub fn id(&self) -> ObjectId {

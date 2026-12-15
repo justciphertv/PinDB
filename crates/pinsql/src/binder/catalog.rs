@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pincore::relational::{Column, RelationalRead, RelationalWrite, TableDefinition};
 
-use super::types::{BoundTableRef, ObjectId};
+use super::types::{BoundTableRef, ObjectId, SchemaStamp};
 use crate::{Error, ErrorKind, Result};
 
 /// The name lookups the binder needs. Lookups take `&mut self` because `pincore`'s write
@@ -19,6 +19,22 @@ pub trait Catalog {
 
     /// Resolves `schema.name`, or returns `Ok(None)` if either does not exist.
     fn table(&mut self, schema: &str, name: &str) -> Result<Option<BoundTableRef>>;
+
+    /// A persistent database identity when this catalog is tied to a database.
+    fn database_identity(&self) -> Option<[u8; 16]> {
+        None
+    }
+
+    /// Checks one snapshot-visible table's stamp or its expected absence.
+    fn matches_table_stamp(
+        &mut self,
+        schema: &str,
+        name: &str,
+        expected: Option<&SchemaStamp>,
+    ) -> Result<bool> {
+        let actual = self.table(schema, name)?;
+        Ok(actual.as_ref().map(|table| &table.stamp) == expected)
+    }
 }
 
 fn is_not_found(error: &pincore::relational::Error) -> bool {
@@ -36,16 +52,30 @@ impl Catalog for RelationalRead {
 
     fn table(&mut self, schema: &str, name: &str) -> Result<Option<BoundTableRef>> {
         match RelationalRead::open_table(self, schema, name) {
-            Ok(table) => {
-                let definition = table.definition();
-                Ok(Some(BoundTableRef::new(
-                    schema,
-                    name,
-                    ObjectId::from(definition.id()),
-                    definition.layout().definition(),
-                )))
-            }
+            Ok(table) => Ok(Some(BoundTableRef::from_descriptor(
+                schema,
+                table.descriptor(),
+            ))),
             Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn database_identity(&self) -> Option<[u8; 16]> {
+        Some(RelationalRead::database_identity(self))
+    }
+
+    fn matches_table_stamp(
+        &mut self,
+        schema: &str,
+        name: &str,
+        expected: Option<&SchemaStamp>,
+    ) -> Result<bool> {
+        match RelationalRead::open_table(self, schema, name) {
+            Ok(table) => {
+                Ok(expected.is_some_and(|stamp| stamp.matches_definition(table.definition())))
+            }
+            Err(error) if is_not_found(&error) => Ok(expected.is_none()),
             Err(error) => Err(error.into()),
         }
     }
@@ -62,16 +92,30 @@ impl Catalog for RelationalWrite<'_> {
 
     fn table(&mut self, schema: &str, name: &str) -> Result<Option<BoundTableRef>> {
         match RelationalWrite::open_table(self, schema, name) {
-            Ok(table) => {
-                let definition = table.definition();
-                Ok(Some(BoundTableRef::new(
-                    schema,
-                    name,
-                    ObjectId::from(definition.id()),
-                    definition.layout().definition(),
-                )))
-            }
+            Ok(table) => Ok(Some(BoundTableRef::from_descriptor(
+                schema,
+                table.descriptor(),
+            ))),
             Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn database_identity(&self) -> Option<[u8; 16]> {
+        Some(RelationalWrite::database_identity(self))
+    }
+
+    fn matches_table_stamp(
+        &mut self,
+        schema: &str,
+        name: &str,
+        expected: Option<&SchemaStamp>,
+    ) -> Result<bool> {
+        match RelationalWrite::open_table(self, schema, name) {
+            Ok(table) => {
+                Ok(expected.is_some_and(|stamp| stamp.matches_definition(table.definition())))
+            }
+            Err(error) if is_not_found(&error) => Ok(expected.is_none()),
             Err(error) => Err(error.into()),
         }
     }

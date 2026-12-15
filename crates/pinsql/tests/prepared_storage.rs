@@ -241,8 +241,12 @@ fn drop_and_recreate_is_detected_by_table_id() {
     tx.commit().unwrap();
 
     let mut fresh = db.begin_read().unwrap();
-    assert_eq!(stmt.revalidate(&mut fresh).unwrap(), Revalidation::Rebound);
-    assert_ne!(stamp_table_id(&stmt), before);
+    assert_eq!(
+        stmt.revalidate(&mut fresh).unwrap_err().kind(),
+        ErrorKind::SchemaChanged
+    );
+    assert_eq!(stamp_table_id(&stmt), before);
+    assert_eq!(stmt.revalidate(&mut read).unwrap(), Revalidation::Unchanged);
 }
 
 #[test]

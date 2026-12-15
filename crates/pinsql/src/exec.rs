@@ -17,6 +17,7 @@
 
 mod dml;
 mod eval;
+mod point;
 mod run;
 mod store;
 #[cfg(test)]
@@ -24,6 +25,7 @@ mod tests;
 
 use pincore::relational::{RelationalDatabase, RelationalWrite, Value};
 
+use crate::ast::Statement;
 use crate::plan::{PlanNode, TransactionControl};
 use crate::prepared::{PreparedStatement, ResultColumn, prepare_parsed};
 use crate::{Error, ErrorKind, Limits, Result, parse};
@@ -91,6 +93,20 @@ impl<'db> Session<'db> {
     /// Prepares and runs `sql` once. Parameter values are checked against the statement.
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         let parsed = parse(sql, &self.limits)?;
+        if self.explicit.is_none() && matches!(parsed.statement, Statement::Select(_)) {
+            let mut read = self.db.begin_read()?;
+            let statement = prepare_parsed(parsed, &mut read)?;
+            if let Some(result) = point::select(&read, &statement, params)? {
+                return Ok(result);
+            }
+            statement.check_parameters(params)?;
+            return run::select(
+                &mut read,
+                &statement.plan().root,
+                statement.result_columns(),
+                params,
+            );
+        }
         let mut stmt = if let Some(tx) = self.explicit.as_mut() {
             prepare_parsed(parsed, &mut *tx)?
         } else {
@@ -128,6 +144,9 @@ impl<'db> Session<'db> {
 
         if select {
             let mut read = self.db.begin_read()?;
+            if let Some(result) = point::select(&read, stmt, params)? {
+                return Ok(result);
+            }
             stmt.validated_plan(&mut read)?;
             stmt.check_parameters(params)?;
             return run::select(&mut read, &stmt.plan().root, stmt.result_columns(), params);
