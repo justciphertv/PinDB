@@ -66,3 +66,89 @@ These are short, non-coverage-guided runs. They show that the decoders handle a 
 - `--paranoid` writes each input to `pending.bin` before running it, so a process-killing failure (for example a stack overflow, which `catch_unwind` cannot catch) leaves the input behind. The campaign above ran without it.
 - Historical corruption fixtures from the crash matrix are not yet loaded as seeds. Add them under `crates/pinfuzz/corpus/<target>/`.
 - Recommended before production: multi-hour runs per target, coverage-guided fuzzing on Linux, and sanitizer builds.
+
+## SQL targets (PinSQL, Phase 11.9)
+
+`crates/pinfuzz` also runs five targets for the SQL frontend. They are in the same `--target` list,
+so `--target all` runs them after the ten decoder targets.
+
+| Target | Input | What it runs |
+| --- | --- | --- |
+| `sql_lex` | Arbitrary bytes | `tokenize_bytes`. Checks that token spans are in order and inside the input. |
+| `sql_parse` | UTF-8, or lossy UTF-8 | `parse_script`. |
+| `sql_bind` | Same | Parses, then binds each statement against a fixed catalog (`accounts`, `ledger`, `types_all` and `s.t`, covering every type). |
+| `sql_plan` | Same | Parses, binds, then plans. |
+| `sql_exec` | Same | Parses, then runs each statement through `Session` on a real `RelationalDatabase`. |
+
+- Limits are tight: 64 KiB of SQL, 4,096 tokens, expression depth 64, 64 parameters, 256 list
+  items and 64 rows per `INSERT`. Each input runs at most 32 statements.
+- `sql_exec` keeps its database under `<out>/sql-exec-<pid>/gen-<n>/`. It recreates the database
+  every 256 cases and deletes the old generation. Nine cases in ten run inside `BEGIN` and end with
+  the session's rollback. The tenth runs in autocommit, so some writes are durable. Rolling back
+  most cases avoids a durable commit (two flushes) per statement.
+- The seed corpus is `crates/pinfuzz/src/sql_corpus.rs`: 41 valid scripts covering every supported
+  statement and expression form, and 50 malformed ones (unterminated strings and blobs, invalid
+  UTF-8, `$0`, `$99999999999`, literal overflow, deep nesting, long chains, huge literals and lists).
+  All SQL targets share it. The file is pure data, so `crates/pinsql/tests/sql_corruption.rs`
+  includes it too.
+- Seeds are not checked for validity. Malformed seeds are supposed to be rejected. The fixed-seed
+  suite checks that every valid seed parses.
+- A panic, a hang (2 s watchdog) or an allocation over 64 MiB is a failure, as for the decoders.
+
+### Regression suite
+
+```sh
+cargo test -p pinsql --test sql_corruption
+```
+
+Three tests. Every valid seed parses. Every seed runs through all four front-end targets without
+panicking. 2,000 deterministic mutations per target (xorshift, seed `0x5eedc0de20261213`) do not
+panic. It runs in the normal test gate, and in a debug build it finishes in well under 10 s.
+
+### SQL campaign
+
+Release build, one run per target, seed 20261213, 120 s each (10 minutes total). Raw summary:
+`benchmarks/raw/sql-phase-11/fuzz-summary.csv`. The campaign used the Windows build on the D:
+USB drive for `--out`.
+
+```sh
+cargo build --release -p pinfuzz
+for t in sql_lex sql_parse sql_bind sql_plan sql_exec; do
+  target/release/pinfuzz --target $t --seconds 120 --seed 20261213 --out D:/pinsql-fuzz
+done
+```
+
+| Target | Seconds | Executions | Exec/s | Seeds | Panics | Hangs | Alloc failures |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| sql_lex | 120.00 | 47,680,267 | 397,335 | 91 | 0 | 0 | 0 |
+| sql_parse | 120.00 | 24,812,865 | 206,774 | 91 | 0 | 0 | 0 |
+| sql_bind | 120.00 | 23,448,001 | 195,400 | 91 | 0 | 0 | 0 |
+| sql_plan | 120.00 | 24,765,948 | 206,383 | 91 | 0 | 0 | 0 |
+| sql_exec | 120.20 | 2,923,772 | 24,324 | 91 | 0 | 0 | 0 |
+
+Total: 123,630,853 executions in 600 s. No panics, hangs or allocation failures. The campaign was
+not coverage guided. It does not report how many statements succeeded, and it does not show which
+branches were reached. The high `sql_exec` cost per case comes from building each database
+generation and from the transactions and statements inside each case.
+
+### Reproducing
+
+```sh
+cargo build --release -p pinfuzz
+target/release/pinfuzz --target sql_exec --seconds 120 --seed 20261213 --out D:/pinsql-fuzz
+```
+
+The same seed on the same binary replays the same mutation sequence. The wall-clock budget changes
+how far the sequence goes, so reruns of different length are not identical. Failing inputs go to
+`<out>/<target>/{panic,hang,alloc}-*.bin`. Turn each one into a test in `crates/pinsql/tests/`.
+
+### Observations from the campaign
+
+- No PinSQL panic was found, so no pinsql fix or new regression test came out of the campaign.
+- Harness bugs found during development were fixed before the campaign: the exec fixture named a
+  table in a schema that does not exist, and the seed corpus used `by` as a column name, which is a
+  reserved word.
+- Dropping a `RelationalDatabase` on the main thread while the process exits (through a
+  thread-local destructor) made the process abort with `thread local panicked on drop`. The
+  panic comes from the teardown path, not from a PinSQL call. `pinfuzz` keeps the last database
+  alive with `ManuallyDrop` to avoid it. The cause is not diagnosed, and `pincore` was not changed.

@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Generates a deterministic SQL workload inside the SQLite-agreed subset, runs it through PinSQL,
+//! and writes the script and PinSQL's per-statement results. `benchmarks/sqldiff.py` runs the same
+//! script through SQLite and diffs the two result files. See `docs/SQL_DIALECT.md` (SQLite
+//! differential scope) for what the generator leaves out and why.
+//!
+//! Usage: `sqldiff --seed N --count M --out DIR --work DIR`
+//!
+//! Output files: `DIR/seed-N.sql` (one statement per line, no trailing `;`) and
+//! `DIR/seed-N.pinsql.txt` (one line per statement, tab separated):
+//! * `<line> select <rows>` followed by one tab-separated `v1,v2,...` field per row
+//! * `<line> count <n>` for INSERT, UPDATE and DELETE
+//! * `<line> ddl` and `<line> tx`
+//! * `<line> error <class>`, where the class is `constraint`, `no_table` or `other`
+
+use std::{
+    error::Error,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use pincore::{
+    database::TransactionConfig,
+    relational::{RelationalDatabase, Value},
+    wal::WalIdentity,
+    wal_file::{WalPosition, WalStart},
+};
+use pinsql::{ErrorKind, QueryResult, Session};
+
+type BenchResult<T> = Result<T, Box<dyn Error>>;
+
+/// Deterministic generator state (xorshift64*).
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A value in `low..=high`.
+    fn range(&mut self, low: i64, high: i64) -> i64 {
+        let span = (high - low + 1) as u64;
+        low + (self.next_u64() % span) as i64
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next_u64() % 100 < percent
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[(self.next_u64() % items.len() as u64) as usize]
+    }
+
+    fn word(&mut self) -> String {
+        let len = self.range(1, 5) as usize;
+        (0..len)
+            .map(|_| char::from(b'a' + (self.next_u64() % 26) as u8))
+            .collect()
+    }
+}
+
+/// Column metadata for one generated table.
+struct Table {
+    name: &'static str,
+    /// Integer columns, first is part of the key.
+    ints: &'static [&'static str],
+    /// Text columns.
+    texts: &'static [&'static str],
+    /// Primary-key columns, in key order. Never updated.
+    key: &'static [&'static str],
+    /// Small key range so duplicate keys happen.
+    key_range: (i64, i64),
+}
+
+const T1: Table = Table {
+    name: "t1",
+    ints: &["id", "v"],
+    texts: &["name"],
+    key: &["id"],
+    key_range: (-5, 40),
+};
+const T2: Table = Table {
+    name: "t2",
+    ints: &["a", "b", "n"],
+    texts: &["c"],
+    key: &["a", "b"],
+    key_range: (0, 6),
+};
+const T3: Table = Table {
+    name: "t3",
+    ints: &["k"],
+    texts: &["s"],
+    key: &["k"],
+    key_range: (0, 30),
+};
+const TABLES: [&Table; 3] = [&T1, &T2, &T3];
+
+fn create_sql(table: &Table) -> String {
+    match table.name {
+        "t1" => "CREATE TABLE IF NOT EXISTS t1 (id BIGINT, v BIGINT, name TEXT, PRIMARY KEY (id))"
+            .to_owned(),
+        "t2" => "CREATE TABLE IF NOT EXISTS t2 (a BIGINT, b BIGINT, n BIGINT, c TEXT, PRIMARY KEY (a, b))"
+            .to_owned(),
+        _ => "CREATE TABLE IF NOT EXISTS t3 (k BIGINT, s TEXT NOT NULL DEFAULT 'x', PRIMARY KEY (k))"
+            .to_owned(),
+    }
+}
+
+/// A non-zero literal divisor. Division by zero is excluded (SQLite returns NULL, PinSQL errors).
+fn divisor(rng: &mut Rng) -> i64 {
+    *rng.pick(&[2_i64, 3, 7, -3])
+}
+
+fn int_literal(rng: &mut Rng) -> String {
+    rng.range(-50, 50).to_string()
+}
+
+fn text_literal(rng: &mut Rng) -> String {
+    format!("'{}'", rng.word())
+}
+
+/// An integer expression over `table`'s integer columns. Operands stay small, so results never
+/// approach the `BIGINT` range (overflow is excluded: SQLite converts to REAL, PinSQL errors).
+fn int_expr(rng: &mut Rng, table: &Table, allow_mul: bool) -> String {
+    let column = *rng.pick(table.ints);
+    match rng.range(0, 9) {
+        0..=3 => column.to_owned(),
+        4 => int_literal(rng),
+        5 | 6 => format!("{column} + {}", rng.range(1, 9)),
+        7 => format!("{column} - {}", rng.range(1, 9)),
+        8 => format!("{column} % {}", divisor(rng)),
+        _ if allow_mul => format!("{column} * {}", rng.range(2, 3)),
+        _ => format!("{column} / {}", divisor(rng)),
+    }
+}
+
+fn text_expr(rng: &mut Rng, table: &Table) -> String {
+    let column = *rng.pick(table.texts);
+    match rng.range(0, 3) {
+        0 => column.to_owned(),
+        1 => text_literal(rng),
+        2 => format!("{column} || {}", text_literal(rng)),
+        _ => format!("{} || {column}", text_literal(rng)),
+    }
+}
+
+fn comparison(rng: &mut Rng) -> &'static str {
+    rng.pick(&["=", "<>", "<", "<=", ">", ">="])
+}
+
+/// A boolean predicate. Only the forms both engines agree on: no bare integers as booleans, no
+/// comparisons between integer and text, and no NULL-producing keys.
+fn predicate(rng: &mut Rng, table: &Table, depth: u32) -> String {
+    if depth == 0 || rng.chance(45) {
+        return match rng.range(0, 5) {
+            0 | 1 => format!(
+                "{} {} {}",
+                int_expr(rng, table, true),
+                comparison(rng),
+                int_literal(rng)
+            ),
+            2 => {
+                let column = *rng.pick(table.ints);
+                let other = *rng.pick(table.ints);
+                format!("{column} {} {other}", comparison(rng))
+            }
+            3 => {
+                let column = if rng.chance(50) {
+                    *rng.pick(table.ints)
+                } else {
+                    *rng.pick(table.texts)
+                };
+                if rng.chance(50) {
+                    format!("{column} IS NULL")
+                } else {
+                    format!("{column} IS NOT NULL")
+                }
+            }
+            4 => format!(
+                "{} {} {}",
+                text_expr(rng, table),
+                comparison(rng),
+                text_literal(rng)
+            ),
+            _ => format!(
+                "{} {} {}",
+                *rng.pick(table.texts),
+                comparison(rng),
+                *rng.pick(table.texts)
+            ),
+        };
+    }
+    match rng.range(0, 2) {
+        0 => format!(
+            "({}) AND ({})",
+            predicate(rng, table, depth - 1),
+            predicate(rng, table, depth - 1)
+        ),
+        1 => format!(
+            "({}) OR ({})",
+            predicate(rng, table, depth - 1),
+            predicate(rng, table, depth - 1)
+        ),
+        _ => format!("NOT ({})", predicate(rng, table, depth - 1)),
+    }
+}
+
+fn maybe_where(rng: &mut Rng, table: &Table) -> String {
+    if rng.chance(70) {
+        format!(" WHERE {}", predicate(rng, table, 2))
+    } else {
+        String::new()
+    }
+}
+
+fn nullable_int(rng: &mut Rng) -> String {
+    if rng.chance(15) {
+        "NULL".to_owned()
+    } else {
+        int_literal(rng)
+    }
+}
+
+fn nullable_text(rng: &mut Rng) -> String {
+    if rng.chance(15) {
+        "NULL".to_owned()
+    } else {
+        text_literal(rng)
+    }
+}
+
+fn key_value(rng: &mut Rng, table: &Table) -> i64 {
+    rng.range(table.key_range.0, table.key_range.1)
+}
+
+fn insert(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    let rows = rng.range(1, 3);
+    // One column list per statement, so every row in the VALUES list has the same shape.
+    // For t3 the text column is either written (possibly NULL, which violates NOT NULL) or left
+    // out so its DEFAULT applies.
+    let with_text = rng.chance(70);
+    let mut values = Vec::new();
+    for _ in 0..rows {
+        let row = match table.name {
+            "t1" => format!(
+                "({}, {}, {})",
+                key_value(rng, table),
+                nullable_int(rng),
+                nullable_text(rng)
+            ),
+            "t2" => format!(
+                "({}, {}, {}, {})",
+                key_value(rng, table),
+                key_value(rng, table),
+                nullable_int(rng),
+                nullable_text(rng)
+            ),
+            _ if !with_text => format!("({})", key_value(rng, table)),
+            _ if rng.chance(10) => format!("({}, NULL)", key_value(rng, table)),
+            _ => format!("({}, {})", key_value(rng, table), text_literal(rng)),
+        };
+        values.push(row);
+    }
+    let columns = match table.name {
+        "t1" => "id, v, name",
+        "t2" => "a, b, n, c",
+        _ if with_text => "k, s",
+        _ => "k",
+    };
+    format!(
+        "INSERT INTO {} ({columns}) VALUES {}",
+        table.name,
+        values.join(", ")
+    )
+}
+
+fn update(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    // Each target column is assigned at most once. PinSQL rejects a repeated target
+    // (`column is assigned twice`), and SQLite keeps the last value, so the generator avoids it.
+    // Key columns are never assigned, which avoids the documented row-at-a-time move rule.
+    let mut candidates: Vec<(&str, bool)> = table
+        .ints
+        .iter()
+        .copied()
+        .filter(|column| !table.key.contains(column))
+        .map(|column| (column, false))
+        .chain(table.texts.iter().map(|column| (*column, true)))
+        .collect();
+    let mut assignments = Vec::new();
+    for _ in 0..rng.range(1, 2) {
+        if candidates.is_empty() {
+            break;
+        }
+        let index = (rng.next_u64() % candidates.len() as u64) as usize;
+        let (column, is_text) = candidates.swap_remove(index);
+        if is_text {
+            if rng.chance(50) {
+                assignments.push(format!("{column} = {column} || {}", text_literal(rng)));
+            } else if table.name != "t3" && rng.chance(50) {
+                // t3.s is NOT NULL. PinSQL rejects a literal NULL for it at bind time, even when
+                // no row matches, while SQLite checks only the rows it updates. Excluded.
+                assignments.push(format!("{column} = {}", nullable_text(rng)));
+            } else {
+                assignments.push(format!("{column} = {}", text_literal(rng)));
+            }
+        } else {
+            let value = match rng.range(0, 3) {
+                0 => int_literal(rng),
+                1 => format!("{column} + {}", rng.range(1, 9)),
+                2 => format!("{column} - {}", rng.range(1, 9)),
+                _ => format!("{column} % {}", divisor(rng)),
+            };
+            assignments.push(format!("{column} = {value}"));
+        }
+    }
+    format!(
+        "UPDATE {} SET {}{}",
+        table.name,
+        assignments.join(", "),
+        maybe_where(rng, table)
+    )
+}
+
+fn delete(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    format!("DELETE FROM {}{}", table.name, maybe_where(rng, table))
+}
+
+fn select(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    let items = if rng.chance(30) {
+        "*".to_owned()
+    } else {
+        let count = rng.range(1, 3);
+        (0..count)
+            .map(|index| match rng.range(0, 3) {
+                0 => (*rng.pick(table.ints)).to_owned(),
+                1 => (*rng.pick(table.texts)).to_owned(),
+                2 => int_expr(rng, table, false),
+                _ => format!("{} AS al{index}", int_expr(rng, table, false)),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let limit = if rng.chance(25) {
+        let limit = rng.range(0, 12);
+        if rng.chance(50) {
+            format!(" LIMIT {limit} OFFSET {}", rng.range(0, 5))
+        } else {
+            format!(" LIMIT {limit}")
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {items} FROM {}{}{limit}",
+        table.name,
+        maybe_where(rng, table)
+    )
+}
+
+fn ddl(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    match rng.range(0, 9) {
+        0..=5 => create_sql(table),
+        6..=8 => format!("DROP TABLE IF EXISTS {}", table.name),
+        _ => format!("DROP TABLE {}", table.name),
+    }
+}
+
+/// One generated statement, chosen by weight.
+fn statement(rng: &mut Rng) -> String {
+    match rng.range(0, 99) {
+        0..=29 => insert(rng),
+        30..=59 => select(rng),
+        60..=79 => update(rng),
+        80..=92 => delete(rng),
+        _ => ddl(rng),
+    }
+}
+
+/// Builds the script. Most statements sit inside `BEGIN ... COMMIT` or `ROLLBACK` blocks so the
+/// run does not wait on one durable commit per statement. The rest run in autocommit.
+fn script(seed: u64, count: usize) -> Vec<String> {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut lines: Vec<String> = TABLES.iter().map(|table| create_sql(table)).collect();
+    while lines.len() < count {
+        if rng.chance(25) {
+            lines.push(statement(&mut rng));
+            continue;
+        }
+        // Recreate a random table often, so most statements find their table.
+        if rng.chance(40) {
+            let table: &Table = TABLES[(rng.next_u64() % TABLES.len() as u64) as usize];
+            lines.push(create_sql(table));
+        }
+        lines.push("BEGIN".to_owned());
+        for _ in 0..rng.range(1, 12) {
+            lines.push(statement(&mut rng));
+        }
+        lines.push(if rng.chance(80) { "COMMIT" } else { "ROLLBACK" }.to_owned());
+    }
+    lines.truncate(count);
+    lines
+}
+
+fn render(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Int64(number) => number.to_string(),
+        Value::Text(text) => text.clone(),
+        other => panic!("sqldiff generates only INTEGER and TEXT columns, got {other:?}"),
+    }
+}
+
+/// The error class both sides must agree on.
+fn error_class(error: &pinsql::Error) -> &'static str {
+    match error.engine_error() {
+        Some(pincore::relational::Error::DuplicateKey) => "constraint",
+        _ => match error.kind() {
+            ErrorKind::UnknownTable => "no_table",
+            // NOT NULL violations are raised as `Semantic` errors whose message says so.
+            ErrorKind::Semantic if error.message().contains("NOT NULL") => "constraint",
+            _ => "other",
+        },
+    }
+}
+
+fn run_pinsql(lines: &[String], work: &Path) -> BenchResult<String> {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let directory = work.join(format!("sqldiff-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&directory)?;
+    let result = run_in(lines, &directory);
+    // The directory was created for this run and is removed at its end.
+    let _ = fs::remove_dir_all(&directory);
+    result
+}
+
+fn run_in(lines: &[String], directory: &Path) -> BenchResult<String> {
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [0x6d; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    let db = RelationalDatabase::create(
+        directory.join("tree"),
+        directory.join("wal"),
+        4096,
+        start,
+        TransactionConfig::default(),
+    )?;
+    let mut session = Session::new(&db);
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        let number = index + 1;
+        match session.execute(line, &[]) {
+            Ok(QueryResult::Select { rows, .. }) => {
+                write!(out, "{number}\tselect\t{}", rows.len())?;
+                for row in rows {
+                    let fields: Vec<String> = row.iter().map(render).collect();
+                    write!(out, "\t{}", fields.join(","))?;
+                }
+                out.push('\n');
+            }
+            Ok(QueryResult::Affected(count)) => writeln!(out, "{number}\tcount\t{count}")?,
+            Ok(QueryResult::Ddl) => writeln!(out, "{number}\tddl")?,
+            Ok(QueryResult::Transaction) => writeln!(out, "{number}\ttx")?,
+            Ok(other) => return Err(format!("unexpected result {other:?}").into()),
+            Err(error) => writeln!(out, "{number}\terror\t{}", error_class(&error))?,
+        }
+    }
+    drop(session);
+    db.shutdown()?;
+    Ok(out)
+}
+
+fn arguments() -> BenchResult<(u64, usize, PathBuf, PathBuf)> {
+    let mut seed = None;
+    let mut count = None;
+    let mut out = None;
+    let mut work = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--seed" => seed = Some(value.parse()?),
+            "--count" => count = Some(value.parse()?),
+            "--out" => out = Some(PathBuf::from(value)),
+            "--work" => work = Some(PathBuf::from(value)),
+            other => return Err(format!("unknown argument {other}").into()),
+        }
+    }
+    Ok((
+        seed.ok_or("--seed is required")?,
+        count.ok_or("--count is required")?,
+        out.ok_or("--out is required")?,
+        work.ok_or("--work is required")?,
+    ))
+}
+
+fn main() -> BenchResult<()> {
+    let (seed, count, out, work) = arguments()?;
+    fs::create_dir_all(&out)?;
+    fs::create_dir_all(&work)?;
+    let lines = script(seed, count);
+    let results = run_pinsql(&lines, &work)?;
+
+    let mut sql = lines.join("\n");
+    sql.push('\n');
+    fs::write(out.join(format!("seed-{seed}.sql")), sql)?;
+    fs::write(out.join(format!("seed-{seed}.pinsql.txt")), results)?;
+    println!("seed={seed} statements={}", lines.len());
+    Ok(())
+}

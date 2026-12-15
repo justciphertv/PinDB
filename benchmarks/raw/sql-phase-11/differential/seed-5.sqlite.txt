@@ -1,0 +1,3000 @@
+1	ddl
+2	ddl
+3	ddl
+4	count	3
+5	ddl
+6	tx
+7	count	0
+8	select	0
+9	tx
+10	tx
+11	count	3
+12	select	3	qsymna,qsymna,-12	emsymna,emsymna,47	lpsymna,lpsymna,35
+13	count	0
+14	select	0
+15	count	3
+16	select	0
+17	tx
+18	tx
+19	count	0
+20	count	1
+21	count	0
+22	count	1
+23	ddl
+24	ddl
+25	tx
+26	tx
+27	count	1
+28	select	0
+29	select	0
+30	count	2
+31	error	no_table
+32	error	no_table
+33	select	4	2,0,vwv	12,2,vwv	14,2,vwv	19,NULL,b
+34	count	0
+35	error	no_table
+36	error	no_table
+37	tx
+38	tx
+39	error	no_table
+40	count	2
+41	error	no_table
+42	count	0
+43	error	no_table
+44	count	3
+45	select	0
+46	count	1
+47	count	3
+48	error	no_table
+49	tx
+50	ddl
+51	tx
+52	select	9	-3,2,vwv	-3,7,o	-3,12,vwv	-3,14,vwv	-3,15,NULL	-3,19,b	-3,29,vjdzr	-3,38,xshvm	-3,40,jt
+53	error	no_table
+54	ddl
+55	error	constraint
+56	count	3
+57	tx
+58	ddl
+59	tx
+60	count	3
+61	error	constraint
+62	select	12	0,0	NULL,NULL	0,2	0,2	-6,19	NULL,NULL	-3,10	-16,49	NULL,NULL	-8,24	5,-15	-8,26
+63	error	constraint
+64	error	no_table
+65	select	11	2,0,vwv	7,NULL,o	12,2,vwv	14,2,vwv	19,NULL,b	20,10,k	29,49,vjdzr	30,NULL,hmtj	33,24,hz	38,-15,xshvm	40,26,jt
+66	tx
+67	ddl
+68	tx
+69	select	3	6,6	10,10	28,28
+70	error	no_table
+71	count	0
+72	error	no_table
+73	count	0
+74	tx
+75	tx
+76	error	no_table
+77	error	no_table
+78	error	no_table
+79	select	0
+80	error	constraint
+81	error	no_table
+82	error	no_table
+83	error	no_table
+84	tx
+85	select	0
+86	ddl
+87	tx
+88	error	no_table
+89	select	0
+90	count	0
+91	error	no_table
+92	error	no_table
+93	error	constraint
+94	ddl
+95	count	11
+96	error	no_table
+97	error	no_table
+98	tx
+99	tx
+100	ddl
+101	count	0
+102	select	12	2,0,vwvevw	7,NULL,oevw	12,2,vwvevw	14,2,vwvevw	15,19,NULL	19,NULL,bevw	20,10,kevw	29,49,vjdzrevw	30,NULL,hmtjevw	33,24,hzevw	38,-15,xshvmevw	40,26,jtevw
+103	error	no_table
+104	count	0
+105	select	0
+106	select	12	5	NULL	7	7	24	NULL	15	54	NULL	29	-10	31
+107	select	0
+108	count	0
+109	select	6	NULL	bevw	kevw	vjdzrevw	hmtjevw	hzevw
+110	tx
+111	tx
+112	error	constraint
+113	count	1
+114	error	no_table
+115	count	12
+116	tx
+117	tx
+118	error	no_table
+119	count	1
+120	tx
+121	tx
+122	count	2
+123	error	no_table
+124	error	no_table
+125	count	11
+126	tx
+127	error	no_table
+128	tx
+129	error	no_table
+130	count	1
+131	count	1
+132	count	2
+133	error	constraint
+134	count	3
+135	error	constraint
+136	tx
+137	ddl
+138	tx
+139	ddl
+140	error	constraint
+141	count	0
+142	count	3
+143	select	0
+144	count	3
+145	select	0
+146	tx
+147	tx
+148	select	0
+149	select	0
+150	count	0
+151	count	3
+152	tx
+153	tx
+154	count	0
+155	count	3
+156	count	2
+157	count	0
+158	count	14
+159	tx
+160	select	14	-1,NULL,wkmz	2,0,wkmz	7,NULL,wkmz	12,2,wkmz	13,34,wkmz	14,2,wkmz	15,19,wkmz	19,NULL,wkmz	20,10,wkmz	29,49,wkmz	30,NULL,wkmz	33,24,wkmz	38,-15,wkmz	40,26,wkmz
+161	ddl
+162	tx
+163	count	14
+164	count	5
+165	error	constraint
+166	count	1
+167	count	2
+168	count	3
+169	count	0
+170	count	2
+171	count	0
+172	tx
+173	tx
+174	count	3
+175	select	3	24,0	24,1	24,3
+176	count	1
+177	count	0
+178	count	1
+179	count	3
+180	error	constraint
+181	error	constraint
+182	select	0
+183	select	0
+184	tx
+185	tx
+186	count	0
+187	count	4
+188	select	8	1	1	2	2	2	3	4	6
+189	count	1
+190	tx
+191	tx
+192	select	0
+193	tx
+194	tx
+195	select	8	NULL	-18	49	47	-46	14	32	19
+196	tx
+197	ddl
+198	tx
+199	count	2
+200	count	3
+201	select	18	-1,NULL,wkmz	2,-6,wkmz	7,NULL,wkmz	11,27,fzuhf	12,-4,wkmz	13,33,wkmzb	14,-4,wkmz	15,18,wkmzb	17,-23,w	19,NULL,wkmz	20,4,wkmz	24,-9,xqi	29,48,wkmzb	30,NULL,wkmz	32,-3,mbrs	33,23,wkmzb	38,-21,wkmz	40,25,wkmzb
+202	count	2
+203	ddl
+204	count	2
+205	ddl
+206	error	no_table
+207	select	0
+208	tx
+209	ddl
+210	tx
+211	count	1
+212	error	no_table
+213	error	no_table
+214	error	no_table
+215	select	18	4,41	7,41	12,NULL	16,32	17,1	18,38	19,1	20,23	22,-18	24,NULL	25,9	29,-4	34,53	35,NULL	37,2	38,28	43,-16	45,30
+216	select	9	2	0	0	2	1	1	1	0	1
+217	tx
+218	ddl
+219	tx
+220	count	15
+221	count	0
+222	select	0
+223	ddl
+224	select	10	NULL	-18	49	47	-46	14	-50	32	19	38
+225	select	11	2	11	12	13	14	15	17	20	24	29	32
+226	tx
+227	count	7
+228	error	constraint
+229	tx
+230	error	constraint
+231	count	1
+232	count	2
+233	count	10
+234	count	2
+235	count	19
+236	count	19
+237	count	3
+238	count	0
+239	count	3
+240	tx
+241	ddl
+242	tx
+243	count	0
+244	select	0
+245	select	0
+246	ddl
+247	select	0
+248	count	19
+249	count	0
+250	select	0
+251	count	0
+252	count	3
+253	error	constraint
+254	tx
+255	error	constraint
+256	ddl
+257	tx
+258	count	3
+259	select	3	ay,34,0	ro,34,1	s,34,2
+260	error	constraint
+261	ddl
+262	count	2
+263	select	3	4,nji	6,mf	16,r
+264	count	3
+265	ddl
+266	count	6
+267	tx
+268	ddl
+269	tx
+270	select	0
+271	error	constraint
+272	select	0
+273	select	0
+274	count	3
+275	error	no_table
+276	select	6	4,cka	6,cka	9,cka	16,cka	18,cka	25,cka
+277	error	no_table
+278	error	no_table
+279	count	2
+280	error	no_table
+281	tx
+282	ddl
+283	tx
+284	count	3
+285	count	8
+286	count	0
+287	error	constraint
+288	count	0
+289	tx
+290	ddl
+291	tx
+292	count	0
+293	error	no_table
+294	error	no_table
+295	error	no_table
+296	select	0
+297	count	0
+298	error	no_table
+299	count	3
+300	error	no_table
+301	count	2
+302	error	no_table
+303	select	5	14	14	14	14	14
+304	tx
+305	ddl
+306	tx
+307	error	no_table
+308	tx
+309	tx
+310	count	5
+311	select	3	7,NULL,llf	15,-32,hdk	35,42,jax
+312	select	8	-41	NULL	NULL	6	-32	8	19	42
+313	ddl
+314	error	no_table
+315	select	4	-5,-41,n	-1,NULL,owav	7,NULL,llf	11,6,z
+316	count	1
+317	tx
+318	ddl
+319	tx
+320	select	8	-2,n,-1	NULL,owav,NULL	NULL,llf,NULL	0,z,0	-2,hdk,0	2,q,0	1,NULL,1	0,jax,0
+321	tx
+322	tx
+323	count	0
+324	select	8	n,-41	owav,NULL	llf,NULL	z,6	hdk,-32	q,8	NULL,19	jax,42
+325	error	no_table
+326	select	3	prv	x	lzzxu
+327	count	8
+328	count	8
+329	count	5
+330	tx
+331	tx
+332	count	0
+333	count	1
+334	error	constraint
+335	error	no_table
+336	count	9
+337	count	0
+338	select	0
+339	error	no_table
+340	error	no_table
+341	error	no_table
+342	error	no_table
+343	tx
+344	ddl
+345	tx
+346	select	5	zg,8,zg	hdkg,8,hdkg	qg,8,qg	NULL,8,NULL	jaxg,8,jaxg
+347	count	0
+348	tx
+349	count	0
+350	tx
+351	error	no_table
+352	error	no_table
+353	count	0
+354	tx
+355	tx
+356	error	no_table
+357	error	no_table
+358	error	no_table
+359	tx
+360	tx
+361	count	2
+362	ddl
+363	count	2
+364	count	1
+365	count	2
+366	count	1
+367	select	2	0,5,-8,v	5,6,37,f
+368	count	0
+369	select	2	0,x	0,ca
+370	count	8
+371	select	0
+372	tx
+373	count	1
+374	ddl
+375	tx
+376	select	3	14,x	26,tnt	30,ca
+377	count	2
+378	count	2
+379	select	2	zg	dfl
+380	count	2
+381	count	2
+382	count	6
+383	select	1	14,x
+384	count	6
+385	count	2
+386	count	5
+387	tx
+388	ddl
+389	tx
+390	count	8
+391	count	3
+392	count	0
+393	count	3
+394	ddl
+395	select	5	13,ne	14,ne	18,ne	26,ne	30,ne
+396	ddl
+397	error	constraint
+398	tx
+399	tx
+400	count	2
+401	tx
+402	ddl
+403	tx
+404	select	9	0,2,44,w	1,2,0,ef	3,6,27,auh	4,2,-29,v	4,5,-46,zg	5,4,-58,dfl	5,5,31,zohoq	6,2,-45,gco	6,5,36,mw
+405	select	3	13,13,ne	14,14,ne	18,18,ne
+406	select	0
+407	count	6
+408	select	7	3,xxbooe	8,xxbooe	13,nexbooe	14,nexbooe	18,nexbooe	26,nexbooe	30,ne
+409	count	0
+410	tx
+411	ddl
+412	tx
+413	count	2
+414	count	9
+415	select	0
+416	select	5	4,2,-1,vka	5,4,-2,dflka	5,5,3,zohoqka	6,2,-3,gcoka	6,5,1,mwka
+417	count	9
+418	tx
+419	ddl
+420	tx
+421	select	0
+422	tx
+423	count	7
+424	select	0
+425	tx
+426	select	0
+427	error	constraint
+428	count	3
+429	count	3
+430	error	constraint
+431	select	0
+432	select	3	1,uzmz	6,uqju	32,edv
+433	ddl
+434	count	3
+435	select	1	28,x
+436	tx
+437	tx
+438	select	3	5,5,5	24,24,24	28,28,28
+439	error	constraint
+440	error	no_table
+441	error	constraint
+442	count	0
+443	error	no_table
+444	count	12
+445	count	0
+446	error	no_table
+447	select	0
+448	tx
+449	tx
+450	error	no_table
+451	error	no_table
+452	tx
+453	ddl
+454	tx
+455	select	0
+456	count	0
+457	count	0
+458	count	3
+459	tx
+460	tx
+461	select	0
+462	count	3
+463	count	3
+464	select	0
+465	count	3
+466	select	3	1,NULL,NULL	29,4,pwvgn	34,NULL,wlqxl
+467	count	0
+468	select	2	pwvgn,4,29	wlqxl,NULL,34
+469	tx
+470	tx
+471	select	6	ffd,0,ffd	k,0,k	amx,0,amx	ym,2,ym	ob,5,ob	jn,6,jn
+472	ddl
+473	select	0
+474	count	0
+475	count	0
+476	select	0
+477	select	0
+478	count	0
+479	select	3	NULL,NULL	12,pwvgn	NULL,wlqxl
+480	count	1
+481	select	6	1	1	1	1	1	1
+482	tx
+483	count	3
+484	tx
+485	count	6
+486	count	2
+487	tx
+488	count	6
+489	ddl
+490	tx
+491	count	0
+492	count	6
+493	ddl
+494	count	6
+495	select	0
+496	ddl
+497	count	3
+498	select	3	9,x	12,x	25,x
+499	count	2
+500	tx
+501	tx
+502	select	2	NULL,NULL	opfue,opfue
+503	count	0
+504	count	0
+505	count	3
+506	count	1
+507	count	2
+508	select	0
+509	count	0
+510	select	0
+511	count	2
+512	select	0
+513	select	0
+514	tx
+515	tx
+516	select	0
+517	select	4	9,x	12,x	18,ewuf	25,x
+518	count	0
+519	count	0
+520	count	1
+521	tx
+522	tx
+523	select	4	x	x	ewuf	x
+524	count	2
+525	ddl
+526	count	2
+527	count	2
+528	error	constraint
+529	count	0
+530	select	2	3,1	-2,6
+531	count	2
+532	count	2
+533	count	4
+534	count	2
+535	tx
+536	tx
+537	select	0
+538	error	constraint
+539	select	0
+540	ddl
+541	tx
+542	count	3
+543	ddl
+544	tx
+545	count	0
+546	ddl
+547	select	2	1,6,44,to	6,1,44,to
+548	count	0
+549	count	3
+550	tx
+551	tx
+552	error	constraint
+553	select	4	jc,1	to,1	n,5	to,6
+554	ddl
+555	count	0
+556	tx
+557	ddl
+558	tx
+559	count	5
+560	count	0
+561	error	no_table
+562	count	5
+563	count	1
+564	ddl
+565	error	no_table
+566	tx
+567	tx
+568	select	0
+569	count	4
+570	error	no_table
+571	count	0
+572	error	no_table
+573	error	no_table
+574	count	2
+575	count	0
+576	tx
+577	ddl
+578	tx
+579	error	no_table
+580	select	4	9	12	18	25
+581	error	no_table
+582	count	8
+583	count	4
+584	error	no_table
+585	count	2
+586	error	no_table
+587	tx
+588	tx
+589	error	no_table
+590	select	1	di,16,16
+591	count	2
+592	error	no_table
+593	select	0
+594	count	0
+595	count	0
+596	count	2
+597	select	0
+598	error	no_table
+599	select	0
+600	tx
+601	tx
+602	select	4	9,11,9	12,14,12	18,20,18	25,27,25
+603	error	no_table
+604	count	0
+605	count	2
+606	tx
+607	tx
+608	error	no_table
+609	error	constraint
+610	ddl
+611	tx
+612	count	2
+613	tx
+614	count	3
+615	count	7
+616	error	no_table
+617	error	no_table
+618	tx
+619	ddl
+620	tx
+621	select	4	9,r	12,r	18,r	25,r
+622	tx
+623	select	1	33,-41,33
+624	ddl
+625	tx
+626	count	1
+627	count	1
+628	count	4
+629	count	1
+630	select	1	0,4
+631	count	1
+632	select	3	NULL,41	NULL,41	oc,41
+633	select	0
+634	count	1
+635	tx
+636	count	0
+637	tx
+638	select	6	9,9	12,12	18,18	22,22	23,23	25,25
+639	count	6
+640	count	3
+641	error	constraint
+642	select	0
+643	select	0
+644	select	0
+645	count	2
+646	select	0
+647	count	2
+648	tx
+649	tx
+650	error	constraint
+651	select	1	25
+652	select	1	2,thf,10
+653	tx
+654	select	6	9,rnusy	12,rnusy	18,rnusy	22,x	23,axl	25,rnusy
+655	ddl
+656	tx
+657	count	2
+658	count	0
+659	count	3
+660	error	constraint
+661	count	0
+662	error	constraint
+663	count	1
+664	error	constraint
+665	tx
+666	tx
+667	select	8	0,o	3,wxxb	9,rnusy	12,rnusy	18,rnusy	22,x	23,axl	25,rnusy
+668	count	1
+669	select	1	j,j,j
+670	select	0
+671	select	1	40,NULL,j
+672	select	0
+673	count	0
+674	count	2
+675	tx
+676	tx
+677	count	3
+678	count	0
+679	select	0
+680	select	0
+681	count	3
+682	error	constraint
+683	count	4
+684	count	10
+685	tx
+686	ddl
+687	tx
+688	select	4	3,NULL,httd	10,21,httd	25,34,httd	40,NULL,httd
+689	error	no_table
+690	select	10	0,kakad	3,kakad	9,kakad	10,kakad	12,kakad	18,kakad	22,kakad	23,kakad	25,kakad	29,kakad
+691	count	3
+692	count	2
+693	error	no_table
+694	count	0
+695	select	0
+696	error	no_table
+697	error	no_table
+698	count	3
+699	tx
+700	count	13
+701	tx
+702	error	no_table
+703	error	no_table
+704	count	1
+705	count	14
+706	select	14	5,0,-6	7,2,-4	8,3,-3	12,7,1	14,9,3	15,10,4	17,12,6	22,17,11	23,18,12	25,20,14	27,22,16	28,23,17	30,25,19	34,29,23
+707	error	no_table
+708	select	14	nrwdri	ymurwdri	nrwdri	nrwdri	nrwdri	nrwdri	nrwdri	nrwdri	nrwdri	nrwdri	nrwdri	nrwdri	nrwdri	nrwdri
+709	count	1
+710	error	no_table
+711	error	no_table
+712	error	constraint
+713	tx
+714	ddl
+715	tx
+716	count	10
+717	count	0
+718	tx
+719	ddl
+720	tx
+721	count	0
+722	count	0
+723	select	0
+724	ddl
+725	error	no_table
+726	ddl
+727	count	1
+728	count	1
+729	count	3
+730	count	2
+731	select	1	3,x
+732	tx
+733	ddl
+734	tx
+735	select	0
+736	count	1
+737	count	5
+738	tx
+739	select	2	12,x	24,clcpb
+740	count	5
+741	select	0
+742	tx
+743	count	2
+744	count	1
+745	tx
+746	select	0
+747	tx
+748	select	0
+749	count	3
+750	ddl
+751	tx
+752	ddl
+753	tx
+754	error	no_table
+755	count	0
+756	select	1	0,0
+757	count	0
+758	count	0
+759	select	0
+760	count	0
+761	count	1
+762	select	0
+763	count	0
+764	select	0
+765	count	1
+766	tx
+767	ddl
+768	tx
+769	ddl
+770	count	0
+771	count	0
+772	count	3
+773	count	1
+774	select	0
+775	count	1
+776	ddl
+777	select	1	1,0,12,dt
+778	tx
+779	count	3
+780	tx
+781	error	constraint
+782	count	0
+783	count	3
+784	tx
+785	count	2
+786	tx
+787	count	3
+788	count	0
+789	ddl
+790	error	no_table
+791	error	constraint
+792	error	no_table
+793	count	3
+794	select	0
+795	error	constraint
+796	tx
+797	ddl
+798	tx
+799	count	0
+800	count	1
+801	select	3	7,1	12,0	21,1
+802	select	3	x	x	x
+803	tx
+804	ddl
+805	tx
+806	select	3	7,x	12,x	21,x
+807	count	2
+808	select	0
+809	tx
+810	ddl
+811	tx
+812	count	2
+813	select	0
+814	select	3	15,7	20,12	29,21
+815	count	3
+816	count	0
+817	ddl
+818	count	1
+819	count	0
+820	select	0
+821	error	no_table
+822	error	no_table
+823	select	0
+824	tx
+825	tx
+826	error	no_table
+827	error	no_table
+828	count	2
+829	select	0
+830	count	2
+831	error	no_table
+832	tx
+833	error	no_table
+834	ddl
+835	tx
+836	count	0
+837	count	1
+838	error	no_table
+839	count	1
+840	select	0
+841	select	1	rkui
+842	count	1
+843	error	no_table
+844	select	0
+845	tx
+846	select	1	5,2,5
+847	ddl
+848	tx
+849	count	2
+850	count	2
+851	count	0
+852	ddl
+853	count	0
+854	count	0
+855	count	1
+856	count	0
+857	count	1
+858	select	3	-5,22,hfw	1,50,hiw	15,1,yb
+859	count	0
+860	tx
+861	tx
+862	select	0
+863	ddl
+864	count	1
+865	count	1
+866	select	1	6,5
+867	error	no_table
+868	count	1
+869	count	1
+870	count	1
+871	tx
+872	select	0
+873	select	0
+874	count	1
+875	tx
+876	count	3
+877	error	no_table
+878	count	3
+879	select	0
+880	error	no_table
+881	error	no_table
+882	tx
+883	tx
+884	count	0
+885	count	2
+886	count	1
+887	error	no_table
+888	count	5
+889	count	4
+890	count	1
+891	select	0
+892	error	no_table
+893	count	0
+894	error	no_table
+895	count	0
+896	tx
+897	ddl
+898	tx
+899	count	2
+900	select	0
+901	count	5
+902	select	0
+903	count	2
+904	count	1
+905	count	5
+906	select	0
+907	count	11
+908	select	11	-34,-34,3	-34,-34,4	-34,-34,6	-34,-34,1	-34,-34,4	-34,-34,0	-34,-34,5	-34,-34,2	-34,-34,3	-34,-34,2	-34,-34,0
+909	select	5	0,-34,ml	2,-34,ml	3,-34,ml	2,-34,ml	0,-34,ml
+910	tx
+911	tx
+912	ddl
+913	count	5
+914	count	3
+915	count	0
+916	error	constraint
+917	count	1
+918	select	1	1,1,-1,NULL
+919	select	1	8
+920	count	2
+921	count	8
+922	tx
+923	tx
+924	ddl
+925	count	0
+926	ddl
+927	count	1
+928	tx
+929	count	2
+930	tx
+931	error	no_table
+932	count	0
+933	count	2
+934	select	5	4,-17,uqhhp	17,49,sdu	20,19,sugy	22,14,vutg	37,4,s
+935	count	1
+936	ddl
+937	count	0
+938	error	no_table
+939	select	0
+940	select	0
+941	error	no_table
+942	count	2
+943	tx
+944	tx
+945	error	no_table
+946	count	1
+947	error	constraint
+948	select	5	c,12,5	xalgu,15,8	gurwalgu,19,12	v,24,17	llttj,37,30
+949	error	no_table
+950	tx
+951	ddl
+952	tx
+953	error	no_table
+954	ddl
+955	error	no_table
+956	ddl
+957	count	1
+958	tx
+959	tx
+960	select	7	-3	4	17	20	22	30	37
+961	select	0
+962	error	constraint
+963	count	3
+964	tx
+965	ddl
+966	tx
+967	count	0
+968	select	0
+969	count	0
+970	count	5
+971	error	constraint
+972	count	3
+973	count	7
+974	select	7	-3,0,marajujn	4,-2,uqhhpajujn	17,1,sduajujn	20,1,sugyajujn	22,2,vutgajujn	30,-1,dlajujn	37,1,sajujn
+975	tx
+976	ddl
+977	tx
+978	count	2
+979	tx
+980	count	2
+981	ddl
+982	tx
+983	count	1
+984	count	2
+985	ddl
+986	count	2
+987	tx
+988	ddl
+989	tx
+990	count	0
+991	select	6	0,2,-13,f	1,3,-26,wndkm	2,6,-20,bw	4,5,47,evisz	5,3,-16,azv	6,4,-22,qhdfw
+992	error	constraint
+993	count	2
+994	count	1
+995	select	4	jktom,jktom,5	x,x,13	htv,htv,20	x,x,30
+996	count	9
+997	count	10
+998	count	0
+999	count	0
+1000	tx
+1001	ddl
+1002	tx
+1003	error	constraint
+1004	error	constraint
+1005	count	9
+1006	tx
+1007	tx
+1008	select	2	-16,5	-22,6
+1009	count	4
+1010	select	4	5,qp	13,qp	20,qp	30,qp
+1011	select	0
+1012	count	4
+1013	count	0
+1014	error	constraint
+1015	select	4	5	13	20	30
+1016	tx
+1017	ddl
+1018	tx
+1019	select	0
+1020	select	8	f,-13,2	cymwy,NULL,2	wndkm,-26,3	bw,-20,6	vc,NULL,4	evisz,47,5	azv,-16,3	qhdfw,-22,4
+1021	select	4	5,off	13,off	20,off	30,off
+1022	select	2	1,2,NULL,cymwy	4,4,NULL,vc
+1023	select	8	2,7,5	2,8,6	3,8,6	6,9,7	4,11,9	5,11,9	3,12,10	4,13,11
+1024	select	0
+1025	ddl
+1026	count	2
+1027	select	0
+1028	count	4
+1029	count	8
+1030	count	4
+1031	tx
+1032	select	0
+1033	ddl
+1034	tx
+1035	select	0
+1036	count	0
+1037	count	8
+1038	count	0
+1039	error	constraint
+1040	ddl
+1041	select	2	NULL,37,0	NULL,-48,0
+1042	count	8
+1043	error	no_table
+1044	error	no_table
+1045	error	no_table
+1046	select	0
+1047	tx
+1048	ddl
+1049	error	no_table
+1050	tx
+1051	error	no_table
+1052	tx
+1053	error	no_table
+1054	tx
+1055	error	no_table
+1056	ddl
+1057	error	no_table
+1058	error	no_table
+1059	error	no_table
+1060	tx
+1061	tx
+1062	error	no_table
+1063	select	0
+1064	error	no_table
+1065	tx
+1066	tx
+1067	count	3
+1068	error	no_table
+1069	count	3
+1070	count	1
+1071	error	no_table
+1072	error	no_table
+1073	tx
+1074	ddl
+1075	tx
+1076	select	0
+1077	select	0
+1078	tx
+1079	ddl
+1080	tx
+1081	count	3
+1082	count	0
+1083	tx
+1084	count	1
+1085	ddl
+1086	tx
+1087	count	3
+1088	count	0
+1089	count	3
+1090	select	0
+1091	count	0
+1092	tx
+1093	count	6
+1094	ddl
+1095	tx
+1096	count	0
+1097	count	3
+1098	count	0
+1099	tx
+1100	tx
+1101	select	5	0,6	1,0	2,3	4,5	5,4
+1102	count	3
+1103	select	0
+1104	count	2
+1105	select	5	7,6,0	1,0,1	4,3,2	6,5,4	5,4,5
+1106	count	3
+1107	count	3
+1108	select	9	-42	-40	8	21	-9	-25	-19	21	-14
+1109	select	3	2,8,8	2,11,11	0,21,21
+1110	tx
+1111	ddl
+1112	tx
+1113	count	1
+1114	count	5
+1115	count	3
+1116	select	13	-4,-4	-3,-3	-2,-2	-1,-1	0,0	1,8	2,9	4,11	4,18	4,25	0,28	2,30	3,31
+1117	error	constraint
+1118	tx
+1119	select	0
+1120	ddl
+1121	tx
+1122	count	0
+1123	count	0
+1124	select	11	-2,8,zomhu	-1,21,jdfs	0,-9,jdfs	8,NULL,jdfs	9,40,led	11,-25,k	18,48,jdfs	25,-19,oz	28,NULL,uffyb	30,21,or	31,-14,jdfs
+1125	count	0
+1126	ddl
+1127	error	no_table
+1128	error	no_table
+1129	count	11
+1130	error	no_table
+1131	error	no_table
+1132	select	0
+1133	error	no_table
+1134	tx
+1135	tx
+1136	count	5
+1137	count	13
+1138	tx
+1139	tx
+1140	count	3
+1141	error	no_table
+1142	count	1
+1143	select	17	-4	-3	-2	-1	0	2	3	8	9	11	18	22	23	25	28	30	31
+1144	error	no_table
+1145	error	constraint
+1146	error	no_table
+1147	tx
+1148	tx
+1149	count	0
+1150	error	no_table
+1151	ddl
+1152	select	0
+1153	error	no_table
+1154	count	1
+1155	select	14	lictrhvzle	jdfsrhvzle	zomhurhvzle	jdfsrhvzle	jdfsrhvzle	jdfshvzle	ledrhvzle	krhvzle	jdfsrhvzle	ozrhvzle	uffybhvzle	orrhvzle	jdfsrhvzle	gikb
+1156	count	14
+1157	tx
+1158	count	0
+1159	tx
+1160	error	constraint
+1161	select	12	-4,0,lictrhvzle	-3,-1,jdfsrhvzle	-2,2,zomhurhvzle	-1,0,jdfsrhvzle	0,0,jdfsrhvzle	8,NULL,jdfshvzle	9,1,ledrhvzle	11,-1,krhvzle	18,0,jdfsrhvzle	25,-1,ozrhvzle	28,NULL,uffybhvzle	30,0,orrhvzle
+1162	error	no_table
+1163	error	no_table
+1164	select	0
+1165	count	2
+1166	ddl
+1167	select	2	8,32,kdswk	12,32,g
+1168	select	0
+1169	error	constraint
+1170	tx
+1171	select	2	8,kdswk	12,g
+1172	ddl
+1173	tx
+1174	error	constraint
+1175	count	2
+1176	count	0
+1177	ddl
+1178	select	13	-4,0,lictrhvzle	-3,-1,jdfsrhvzle	-2,2,zomhurhvzle	-1,0,jdfsrhvzle	0,0,jdfsrhvzle	8,NULL,jdfshvzle	9,1,ledrhvzle	11,-1,krhvzle	18,0,jdfsrhvzle	25,-1,ozrhvzle	28,NULL,uffybhvzle	30,0,orrhvzle	31,-2,jdfsrhvzle
+1179	select	13	-4,0,lictrhvzle	-3,-1,jdfsrhvzle	-2,2,zomhurhvzle	-1,0,jdfsrhvzle	0,0,jdfsrhvzle	8,NULL,jdfshvzle	9,1,ledrhvzle	11,-1,krhvzle	18,0,jdfsrhvzle	25,-1,ozrhvzle	28,NULL,uffybhvzle	30,0,orrhvzle	31,-2,jdfsrhvzle
+1180	count	0
+1181	count	3
+1182	count	13
+1183	count	0
+1184	count	1
+1185	count	4
+1186	tx
+1187	tx
+1188	count	2
+1189	error	constraint
+1190	count	2
+1191	count	2
+1192	count	1
+1193	error	constraint
+1194	count	0
+1195	count	0
+1196	count	3
+1197	select	2	0,1,22,wjyr	0,3,-43,bwl
+1198	ddl
+1199	tx
+1200	tx
+1201	error	no_table
+1202	error	no_table
+1203	error	constraint
+1204	ddl
+1205	select	3	0,1,22,wjyr	0,3,-43,bwl	3,1,30,NULL
+1206	select	0
+1207	select	3	1,0	3,0	1,3
+1208	count	3
+1209	count	2
+1210	error	no_table
+1211	tx
+1212	tx
+1213	error	no_table
+1214	select	8	22,40	-43,40	38,40	30,40	16,40	39,40	10,40	17,40
+1215	error	no_table
+1216	error	no_table
+1217	count	8
+1218	error	no_table
+1219	count	0
+1220	count	2
+1221	count	0
+1222	error	no_table
+1223	count	1
+1224	tx
+1225	error	no_table
+1226	tx
+1227	error	no_table
+1228	count	3
+1229	error	no_table
+1230	error	no_table
+1231	error	no_table
+1232	error	no_table
+1233	error	no_table
+1234	error	no_table
+1235	error	no_table
+1236	count	2
+1237	count	2
+1238	select	0
+1239	tx
+1240	error	no_table
+1241	tx
+1242	error	no_table
+1243	count	0
+1244	ddl
+1245	count	1
+1246	count	4
+1247	ddl
+1248	count	1
+1249	error	no_table
+1250	error	no_table
+1251	error	no_table
+1252	error	no_table
+1253	error	no_table
+1254	tx
+1255	ddl
+1256	tx
+1257	error	no_table
+1258	error	no_table
+1259	error	no_table
+1260	tx
+1261	tx
+1262	count	5
+1263	error	no_table
+1264	error	no_table
+1265	count	5
+1266	error	no_table
+1267	tx
+1268	error	no_table
+1269	ddl
+1270	tx
+1271	error	no_table
+1272	error	no_table
+1273	error	no_table
+1274	ddl
+1275	error	no_table
+1276	tx
+1277	tx
+1278	error	no_table
+1279	select	3	3	5	6
+1280	ddl
+1281	count	5
+1282	error	no_table
+1283	tx
+1284	tx
+1285	error	no_table
+1286	count	0
+1287	error	no_table
+1288	error	no_table
+1289	error	no_table
+1290	count	0
+1291	count	0
+1292	ddl
+1293	count	0
+1294	tx
+1295	ddl
+1296	tx
+1297	error	no_table
+1298	count	2
+1299	select	0
+1300	ddl
+1301	count	2
+1302	count	2
+1303	count	1
+1304	select	0
+1305	select	0
+1306	select	0
+1307	count	1
+1308	count	0
+1309	tx
+1310	tx
+1311	select	0
+1312	select	0
+1313	count	0
+1314	ddl
+1315	count	3
+1316	error	constraint
+1317	select	0
+1318	tx
+1319	tx
+1320	count	3
+1321	error	constraint
+1322	count	1
+1323	count	5
+1324	count	2
+1325	select	0
+1326	count	2
+1327	select	1	3
+1328	tx
+1329	count	3
+1330	tx
+1331	count	3
+1332	count	0
+1333	select	0
+1334	select	5	-4,evy	8,booo	18,xok	19,nnof	23,tmwv
+1335	error	constraint
+1336	tx
+1337	tx
+1338	select	0
+1339	ddl
+1340	ddl
+1341	count	2
+1342	error	no_table
+1343	select	5	-40,-40	-50,-50	42,42	27,27	38,38
+1344	tx
+1345	ddl
+1346	tx
+1347	error	constraint
+1348	count	7
+1349	count	1
+1350	error	no_table
+1351	count	1
+1352	select	0
+1353	count	3
+1354	count	0
+1355	count	1
+1356	count	2
+1357	count	3
+1358	select	5	-43	-53	39	24	35
+1359	tx
+1360	select	6	-40	-50	NULL	42	27	38
+1361	tx
+1362	error	no_table
+1363	select	6	evy,-34,-40	booo,-34,-50	NULL,-34,NULL	xok,-34,42	nnof,-34,27	tmwv,-34,38
+1364	count	0
+1365	count	1
+1366	error	no_table
+1367	select	5	-4,-40,-40	8,-50,-50	18,42,42	19,27,27	23,38,38
+1368	error	no_table
+1369	tx
+1370	tx
+1371	error	no_table
+1372	error	no_table
+1373	tx
+1374	tx
+1375	count	3
+1376	error	no_table
+1377	tx
+1378	count	3
+1379	tx
+1380	count	3
+1381	count	2
+1382	count	1
+1383	count	0
+1384	count	3
+1385	error	constraint
+1386	error	no_table
+1387	tx
+1388	ddl
+1389	tx
+1390	count	15
+1391	select	0
+1392	count	2
+1393	count	1
+1394	count	2
+1395	error	no_table
+1396	count	3
+1397	count	8
+1398	count	0
+1399	error	no_table
+1400	error	no_table
+1401	tx
+1402	ddl
+1403	tx
+1404	error	no_table
+1405	error	no_table
+1406	count	11
+1407	error	no_table
+1408	select	1	ycxpq
+1409	count	0
+1410	count	0
+1411	select	11	mijj,mijj,4	mijj,mijj,5	mijj,mijj,6	ifdp,ifdp,6	mijj,mijj,7	mijj,mijj,7	bs,bs,8	ro,ro,9	mijj,mijj,9	mijj,mijj,10	mijj,mijj,10
+1412	select	0
+1413	tx
+1414	tx
+1415	error	no_table
+1416	count	3
+1417	select	0
+1418	ddl
+1419	ddl
+1420	select	0
+1421	ddl
+1422	count	0
+1423	count	1
+1424	count	14
+1425	select	0
+1426	select	1	-6,23
+1427	tx
+1428	tx
+1429	count	0
+1430	tx
+1431	tx
+1432	count	0
+1433	select	0
+1434	count	0
+1435	ddl
+1436	ddl
+1437	select	0
+1438	tx
+1439	count	1
+1440	tx
+1441	select	0
+1442	ddl
+1443	count	1
+1444	select	2	18,-6,lul	21,26,ww
+1445	select	0
+1446	error	no_table
+1447	count	2
+1448	error	no_table
+1449	error	no_table
+1450	tx
+1451	ddl
+1452	tx
+1453	count	0
+1454	tx
+1455	tx
+1456	count	0
+1457	count	0
+1458	count	0
+1459	count	3
+1460	count	0
+1461	select	7	-33,-33,-1	38,38,3	-12,-12,8	-6,-6,13	-11,-11,15	26,26,16	-6,-6,35
+1462	count	2
+1463	count	2
+1464	select	5	tbi,-33	ae,-12	lul,-6	poj,-11	mldax,-6
+1465	tx
+1466	count	4
+1467	ddl
+1468	tx
+1469	count	0
+1470	count	2
+1471	error	constraint
+1472	count	0
+1473	count	0
+1474	count	3
+1475	count	5
+1476	count	0
+1477	count	0
+1478	select	0
+1479	count	2
+1480	tx
+1481	count	2
+1482	ddl
+1483	tx
+1484	select	0
+1485	count	0
+1486	ddl
+1487	tx
+1488	tx
+1489	select	2	6,42,abrz	7,-37,woo
+1490	ddl
+1491	count	0
+1492	tx
+1493	ddl
+1494	tx
+1495	error	no_table
+1496	error	no_table
+1497	count	2
+1498	count	3
+1499	count	0
+1500	tx
+1501	tx
+1502	error	no_table
+1503	count	2
+1504	select	0
+1505	select	0
+1506	select	0
+1507	ddl
+1508	error	no_table
+1509	error	no_table
+1510	tx
+1511	tx
+1512	error	no_table
+1513	tx
+1514	count	2
+1515	error	no_table
+1516	tx
+1517	ddl
+1518	error	no_table
+1519	count	7
+1520	select	5	1,-33,dji	6,28,abrzq	7,-51,wooq	10,-55,vzoq	23,-38,t
+1521	error	no_table
+1522	error	no_table
+1523	error	no_table
+1524	error	no_table
+1525	count	7
+1526	tx
+1527	tx
+1528	select	7	-31,dji	30,abrzq	-49,wooq	-53,vzoq	-36,t	-11,jqec	19,eru
+1529	error	no_table
+1530	error	no_table
+1531	tx
+1532	error	no_table
+1533	tx
+1534	count	1
+1535	error	no_table
+1536	count	0
+1537	ddl
+1538	error	no_table
+1539	error	no_table
+1540	tx
+1541	tx
+1542	error	no_table
+1543	error	no_table
+1544	error	no_table
+1545	error	no_table
+1546	ddl
+1547	count	1
+1548	error	no_table
+1549	error	no_table
+1550	error	no_table
+1551	ddl
+1552	count	0
+1553	tx
+1554	tx
+1555	count	1
+1556	tx
+1557	ddl
+1558	tx
+1559	select	0
+1560	count	3
+1561	count	0
+1562	count	0
+1563	select	0
+1564	count	3
+1565	count	3
+1566	select	1	5,5
+1567	count	3
+1568	count	3
+1569	count	1
+1570	tx
+1571	ddl
+1572	tx
+1573	error	constraint
+1574	ddl
+1575	ddl
+1576	error	no_table
+1577	select	0
+1578	select	0
+1579	select	0
+1580	count	1
+1581	select	3	g	g	g
+1582	error	no_table
+1583	error	no_table
+1584	count	4
+1585	tx
+1586	tx
+1587	ddl
+1588	ddl
+1589	count	1
+1590	select	0
+1591	select	2	a,12,5	x,37,30
+1592	count	1
+1593	count	1
+1594	count	0
+1595	select	0
+1596	select	1	1,0,-27,bo
+1597	tx
+1598	count	4
+1599	tx
+1600	count	1
+1601	ddl
+1602	count	2
+1603	select	1	eg,3
+1604	count	3
+1605	tx
+1606	select	7	-3,NULL,NULL	15,26,NULL	16,43,rn	20,-21,rn	27,3,rn	29,3,qjid	34,9,rn
+1607	ddl
+1608	tx
+1609	select	6	-3,NULL	16,43	20,-21	27,3	29,3	34,9
+1610	select	7	NULL	NULL	rn	rn	rn	qjid	rn
+1611	ddl
+1612	select	2	3,0,33,uzszi	3,3,NULL,eg
+1613	count	1
+1614	count	3
+1615	select	0
+1616	error	no_table
+1617	select	0
+1618	count	2
+1619	ddl
+1620	error	no_table
+1621	tx
+1622	error	no_table
+1623	ddl
+1624	tx
+1625	count	0
+1626	tx
+1627	tx
+1628	ddl
+1629	count	1
+1630	select	1	5
+1631	select	0
+1632	select	0
+1633	ddl
+1634	select	1	5
+1635	count	3
+1636	select	0
+1637	error	constraint
+1638	count	3
+1639	ddl
+1640	tx
+1641	tx
+1642	count	0
+1643	count	1
+1644	select	1	2,16
+1645	select	0
+1646	count	3
+1647	select	4	0	-5	-6	-10
+1648	count	1
+1649	count	1
+1650	tx
+1651	tx
+1652	count	1
+1653	count	0
+1654	count	0
+1655	tx
+1656	ddl
+1657	tx
+1658	count	1
+1659	tx
+1660	tx
+1661	count	0
+1662	error	constraint
+1663	count	1
+1664	count	2
+1665	select	4	-26	-26	-26	-26
+1666	select	0
+1667	count	0
+1668	select	4	0	16	19	30
+1669	tx
+1670	count	2
+1671	tx
+1672	ddl
+1673	count	2
+1674	error	constraint
+1675	select	2	x	x
+1676	tx
+1677	ddl
+1678	tx
+1679	count	2
+1680	count	0
+1681	count	0
+1682	count	0
+1683	tx
+1684	error	constraint
+1685	ddl
+1686	tx
+1687	select	2	19,NULL,NULL	40,NULL,NULL
+1688	select	0
+1689	count	0
+1690	select	0
+1691	select	0
+1692	select	0
+1693	tx
+1694	tx
+1695	count	0
+1696	select	0
+1697	ddl
+1698	count	4
+1699	select	0
+1700	count	1
+1701	error	no_table
+1702	select	4	yrug,7,0	yrug,23,16	yrug,26,19	yrug,37,30
+1703	error	no_table
+1704	error	constraint
+1705	error	no_table
+1706	count	4
+1707	tx
+1708	ddl
+1709	tx
+1710	error	no_table
+1711	count	1
+1712	select	0
+1713	count	3
+1714	error	no_table
+1715	select	4	1,1,-32,c	2,5,-21,pnheo	4,4,4,f	6,5,NULL,NULL
+1716	count	3
+1717	error	no_table
+1718	select	4	1,1,-32,c	2,5,-21,pnheo	4,4,4,f	6,5,NULL,NULL
+1719	tx
+1720	select	0
+1721	ddl
+1722	tx
+1723	select	7	-7,puqo,32	-7,eocrp,32	-7,v,32	-7,puqo,32	-7,puqo,32	-7,fpy,32	-7,puqo,32
+1724	count	4
+1725	select	0
+1726	count	4
+1727	error	constraint
+1728	tx
+1729	tx
+1730	select	7	0,puqo	10,eocrp	11,v	16,puqo	19,puqo	27,fpy	30,puqo
+1731	count	7
+1732	select	0
+1733	select	0
+1734	count	1
+1735	tx
+1736	tx
+1737	count	7
+1738	count	0
+1739	count	3
+1740	count	0
+1741	select	0
+1742	tx
+1743	ddl
+1744	tx
+1745	select	0
+1746	count	3
+1747	count	2
+1748	count	5
+1749	count	3
+1750	select	3	-9,-27,-9	-39,-27,-39	NULL,-27,NULL
+1751	tx
+1752	ddl
+1753	tx
+1754	select	3	14,aofj	26,bxgkk	30,cunvg
+1755	select	0
+1756	select	4	1	5	4	5
+1757	ddl
+1758	count	1
+1759	tx
+1760	count	1
+1761	ddl
+1762	tx
+1763	count	0
+1764	count	5
+1765	count	2
+1766	count	7
+1767	count	2
+1768	select	3	-9,-9,-5	-39,-39,24	NULL,NULL,36
+1769	count	0
+1770	select	4	14,2	20,2	26,3	30,4
+1771	count	4
+1772	ddl
+1773	select	0
+1774	tx
+1775	ddl
+1776	tx
+1777	count	0
+1778	select	2	1,4,-33,hzyc	2,3,32,leeij
+1779	count	0
+1780	select	0
+1781	select	2	1,-33	2,32
+1782	tx
+1783	tx
+1784	count	0
+1785	select	0
+1786	count	1
+1787	tx
+1788	count	1
+1789	tx
+1790	count	2
+1791	count	4
+1792	count	2
+1793	select	1	1,-44,-43
+1794	tx
+1795	tx
+1796	count	4
+1797	tx
+1798	tx
+1799	select	0
+1800	select	0
+1801	error	constraint
+1802	select	2	14,kwa	26,d
+1803	error	constraint
+1804	count	2
+1805	count	3
+1806	count	1
+1807	error	constraint
+1808	select	6	2,qv	-16,NULL	2,qv	3,o	3,qv	5,bv
+1809	select	0
+1810	count	3
+1811	tx
+1812	tx
+1813	ddl
+1814	count	2
+1815	error	constraint
+1816	error	constraint
+1817	error	no_table
+1818	error	no_table
+1819	error	no_table
+1820	error	no_table
+1821	tx
+1822	ddl
+1823	tx
+1824	select	0
+1825	count	1
+1826	count	1
+1827	select	9	-5,-8,qv	0,48,NULL	1,38,fh	2,17,tzcxf	11,-7,qv	23,-9,o	24,-10,qv	32,-17,bv	35,-3,s
+1828	count	0
+1829	count	3
+1830	count	11
+1831	select	11	mm	mm	mm	mm	mm	mm	mm	mm	mm	mm	mm
+1832	count	2
+1833	error	constraint
+1834	count	3
+1835	count	6
+1836	tx
+1837	ddl
+1838	tx
+1839	count	0
+1840	select	1	18
+1841	count	1
+1842	count	1
+1843	count	2
+1844	count	1
+1845	select	17	-34,-5,-5	-34,0,0	-34,1,1	-34,2,2	18,3,3	-34,11,11	-17,18,18	-34,23,23	-34,24,24	12,25,25	44,26,26	-10,27,27	10,29,29	-34,32,32	-34,35,35	-34,36,36	-34,37,37
+1846	error	constraint
+1847	count	2
+1848	select	16	mm,mm	mm,mm	mm,mm	mm,mm	mm,mm	rgkwa,rgkwa	mm,mm	mm,mm	j,j	asqwl,asqwl	ecoqh,ecoqh	akf,akf	mm,mm	mm,mm	mm,mm	mm,mm
+1849	count	3
+1850	count	8
+1851	tx
+1852	tx
+1853	count	1
+1854	count	0
+1855	error	constraint
+1856	error	constraint
+1857	select	8	6	4	2	0	4	6	6	6
+1858	ddl
+1859	tx
+1860	ddl
+1861	tx
+1862	error	constraint
+1863	count	1
+1864	count	0
+1865	tx
+1866	ddl
+1867	tx
+1868	count	17
+1869	error	constraint
+1870	count	0
+1871	count	8
+1872	select	0
+1873	count	2
+1874	count	0
+1875	select	0
+1876	count	9
+1877	tx
+1878	tx
+1879	select	0
+1880	ddl
+1881	count	0
+1882	select	0
+1883	error	constraint
+1884	select	0
+1885	select	0
+1886	count	9
+1887	count	3
+1888	count	3
+1889	tx
+1890	count	2
+1891	select	2	-1,-30,jtp	27,-32,f
+1892	count	2
+1893	tx
+1894	ddl
+1895	count	1
+1896	count	3
+1897	error	constraint
+1898	count	2
+1899	count	3
+1900	error	constraint
+1901	count	11
+1902	select	3	45,-1	24,10	45,27
+1903	count	1
+1904	tx
+1905	ddl
+1906	tx
+1907	ddl
+1908	tx
+1909	count	1
+1910	ddl
+1911	tx
+1912	count	4
+1913	count	4
+1914	tx
+1915	tx
+1916	count	4
+1917	count	0
+1918	count	0
+1919	count	3
+1920	error	constraint
+1921	count	3
+1922	tx
+1923	ddl
+1924	tx
+1925	count	0
+1926	select	0
+1927	count	4
+1928	error	constraint
+1929	error	constraint
+1930	select	4	ukk,12,0	ukk,12,0	ukk,12,0	ukk,10,0
+1931	count	0
+1932	count	11
+1933	select	0
+1934	select	0
+1935	tx
+1936	tx
+1937	select	0
+1938	select	0
+1939	count	4
+1940	error	constraint
+1941	error	constraint
+1942	count	0
+1943	count	1
+1944	count	0
+1945	tx
+1946	tx
+1947	error	constraint
+1948	count	0
+1949	select	1	7
+1950	error	constraint
+1951	count	2
+1952	ddl
+1953	count	4
+1954	count	0
+1955	count	1
+1956	tx
+1957	tx
+1958	ddl
+1959	select	11	1,wucej	5,wucej	9,wucej	11,wucej	12,wucej	14,wucej	15,wucej	18,wucej	21,wucej	22,wucej	30,wucej
+1960	count	1
+1961	select	3	0	-2	-1
+1962	count	7
+1963	count	5
+1964	count	4
+1965	error	constraint
+1966	error	constraint
+1967	select	0
+1968	count	11
+1969	select	4	pudgjavhg	NULL	trhavhg	poavhg
+1970	tx
+1971	count	3
+1972	count	3
+1973	select	1	-49,NULL
+1974	count	0
+1975	ddl
+1976	tx
+1977	count	2
+1978	count	0
+1979	select	7	-4,0,pudgjavhg	7,-1,NULL	11,-2,trhavhg	19,-1,poavhg	28,2,yjrw	37,-49,NULL	39,-15,NULL
+1980	select	0
+1981	select	6	-4,0,pudgjavhg	11,-2,trhavhg	13,NULL,sm	19,-1,poavhg	21,NULL,bpvcw	28,2,yjrw
+1982	tx
+1983	count	2
+1984	ddl
+1985	tx
+1986	count	10
+1987	select	2	x,x	x,x
+1988	count	10
+1989	count	5
+1990	count	1
+1991	select	6	5,3	3,1	5,3	5,3	3,1	3,1
+1992	tx
+1993	tx
+1994	count	7
+1995	count	3
+1996	count	7
+1997	select	0
+1998	count	9
+1999	error	constraint
+2000	count	5
+2001	count	3
+2002	count	0
+2003	select	5	xm,-10	xm,-10	xm,-10	xm,-10	xm,-10
+2004	count	5
+2005	tx
+2006	ddl
+2007	tx
+2008	count	3
+2009	error	constraint
+2010	count	1
+2011	select	6	fqvmttths,10,-27	fqvmttths,10,-27	fqvmttths,10,-27	fqvmttths,10,-27	q,52,-27	fqvmttths,10,-27
+2012	count	1
+2013	count	6
+2014	select	2	2,-3,mqgq	26,-16,ql
+2015	error	constraint
+2016	count	6
+2017	count	2
+2018	count	0
+2019	tx
+2020	ddl
+2021	tx
+2022	select	8	3,-12,12	1,-12,10	3,-12,12	3,-12,12	1,30,10	2,14,11	1,-12,10	3,NULL,12
+2023	count	6
+2024	count	0
+2025	count	2
+2026	count	0
+2027	select	9	0,3,-47,c	1,3,-3,zkgz	2,1,-3,zkgz	2,3,-3,zkgz	3,3,-3,zkgz	3,4,20,fggpp	4,1,39,zkgz	4,2,23,vz	6,1,-3,zkgz
+2028	count	3
+2029	count	3
+2030	select	0
+2031	select	3	10,uzsm	23,vqrm	30,s
+2032	tx
+2033	ddl
+2034	tx
+2035	count	2
+2036	count	3
+2037	tx
+2038	tx
+2039	count	3
+2040	select	3	0,-24	-1,-39	-1,-39
+2041	select	12	0,3,-47,c	1,3,-3,zkgz	2,1,-3,zkgz	2,3,-3,zkgz	3,2,-24,NULL	3,3,-3,zkgz	3,4,-39,yrvtu	4,1,-39,yrvtu	4,2,-39,yrvtu	5,2,-39,j	6,1,-3,zkgz	6,3,NULL,bfsuy
+2042	count	0
+2043	count	0
+2044	count	11
+2045	count	0
+2046	count	1
+2047	count	1
+2048	count	4
+2049	tx
+2050	select	0
+2051	select	1	NULL,NULL,2
+2052	ddl
+2053	tx
+2054	count	0
+2055	count	0
+2056	ddl
+2057	select	0
+2058	select	0
+2059	count	1
+2060	count	0
+2061	tx
+2062	error	no_table
+2063	tx
+2064	count	3
+2065	count	3
+2066	count	4
+2067	error	no_table
+2068	error	no_table
+2069	count	3
+2070	error	no_table
+2071	count	3
+2072	error	no_table
+2073	error	no_table
+2074	error	constraint
+2075	tx
+2076	count	7
+2077	tx
+2078	select	0
+2079	error	no_table
+2080	select	5	0,1,10,NULL	2,1,5,NULL	2,2,42,y	3,2,-26,NULL	4,4,-45,mudqf
+2081	select	0
+2082	error	no_table
+2083	tx
+2084	tx
+2085	ddl
+2086	count	0
+2087	select	0
+2088	count	1
+2089	count	0
+2090	select	0
+2091	count	0
+2092	select	8	0,1,10,NULL	1,5,NULL,aecs	2,1,5,NULL	2,2,42,y	3,2,-26,NULL	4,4,-45,mudqf	6,3,-36,g	6,6,NULL,v
+2093	count	1
+2094	ddl
+2095	select	0
+2096	count	2
+2097	tx
+2098	tx
+2099	count	3
+2100	count	3
+2101	error	no_table
+2102	select	5	4,pbwz	18,h	19,e	20,zwe	27,z
+2103	count	3
+2104	error	no_table
+2105	count	1
+2106	error	no_table
+2107	tx
+2108	ddl
+2109	tx
+2110	count	3
+2111	select	0
+2112	error	constraint
+2113	error	no_table
+2114	select	6	pbwz,4	ie,7	h,18	e,19	zwe,20	z,27
+2115	tx
+2116	select	9	2,-3,pwd	39,3,uf	-21,5,fy	-7,7,wqfib	12,12,bdihg	-24,20,hsyz	2,24,zw	-35,25,NULL	34,35,kkrzc
+2117	tx
+2118	error	no_table
+2119	error	no_table
+2120	error	no_table
+2121	ddl
+2122	ddl
+2123	select	0
+2124	tx
+2125	tx
+2126	count	2
+2127	count	8
+2128	select	8	1	1	0	1	0	1	2	0
+2129	count	0
+2130	count	1
+2131	error	constraint
+2132	ddl
+2133	count	2
+2134	select	0
+2135	select	1	1,30
+2136	select	0
+2137	tx
+2138	tx
+2139	count	1
+2140	ddl
+2141	select	0
+2142	select	0
+2143	select	0
+2144	count	11
+2145	count	1
+2146	count	0
+2147	tx
+2148	tx
+2149	count	2
+2150	select	0
+2151	count	0
+2152	select	0
+2153	tx
+2154	tx
+2155	count	0
+2156	count	2
+2157	count	1
+2158	select	0
+2159	count	1
+2160	select	3	0,NULL,ahex	12,32,z	35,-39,ulf
+2161	error	constraint
+2162	count	0
+2163	tx
+2164	tx
+2165	select	0
+2166	select	2	12,18,z	35,41,ulf
+2167	count	2
+2168	count	5
+2169	count	2
+2170	ddl
+2171	count	2
+2172	tx
+2173	ddl
+2174	tx
+2175	count	1
+2176	tx
+2177	tx
+2178	select	0
+2179	count	2
+2180	tx
+2181	ddl
+2182	tx
+2183	count	1
+2184	select	2	uem	NULL
+2185	ddl
+2186	count	2
+2187	tx
+2188	ddl
+2189	tx
+2190	count	0
+2191	count	1
+2192	count	2
+2193	select	0
+2194	ddl
+2195	error	no_table
+2196	error	no_table
+2197	tx
+2198	tx
+2199	count	2
+2200	count	1
+2201	count	1
+2202	tx
+2203	count	1
+2204	tx
+2205	count	0
+2206	count	3
+2207	error	constraint
+2208	select	5	e,8	fbn,7	rgnlq,4	knfgx,4	fr,7
+2209	count	1
+2210	count	2
+2211	count	5
+2212	select	2	-41	-27
+2213	select	5	4	9	15	19	25
+2214	tx
+2215	error	constraint
+2216	tx
+2217	count	1
+2218	count	6
+2219	count	0
+2220	count	1
+2221	count	2
+2222	error	constraint
+2223	ddl
+2224	count	6
+2225	error	constraint
+2226	tx
+2227	ddl
+2228	tx
+2229	count	5
+2230	select	4	NULL,-4	eof,29	jgru,33	lb,38
+2231	select	0
+2232	select	0
+2233	count	0
+2234	count	1
+2235	select	0
+2236	select	0
+2237	count	5
+2238	count	0
+2239	tx
+2240	select	5	NULL,1	NULL,-1	eof,-9	jgru,-11	lb,-12
+2241	tx
+2242	select	4	-4,33	3,33	29,33	38,33
+2243	select	6	4,c	7,c	9,c	15,c	19,c	25,c
+2244	select	0
+2245	tx
+2246	ddl
+2247	tx
+2248	ddl
+2249	tx
+2250	ddl
+2251	tx
+2252	select	3	40,33	40,33	40,33
+2253	select	0
+2254	count	3
+2255	count	0
+2256	count	2
+2257	tx
+2258	tx
+2259	error	constraint
+2260	count	1
+2261	tx
+2262	tx
+2263	error	constraint
+2264	tx
+2265	ddl
+2266	tx
+2267	count	0
+2268	tx
+2269	ddl
+2270	tx
+2271	select	0
+2272	error	constraint
+2273	count	3
+2274	select	10	2,l	4,c	5,x	7,c	9,c	11,re	15,c	19,c	25,c	26,iktwt
+2275	ddl
+2276	count	10
+2277	select	2	-18,-18,0	-19,-19,1
+2278	count	4
+2279	select	0
+2280	count	10
+2281	select	0
+2282	count	0
+2283	tx
+2284	tx
+2285	count	0
+2286	count	4
+2287	count	2
+2288	count	2
+2289	count	2
+2290	count	3
+2291	count	5
+2292	select	0
+2293	count	5
+2294	count	0
+2295	select	0
+2296	select	0
+2297	tx
+2298	ddl
+2299	tx
+2300	count	8
+2301	select	0
+2302	select	0
+2303	count	3
+2304	count	0
+2305	tx
+2306	count	2
+2307	ddl
+2308	tx
+2309	select	0
+2310	count	8
+2311	count	3
+2312	error	constraint
+2313	count	3
+2314	tx
+2315	tx
+2316	error	constraint
+2317	count	0
+2318	count	1
+2319	count	7
+2320	count	1
+2321	count	1
+2322	tx
+2323	tx
+2324	count	1
+2325	ddl
+2326	tx
+2327	tx
+2328	count	1
+2329	select	2	xuarks	x
+2330	error	constraint
+2331	count	0
+2332	count	1
+2333	count	2
+2334	count	0
+2335	count	4
+2336	count	3
+2337	count	1
+2338	ddl
+2339	select	0
+2340	tx
+2341	ddl
+2342	tx
+2343	error	no_table
+2344	error	no_table
+2345	select	0
+2346	count	0
+2347	select	0
+2348	error	no_table
+2349	error	constraint
+2350	count	0
+2351	count	9
+2352	ddl
+2353	tx
+2354	tx
+2355	count	10
+2356	error	no_table
+2357	tx
+2358	error	no_table
+2359	tx
+2360	error	no_table
+2361	count	1
+2362	error	no_table
+2363	error	no_table
+2364	error	no_table
+2365	count	1
+2366	count	0
+2367	count	10
+2368	ddl
+2369	tx
+2370	tx
+2371	count	0
+2372	ddl
+2373	error	no_table
+2374	tx
+2375	tx
+2376	count	0
+2377	count	2
+2378	count	3
+2379	error	no_table
+2380	error	no_table
+2381	tx
+2382	tx
+2383	count	2
+2384	error	no_table
+2385	error	constraint
+2386	error	no_table
+2387	count	0
+2388	tx
+2389	tx
+2390	count	0
+2391	select	0
+2392	error	no_table
+2393	count	2
+2394	error	no_table
+2395	select	0
+2396	ddl
+2397	error	no_table
+2398	select	0
+2399	count	1
+2400	error	no_table
+2401	select	0
+2402	tx
+2403	tx
+2404	count	2
+2405	count	0
+2406	error	no_table
+2407	count	2
+2408	select	3	17	22	25
+2409	error	no_table
+2410	select	3	17,x,x	22,x,x	25,x,x
+2411	tx
+2412	count	3
+2413	count	3
+2414	ddl
+2415	tx
+2416	error	no_table
+2417	count	3
+2418	ddl
+2419	error	no_table
+2420	ddl
+2421	error	no_table
+2422	select	3	btbzd,btbzd	btbzd,btbzd	btbzd,btbzd
+2423	count	2
+2424	error	no_table
+2425	tx
+2426	tx
+2427	count	2
+2428	error	constraint
+2429	error	no_table
+2430	count	3
+2431	count	5
+2432	error	no_table
+2433	tx
+2434	count	3
+2435	tx
+2436	error	no_table
+2437	error	constraint
+2438	count	2
+2439	count	2
+2440	ddl
+2441	ddl
+2442	tx
+2443	tx
+2444	count	2
+2445	count	10
+2446	count	2
+2447	tx
+2448	ddl
+2449	tx
+2450	count	12
+2451	count	2
+2452	select	0
+2453	tx
+2454	ddl
+2455	tx
+2456	count	0
+2457	ddl
+2458	count	1
+2459	ddl
+2460	error	no_table
+2461	ddl
+2462	tx
+2463	tx
+2464	count	1
+2465	count	8
+2466	select	2	-4	15
+2467	select	2	3,giu	22,giu
+2468	count	3
+2469	select	0
+2470	select	3	co	ewa	evu
+2471	tx
+2472	tx
+2473	count	0
+2474	count	2
+2475	select	2	3,giuhxwx	22,giuhxwx
+2476	count	1
+2477	select	3	3,giuhxwx	5,hobxl	22,giuhxwx
+2478	tx
+2479	count	1
+2480	tx
+2481	count	1
+2482	count	3
+2483	ddl
+2484	error	constraint
+2485	select	14	0,ult	2,eqzuxuwj	NULL,cbxuwj	0,cbxuwj	-2,cbxuwj	-1,cbxuwj	-2,cbxuwj	2,cbxuwj	0,cbxuwj	2,bdgrxuwj	2,cbxuwj	2,v	-1,cbxuwj	1,cbxuwj
+2486	select	0
+2487	select	14	33,ult,ult	14,eqzuxuwj,eqzuxuwj	NULL,cbxuwj,cbxuwj	57,cbxuwj,cbxuwj	-32,cbxuwj,cbxuwj	-40,cbxuwj,cbxuwj	-20,cbxuwj,cbxuwj	62,cbxuwj,cbxuwj	-24,cbxuwj,cbxuwj	29,bdgrxuwj,bdgrxuwj	41,cbxuwj,cbxuwj	41,v,v	-25,cbxuwj,cbxuwj	43,cbxuwj,cbxuwj
+2488	count	0
+2489	error	constraint
+2490	count	12
+2491	count	2
+2492	tx
+2493	ddl
+2494	tx
+2495	select	3	3,3,3	5,5,5	22,22,22
+2496	count	13
+2497	error	constraint
+2498	tx
+2499	tx
+2500	count	0
+2501	select	3	3	5	22
+2502	select	1	22,22,3
+2503	select	0
+2504	tx
+2505	tx
+2506	count	3
+2507	count	0
+2508	count	1
+2509	ddl
+2510	tx
+2511	error	no_table
+2512	ddl
+2513	tx
+2514	ddl
+2515	ddl
+2516	tx
+2517	count	0
+2518	tx
+2519	count	0
+2520	select	0
+2521	count	1
+2522	select	0
+2523	count	3
+2524	select	0
+2525	tx
+2526	select	0
+2527	tx
+2528	count	0
+2529	tx
+2530	tx
+2531	select	6	2,1	3,2	4,3	6,5	9,8	23,22
+2532	count	1
+2533	count	0
+2534	select	0
+2535	tx
+2536	tx
+2537	select	0
+2538	select	1	-8,11,42
+2539	error	constraint
+2540	tx
+2541	ddl
+2542	tx
+2543	select	0
+2544	count	3
+2545	count	4
+2546	select	4	9,-32	11,13	18,45	40,-18
+2547	count	1
+2548	select	6	1,1,-7	2,2,-6	3,3,-5	5,5,-3	8,8,0	22,22,14
+2549	select	0
+2550	select	0
+2551	count	6
+2552	count	3
+2553	select	6	1,10,f	2,11,f	3,12,f	5,14,f	8,17,f	22,31,f
+2554	count	1
+2555	tx
+2556	ddl
+2557	tx
+2558	count	3
+2559	count	1
+2560	count	0
+2561	count	2
+2562	count	0
+2563	count	3
+2564	count	5
+2565	select	5	1,-6,-15	2,-5,-15	4,-3,-15	5,-8,-15	6,-8,-15
+2566	error	constraint
+2567	count	1
+2568	tx
+2569	tx
+2570	select	4	1	2	5	6
+2571	select	6	-30	1	-1	49	35	-14
+2572	tx
+2573	ddl
+2574	tx
+2575	select	1	1,3,-15,vw
+2576	count	1
+2577	tx
+2578	tx
+2579	select	6	1,c	2,v	3,giuhxwxxwfp	5,hobxlxwfp	8,nzaee	22,giuhxwxxwfp
+2580	tx
+2581	ddl
+2582	tx
+2583	error	constraint
+2584	tx
+2585	ddl
+2586	tx
+2587	select	0
+2588	select	6	dm,-39,-24	nke,-8,-24	r,-10,-24	m,40,-24	NULL,26,-24	ijcta,-23,-24
+2589	tx
+2590	ddl
+2591	tx
+2592	count	2
+2593	select	0
+2594	count	8
+2595	error	constraint
+2596	count	3
+2597	count	1
+2598	count	0
+2599	count	6
+2600	count	6
+2601	error	constraint
+2602	tx
+2603	tx
+2604	count	2
+2605	select	0
+2606	select	3	-1,1,3	-1,1,5	-2,0,8
+2607	ddl
+2608	count	1
+2609	count	0
+2610	count	12
+2611	tx
+2612	tx
+2613	ddl
+2614	count	6
+2615	error	no_table
+2616	count	1
+2617	select	1	3,-1,5
+2618	error	no_table
+2619	select	9	1,3,-15,vw	2,4,-15,xryb	3,1,-47,ct	3,3,49,NULL	4,6,-15,ax	5,1,-15,f	5,5,49,w	6,0,-49,irenl	6,1,-15,nud
+2620	select	0
+2621	count	2
+2622	count	11
+2623	count	1
+2624	tx
+2625	count	1
+2626	error	constraint
+2627	ddl
+2628	tx
+2629	ddl
+2630	count	0
+2631	ddl
+2632	select	11	1,si,-15	1,si,20	2,si,-15	3,si,NULL	3,si,-47	3,si,49	4,si,-15	5,si,-15	5,si,49	6,si,-49	6,si,-15
+2633	count	1
+2634	select	0
+2635	select	0
+2636	ddl
+2637	error	constraint
+2638	error	constraint
+2639	count	0
+2640	tx
+2641	tx
+2642	select	0
+2643	count	3
+2644	count	1
+2645	tx
+2646	tx
+2647	count	0
+2648	count	3
+2649	select	2	31,sqhh	33,rnkat
+2650	ddl
+2651	tx
+2652	ddl
+2653	tx
+2654	ddl
+2655	ddl
+2656	error	no_table
+2657	error	no_table
+2658	error	no_table
+2659	select	1	1,22,mybrk
+2660	error	no_table
+2661	error	no_table
+2662	tx
+2663	ddl
+2664	tx
+2665	select	0
+2666	count	1
+2667	select	0
+2668	error	no_table
+2669	select	0
+2670	count	0
+2671	count	2
+2672	count	0
+2673	select	2	-11	-20
+2674	count	2
+2675	error	no_table
+2676	tx
+2677	tx
+2678	select	2	1	2
+2679	error	no_table
+2680	error	no_table
+2681	count	2
+2682	error	no_table
+2683	count	4
+2684	error	no_table
+2685	error	no_table
+2686	select	4	mmnan	NULL	NULL	asjonan
+2687	select	0
+2688	count	4
+2689	tx
+2690	tx
+2691	count	3
+2692	tx
+2693	ddl
+2694	tx
+2695	error	constraint
+2696	error	no_table
+2697	count	2
+2698	tx
+2699	ddl
+2700	tx
+2701	count	7
+2702	count	6
+2703	count	2
+2704	error	no_table
+2705	ddl
+2706	count	0
+2707	select	6	1,4,-48,iic	3,4,4,mmnan	4,1,-1,NULL	4,2,-3,NULL	5,6,3,asjonan	6,1,-27,t
+2708	select	4	0,1,-6	1,3,-4	1,5,-2	2,6,-1
+2709	tx
+2710	select	6	-48	4	-1	-3	3	-27
+2711	tx
+2712	select	3	37,c,46	8,sksbr,17	NULL,vpu,NULL
+2713	ddl
+2714	ddl
+2715	tx
+2716	tx
+2717	error	no_table
+2718	select	0
+2719	count	6
+2720	select	6	-48,4,7	4,4,7	-1,1,7	-3,2,7	3,6,7	-27,1,7
+2721	error	no_table
+2722	error	no_table
+2723	tx
+2724	tx
+2725	error	no_table
+2726	tx
+2727	count	6
+2728	error	no_table
+2729	error	no_table
+2730	tx
+2731	error	no_table
+2732	error	no_table
+2733	tx
+2734	error	no_table
+2735	error	no_table
+2736	ddl
+2737	tx
+2738	select	0
+2739	count	0
+2740	select	0
+2741	select	0
+2742	error	no_table
+2743	count	2
+2744	count	2
+2745	count	3
+2746	tx
+2747	tx
+2748	count	1
+2749	error	no_table
+2750	count	1
+2751	error	no_table
+2752	ddl
+2753	count	1
+2754	count	2
+2755	ddl
+2756	select	0
+2757	select	3	dwmz	zyjg	y
+2758	select	3	dwmz,dwmz,2	zyjg,zyjg,6	y,y,32
+2759	tx
+2760	ddl
+2761	tx
+2762	count	2
+2763	ddl
+2764	error	no_table
+2765	ddl
+2766	error	no_table
+2767	error	no_table
+2768	count	5
+2769	error	no_table
+2770	tx
+2771	error	no_table
+2772	error	no_table
+2773	error	no_table
+2774	tx
+2775	error	no_table
+2776	count	0
+2777	ddl
+2778	error	no_table
+2779	error	no_table
+2780	tx
+2781	tx
+2782	error	no_table
+2783	select	4	-5,2	-1,6	3,10	9,16
+2784	error	no_table
+2785	count	1
+2786	ddl
+2787	error	no_table
+2788	error	no_table
+2789	error	no_table
+2790	error	no_table
+2791	error	no_table
+2792	tx
+2793	ddl
+2794	tx
+2795	error	no_table
+2796	error	no_table
+2797	select	6	dwmz	zyjg	w	NULL	NULL	y
+2798	error	no_table
+2799	tx
+2800	tx
+2801	error	no_table
+2802	tx
+2803	count	4
+2804	tx
+2805	count	0
+2806	count	0
+2807	select	6	2,-12,dwmz	6,-12,zyjg	10,-12,w	16,14,NULL	18,6,NULL	32,-12,y
+2808	count	6
+2809	error	no_table
+2810	tx
+2811	tx
+2812	error	no_table
+2813	select	0
+2814	count	0
+2815	error	no_table
+2816	error	no_table
+2817	tx
+2818	ddl
+2819	tx
+2820	select	4	2,2,-12	6,6,-12	10,10,-12	32,32,-12
+2821	error	no_table
+2822	error	no_table
+2823	error	no_table
+2824	error	no_table
+2825	select	0
+2826	count	0
+2827	select	0
+2828	count	3
+2829	error	no_table
+2830	error	no_table
+2831	tx
+2832	tx
+2833	error	no_table
+2834	tx
+2835	tx
+2836	count	0
+2837	select	0
+2838	tx
+2839	tx
+2840	select	0
+2841	select	0
+2842	select	0
+2843	count	1
+2844	select	0
+2845	select	0
+2846	select	0
+2847	select	7	-2,-35,j	2,-12,dwmz	6,-12,zyjg	10,-12,w	16,14,NULL	18,6,NULL	32,-12,y
+2848	tx
+2849	tx
+2850	count	0
+2851	count	3
+2852	count	0
+2853	count	3
+2854	error	no_table
+2855	error	no_table
+2856	select	7	-2,-35,j	2,-12,dwmz	6,-12,zyjg	10,-12,w	16,14,NULL	18,6,NULL	32,-12,y
+2857	error	no_table
+2858	error	no_table
+2859	error	no_table
+2860	error	no_table
+2861	tx
+2862	ddl
+2863	tx
+2864	error	no_table
+2865	tx
+2866	ddl
+2867	tx
+2868	select	3	4	3	1
+2869	error	no_table
+2870	count	3
+2871	select	0
+2872	error	no_table
+2873	error	no_table
+2874	error	no_table
+2875	ddl
+2876	count	1
+2877	tx
+2878	ddl
+2879	tx
+2880	count	7
+2881	error	no_table
+2882	error	no_table
+2883	select	7	-21,jhdibs	-21,dwmzhdibs	-21,zyjghdibs	-21,whdibs	-21,NULL	-21,NULL	-21,yhdibs
+2884	error	no_table
+2885	count	0
+2886	error	no_table
+2887	error	no_table
+2888	error	no_table
+2889	error	no_table
+2890	tx
+2891	ddl
+2892	tx
+2893	count	7
+2894	count	2
+2895	count	3
+2896	select	7	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+2897	select	7	NULL,-43,-43	NULL,-20,-20	NULL,-20,-20	NULL,-20,-20	NULL,6,6	NULL,-2,-2	NULL,-20,-20
+2898	tx
+2899	tx
+2900	error	no_table
+2901	select	3	16,1	18,0	32,2
+2902	select	0
+2903	select	1	4
+2904	tx
+2905	tx
+2906	select	7	-1,-5	1,-1	3,-1	5,-1	8,2	9,0	16,-1
+2907	select	5	-2,-35,j	2,-12,dwmz	6,-12,zyjg	10,-12,w	32,-12,y
+2908	count	0
+2909	tx
+2910	count	2
+2911	count	3
+2912	tx
+2913	count	1
+2914	count	1
+2915	ddl
+2916	error	no_table
+2917	error	no_table
+2918	tx
+2919	ddl
+2920	tx
+2921	select	0
+2922	tx
+2923	count	2
+2924	ddl
+2925	tx
+2926	select	0
+2927	error	no_table
+2928	select	0
+2929	ddl
+2930	count	6
+2931	ddl
+2932	ddl
+2933	select	1	eynqq,6
+2934	ddl
+2935	tx
+2936	tx
+2937	error	no_table
+2938	error	no_table
+2939	error	no_table
+2940	tx
+2941	tx
+2942	count	6
+2943	count	2
+2944	error	constraint
+2945	error	no_table
+2946	error	no_table
+2947	error	no_table
+2948	tx
+2949	tx
+2950	error	constraint
+2951	count	0
+2952	error	no_table
+2953	count	7
+2954	count	6
+2955	count	2
+2956	count	2
+2957	count	4
+2958	tx
+2959	ddl
+2960	tx
+2961	count	2
+2962	select	4	xdkdu,10	xdkdu,14	xdkdu,25	xdkdu,27
+2963	count	4
+2964	error	no_table
+2965	error	no_table
+2966	count	4
+2967	count	0
+2968	error	no_table
+2969	error	no_table
+2970	error	no_table
+2971	tx
+2972	ddl
+2973	tx
+2974	count	3
+2975	select	2	-2,-53,upwyo	2,-30,upwyo
+2976	tx
+2977	count	1
+2978	tx
+2979	error	no_table
+2980	error	no_table
+2981	error	no_table
+2982	error	no_table
+2983	error	constraint
+2984	count	0
+2985	select	0
+2986	tx
+2987	tx
+2988	error	no_table
+2989	error	constraint
+2990	count	3
+2991	count	10
+2992	count	0
+2993	tx
+2994	error	constraint
+2995	tx
+2996	count	0
+2997	count	0
+2998	count	3
+2999	error	constraint
+3000	error	no_table

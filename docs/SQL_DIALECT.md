@@ -145,3 +145,51 @@ PinSQL is not SQLite-compatible. These are deliberate:
 - A write transaction scans in pages of 512 rows, so a scan does not exceed the transaction's key
   budget (`pincore`'s `max_write_keys` default is 4096).
 - `LIMIT` and `OFFSET` counts are `u64` and checked. `u64::MAX` is a valid count.
+
+## SQLite differential scope
+
+`crates/pinsql/examples/sqldiff.rs` generates a deterministic workload, runs it through PinSQL, and
+writes one result line per statement. `benchmarks/sqldiff.py` runs the same script through Python's
+`sqlite3` (SQLite 3.40.1) and diffs the lines. The check covers only the behavior both engines are
+meant to share, so the generator leaves out every intentional difference listed under
+"Intentional differences from SQLite" above.
+
+What is generated:
+
+- Tables `t1(id BIGINT PRIMARY KEY, v BIGINT, name TEXT)`, `t2(a, b, n BIGINT, c TEXT)` with a
+  composite key, and `t3(k BIGINT PRIMARY KEY, s TEXT NOT NULL DEFAULT 'x')`.
+- `CREATE TABLE IF NOT EXISTS`, `DROP TABLE [IF EXISTS]`, multi-row `INSERT` with optional column
+  lists, `UPDATE` (non-key columns only), `DELETE`, and `SELECT` with `*`, columns, arithmetic,
+  text concatenation, `AS`, `WHERE` (comparisons, `IS [NOT] NULL`, `AND`, `OR`, `NOT`), and
+  `LIMIT`/`OFFSET`.
+- `BEGIN`, `COMMIT` and `ROLLBACK`, mostly around blocks of statements.
+- Literal parameters only, with no `?` or `$N`.
+
+Harness adjustments on the SQLite side. None of them changes what the statement means:
+
+| Adjustment | Reason |
+| --- | --- |
+| `BIGINT` written as `INTEGER`, and `STRICT` appended to CREATE TABLE | STRICT tables do not accept `BIGINT`. |
+| `ORDER BY <primary key>` added to every SELECT, before any `LIMIT` | PinSQL returns primary-key order. SQLite gives no order without `ORDER BY`. |
+
+Excluded, with the reason for each:
+
+| Excluded | PinSQL | SQLite | Why excluded |
+| --- | --- | --- | --- |
+| Integer overflow in `+ - *` | `NumericOverflow` error | Converts to REAL | Intentional difference. Generated values stay far below the `BIGINT` range. |
+| Division or remainder by zero | `DivisionByZero` error | NULL | Intentional difference. Divisors are non-zero literals. |
+| `/` and `%` with a non-zero divisor | Truncates toward zero, sign of dividend | Same | Agreed. Included. |
+| NULL primary-key values | Rejected | Allowed in non-integer keys, rowid alias otherwise | Intentional difference. Generated keys are never NULL. |
+| `UPDATE` that moves a row onto a key a later target still occupies | `DuplicateKey` | May succeed | Intentional difference (row-at-a-time `UPDATE`). Key columns are never assigned. |
+| Repeated target in `UPDATE ... SET c = 1, c = 2` | Bind error (`column is assigned twice`) | Last value wins | Intentional difference. Generated updates assign each column at most once. |
+| Literal `NULL` assigned to a NOT NULL column in `UPDATE` | Rejected at bind time, even when no row matches | Error only for rows actually updated | Intentional difference (static check). Not generated for NOT NULL columns. |
+| Float, boolean, blob, unsigned and decimal columns | Typed | Dynamic typing | Only `BIGINT` and `TEXT` are generated. |
+| Boolean-valued select items (`SELECT a = b`) | Boolean value | 0 or 1 | Representation differs. Comparisons appear only in `WHERE`. |
+| Comparisons across types (for example `int = 'x'`) | Type error | Affinity rules | Intentional difference. Comparisons are same-type only. |
+| Bare integer as a predicate (`WHERE 1`) | Type error | Truthy | Intentional difference. Not generated. |
+| Savepoints (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`) | `Unsupported` | Supported | PinSQL does not execute them. Not generated. |
+| Parameters, `ORDER BY`, joins, aggregates, `IN`, `BETWEEN`, `LIKE`, functions | Rejected or unsupported | Supported | Not in the PinSQL subset. Not generated. |
+| Concurrent sessions and isolation | Snapshot isolation | Serializable by default | One connection only. |
+
+Error comparison is by class only: `constraint` (duplicate key, NOT NULL violation), `no_table`
+(unknown table) and `other`. The message text is not compared.

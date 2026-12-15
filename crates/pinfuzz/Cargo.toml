@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 pincore = { path = "../pincore", features = ["fuzzing"] }
+pinsql = { path = "../pinsql" }
 
 [lints.rust]
 unsafe_code = "deny"

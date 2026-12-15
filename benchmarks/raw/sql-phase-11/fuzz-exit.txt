@@ -1,0 +1,6 @@
+sql_lex exit=0
+sql_parse exit=0
+sql_bind exit=0
+sql_plan exit=0
+sql_exec exit=0
+DONE

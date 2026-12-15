@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-//! Mutation fuzzer for the PinCore decoders.
+//! Mutation fuzzer for the PinCore decoders and the PinSQL front end (`sql_*` targets).
 //!
 //! `pinfuzz --target <name|all> --seconds N [--seed S] [--max-len L] [--out DIR]
 //! [--alloc-limit-mib M] [--paranoid]`
@@ -11,6 +11,8 @@
 //! `catch_unwind`. Failures and hangs are written to the output directory.
 
 mod alloc;
+mod sql;
+mod sql_corpus;
 
 use std::{
     collections::HashSet,
@@ -27,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pincore::fuzzing::{self, Rng, TARGETS};
+use pincore::fuzzing::{self, Rng, TARGETS as PINCORE_TARGETS};
 
 #[global_allocator]
 static GLOBAL: alloc::Counting = alloc::Counting;
@@ -153,17 +155,46 @@ fn parse_args() -> Result<Options, String> {
 
 type Target = (&'static str, fn(&[u8]));
 
-fn select_targets(name: &str) -> Result<Vec<Target>, String> {
-    if name == "all" {
-        return Ok(TARGETS.to_vec());
+/// Every target: the PinCore decoders followed by the PinSQL targets.
+fn all_targets() -> Vec<Target> {
+    PINCORE_TARGETS
+        .iter()
+        .chain(sql::TARGETS)
+        .copied()
+        .collect()
+}
+
+/// Seeds for a target. SQL targets share one corpus.
+fn seeds_for(name: &str) -> Vec<Vec<u8>> {
+    if sql::is_sql(name) {
+        sql::seeds()
+    } else {
+        fuzzing::seeds(name)
     }
-    let selected: Vec<_> = TARGETS
+}
+
+/// Validity check for a seed. SQL seeds include malformed inputs on purpose, so they have no
+/// validity check here. `crates/pinsql/tests/sql_corruption.rs` checks the valid ones.
+fn accepts_for(name: &str, seed: &[u8]) -> Option<bool> {
+    if sql::is_sql(name) {
+        None
+    } else {
+        fuzzing::accepts(name, seed)
+    }
+}
+
+fn select_targets(name: &str) -> Result<Vec<Target>, String> {
+    let targets = all_targets();
+    if name == "all" {
+        return Ok(targets);
+    }
+    let selected: Vec<_> = targets
         .iter()
         .copied()
         .filter(|(target, _)| *target == name)
         .collect();
     if selected.is_empty() {
-        let known: Vec<_> = TARGETS.iter().map(|(target, _)| *target).collect();
+        let known: Vec<_> = targets.iter().map(|(target, _)| *target).collect();
         return Err(format!(
             "unknown target {name}; known: all, {}",
             known.join(", ")
@@ -265,6 +296,7 @@ fn run() -> Result<(), String> {
     OUT_DIR.get_or_init(|| options.out.clone());
     fs::create_dir_all(&options.out)
         .map_err(|error| format!("{}: {error}", options.out.display()))?;
+    sql::set_scratch_root(options.out.clone());
     start_watchdog();
 
     let budget = Duration::from_secs_f64(options.seconds / targets.len() as f64);
@@ -300,7 +332,7 @@ fn fuzz_target(
     options: &Options,
     budget: Duration,
 ) -> Result<String, String> {
-    let mut corpus = fuzzing::seeds(name);
+    let mut corpus = seeds_for(name);
     corpus.extend(load_corpus_directory(name)?);
     if corpus.is_empty() {
         return Err(format!("{name} has no seeds or corpus files"));
@@ -309,8 +341,8 @@ fn fuzz_target(
 
     // Seeds run unmutated first. Rejecting a seed means the seed is wrong.
     for (index, seed) in corpus.iter().enumerate() {
-        match panic::catch_unwind(AssertUnwindSafe(|| fuzzing::accepts(name, seed))) {
-            Ok(Some(true)) => {}
+        match panic::catch_unwind(AssertUnwindSafe(|| accepts_for(name, seed))) {
+            Ok(Some(true) | None) => {}
             Ok(_) => eprintln!(
                 "pinfuzz: {name}: seed {index} ({} bytes) is rejected by its decoder (harness bug)",
                 seed.len()
