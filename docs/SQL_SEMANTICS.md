@@ -67,3 +67,16 @@ A parameter's type is inferred from its context, exactly like a literal: `id = ?
 - An `UPDATE` that changes primary-key columns moves the row; it fails if the new key already exists.
 - `SELECT` returns rows in primary-key order. This is a property of the current access paths, not a promise: without `ORDER BY` (not yet supported) SQL does not guarantee order.
 - `LIMIT n OFFSET m` skips `m` qualifying rows and returns at most `n`.
+
+## Binder decisions
+
+These choices fill gaps the sections above leave open. The binder implements them.
+
+- `REAL` widens losslessly to `DOUBLE` in arithmetic, comparison, assignment and `DEFAULT`; narrowing (`DOUBLE` to `REAL`) and any integer-to-float conversion of a typed value are type errors.
+- A signed integer widens losslessly to a wider signed integer in the same places; `UBIGINT` never widens and never mixes with a signed type.
+- Unary `-` applies to signed integer and float expressions and is checked (`-` of the minimum value overflows). Negating a literal folds into the literal, so `-9223372036854775808` is `BIGINT`. Unary `-` on `UBIGINT` is a type error.
+- A column is nullable unless it is `NOT NULL` or part of the primary key.
+- A parameter compared with an untyped integer literal takes the literal's default type (`BIGINT`, or `UBIGINT` when the literal does not fit). `? = NULL` and `? = ?` are uninferable.
+- Arithmetic on literals is typed, not folded: `1 + 2` is `BIGINT`, so it cannot be inserted into a narrower column. Write the literal instead.
+- A decimal literal assigned to `REAL` rounds to nearest. Only a value outside the `REAL` range is an error.
+- A parameter's type is fixed by the first typed position that binds it. A `SELECT`'s `WHERE` is bound before its select list and `LIMIT`/`OFFSET`; every other statement is bound in statement order. Once fixed, the type holds for every other occurrence of that parameter.

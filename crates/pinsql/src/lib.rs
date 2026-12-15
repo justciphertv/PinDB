@@ -7,6 +7,7 @@
 //! `docs/SQL_ARCHITECTURE.md`.
 
 pub mod ast;
+pub mod binder;
 mod error;
 pub mod lexer;
 mod limits;
@@ -16,6 +17,7 @@ mod span;
 pub use lexer::{Keyword, Token, TokenKind, tokenize};
 pub use parser::{parse, parse_script};
 
+pub use binder::{Catalog, MemoryCatalog, bind};
 pub use error::{Error, ErrorKind, Result};
 pub use limits::Limits;
 pub use span::Span;
