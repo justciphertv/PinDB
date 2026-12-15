@@ -80,3 +80,11 @@ cases completed with zero reported panics, timeouts or allocation failures. Each
 execution run released its fixture directories. Formatting, Clippy with warnings denied,
 537 default all-target tests, 538 all-features all-target tests, 538 direct-journal
 all-target tests, and five doctests passed. [Campaign and timing data](../benchmarks/raw/sql-stabilization/)
+
+## Linux recheck at 291ad1f (2026-12-15)
+
+After the Phase 12 SQL changes (borrowed rows, catalog name hints, bound-table memo) the fuzz
+driver ran on a Linux cloud VM: `sql_exec` for 900 s (168.7 million executions) and all 15
+targets for 60 s each. Every target reported 0 panics, 0 hangs and 0 allocation failures, so
+neither the relational teardown panic nor the `sql_exec` watchdog timeout reappeared on Linux.
+This is the first campaign outside Windows. Summaries: [fuzz-linux-291ad1f](../benchmarks/raw/fuzz-linux-291ad1f/).
