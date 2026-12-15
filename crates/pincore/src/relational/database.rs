@@ -28,13 +28,7 @@ impl RelationalDatabase {
     ) -> Result<Self> {
         let identity = start.identity.database_id;
         let storage = Database::create(tree, wal, max_pages, start, config)?;
-        let mut bootstrap = storage.begin_write()?;
-        bootstrap.put_reserved(META, &catalog::meta(identity, 2))?;
-        bootstrap.put_reserved(
-            &catalog::name_key(vec![SCHEMA_TAG], PUBLIC)?,
-            &1_u64.to_le_bytes(),
-        )?;
-        bootstrap.commit()?;
+        write_bootstrap(&storage, identity)?;
         storage.mark_relational();
         Ok(Self {
             storage,
@@ -42,6 +36,42 @@ impl RelationalDatabase {
             config,
             cache: Arc::new(DescriptorCache::new()),
         })
+    }
+
+    /// Opens a database whose `create` may have been interrupted, completing its bootstrap.
+    ///
+    /// Storage is opened with `open_repairing_tail`, so a torn final bootstrap record is
+    /// repaired. If META is present this is exactly a normal open. If META is absent and the
+    /// committed tree holds no keys at all (the state an interrupted `create` leaves behind),
+    /// the same bootstrap writes as `create` are committed. A non-empty raw database is never
+    /// converted: any key without META returns `Error::RawDatabase` and writes nothing.
+    /// Plain `open` and `open_repairing_tail` stay strict.
+    pub fn open_completing_bootstrap(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+    ) -> Result<Self> {
+        let identity = start.identity.database_id;
+        let storage = Database::open_repairing_tail(tree, wal, max_pages, start, config)?;
+        let has_meta = {
+            let read = storage.begin_read()?;
+            if read.with_value(META, |_| ())?.is_some() {
+                true
+            } else {
+                let mut cursor = read.scan(Bound::Unbounded, Bound::Unbounded)?;
+                if cursor.next_entry()?.is_some() {
+                    return Err(Error::RawDatabase);
+                }
+                false
+            }
+        };
+        if !has_meta {
+            write_bootstrap(&storage, identity)?;
+            storage.mark_relational();
+        }
+        Self::verify(storage, start, config)
     }
 
     pub fn open(
@@ -132,6 +162,19 @@ impl RelationalDatabase {
     pub fn shutdown(self) -> Result<()> {
         Ok(self.storage.shutdown()?)
     }
+}
+
+/// Commits the META record and the `public` schema name in one transaction.
+/// Shared by `create` and `open_completing_bootstrap` so the two cannot drift.
+fn write_bootstrap(storage: &Database, identity: [u8; 16]) -> Result<()> {
+    let mut bootstrap = storage.begin_write()?;
+    bootstrap.put_reserved(META, &catalog::meta(identity, 2))?;
+    bootstrap.put_reserved(
+        &catalog::name_key(vec![SCHEMA_TAG], PUBLIC)?,
+        &1_u64.to_le_bytes(),
+    )?;
+    bootstrap.commit()?;
+    Ok(())
 }
 
 /// A read-only MVCC snapshot. Opened tables share validated descriptors with the database.

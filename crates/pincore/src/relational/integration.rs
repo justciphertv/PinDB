@@ -964,3 +964,71 @@ fn catalog_identity_disagreeing_with_the_wal_reports_corrupt_identity() {
         Err(Error::Corrupt("catalog database identity"))
     ));
 }
+
+#[test]
+fn open_completing_bootstrap_refuses_a_non_empty_raw_database_and_writes_nothing() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    let raw = Database::create(&tree.path, &wal.path, 256, start, config).unwrap();
+    let mut tx = raw.begin_write().unwrap();
+    tx.put(&[0x10], b"raw value").unwrap();
+    tx.commit().unwrap();
+    raw.shutdown().unwrap();
+    let before = std::fs::read(&tree.path).unwrap();
+    let before_wal = std::fs::read(&wal.path).unwrap();
+
+    assert!(matches!(
+        RelationalDatabase::open_completing_bootstrap(&tree.path, &wal.path, 256, start, config),
+        Err(Error::RawDatabase)
+    ));
+    assert!(matches!(
+        RelationalDatabase::open(&tree.path, &wal.path, 256, start, config),
+        Err(Error::RawDatabase)
+    ));
+    let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let read = raw.begin_read().unwrap();
+    assert_eq!(read.get(&[0x10]).unwrap(), Some(b"raw value".to_vec()));
+    drop(read);
+    raw.shutdown().unwrap();
+    assert_eq!(std::fs::read(&tree.path).unwrap(), before);
+    assert_eq!(std::fs::read(&wal.path).unwrap(), before_wal);
+}
+
+#[test]
+fn open_completing_bootstrap_completes_an_empty_raw_database_as_an_interrupted_create() {
+    // An empty raw database is exactly what an interrupted `create` leaves behind, so
+    // completing it is intended. Plain `open` still reports it as raw until then.
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    Database::create(&tree.path, &wal.path, 256, start, config)
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    assert!(matches!(
+        RelationalDatabase::open(&tree.path, &wal.path, 256, start, config),
+        Err(Error::RawDatabase)
+    ));
+
+    let db =
+        RelationalDatabase::open_completing_bootstrap(&tree.path, &wal.path, 256, start, config)
+            .unwrap();
+    assert_eq!(db.begin_read().unwrap().schema("public").unwrap().get(), 1);
+    db.shutdown().unwrap();
+
+    // Completing again, with a shutdown in between, is idempotent.
+    let db =
+        RelationalDatabase::open_completing_bootstrap(&tree.path, &wal.path, 256, start, config)
+            .unwrap();
+    db.shutdown().unwrap();
+    let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let read = db.begin_read().unwrap();
+    let mut schemas = Vec::new();
+    read.visit_schemas(|name, id| {
+        schemas.push((name.to_owned(), id.get()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(schemas, vec![("public".into(), 1)]);
+    drop(read);
+    db.shutdown().unwrap();
+}

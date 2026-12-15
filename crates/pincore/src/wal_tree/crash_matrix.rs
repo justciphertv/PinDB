@@ -840,3 +840,93 @@ fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
         assert_catalog(open(false).unwrap(), true);
     }
 }
+
+#[test]
+fn interrupted_relational_bootstrap_completes_at_every_wal_cut() {
+    use crate::{
+        database::TransactionConfig,
+        relational::{Column, DataType, RelationalDatabase, TableDefinition, Value, ValueRef},
+    };
+
+    let source = Files::new();
+    let target = Files::new();
+    let empty = Files::new();
+    drop(empty.create());
+    let empty = empty.capture();
+    let config = TransactionConfig::default();
+    let db =
+        RelationalDatabase::create(&source.tree.path, &source.wal.path, CAPACITY, START, config)
+            .unwrap();
+    db.shutdown().unwrap();
+    let bootstrapped = source.capture();
+    let definition = TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("name", DataType::Text),
+        ],
+        vec![0],
+    )
+    .unwrap();
+
+    // Every 257th byte plus the last byte: each cut costs a real fsync'd reopen and commit.
+    let bootstrap_len = bootstrapped.wal.len() - empty.wal.len();
+    let cuts = (0..bootstrap_len).step_by(257).chain([bootstrap_len - 1]);
+    for offset in cuts {
+        target.restore(&Images {
+            wal: bootstrapped.wal[..empty.wal.len() + offset].to_vec(),
+            ..empty.clone()
+        });
+        let case = format!("bootstrap cut {offset}");
+        let db = RelationalDatabase::open_completing_bootstrap(
+            &target.tree.path,
+            &target.wal.path,
+            CAPACITY,
+            START,
+            config,
+        )
+        .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_eq!(
+            db.begin_read().unwrap().schema("public").unwrap().get(),
+            1,
+            "{case}"
+        );
+        let mut change = db.begin_write().unwrap();
+        change
+            .create_table("public", "items", definition.clone())
+            .unwrap();
+        change
+            .open_table("public", "items")
+            .unwrap()
+            .insert(&[ValueRef::Int64(1), ValueRef::Text("row")])
+            .unwrap();
+        change.commit().unwrap();
+        db.shutdown().unwrap();
+
+        let db =
+            RelationalDatabase::open(&target.tree.path, &target.wal.path, CAPACITY, START, config)
+                .unwrap_or_else(|error| panic!("{case} plain reopen: {error:?}"));
+        let read = db.begin_read().unwrap();
+        let row = read
+            .open_table("public", "items")
+            .unwrap()
+            .get(&[ValueRef::Int64(1)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(row[1], Value::Text("row".into()), "{case}");
+        drop(read);
+        db.shutdown().unwrap();
+    }
+
+    // A fully present bootstrap takes the normal open path and writes nothing.
+    target.restore(&bootstrapped);
+    let db = RelationalDatabase::open_completing_bootstrap(
+        &target.tree.path,
+        &target.wal.path,
+        CAPACITY,
+        START,
+        config,
+    )
+    .unwrap();
+    db.shutdown().unwrap();
+    assert!(target.capture() == bootstrapped);
+}

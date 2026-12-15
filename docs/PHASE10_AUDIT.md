@@ -36,7 +36,7 @@ Phase 10 is **accepted for engineering use** as the base for the Phase 11 SQL fr
 ## Open major items
 
 1. **Composite-key prefix scans.** Scan bounds must be complete key tuples; a partial tuple returns `FieldCount`. A SQL planner can't serve `WHERE a = ?` on the leading column of a composite key with a range scan. This is the first Phase 11 task, ahead of the planner.
-2. **Interrupted bootstrap needs manual cleanup.** If the process crashes inside `RelationalDatabase::create` after the files exist but before the catalog commit, `create()` refuses the files and `open()` reports `RawDatabase`. No acknowledged data is involved. The crash matrix asserts this behavior and `CATALOG_ARCHITECTURE.md` documents it. A resumable bootstrap or an explicit repair entry point is planned.
+2. **Resolved: interrupted bootstrap is completed by `RelationalDatabase::open_completing_bootstrap`.** A crash inside `RelationalDatabase::create` leaves a tree with no keys. The new entry point repairs the torn tail, then commits the same bootstrap as `create`. It never converts a non-empty raw database, and plain `open` stays strict. Covered by `interrupted_relational_bootstrap_completes_at_every_wal_cut` and the `open_completing_bootstrap` integration tests.
 3. **Resolved: the raw key-value API cannot write relational keys.** On a relational database, raw `put`/`delete` return `DatabaseError::ReservedKey` for catalog tags 0-4 and row tag 0x20, and the META key is refused on every database; raw reads remain allowed. Covered by `raw_api_cannot_overwrite_catalog_records` and `reserved_keys_are_rejected_on_every_raw_write_method`.
 
 ## Minor items
