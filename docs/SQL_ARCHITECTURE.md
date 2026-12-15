@@ -24,12 +24,22 @@ SQL text ─▶ Lexer ─▶ Parser (recursive descent + Pratt) ─▶ AST
 | Lexer | `lexer` | `&str` | `Token { kind, span }` stream, borrowing the source | No |
 | Parser | `parser` | tokens | `ast::Statement` with spans | No |
 | Binder | `binder` | AST + catalog snapshot | `bound::Statement`: resolved table id, column positions, types, parameter types, schema version | Reads catalog only |
-| Planner | `plan` | bound statement | `plan::Plan` with an access path (key lookup, key range, prefix range, full scan) | No |
+| Planner | `plan` | bound statement | `plan::LogicalPlan`: a `PlanNode` tree with an access path (point lookup, prefix range, range, full scan) | No |
 | Executor | `exec` | plan + parameter values + transaction | rows / affected count | Yes, through the relational API only |
 | Session | `session` | SQL text | executes statements; owns autocommit and `BEGIN`/`COMMIT` state | Yes |
 | Prepared | `prepared` | SQL text once | a reusable bound plan with a schema guard | Rebinds when the guard fails |
 
 Every stage returns `pinsql::Error`, which carries an error kind, a message, and an optional byte `Span` into the original SQL.
+
+## Logical plans
+
+`plan::plan(BoundStatement) -> LogicalPlan` turns a bound statement into a tree of `PlanNode`s. Rows flow from the leaves up to the root:
+
+- `Scan { table, access }` reads a table through one `AccessPath`: `PointLookup { key }` when every primary-key column is fixed by an equality, `PrefixRange { prefix }` for an equality on a leading key prefix, `Range { lower, upper }` for bounds on the next key column (each a `KeyBound` tuple with an inclusive or exclusive flag, mapped to `pincore`'s prefix-bound semantics), and `FullScan` otherwise.
+- `Filter { predicates }` applies the residual conjuncts that the access path does not enforce. `Project { columns }` produces the output, and `Limit { count, offset }` sits above it.
+- `Update` and `Delete` take the row source of a scan with its filter. `Insert { rows }` holds rows in table column order. `CreateTable` and `DropTable` pass the bound definitions through. `TransactionControl` covers `Begin`, `Commit`, `Rollback`, `RollbackTo`, `Savepoint` and `Release`.
+
+Access selection is rule-based and has no cost model. A WHERE conjunct becomes a key bound only when it has the form `column op value`, with `op` one of `=`, `<`, `<=`, `>`, `>=`. The value must be a non-NULL literal or a parameter of the column's exact type, and it may be written on either side. Everything else stays in the filter, including `<>`, `OR`, `NOT`, `IS NULL`, comparisons with NULL, column-to-column comparisons, and mismatched or widened types. A key expression that evaluates to NULL matches no rows. Each plan keeps the bound statement's `SchemaStamp`s and `ParameterSlot`s so prepared statements can revalidate it.
 
 ## Transactions
 

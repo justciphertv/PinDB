@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! EXPLAIN-style rendering of a [`LogicalPlan`]. The format is stable, because the planner
+//! tests compare it directly:
+//!
+//! * one node per line, children indented two spaces under their parent;
+//! * columns print by name, parameters as `$n` (1-based, as written in the SQL), literals in
+//!   SQL syntax, and every binary operator in parentheses;
+//! * a key tuple prints each value with its key column name: `[tenant: 1, day: $2]`.
+
+use std::fmt::{self, Write};
+
+use pincore::relational::{DataType, Value};
+
+use super::{AccessPath, KeyBound, LogicalPlan, PlanNode, TransactionControl};
+use crate::ast::BinaryOp;
+use crate::binder::{BoundExpr, BoundExprKind, BoundTableRef, SqlType};
+
+impl fmt::Display for LogicalPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_node(f, &self.root, 0)
+    }
+}
+
+fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt::Result {
+    let pad = "  ".repeat(depth);
+    let child = depth + 1;
+    match node {
+        PlanNode::CreateTable(create) => {
+            let columns: Vec<String> = create
+                .definition
+                .columns()
+                .iter()
+                .map(|column| {
+                    let mut text = format!(
+                        "{} {}{}",
+                        column.name(),
+                        type_name(column.data_type()),
+                        if column.is_nullable() {
+                            ""
+                        } else {
+                            " NOT NULL"
+                        }
+                    );
+                    if let Some(default) = column.default_value() {
+                        let _ = write!(text, " DEFAULT {}", value(&default.to_owned()));
+                    }
+                    text
+                })
+                .collect();
+            let key: Vec<&str> = create
+                .definition
+                .primary_key()
+                .iter()
+                .filter_map(|&position| create.definition.columns().get(position))
+                .map(|column| column.name())
+                .collect();
+            writeln!(
+                f,
+                "{pad}CreateTable {}.{} if_not_exists={} already_exists={} columns=[{}] primary_key=[{}]",
+                create.schema,
+                create.name,
+                create.if_not_exists,
+                create.already_exists,
+                columns.join(", "),
+                key.join(", ")
+            )
+        }
+        PlanNode::DropTable(drop) => writeln!(
+            f,
+            "{pad}DropTable {}.{} if_exists={} existed={}",
+            drop.schema, drop.name, drop.if_exists, drop.existed
+        ),
+        PlanNode::Insert { table, rows } => {
+            writeln!(
+                f,
+                "{pad}Insert {}.{} rows={}",
+                table.schema,
+                table.name,
+                rows.len()
+            )?;
+            for row in rows {
+                let values: Vec<String> = row.iter().map(|expr| expression(expr, None)).collect();
+                writeln!(f, "{}row ({})", "  ".repeat(child), values.join(", "))?;
+            }
+            Ok(())
+        }
+        PlanNode::Scan { table, access } => {
+            writeln!(
+                f,
+                "{pad}Scan {}.{} {}",
+                table.schema,
+                table.name,
+                access_path(access, table)
+            )
+        }
+        PlanNode::Filter { input, predicates } => {
+            let table = scan_table(input);
+            let text: Vec<String> = predicates
+                .iter()
+                .map(|predicate| expression(predicate, table))
+                .collect();
+            writeln!(f, "{pad}Filter {}", text.join(" AND "))?;
+            write_node(f, input, child)
+        }
+        PlanNode::Project { input, columns } => {
+            let table = scan_table(input);
+            let items: Vec<String> = columns
+                .iter()
+                .map(|column| {
+                    let rendered = expression(&column.expr, table);
+                    if column.name.is_empty() || column.name == rendered {
+                        rendered
+                    } else {
+                        format!("{rendered} AS {}", column.name)
+                    }
+                })
+                .collect();
+            writeln!(f, "{pad}Project [{}]", items.join(", "))?;
+            write_node(f, input, child)
+        }
+        PlanNode::Limit {
+            input,
+            count,
+            offset,
+        } => {
+            let mut line = format!("{pad}Limit");
+            if let Some(count) = count {
+                let _ = write!(line, " count={}", expression(count, None));
+            }
+            if let Some(offset) = offset {
+                let _ = write!(line, " offset={}", expression(offset, None));
+            }
+            writeln!(f, "{line}")?;
+            write_node(f, input, child)
+        }
+        PlanNode::Update {
+            input,
+            table,
+            assignments,
+        } => {
+            let sets: Vec<String> = assignments
+                .iter()
+                .map(|assignment| {
+                    let name = table.columns.get(assignment.position).map_or_else(
+                        || format!("#{}", assignment.position),
+                        |column| column.name.clone(),
+                    );
+                    format!("{name} = {}", expression(&assignment.value, Some(table)))
+                })
+                .collect();
+            writeln!(
+                f,
+                "{pad}Update {}.{} set [{}]",
+                table.schema,
+                table.name,
+                sets.join(", ")
+            )?;
+            write_node(f, input, child)
+        }
+        PlanNode::Delete { input, table } => {
+            writeln!(f, "{pad}Delete {}.{}", table.schema, table.name)?;
+            write_node(f, input, child)
+        }
+        PlanNode::Transaction(control) => match control {
+            TransactionControl::Begin => writeln!(f, "{pad}Begin"),
+            TransactionControl::Commit => writeln!(f, "{pad}Commit"),
+            TransactionControl::Rollback => writeln!(f, "{pad}Rollback"),
+            TransactionControl::RollbackTo { name } => writeln!(f, "{pad}RollbackTo {name}"),
+            TransactionControl::Savepoint { name } => writeln!(f, "{pad}Savepoint {name}"),
+            TransactionControl::Release { name } => writeln!(f, "{pad}Release {name}"),
+        },
+    }
+}
+
+/// The table a node's expressions are evaluated against: the nearest scan below it.
+fn scan_table(node: &PlanNode) -> Option<&BoundTableRef> {
+    match node {
+        PlanNode::Scan { table, .. } | PlanNode::Update { table, .. } => Some(table),
+        PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Limit { input, .. } => scan_table(input),
+        _ => None,
+    }
+}
+
+fn access_path(access: &AccessPath, table: &BoundTableRef) -> String {
+    match access {
+        AccessPath::FullScan => "FullScan".to_owned(),
+        AccessPath::PointLookup { key } => format!("PointLookup {}", tuple(key, table)),
+        AccessPath::PrefixRange { prefix } => format!("PrefixRange {}", tuple(prefix, table)),
+        AccessPath::Range { lower, upper } => format!(
+            "Range {} {}",
+            bound("lower", lower.as_ref(), false, table),
+            bound("upper", upper.as_ref(), true, table)
+        ),
+    }
+}
+
+/// `lower>=[...]`, `lower>[...]`, `upper<=[...]`, `upper<[...]`, or `lower=unbounded`.
+fn bound(name: &str, bound: Option<&KeyBound>, upper: bool, table: &BoundTableRef) -> String {
+    match bound {
+        None => format!("{name}=unbounded"),
+        Some(bound) => {
+            let op = match (upper, bound.inclusive) {
+                (false, true) => ">=",
+                (false, false) => ">",
+                (true, true) => "<=",
+                (true, false) => "<",
+            };
+            format!("{name}{op}{}", tuple(&bound.values, table))
+        }
+    }
+}
+
+/// `[name: value, ...]`, naming each value by the primary-key column it binds.
+fn tuple(values: &[BoundExpr], table: &BoundTableRef) -> String {
+    let names = table
+        .primary_key
+        .iter()
+        .filter_map(|&position| table.columns.get(position));
+    let parts: Vec<String> = names
+        .zip(values)
+        .map(|(column, value)| format!("{}: {}", column.name, expression(value, Some(table))))
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+/// Renders an expression. Columns print by name when a table is given, else by position.
+fn expression(expr: &BoundExpr, table: Option<&BoundTableRef>) -> String {
+    match &expr.kind {
+        BoundExprKind::Literal(literal) => value(literal),
+        BoundExprKind::Parameter(index) => format!("${}", index + 1),
+        BoundExprKind::Column(position) => table
+            .and_then(|table| table.columns.get(*position))
+            .map_or_else(|| format!("#{position}"), |column| column.name.clone()),
+        BoundExprKind::Not(inner) => format!("NOT {}", expression(inner, table)),
+        BoundExprKind::Negate(inner) => format!("-{}", expression(inner, table)),
+        BoundExprKind::Binary { op, left, right } => format!(
+            "({} {} {})",
+            expression(left, table),
+            operator(*op),
+            expression(right, table)
+        ),
+        BoundExprKind::IsNull { operand, negated } => format!(
+            "({} IS {}NULL)",
+            expression(operand, table),
+            if *negated { "NOT " } else { "" }
+        ),
+        BoundExprKind::Widen(inner) => {
+            format!("widen<{}>({})", sql_type(expr.ty), expression(inner, table))
+        }
+    }
+}
+
+fn value(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Boolean(true) => "TRUE".to_owned(),
+        Value::Boolean(false) => "FALSE".to_owned(),
+        Value::Int8(n) => n.to_string(),
+        Value::Int16(n) => n.to_string(),
+        Value::Int32(n) => n.to_string(),
+        Value::Int64(n) => n.to_string(),
+        Value::UInt64(n) => n.to_string(),
+        Value::Float32(n) => format!("{n:?}"),
+        Value::Float64(n) => format!("{n:?}"),
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Blob(bytes) => {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("X'{hex}'")
+        }
+    }
+}
+
+fn operator(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Or => "OR",
+        BinaryOp::And => "AND",
+        BinaryOp::Eq => "=",
+        BinaryOp::NotEq => "<>",
+        BinaryOp::Lt => "<",
+        BinaryOp::LtEq => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::GtEq => ">=",
+        BinaryOp::Concat => "||",
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Rem => "%",
+    }
+}
+
+fn sql_type(ty: SqlType) -> &'static str {
+    match ty {
+        SqlType::Null => "NULL",
+        SqlType::Known(data_type) => type_name(data_type),
+    }
+}
+
+fn type_name(data_type: DataType) -> &'static str {
+    match data_type {
+        DataType::Boolean => "BOOLEAN",
+        DataType::Int8 => "TINYINT",
+        DataType::Int16 => "SMALLINT",
+        DataType::Int32 => "INT",
+        DataType::Int64 => "BIGINT",
+        DataType::UInt64 => "UBIGINT",
+        DataType::Float32 => "REAL",
+        DataType::Float64 => "DOUBLE",
+        DataType::Text => "TEXT",
+        DataType::Blob => "BLOB",
+    }
+}

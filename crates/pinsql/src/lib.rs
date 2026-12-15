@@ -12,6 +12,7 @@ mod error;
 pub mod lexer;
 mod limits;
 pub mod parser;
+pub mod plan;
 mod span;
 
 pub use lexer::{Keyword, Token, TokenKind, tokenize};
@@ -20,4 +21,5 @@ pub use parser::{parse, parse_script};
 pub use binder::{Catalog, MemoryCatalog, bind};
 pub use error::{Error, ErrorKind, Result};
 pub use limits::Limits;
+pub use plan::{AccessPath, KeyBound, LogicalPlan, PlanNode, TransactionControl, plan};
 pub use span::Span;

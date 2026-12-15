@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Logical planning: turns a bound statement into a tree of plan nodes.
+//!
+//! The planner makes no cost decisions. Access paths are chosen by fixed rules over the
+//! primary key (see `plan/access.rs`), and everything the rules do not capture stays in a residual
+//! [`PlanNode::Filter`]. A plan is pure data: it reads no storage, and it keeps the
+//! [`SchemaStamp`]s and [`ParameterSlot`]s of the bound statement so a prepared statement can
+//! revalidate it. See `docs/SQL_ARCHITECTURE.md`.
+
+mod access;
+mod display;
+#[cfg(test)]
+mod tests;
+
+use crate::binder::{
+    BoundAssignment, BoundCreateTable, BoundDelete, BoundDropTable, BoundExpr, BoundProjection,
+    BoundSelect, BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate, ParameterSlot,
+    SchemaStamp,
+};
+
+/// A planned statement.
+///
+/// Expressions refer to columns by position in the table they are evaluated against: the
+/// row produced by the nearest [`PlanNode::Scan`] below them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogicalPlan {
+    pub root: PlanNode,
+    /// One slot per parameter, in index order, copied from the bound statement.
+    pub parameters: Vec<ParameterSlot>,
+    /// The table versions the plan was built against, copied from the bound statement.
+    pub dependencies: Vec<SchemaStamp>,
+}
+
+/// A node of the plan tree. Rows flow from the leaves (scans) to the root.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlanNode {
+    CreateTable(Box<BoundCreateTable>),
+    DropTable(BoundDropTable),
+    /// Rows of expressions, one per table column in table order. Omitted columns are already
+    /// filled with their default or NULL by the binder.
+    Insert {
+        table: BoundTableRef,
+        rows: Vec<Vec<BoundExpr>>,
+    },
+    /// Reads a table through one access path. Produces every row the path selects, which may
+    /// include rows a residual filter above it then discards.
+    Scan {
+        table: BoundTableRef,
+        access: AccessPath,
+    },
+    /// Keeps the rows for which every predicate is TRUE. The predicates are a conjunction, in
+    /// the order the WHERE clause wrote them.
+    Filter {
+        input: Box<PlanNode>,
+        predicates: Vec<BoundExpr>,
+    },
+    /// Output expressions with their names, evaluated against each input row.
+    Project {
+        input: Box<PlanNode>,
+        columns: Vec<BoundProjection>,
+    },
+    /// Skips `offset` rows, then returns at most `count` rows. Both are typed UInt64.
+    Limit {
+        input: Box<PlanNode>,
+        count: Option<BoundExpr>,
+        offset: Option<BoundExpr>,
+    },
+    /// Writes the rows produced by `input`. `input` is the row source of the UPDATE: a scan
+    /// with its residual filter.
+    Update {
+        input: Box<PlanNode>,
+        table: BoundTableRef,
+        assignments: Vec<BoundAssignment>,
+    },
+    /// Deletes the rows produced by `input`, which is the row source of the DELETE.
+    Delete {
+        input: Box<PlanNode>,
+        table: BoundTableRef,
+    },
+    Transaction(TransactionControl),
+}
+
+/// Transaction-control statements. They carry no plan of their own; the session executes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransactionControl {
+    Begin,
+    Commit,
+    Rollback,
+    RollbackTo { name: String },
+    Savepoint { name: String },
+    Release { name: String },
+}
+
+/// How a [`PlanNode::Scan`] reads its table. Key expressions are listed in primary-key order
+/// and are evaluated once per execution, before the scan starts.
+///
+/// A key expression that evaluates to NULL matches no rows, because a comparison with NULL is
+/// unknown. Executors must treat it that way rather than passing NULL to storage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AccessPath {
+    /// Every primary-key column is fixed by an equality. Reads at most one row.
+    PointLookup { key: Vec<BoundExpr> },
+    /// Equality on a leading primary-key prefix, shorter than the whole key. Reads every row
+    /// whose leading columns equal `prefix`.
+    PrefixRange { prefix: Vec<BoundExpr> },
+    /// Rows between two key bounds. A bound's tuple is a leading prefix of the primary key
+    /// (see [`KeyBound`]). `None` is unbounded on that side.
+    Range {
+        lower: Option<KeyBound>,
+        upper: Option<KeyBound>,
+    },
+    /// Every row of the table.
+    FullScan,
+}
+
+/// One end of a [`AccessPath::Range`]. The tuple is a leading prefix of the primary key, so it
+/// bounds every row whose leading columns match it, as in `pincore`'s `scan`:
+///
+/// * `inclusive` on a lower bound: rows whose prefix is greater than or equal to the tuple.
+/// * `!inclusive` on a lower bound: rows whose prefix is greater than the tuple. For a prefix
+///   tuple this skips the whole group, not just its first row.
+/// * the same two cases mirrored for an upper bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyBound {
+    pub values: Vec<BoundExpr>,
+    pub inclusive: bool,
+}
+
+/// Plans a bound statement. It never fails: every bound statement has a plan.
+///
+/// Access paths and residual predicates follow the rules in `plan/access.rs`. The plan carries the
+/// statement's parameter slots and dependencies unchanged.
+pub fn plan(bound: BoundStatement) -> LogicalPlan {
+    let BoundStatement {
+        kind,
+        parameters,
+        dependencies,
+    } = bound;
+    let root = match kind {
+        BoundStatementKind::CreateTable(create) => PlanNode::CreateTable(create),
+        BoundStatementKind::DropTable(drop) => PlanNode::DropTable(drop),
+        BoundStatementKind::Insert(insert) => PlanNode::Insert {
+            table: insert.table,
+            rows: insert.rows,
+        },
+        BoundStatementKind::Select(select) => plan_select(*select),
+        BoundStatementKind::Update(update) => plan_update(*update),
+        BoundStatementKind::Delete(delete) => plan_delete(*delete),
+        BoundStatementKind::Begin => PlanNode::Transaction(TransactionControl::Begin),
+        BoundStatementKind::Commit => PlanNode::Transaction(TransactionControl::Commit),
+        BoundStatementKind::Rollback { savepoint: None } => {
+            PlanNode::Transaction(TransactionControl::Rollback)
+        }
+        BoundStatementKind::Rollback {
+            savepoint: Some(name),
+        } => PlanNode::Transaction(TransactionControl::RollbackTo { name }),
+        BoundStatementKind::Savepoint { name } => {
+            PlanNode::Transaction(TransactionControl::Savepoint { name })
+        }
+        BoundStatementKind::Release { name } => {
+            PlanNode::Transaction(TransactionControl::Release { name })
+        }
+    };
+    LogicalPlan {
+        root,
+        parameters,
+        dependencies,
+    }
+}
+
+/// `Scan`, then `Filter` for the residual, then `Project`, then `Limit` when present.
+fn plan_select(select: BoundSelect) -> PlanNode {
+    let BoundSelect {
+        table,
+        projection,
+        filter,
+        limit,
+        offset,
+    } = select;
+    let mut node = scan_with_filter(table, filter);
+    node = PlanNode::Project {
+        input: Box::new(node),
+        columns: projection,
+    };
+    if limit.is_some() || offset.is_some() {
+        node = PlanNode::Limit {
+            input: Box::new(node),
+            count: limit,
+            offset,
+        };
+    }
+    node
+}
+
+fn plan_update(update: BoundUpdate) -> PlanNode {
+    let BoundUpdate {
+        table,
+        assignments,
+        filter,
+    } = update;
+    PlanNode::Update {
+        input: Box::new(scan_with_filter(table.clone(), filter)),
+        table,
+        assignments,
+    }
+}
+
+fn plan_delete(delete: BoundDelete) -> PlanNode {
+    let BoundDelete { table, filter } = delete;
+    PlanNode::Delete {
+        input: Box::new(scan_with_filter(table.clone(), filter)),
+        table,
+    }
+}
+
+/// The row source for a table with an optional WHERE clause.
+fn scan_with_filter(table: BoundTableRef, filter: Option<BoundExpr>) -> PlanNode {
+    let (access, residual) = access::choose(&table, filter);
+    let scan = PlanNode::Scan { table, access };
+    if residual.is_empty() {
+        scan
+    } else {
+        PlanNode::Filter {
+            input: Box::new(scan),
+            predicates: residual,
+        }
+    }
+}
