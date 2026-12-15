@@ -10,9 +10,11 @@ pub mod ast;
 mod error;
 pub mod lexer;
 mod limits;
+pub mod parser;
 mod span;
 
 pub use lexer::{Keyword, Token, TokenKind, tokenize};
+pub use parser::{parse, parse_script};
 
 pub use error::{Error, ErrorKind, Result};
 pub use limits::Limits;

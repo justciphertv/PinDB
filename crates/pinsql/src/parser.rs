@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Parser for PinSQL statements, following `docs/SQL_GRAMMAR.md`.
+//!
+//! This module owns the token cursor and the statement grammar. Expressions are parsed by a Pratt
+//! parser in [`expr`]. The parser works on the complete token vector from [`tokenize`]. Every loop
+//! either consumes a token or stops. Expression nesting lives on an explicit stack bounded by
+//! `Limits::max_expression_depth`, and statements nest only one level, so malformed input yields an
+//! error rather than a panic, an endless loop or a stack overflow.
+
+mod expr;
+#[cfg(test)]
+mod tests;
+
+use std::fmt::Display;
+
+use crate::ast::{
+    Assignment, ColumnDef, CreateTable, Delete, DropTable, Expr, ExprKind, Ident, Insert, Literal,
+    ParsedStatement, Select, SelectItem, Statement, TableName, TypeName, Update,
+};
+use crate::lexer::{Keyword, Token, TokenKind, identifier_text, tokenize};
+use crate::{Error, ErrorKind, Limits, Result, Span};
+
+/// Parses exactly one statement, optionally followed by one `;`, then end of input.
+pub fn parse(sql: &str, limits: &Limits) -> Result<ParsedStatement> {
+    let mut parser = Parser::new(sql, limits)?;
+    let parsed = parser.parsed_statement()?;
+    parser.eat(TokenKind::Semicolon);
+    if parser.at_end() {
+        Ok(parsed)
+    } else {
+        Err(parser.unexpected("end of input"))
+    }
+}
+
+/// Parses a `;`-separated script. Empty statements (repeated or leading `;`) are skipped. Parameter
+/// numbering restarts for each statement.
+pub fn parse_script(sql: &str, limits: &Limits) -> Result<Vec<ParsedStatement>> {
+    let mut parser = Parser::new(sql, limits)?;
+    let mut statements = Vec::new();
+    loop {
+        while parser.eat(TokenKind::Semicolon) {}
+        if parser.at_end() {
+            break;
+        }
+        statements.push(parser.parsed_statement()?);
+        if parser.at_end() {
+            break;
+        }
+        if !parser.eat(TokenKind::Semicolon) {
+            return Err(parser.unexpected("`;` or end of input"));
+        }
+    }
+    Ok(statements)
+}
+
+/// The cursor over the tokens of one source text.
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    /// Span of the most recently consumed token.
+    last: Span,
+    /// The empty span at the end of the source, used for end-of-input errors.
+    eof: Span,
+    limits: Limits,
+    params: Params,
+}
+
+/// Parameter bookkeeping for the statement being parsed.
+#[derive(Default)]
+struct Params {
+    style: Option<ParamStyle>,
+    /// Number of `?` placeholders seen so far.
+    positional: usize,
+    /// Largest `$N` seen so far.
+    numbered: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParamStyle {
+    Positional,
+    Numbered,
+}
+
+/// One item of a `CREATE TABLE` body before the key rules are checked.
+enum TableElement {
+    Column(ColumnDef),
+    PrimaryKey { columns: Vec<Ident>, span: Span },
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, limits: &Limits) -> Result<Self> {
+        // The lexer rejects sources longer than `u32::MAX`, so the end offset fits in a span.
+        let tokens = tokenize(source, limits)?;
+        let end = source.len() as u32;
+        Ok(Self {
+            source,
+            tokens,
+            pos: 0,
+            last: Span::default(),
+            eof: Span::new(end, end),
+            limits: *limits,
+            params: Params::default(),
+        })
+    }
+
+    /// Parses one statement and records its parameter count. Parameter state is per statement.
+    fn parsed_statement(&mut self) -> Result<ParsedStatement> {
+        self.params = Params::default();
+        let statement = self.statement()?;
+        let count = match self.params.style {
+            Some(ParamStyle::Positional) => self.params.positional,
+            Some(ParamStyle::Numbered) => self.params.numbered as usize,
+            None => 0,
+        };
+        let parameter_count = u32::try_from(count).map_err(|_| {
+            Error::new(
+                ErrorKind::LimitExceeded,
+                "too many parameters in one statement",
+            )
+        })?;
+        Ok(ParsedStatement {
+            statement,
+            parameter_count,
+        })
+    }
+
+    fn statement(&mut self) -> Result<Statement> {
+        let token = self.peek().ok_or_else(|| self.unexpected("a statement"))?;
+        if self.is_word(token, "with") {
+            return Err(unsupported_at(token.span, "WITH"));
+        }
+        let TokenKind::Keyword(keyword) = token.kind else {
+            return Err(self.found_error(token, "a statement"));
+        };
+        match keyword {
+            Keyword::Create => {
+                let start = self.advance();
+                self.check_unsupported_object(start, "CREATE")?;
+                self.expect_kw(Keyword::Table)?;
+                self.create_table(start)
+            }
+            Keyword::Drop => {
+                let start = self.advance();
+                self.check_unsupported_object(start, "DROP")?;
+                self.expect_kw(Keyword::Table)?;
+                self.drop_table(start)
+            }
+            Keyword::Insert => {
+                let start = self.advance();
+                self.expect_kw(Keyword::Into)?;
+                self.insert(start)
+            }
+            Keyword::Select => {
+                let start = self.advance();
+                self.select(start)
+            }
+            Keyword::Update => {
+                let start = self.advance();
+                self.update(start)
+            }
+            Keyword::Delete => {
+                let start = self.advance();
+                self.expect_kw(Keyword::From)?;
+                self.delete(start)
+            }
+            Keyword::Begin => {
+                let start = self.advance();
+                self.optional_work();
+                Ok(Statement::Begin {
+                    span: self.span_from(start),
+                })
+            }
+            Keyword::Commit => {
+                let start = self.advance();
+                self.optional_work();
+                Ok(Statement::Commit {
+                    span: self.span_from(start),
+                })
+            }
+            Keyword::Rollback => {
+                let start = self.advance();
+                self.rollback(start)
+            }
+            Keyword::Savepoint => {
+                let start = self.advance();
+                let name = self.ident()?;
+                Ok(Statement::Savepoint {
+                    name,
+                    span: self.span_from(start),
+                })
+            }
+            Keyword::Release => {
+                let start = self.advance();
+                self.eat_kw(Keyword::Savepoint);
+                let name = self.ident()?;
+                Ok(Statement::Release {
+                    name,
+                    span: self.span_from(start),
+                })
+            }
+            Keyword::Alter => Err(unsupported_at(token.span, "ALTER TABLE")),
+            _ => Err(self.found_error(token, "a statement")),
+        }
+    }
+
+    /// `CREATE INDEX`, `CREATE VIEW` and their `DROP` forms are recognized but unsupported.
+    fn check_unsupported_object(&self, verb: Span, verb_name: &str) -> Result<()> {
+        let Some(token) = self.peek() else {
+            return Ok(());
+        };
+        let object =
+            if token.kind == TokenKind::Keyword(Keyword::Unique) || self.is_word(token, "index") {
+                "INDEX"
+            } else if self.is_word(token, "view") {
+                "VIEW"
+            } else {
+                return Ok(());
+            };
+        Err(unsupported_at(
+            verb.to(token.span),
+            format!("{verb_name} {object}"),
+        ))
+    }
+
+    /// `CREATE TABLE` after the `TABLE` keyword.
+    fn create_table(&mut self, start: Span) -> Result<Statement> {
+        let if_not_exists = if self.eat_kw(Keyword::If) {
+            self.expect_kw(Keyword::Not)?;
+            self.expect_kw(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let table = self.table_name()?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let max = self.limits.max_list_items;
+        let elements = self.comma_list(max, "table elements", |p| p.table_element())?;
+        self.expect(TokenKind::RParen, "`)`")?;
+        let (columns, primary_key) = assemble_table(&table, elements)?;
+        Ok(Statement::CreateTable(CreateTable {
+            if_not_exists,
+            table,
+            columns,
+            primary_key,
+            span: self.span_from(start),
+        }))
+    }
+
+    fn table_element(&mut self) -> Result<TableElement> {
+        if self.is_kw(Keyword::Primary) {
+            let start = self.advance();
+            self.expect_kw(Keyword::Key)?;
+            self.expect(TokenKind::LParen, "`(`")?;
+            let max = self.limits.max_list_items;
+            let columns = self.comma_list(max, "key columns", |p| p.ident())?;
+            self.expect(TokenKind::RParen, "`)`")?;
+            return Ok(TableElement::PrimaryKey {
+                columns,
+                span: self.span_from(start),
+            });
+        }
+        Ok(TableElement::Column(self.column_def()?))
+    }
+
+    fn column_def(&mut self) -> Result<ColumnDef> {
+        let name = self.ident()?;
+        let (type_name, type_span) = self.type_name()?;
+        let mut not_null = None;
+        let mut primary_key = false;
+        let mut default = None;
+        loop {
+            let at = self.current_span();
+            match self.peek_kind() {
+                Some(TokenKind::Keyword(Keyword::Not)) => {
+                    self.advance();
+                    self.expect_kw(Keyword::Null)?;
+                    if not_null.is_some() {
+                        return Err(duplicate_at(at, self.last, "NULL or NOT NULL"));
+                    }
+                    not_null = Some(true);
+                }
+                Some(TokenKind::Keyword(Keyword::Null)) => {
+                    self.advance();
+                    if not_null.is_some() {
+                        return Err(duplicate_at(at, self.last, "NULL or NOT NULL"));
+                    }
+                    not_null = Some(false);
+                }
+                Some(TokenKind::Keyword(Keyword::Primary)) => {
+                    self.advance();
+                    self.expect_kw(Keyword::Key)?;
+                    if primary_key {
+                        return Err(duplicate_at(at, self.last, "PRIMARY KEY"));
+                    }
+                    primary_key = true;
+                }
+                Some(TokenKind::Keyword(Keyword::Default)) => {
+                    self.advance();
+                    if default.is_some() {
+                        return Err(duplicate_at(at, self.last, "DEFAULT"));
+                    }
+                    default = Some(self.literal_expr()?);
+                }
+                _ => break,
+            }
+        }
+        Ok(ColumnDef {
+            span: name.span.to(self.last),
+            name,
+            type_name,
+            type_span,
+            not_null,
+            primary_key,
+            default,
+        })
+    }
+
+    /// A type name. `DECIMAL` and `NUMERIC` are unsupported, and `VARCHAR(n)` is rejected
+    /// because length limits are not enforced yet.
+    fn type_name(&mut self) -> Result<(TypeName, Span)> {
+        let token = self.peek().ok_or_else(|| self.unexpected("a type name"))?;
+        let name = match token.kind {
+            TokenKind::Keyword(keyword) => match keyword {
+                Keyword::Boolean => TypeName::Boolean,
+                Keyword::TinyInt => TypeName::TinyInt,
+                Keyword::SmallInt => TypeName::SmallInt,
+                Keyword::Int | Keyword::Integer => TypeName::Integer,
+                Keyword::BigInt => TypeName::BigInt,
+                Keyword::UBigInt => TypeName::UBigInt,
+                Keyword::Real | Keyword::Float => TypeName::Real,
+                Keyword::Double => TypeName::Double,
+                Keyword::Text | Keyword::Varchar => TypeName::Text,
+                Keyword::Blob | Keyword::Bytea => TypeName::Blob,
+                _ => return Err(self.unexpected("a type name")),
+            },
+            TokenKind::Identifier
+                if self.is_word(token, "decimal") || self.is_word(token, "numeric") =>
+            {
+                let word = self.name_of(token).to_ascii_uppercase();
+                return Err(unsupported_at(token.span, word));
+            }
+            _ => return Err(self.unexpected("a type name")),
+        };
+        self.advance();
+        let mut span = token.span;
+        match token.kind {
+            TokenKind::Keyword(Keyword::Double) if self.is_kw(Keyword::Precision) => {
+                span = span.to(self.advance());
+            }
+            TokenKind::Keyword(Keyword::Varchar) if self.peek_kind() == Some(TokenKind::LParen) => {
+                self.advance();
+                if !matches!(self.peek_kind(), Some(TokenKind::Integer(_))) {
+                    return Err(self.unexpected("a length"));
+                }
+                self.advance();
+                self.expect(TokenKind::RParen, "`)`")?;
+                return Err(unsupported_at(
+                    token.span.to(self.last),
+                    "VARCHAR(n) length limits",
+                ));
+            }
+            _ => {}
+        }
+        Ok((name, span))
+    }
+
+    fn drop_table(&mut self, start: Span) -> Result<Statement> {
+        let if_exists = if self.eat_kw(Keyword::If) {
+            self.expect_kw(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let table = self.table_name()?;
+        Ok(Statement::DropTable(DropTable {
+            if_exists,
+            table,
+            span: self.span_from(start),
+        }))
+    }
+
+    fn insert(&mut self, start: Span) -> Result<Statement> {
+        let table = self.table_name()?;
+        let columns = if self.eat(TokenKind::LParen) {
+            let max = self.limits.max_list_items;
+            let columns = self.comma_list(max, "columns", |p| p.ident())?;
+            self.expect(TokenKind::RParen, "`)`")?;
+            Some(columns)
+        } else {
+            None
+        };
+        if self.is_kw(Keyword::Select) {
+            return Err(unsupported_at(self.current_span(), "INSERT ... SELECT"));
+        }
+        self.expect_kw(Keyword::Values)?;
+        let max_rows = self.limits.max_insert_rows;
+        let rows = self.comma_list(max_rows, "rows", |p| p.row())?;
+        Ok(Statement::Insert(Insert {
+            table,
+            columns,
+            rows,
+            span: self.span_from(start),
+        }))
+    }
+
+    /// One `( expr, ... )` row of `VALUES`.
+    fn row(&mut self) -> Result<Vec<Expr>> {
+        self.expect(TokenKind::LParen, "`(`")?;
+        let max = self.limits.max_list_items;
+        let values = self.comma_list(max, "values", |p| p.expr())?;
+        self.expect(TokenKind::RParen, "`)`")?;
+        Ok(values)
+    }
+
+    fn select(&mut self, start: Span) -> Result<Statement> {
+        let items = if self.peek_kind() == Some(TokenKind::Star) {
+            let span = self.advance();
+            vec![SelectItem::Wildcard { span }]
+        } else {
+            let max = self.limits.max_list_items;
+            self.comma_list(max, "select items", |p| p.select_item())?
+        };
+        self.expect_kw(Keyword::From)?;
+        let from = self.table_name()?;
+        if self.peek_kind() == Some(TokenKind::Comma) {
+            return Err(unsupported_at(self.current_span(), "a comma join"));
+        }
+        let filter = self.optional_where()?;
+        let mut limit = None;
+        let mut offset = None;
+        if self.eat_kw(Keyword::Limit) {
+            limit = Some(self.limit_expr()?);
+            if self.eat_kw(Keyword::Offset) {
+                offset = Some(self.limit_expr()?);
+            }
+        }
+        Ok(Statement::Select(Select {
+            items,
+            from,
+            filter,
+            limit,
+            offset,
+            span: self.span_from(start),
+        }))
+    }
+
+    fn select_item(&mut self) -> Result<SelectItem> {
+        let expr = self.expr()?;
+        let alias = if self.eat_kw(Keyword::As) || self.is_bare_alias() {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        Ok(SelectItem::Expr { expr, alias })
+    }
+
+    /// Whether the next token can be an alias without `AS`. Words that begin an unsupported
+    /// clause are not aliases, so they are reported as unsupported.
+    fn is_bare_alias(&self) -> bool {
+        match self.peek() {
+            Some(token) => match token.kind {
+                TokenKind::QuotedIdentifier => true,
+                TokenKind::Identifier => self.unsupported_construct(token).is_none(),
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    /// `LIMIT` and `OFFSET` take an integer literal or a parameter.
+    fn limit_expr(&mut self) -> Result<Expr> {
+        let expr = self.expr()?;
+        if matches!(
+            expr.kind,
+            ExprKind::Literal(Literal::Integer(_)) | ExprKind::Parameter(_)
+        ) {
+            Ok(expr)
+        } else {
+            Err(syntax_at(
+                expr.span,
+                "LIMIT and OFFSET take an integer literal or a parameter",
+            ))
+        }
+    }
+
+    fn update(&mut self, start: Span) -> Result<Statement> {
+        let table = self.table_name()?;
+        self.expect_kw(Keyword::Set)?;
+        let max = self.limits.max_list_items;
+        let assignments = self.comma_list(max, "assignments", |p| p.assignment())?;
+        let filter = self.optional_where()?;
+        Ok(Statement::Update(Update {
+            table,
+            assignments,
+            filter,
+            span: self.span_from(start),
+        }))
+    }
+
+    fn assignment(&mut self) -> Result<Assignment> {
+        let column = self.ident()?;
+        self.expect(TokenKind::Eq, "`=`")?;
+        let value = self.expr()?;
+        Ok(Assignment {
+            span: column.span.to(value.span),
+            column,
+            value,
+        })
+    }
+
+    fn delete(&mut self, start: Span) -> Result<Statement> {
+        let table = self.table_name()?;
+        let filter = self.optional_where()?;
+        Ok(Statement::Delete(Delete {
+            table,
+            filter,
+            span: self.span_from(start),
+        }))
+    }
+
+    fn rollback(&mut self, start: Span) -> Result<Statement> {
+        self.optional_work();
+        let savepoint = if self.eat_kw(Keyword::To) {
+            self.eat_kw(Keyword::Savepoint);
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        Ok(Statement::Rollback {
+            savepoint,
+            span: self.span_from(start),
+        })
+    }
+
+    /// The optional `TRANSACTION` or `WORK` after `BEGIN`, `COMMIT` and `ROLLBACK`.
+    fn optional_work(&mut self) {
+        if !self.eat_kw(Keyword::Transaction) {
+            self.eat_kw(Keyword::Work);
+        }
+    }
+
+    fn optional_where(&mut self) -> Result<Option<Expr>> {
+        if self.eat_kw(Keyword::Where) {
+            Ok(Some(self.expr()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `[schema '.'] table`.
+    fn table_name(&mut self) -> Result<TableName> {
+        if self.peek_kind() == Some(TokenKind::LParen)
+            && self.peek_nth_kind(1) == Some(TokenKind::Keyword(Keyword::Select))
+        {
+            return Err(unsupported_at(
+                self.current_span(),
+                "a subquery in place of a table",
+            ));
+        }
+        let first = self.ident()?;
+        if self.eat(TokenKind::Dot) {
+            let name = self.ident()?;
+            Ok(TableName {
+                span: first.span.to(name.span),
+                schema: Some(first),
+                name,
+            })
+        } else {
+            Ok(TableName {
+                span: first.span,
+                schema: None,
+                name: first,
+            })
+        }
+    }
+
+    /// An identifier or quoted identifier. Reserved words are not identifiers.
+    fn ident(&mut self) -> Result<Ident> {
+        match self.peek() {
+            Some(token)
+                if matches!(
+                    token.kind,
+                    TokenKind::Identifier | TokenKind::QuotedIdentifier
+                ) =>
+            {
+                let name = self.name_of(token);
+                self.advance();
+                Ok(Ident {
+                    name,
+                    span: token.span,
+                })
+            }
+            _ => Err(self.unexpected("an identifier")),
+        }
+    }
+
+    /// The name of an identifier token: folded for unquoted names, unescaped for quoted ones.
+    fn name_of(&self, token: Token) -> String {
+        identifier_text(self.source, &token).into_owned()
+    }
+
+    /// Whether `token` is an unquoted identifier spelled `word`, ignoring ASCII case.
+    fn is_word(&self, token: Token, word: &str) -> bool {
+        token.kind == TokenKind::Identifier && identifier_text(self.source, &token) == word
+    }
+
+    /// A comma-separated list with at least one item. Fails with a limit error before the item
+    /// that would exceed `limit`. Each item consumes at least one token or fails, so the loop
+    /// always makes progress.
+    fn comma_list<T>(
+        &mut self,
+        limit: usize,
+        what: &str,
+        mut item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        loop {
+            if items.len() >= limit {
+                return Err(Error::at(
+                    ErrorKind::LimitExceeded,
+                    self.current_span(),
+                    format!("more than {limit} {what} in one list"),
+                ));
+            }
+            items.push(item(self)?);
+            if !self.eat(TokenKind::Comma) {
+                return Ok(items);
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<Token> {
+        self.tokens.get(self.pos).copied()
+    }
+
+    fn peek_kind(&self) -> Option<TokenKind> {
+        self.peek().map(|token| token.kind)
+    }
+
+    fn peek_nth_kind(&self, n: usize) -> Option<TokenKind> {
+        self.tokens.get(self.pos + n).map(|token| token.kind)
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    /// The span of the next token, or the empty span at the end of the source.
+    fn current_span(&self) -> Span {
+        self.peek().map_or(self.eof, |token| token.span)
+    }
+
+    /// Consumes the next token and returns its span. Callers check the token first. At end of
+    /// input this consumes nothing and returns the end span.
+    fn advance(&mut self) -> Span {
+        match self.tokens.get(self.pos).copied() {
+            Some(token) => {
+                self.pos += 1;
+                self.last = token.span;
+                token.span
+            }
+            None => self.eof,
+        }
+    }
+
+    /// The span from `start` to the end of the last consumed token.
+    fn span_from(&self, start: Span) -> Span {
+        start.to(self.last)
+    }
+
+    fn is_kw(&self, keyword: Keyword) -> bool {
+        self.peek_kind() == Some(TokenKind::Keyword(keyword))
+    }
+
+    fn eat(&mut self, kind: TokenKind) -> bool {
+        if self.peek_kind() == Some(kind) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_kw(&mut self, keyword: Keyword) -> bool {
+        self.eat(TokenKind::Keyword(keyword))
+    }
+
+    fn expect(&mut self, kind: TokenKind, expected: &str) -> Result<Span> {
+        if self.peek_kind() == Some(kind) {
+            Ok(self.advance())
+        } else {
+            Err(self.unexpected(expected))
+        }
+    }
+
+    fn expect_kw(&mut self, keyword: Keyword) -> Result<Span> {
+        self.expect(TokenKind::Keyword(keyword), keyword.as_str())
+    }
+
+    /// An "expected X, found Y" error at the next token. If that token begins a construct PinSQL
+    /// recognizes but does not support, the error is an unsupported error naming it instead.
+    fn unexpected(&self, expected: &str) -> Error {
+        match self.peek() {
+            Some(token) => match self.unsupported_construct(token) {
+                Some(construct) => unsupported_at(token.span, construct),
+                None => self.found_error(token, expected),
+            },
+            None => syntax_at(self.eof, format!("expected {expected}, found end of input")),
+        }
+    }
+
+    /// A plain syntax error at `token`, without the unsupported check.
+    fn found_error(&self, token: Token, expected: &str) -> Error {
+        syntax_at(
+            token.span,
+            format!("expected {expected}, found {}", self.describe(token)),
+        )
+    }
+
+    /// Names the construct a token begins when PinSQL recognizes it but does not support.
+    fn unsupported_construct(&self, token: Token) -> Option<&'static str> {
+        match token.kind {
+            TokenKind::Keyword(keyword) => match keyword {
+                Keyword::Add => Some("ADD"),
+                Keyword::All => Some("ALL"),
+                Keyword::Alter => Some("ALTER TABLE"),
+                Keyword::Asc | Keyword::Desc | Keyword::Order => Some("ORDER BY"),
+                Keyword::Between => Some("BETWEEN"),
+                Keyword::Cast => Some("CAST"),
+                Keyword::Column => Some("COLUMN"),
+                Keyword::Distinct => Some("DISTINCT"),
+                Keyword::Exists => Some("EXISTS"),
+                Keyword::Group => Some("GROUP BY"),
+                Keyword::Having => Some("HAVING"),
+                Keyword::In => Some("IN"),
+                Keyword::Join => Some("JOIN"),
+                Keyword::Like => Some("LIKE"),
+                Keyword::On => Some("ON"),
+                Keyword::Unique => Some("UNIQUE"),
+                _ => None,
+            },
+            TokenKind::Identifier => match identifier_text(self.source, &token).as_ref() {
+                "with" => Some("WITH"),
+                "union" => Some("UNION"),
+                "intersect" => Some("INTERSECT"),
+                "except" => Some("EXCEPT"),
+                "left" | "right" | "inner" | "outer" | "cross" | "natural" | "full" => Some("JOIN"),
+                "using" => Some("USING"),
+                "returning" => Some("RETURNING"),
+                "check" => Some("CHECK"),
+                "constraint" => Some("CONSTRAINT"),
+                "references" => Some("REFERENCES"),
+                "foreign" => Some("FOREIGN KEY"),
+                "collate" => Some("COLLATE"),
+                "case" => Some("CASE"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A short description of a token for "found Y" messages.
+    fn describe(&self, token: Token) -> String {
+        match token.kind {
+            TokenKind::Keyword(keyword) => format!("keyword {}", keyword.as_str()),
+            TokenKind::Identifier => format!("identifier `{}`", self.preview(token)),
+            TokenKind::QuotedIdentifier => format!("quoted identifier {}", self.preview(token)),
+            TokenKind::String => "string literal".to_owned(),
+            TokenKind::Blob => "blob literal".to_owned(),
+            TokenKind::Integer(_) => "integer literal".to_owned(),
+            TokenKind::Decimal => "decimal literal".to_owned(),
+            TokenKind::Parameter(_) => "parameter".to_owned(),
+            kind => format!("`{}`", symbol(kind)),
+        }
+    }
+
+    /// The source text of a token, cut to a fixed length so error messages stay short.
+    fn preview(&self, token: Token) -> String {
+        const MAX_CHARS: usize = 64;
+        let text = token.span.slice(self.source).unwrap_or("");
+        if text.chars().count() > MAX_CHARS {
+            let head: String = text.chars().take(MAX_CHARS).collect();
+            format!("{head}...")
+        } else {
+            text.to_owned()
+        }
+    }
+}
+
+/// Checks the key rules of `CREATE TABLE` and splits the elements into columns and the optional
+/// table-level key. A table needs exactly one key, given either per column or at table level.
+fn assemble_table(
+    table: &TableName,
+    elements: Vec<TableElement>,
+) -> Result<(Vec<ColumnDef>, Option<Vec<Ident>>)> {
+    let mut columns = Vec::new();
+    let mut column_key: Option<Span> = None;
+    let mut table_key: Option<(Vec<Ident>, Span)> = None;
+    for element in elements {
+        match element {
+            TableElement::Column(column) => {
+                if column.primary_key {
+                    if column_key.is_some() {
+                        return Err(Error::at(
+                            ErrorKind::Semantic,
+                            column.span,
+                            "a table can have only one column-level PRIMARY KEY; use PRIMARY KEY (...) for several columns",
+                        ));
+                    }
+                    column_key = Some(column.span);
+                }
+                columns.push(column);
+            }
+            TableElement::PrimaryKey {
+                columns: keys,
+                span,
+            } => {
+                if table_key.is_some() {
+                    return Err(Error::at(
+                        ErrorKind::Semantic,
+                        span,
+                        "a table can have only one table-level PRIMARY KEY",
+                    ));
+                }
+                table_key = Some((keys, span));
+            }
+        }
+    }
+    match (column_key, table_key) {
+        (None, None) => Err(Error::at(
+            ErrorKind::Semantic,
+            table.span,
+            format!("table `{}` has no PRIMARY KEY", table.name.name),
+        )),
+        (Some(_), Some((_, span))) => Err(Error::at(
+            ErrorKind::Semantic,
+            span,
+            "PRIMARY KEY is declared both on a column and at table level",
+        )),
+        (_, key) => Ok((columns, key.map(|(keys, _)| keys))),
+    }
+}
+
+fn syntax_at(span: Span, message: impl Into<String>) -> Error {
+    Error::at(ErrorKind::Syntax, span, message)
+}
+
+fn unsupported_at(span: Span, construct: impl Display) -> Error {
+    Error::at(
+        ErrorKind::Unsupported,
+        span,
+        format!("{construct} is not supported yet"),
+    )
+}
+
+fn duplicate_at(start: Span, end: Span, what: &str) -> Error {
+    syntax_at(
+        start.to(end),
+        format!("duplicate {what} clause for this column"),
+    )
+}
+
+/// The source text of a punctuation or operator token, for "found" messages.
+fn symbol(kind: TokenKind) -> &'static str {
+    match kind {
+        TokenKind::Eq => "=",
+        TokenKind::NotEq => "<>",
+        TokenKind::Lt => "<",
+        TokenKind::LtEq => "<=",
+        TokenKind::Gt => ">",
+        TokenKind::GtEq => ">=",
+        TokenKind::Plus => "+",
+        TokenKind::Minus => "-",
+        TokenKind::Star => "*",
+        TokenKind::Slash => "/",
+        TokenKind::Percent => "%",
+        TokenKind::Concat => "||",
+        TokenKind::LParen => "(",
+        TokenKind::RParen => ")",
+        TokenKind::Comma => ",",
+        TokenKind::Semicolon => ";",
+        TokenKind::Dot => ".",
+        _ => "token",
+    }
+}
