@@ -1,0 +1,69 @@
+# PinSQL semantics
+
+PinSQL is statically and strictly typed. Every column has one PinDB type, every expression has one type determined at bind time, and values are never silently converted to a different type family. This is deliberately unlike SQLite's dynamic typing and type affinity. Where PinSQL follows a standard, it is PostgreSQL-style SQL behavior.
+
+## Identifiers
+
+- Unquoted identifiers are folded to ASCII lowercase: `Accounts`, `ACCOUNTS` and `accounts` name the same table.
+- Quoted identifiers keep their exact bytes: `"accounts"` equals `accounts`, but `"Accounts"` is a different name.
+- Every stored name must satisfy the catalog rule: 1–63 bytes, ASCII lowercase letters, digits and `_`, starting with a letter or `_`, not starting with `pin_`. A quoted identifier that breaks the rule (`"Accounts"`, `"my table"`) is rejected when it would be stored or resolved, with the catalog's invalid-name error. Quoting is therefore useful mainly for names that collide with reserved words (`"select"`).
+- `t` resolves in the `public` schema; `s.t` resolves in schema `s`.
+
+## Types and literals
+
+Column types are the PinDB types listed in [SQL_GRAMMAR.md](SQL_GRAMMAR.md#type-names).
+
+Literals start untyped and take their type from context:
+
+| Literal | May become | Otherwise |
+| --- | --- | --- |
+| Integer (`42`) | any integer type if the value fits; Float32/Float64 if exactly representable | Int64 if it fits, else UInt64 |
+| Decimal (`1.5`, `2e3`) | Float32 or Float64 | Float64 |
+| String (`'x'`) | Text | Text |
+| Blob (`X'00ff'`) | Blob | Blob |
+| `TRUE`/`FALSE` | Boolean | Boolean |
+| `NULL` | any type | a typeless NULL; an expression that is only `NULL` with no context is an error |
+
+A decimal literal never becomes an integer: `INSERT INTO t (int_col) VALUES (1.0)` is a type error, not a silent truncation. A value that does not fit its target (`300` into `TINYINT`) is a numeric-overflow error at bind time.
+
+There is no exact decimal type yet. `DECIMAL`/`NUMERIC` are rejected. Decimal literals are binary floating point and are only accepted where a float is expected.
+
+## Parameters
+
+A parameter's type is inferred from its context, exactly like a literal: `id = ?` takes `id`'s type; a `VALUES` position takes the target column's type; `LIMIT ?`/`OFFSET ?` are UInt64. A parameter whose type cannot be inferred (`SELECT ? FROM t`, `? = ?`) is a bind error. Executing a statement requires exactly as many values as parameters; each value must be NULL or have the inferred type, except that integer values of another integer type are accepted when they fit (range-checked at execution). Anything else is a parameter error. Floats are never converted to integers.
+
+## Arithmetic
+
+- `+ - * / %` apply to two operands of the same numeric family. Integer operands of different integer types are widened to the wider type when the conversion is lossless (signed to wider signed). Mixing `UBIGINT` with a signed column, or integer with float, is a type error.
+- Integer arithmetic is checked. Overflow is a numeric-overflow error, not wrap-around or a switch to floating point.
+- Integer `/` truncates toward zero; `%` takes the sign of the dividend. Division or remainder by zero is an error for integers. For floats it follows IEEE 754 (`1.0/0.0` is infinity).
+- `||` concatenates two Text values (or two Blob values).
+- Any arithmetic or concatenation with a NULL operand yields NULL.
+
+## Comparison and text
+
+- Comparison operands must have the same type family (integers with integers, floats with floats, Text with Text, Blob with Blob, Boolean with Boolean). Integers of different widths compare by value.
+- Text compares by UTF-8 bytes, which equals Unicode code point order. It is case-sensitive and accent-sensitive, and there are no collations. This matches SQLite's default `BINARY` collation.
+- Blob compares bytewise; a shorter prefix sorts first.
+- Floats compare with IEEE semantics in expressions, so `NaN = NaN` is false. (Keys cannot be floats.)
+- `FALSE < TRUE`.
+
+## NULL and three-valued logic
+
+- Comparisons and arithmetic with NULL yield NULL (unknown). `x = NULL` is NULL, never TRUE; use `x IS NULL`.
+- `IS NULL` / `IS NOT NULL` always yield TRUE or FALSE.
+- `AND`, `OR` and `NOT` use SQL three-valued logic: `FALSE AND NULL` is FALSE, `TRUE OR NULL` is TRUE, `NOT NULL` is NULL.
+- `WHERE` keeps a row only when its predicate is TRUE; FALSE and NULL both discard it.
+- `WHERE` and boolean operators require Boolean operands. Integers are not truthy: `WHERE 1` is a type error.
+- Inserting NULL into a `NOT NULL` column, or into a primary-key column, is an error. Omitted columns take their `DEFAULT` or, if nullable, NULL; an omitted `NOT NULL` column without a default is an error.
+
+## Statements and transactions
+
+- Outside `BEGIN`, each statement runs in its own transaction and commits durably before returning (autocommit). Read-only statements run on a snapshot.
+- `BEGIN` starts one PinDB write transaction. Every statement until `COMMIT` or `ROLLBACK` reads that transaction's snapshot plus its own writes. Isolation is PinDB snapshot isolation; it is not serializable, and write skew is possible. Conflicting concurrent commits fail at `COMMIT` with a conflict error; the transaction is then rolled back.
+- Statement atomicity: a statement that fails inside a transaction leaves no partial effects (it runs in a savepoint), and the transaction stays usable. This differs from PostgreSQL, which aborts the whole transaction.
+- `BEGIN` inside a transaction, or `COMMIT`/`ROLLBACK` outside one, is a transaction-state error.
+- DDL is transactional: `CREATE TABLE` and `DROP TABLE` inside a transaction are invisible to others until commit and are undone by rollback.
+- An `UPDATE` that changes primary-key columns moves the row; it fails if the new key already exists.
+- `SELECT` returns rows in primary-key order. This is a property of the current access paths, not a promise: without `ORDER BY` (not yet supported) SQL does not guarantee order.
+- `LIMIT n OFFSET m` skips `m` qualifying rows and returns at most `n`.

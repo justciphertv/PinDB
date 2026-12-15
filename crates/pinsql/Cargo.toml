@@ -1,0 +1,16 @@
+[package]
+name = "pinsql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "PinSQL: PinDB's native SQL frontend"
+
+[dependencies]
+pincore = { path = "../pincore" }
+
+[lints]
+workspace = true

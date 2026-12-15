@@ -1,0 +1,112 @@
+# PinSQL grammar
+
+This is the grammar PinSQL accepts in Phase 11. Anything not listed is rejected with an explicit "unsupported" error that names the construct; PinSQL never accepts a prefix of a statement and silently ignores the rest.
+
+Notation: `UPPER` words are keywords, `[x]` is optional, `{x}` is zero or more, `a | b` is a choice, `'('` is a literal token.
+
+## Lexical structure
+
+| Token | Rule |
+| --- | --- |
+| Whitespace | space, tab, CR, LF, form feed. Separates tokens; otherwise ignored |
+| Line comment | `--` to end of line or end of input |
+| Block comment | `/*` … `*/`. Not nested. Unterminated is an error |
+| Keyword | a reserved word below, matched ASCII case-insensitively |
+| Identifier | `[A-Za-z_][A-Za-z0-9_]*` that is not a reserved word. Folded to ASCII lowercase |
+| Quoted identifier | `"…"`, with `""` for one `"`. Case preserved exactly. Must not be empty |
+| String | `'…'`, with `''` for one `'`. No backslash escapes. May span lines |
+| Blob | `X'…'` or `x'…'`, an even number of hex digits |
+| Integer | `[0-9]+`. Value must fit in u64, else a literal error |
+| Decimal | `[0-9]+ '.' [0-9]* [exp]`, `'.' [0-9]+ [exp]`, or `[0-9]+ exp`, where `exp = (e|E) [+|-] [0-9]+` |
+| Parameter | `?` (next position) or `$N` with `N` in 1..=1024. A statement uses one style, not both |
+| Operators | `=` `<>` `!=` `<` `<=` `>` `>=` `+` `-` `*` `/` `%` `||` |
+| Punctuation | `(` `)` `,` `;` `.` |
+
+A digit run followed directly by an identifier character (`12abc`) is a malformed-literal error. Any other character is an invalid-character error.
+
+Reserved words: `ADD ALL ALTER AND AS ASC BEGIN BETWEEN BIGINT BLOB BOOLEAN BY BYTEA CAST COLUMN COMMIT CREATE DEFAULT DELETE DESC DISTINCT DOUBLE DROP EXISTS FALSE FLOAT FROM GROUP HAVING IF IN INSERT INT INTEGER INTO IS JOIN KEY LIKE LIMIT NOT NULL OFFSET ON OR ORDER PRECISION PRIMARY REAL RELEASE ROLLBACK SAVEPOINT SELECT SET SMALLINT TABLE TEXT TINYINT TO TRANSACTION TRUE UBIGINT UNIQUE UPDATE VALUES VARCHAR WHERE WORK`.
+
+Some reserved words (`JOIN`, `GROUP`, `LIKE`, …) exist only so the parser can report "unsupported" precisely instead of a generic syntax error.
+
+## Statements
+
+```
+script        = statement { ';' statement } [';']
+statement     = create_table | drop_table | insert | select | update | delete
+              | begin | commit | rollback | savepoint | release
+
+create_table  = CREATE TABLE [IF NOT EXISTS] table_name
+                '(' table_element { ',' table_element } ')'
+table_element = column_def | PRIMARY KEY '(' ident { ',' ident } ')'
+column_def    = ident type_name { column_constraint }
+column_constraint = NOT NULL | NULL | PRIMARY KEY | DEFAULT literal_expr
+
+drop_table    = DROP TABLE [IF EXISTS] table_name
+
+insert        = INSERT INTO table_name [ '(' ident { ',' ident } ')' ]
+                VALUES row { ',' row }
+row           = '(' expr { ',' expr } ')'
+
+select        = SELECT select_list FROM table_name
+                [WHERE expr] [LIMIT expr [OFFSET expr]]
+select_list   = '*' | select_item { ',' select_item }
+select_item   = expr [[AS] ident]
+
+update        = UPDATE table_name SET assignment { ',' assignment } [WHERE expr]
+assignment    = ident '=' expr
+
+delete        = DELETE FROM table_name [WHERE expr]
+
+begin         = BEGIN [TRANSACTION | WORK]
+commit        = COMMIT [TRANSACTION | WORK]
+rollback      = ROLLBACK [TRANSACTION | WORK] [TO [SAVEPOINT] ident]
+savepoint     = SAVEPOINT ident
+release       = RELEASE [SAVEPOINT] ident
+
+table_name    = ident [ '.' ident ]          -- [schema '.'] table; default schema is public
+ident         = identifier | quoted_identifier
+```
+
+A table may declare its key either with column-level `PRIMARY KEY` on exactly one column or with one table-level `PRIMARY KEY (...)`, not both. Every table needs a primary key.
+
+## Type names
+
+| SQL | PinDB type |
+| --- | --- |
+| `BOOLEAN` | Boolean |
+| `TINYINT` | Int8 |
+| `SMALLINT` | Int16 |
+| `INT`, `INTEGER` | Int32 |
+| `BIGINT` | Int64 |
+| `UBIGINT` | UInt64 |
+| `REAL`, `FLOAT` | Float32 |
+| `DOUBLE`, `DOUBLE PRECISION` | Float64 |
+| `TEXT`, `VARCHAR`, `VARCHAR(n)` | Text (the length is parsed and rejected unless it is omitted; length limits are not yet enforced) |
+| `BLOB`, `BYTEA` | Blob |
+
+`DECIMAL`/`NUMERIC` are not supported: PinDB has no exact decimal storage type yet.
+
+## Expressions
+
+Precedence, lowest first. All binary operators are left-associative except comparisons, which are non-associative (`a < b < c` is a syntax error).
+
+| Level | Operators |
+| --- | --- |
+| 1 | `OR` |
+| 2 | `AND` |
+| 3 | `NOT` (prefix) |
+| 4 | `IS [NOT] NULL` (postfix), `=` `<>` `!=` `<` `<=` `>` `>=` |
+| 5 | `||` |
+| 6 | `+` `-` |
+| 7 | `*` `/` `%` |
+| 8 | unary `-` `+` |
+| 9 | primary |
+
+```
+primary = literal | parameter | column_ref | '(' expr ')'
+literal = integer | decimal | string | blob | TRUE | FALSE | NULL
+column_ref = ident [ '.' ident ]           -- [table '.'] column
+literal_expr = ['-' | '+'] literal         -- DEFAULT accepts only a constant
+```
+
+`LIMIT` and `OFFSET` take an integer literal or a parameter. `BETWEEN`, `IN`, `LIKE`, `CAST`, function calls, subqueries, `ORDER BY`, `GROUP BY`, `DISTINCT` and joins are recognized and rejected as unsupported in Phase 11.

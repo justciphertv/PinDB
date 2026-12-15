@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+/// Resource limits applied while lexing, parsing and binding SQL.
+///
+/// Exceeding a limit returns [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    /// Maximum SQL source length in bytes. Must not exceed `u32::MAX`.
+    pub max_sql_bytes: usize,
+    /// Maximum tokens in one source text.
+    pub max_tokens: usize,
+    /// Maximum expression nesting depth (also bounds parser recursion).
+    pub max_expression_depth: usize,
+    /// Maximum parameters in one statement.
+    pub max_parameters: usize,
+    /// Maximum items in one list: columns, select items, assignments, values in a row.
+    pub max_list_items: usize,
+    /// Maximum rows in one `INSERT ... VALUES`.
+    pub max_insert_rows: usize,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits {
+        max_sql_bytes: 1 << 20,
+        max_tokens: 65_536,
+        max_expression_depth: 128,
+        max_parameters: 1_024,
+        max_list_items: 4_096,
+        max_insert_rows: 4_096,
+    };
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
