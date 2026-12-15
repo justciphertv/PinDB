@@ -35,7 +35,7 @@ Same two binaries, three alternating pairs (`nvme{1,2,3}-{before,after}.csv`), n
 
 Prepared point reads are bimodal per process in both builds: a whole run sits near 2,550 or
 near 3,000 ns/op (before 3 and after 1 are the slow mode; per-trial values within a run agree to
-within a few percent). The earlier USB result was a sample of that run-to-run mode, not a
+within a few percent). The earlier USB HDD result was a sample of that run-to-run mode, not a
 regression; after's best run (2510.4) beats before's best (2548.8). Owned prepared range reads
 are consistently 9-21% faster. `sql_visit` range reads moved within the observed spread
 (mean 14,606 before vs 15,016 after) and are not called a change either way.
