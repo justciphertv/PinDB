@@ -73,6 +73,29 @@ pub(super) fn eval_from<'row>(
     }
 }
 
+/// Reads a bare column reference without copying it. `None` when `expr` is not a bare column, so
+/// the caller evaluates it instead. The payload is checked against `max_payload` as
+/// [`eval_from`] would check it.
+pub(super) fn column_ref<'row>(
+    expr: &BoundExpr,
+    column: &impl Fn(usize) -> Result<Option<ValueRef<'row>>>,
+    max_payload: usize,
+) -> Result<Option<ValueRef<'row>>> {
+    let BoundExprKind::Column(position) = expr.kind else {
+        return Ok(None);
+    };
+    let value = column(position)?.ok_or_else(|| {
+        internal(
+            expr.span,
+            format!("column {position} is outside the input row"),
+        )
+    })?;
+    if payload_size(value) > max_payload {
+        return Err(memory_limit(expr.span));
+    }
+    Ok(Some(value))
+}
+
 /// Evaluates a predicate as a `WHERE` clause does: only TRUE passes.
 pub(crate) fn passes(predicate: &BoundExpr, row: &[Value], params: &[Value]) -> Result<bool> {
     let value = eval(predicate, row, params)?;
@@ -117,7 +140,7 @@ fn own_value(value: ValueRef<'_>, max_payload: usize, span: Span) -> Result<Valu
     Ok(value.to_owned())
 }
 
-fn memory_limit(span: Span) -> Error {
+pub(super) fn memory_limit(span: Span) -> Error {
     Error::at(
         ErrorKind::LimitExceeded,
         span,

@@ -6,16 +6,16 @@
 //! Halloween rule). Both are charged against [`Limits::max_result_bytes`](crate::Limits).
 //! Access paths are evaluated once per call, before the scan.
 
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 use std::ops::{Bound, ControlFlow};
 
-use pincore::relational::{RelationalWrite, Value};
+use pincore::relational::{RelationalWrite, Value, ValueRef};
 
 use crate::binder::{BoundExpr, BoundTableRef};
 use crate::exec::QueryResult;
 use crate::exec::dml;
 use crate::exec::eval::{eval, passes, payload_size};
-use crate::exec::store::{ScanRow, Store};
+use crate::exec::store::{ScanRow, Store, Tuple};
 use crate::exec::stream;
 use crate::plan::{AccessPath, KeyBound, PlanNode};
 use crate::prepared::ResultColumn;
@@ -35,9 +35,9 @@ pub(crate) fn select<S: Store + ?Sized>(
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut remaining = budget;
     stream::visit_plan(store, root, params, budget, &mut |row| {
-        charge(&mut remaining, row)?;
+        charge_values(&mut remaining, row.len(), row.iter().copied())?;
         rows.try_reserve(1).map_err(|_| result_limit())?;
-        rows.push(row.to_vec());
+        rows.push(row.iter().copied().map(ValueRef::to_owned).collect());
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(QueryResult::Select {
@@ -49,11 +49,21 @@ pub(crate) fn select<S: Store + ?Sized>(
 /// Deducts one held row from a statement budget: its vector header, one `Value` slot per column
 /// and its TEXT and BLOB bytes.
 pub(super) fn charge(remaining: &mut usize, row: &[Value]) -> Result<()> {
-    let cost = row
-        .iter()
-        .try_fold(size_of::<Vec<Value>>() + size_of_val(row), |sum, value| {
-            sum.checked_add(payload_size(value.as_ref()))
-        })
+    charge_values(remaining, row.len(), row.iter().map(Value::as_ref))
+}
+
+/// [`charge`] for a row of `columns` values, whatever holds them.
+fn charge_values<'v>(
+    remaining: &mut usize,
+    columns: usize,
+    mut values: impl Iterator<Item = ValueRef<'v>>,
+) -> Result<()> {
+    let slots = columns
+        .checked_mul(size_of::<Value>())
+        .and_then(|bytes| bytes.checked_add(size_of::<Vec<Value>>()))
+        .ok_or_else(result_limit)?;
+    let cost = values
+        .try_fold(slots, |sum, value| sum.checked_add(payload_size(value)))
         .ok_or_else(result_limit)?;
     *remaining = remaining.checked_sub(cost).ok_or_else(result_limit)?;
     Ok(())
@@ -211,14 +221,15 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
     match access {
         AccessPath::PointLookup { key } => {
             if let Some(key) = key_values(key, params)?
-                && let Some(row) = store.get(table, &key)?
+                && let Some(row) = store.get(table, key.as_slice())?
             {
                 let _ = visit(ScanRow::Owned(row))?;
             }
         }
         AccessPath::PrefixRange { prefix } => {
             if let Some(prefix) = key_values(prefix, params)? {
-                let slice = prefix.as_slice();
+                let refs = prefix.refs();
+                let slice = refs.as_slice();
                 store.visit_range(table, Bound::Included(slice), Bound::Included(slice), visit)?;
             }
         }
@@ -227,16 +238,17 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
             let upper = key_bound(upper.as_ref(), params)?;
             // A NULL bound matches no rows, on either side.
             if let (Some(lower), Some(upper)) = (lower, upper) {
+                let (lower_refs, upper_refs) = (lower.0.refs(), upper.0.refs());
                 store.visit_range(
                     table,
-                    bound(&lower.0, lower.1),
-                    bound(&upper.0, upper.1),
+                    bound(lower_refs.as_slice(), lower.1),
+                    bound(upper_refs.as_slice(), upper.1),
                     visit,
                 )?;
             }
         }
         AccessPath::FullScan => {
-            store.visit_range(table, Bound::Included(EMPTY), Bound::Included(EMPTY), visit)?;
+            store.visit_range(table, Bound::Included(&[]), Bound::Included(&[]), visit)?;
         }
     }
     Ok(())
@@ -244,23 +256,23 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
 
 /// Evaluates a key tuple. `None` when any component is NULL: a comparison with NULL matches no
 /// row, so the whole access path is empty.
-fn key_values(exprs: &[BoundExpr], params: &[Value]) -> Result<Option<Vec<Value>>> {
-    let mut values = Vec::with_capacity(exprs.len());
-    for expr in exprs {
+fn key_values(exprs: &[BoundExpr], params: &[Value]) -> Result<Option<Tuple<Value>>> {
+    let mut values = Tuple::filled(exprs.len(), || Value::Null);
+    for (slot, expr) in values.as_mut_slice().iter_mut().zip(exprs) {
         let value = eval(expr, EMPTY, params)?;
         if matches!(value, Value::Null) {
             return Ok(None);
         }
-        values.push(value);
+        *slot = value;
     }
     Ok(Some(values))
 }
 
 /// Evaluates one end of a range. `Ok(None)` means the end is NULL. An absent end is an empty
 /// tuple, which is unbounded.
-fn key_bound(bound: Option<&KeyBound>, params: &[Value]) -> Result<Option<(Vec<Value>, bool)>> {
+fn key_bound(bound: Option<&KeyBound>, params: &[Value]) -> Result<Option<(Tuple<Value>, bool)>> {
     match bound {
-        None => Ok(Some((Vec::new(), true))),
+        None => Ok(Some((Tuple::filled(0, || Value::Null), true))),
         Some(bound) => {
             Ok(key_values(&bound.values, params)?.map(|values| (values, bound.inclusive)))
         }
@@ -268,7 +280,7 @@ fn key_bound(bound: Option<&KeyBound>, params: &[Value]) -> Result<Option<(Vec<V
 }
 
 /// The `pincore` bound for an evaluated tuple. An empty tuple is unbounded on its side.
-fn bound(values: &[Value], inclusive: bool) -> Bound<&[Value]> {
+fn bound<'a, 'v>(values: &'a [ValueRef<'v>], inclusive: bool) -> Bound<&'a [ValueRef<'v>]> {
     if inclusive || values.is_empty() {
         Bound::Included(values)
     } else {

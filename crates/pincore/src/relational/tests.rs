@@ -1263,3 +1263,50 @@ fn write_overlay_range_prefixes_see_uncommitted_changes() {
         assert_scan(&table, &model, lower, upper);
     }
 }
+
+#[test]
+fn remembered_table_names_follow_rename_drop_and_older_snapshots() {
+    fn id_of(read: &RelationalRead, name: &str) -> (u64, usize) {
+        let table = read.open_table("public", name).unwrap();
+        (table.definition().id().get(), column_count(&table))
+    }
+    let one_column =
+        || TableDefinition::new(vec![Column::new("id", DataType::Int64)], vec![0]).unwrap();
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let first = db.begin_read().unwrap();
+    let (original, columns) = id_of(&first, "items");
+    assert_eq!(columns, 2);
+    assert!(db.descriptor_cache().resolutions() >= 1);
+
+    let mut tx = db.begin_write().unwrap();
+    tx.rename_table("public", "items", "old_items").unwrap();
+    tx.create_table("public", "items", one_column()).unwrap();
+    // The write transaction sees its own DDL, not the remembered id.
+    let replacement = tx.open_table("public", "items").unwrap().descriptor().id.0;
+    assert_ne!(replacement, original);
+    tx.commit().unwrap();
+
+    let second = db.begin_read().unwrap();
+    assert_eq!(id_of(&second, "items"), (replacement, 1));
+    assert_eq!(id_of(&second, "old_items"), (original, 2));
+    // The older snapshot still resolves the name to the table it could see, and the newer one
+    // is not confused when the hint flips back.
+    assert_eq!(id_of(&first, "items"), (original, 2));
+    assert_eq!(id_of(&second, "items"), (replacement, 1));
+    assert!(first.open_table("public", "old_items").is_err());
+
+    let mut tx = db.begin_write().unwrap();
+    tx.drop_table("public", "items").unwrap();
+    assert!(tx.open_table("public", "items").is_err());
+    tx.create_table("public", "items", items_definition())
+        .unwrap();
+    tx.commit().unwrap();
+    let third = db.begin_read().unwrap();
+    let (recreated, columns) = id_of(&third, "items");
+    assert!(recreated != original && recreated != replacement);
+    assert_eq!(columns, 2);
+    assert_eq!(id_of(&second, "items"), (replacement, 1));
+    assert_eq!(id_of(&first, "items"), (original, 2));
+}

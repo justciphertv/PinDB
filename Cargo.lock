@@ -22,6 +22,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pinprofile"
+version = "0.1.0"
+dependencies = [
+ "pincore",
+ "pinsql",
+]
+
+[[package]]
 name = "pinsql"
 version = "0.1.0"
 dependencies = [

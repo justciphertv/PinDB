@@ -13,6 +13,7 @@
 //! * `sql_unprepared`: `Session::execute` with the SQL text built per operation.
 //! * `sql_prepared`: `Session::prepare` once, then `execute_prepared` per operation.
 //! * `sql_visit`: the prepared range consumed through `Session::visit_prepared` (range only).
+//! * `sql_visit_ref`: the prepared range through `Session::visit_prepared_ref`, borrowed values.
 //!
 //! Every operation checks the row it returned (identity and values). Read checks run inside the
 //! timed loop. Write checks read the row back after the timed section.
@@ -123,6 +124,21 @@ fn name_of(id: u64) -> String {
     format!("acct-{id:08}")
 }
 
+/// Whether `name` equals [`name_of`]`(id)`. Checks run inside timed loops, so this formats the
+/// digits by hand instead of allocating; `benchmarks/sqlite-sqlbench.c` does the same.
+fn name_matches(id: u64, name: &[u8]) -> bool {
+    let [b'a', b'c', b'c', b't', b'-', digits @ ..] = name else {
+        return false;
+    };
+    let mut rest = id;
+    let mut expected = [b'0'; 8];
+    for slot in expected.iter_mut().rev() {
+        *slot = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    rest == 0 && digits == expected
+}
+
 fn balance_of(id: u64) -> i64 {
     i64::try_from((id * 37) % 100_003).expect("small balance")
 }
@@ -150,20 +166,36 @@ fn check_raw(id: u64, bytes: &[u8]) -> BenchResult<i64> {
     if stored_id != id {
         return Err(format!("raw row identity {stored_id} for key {id}").into());
     }
-    if &bytes[16..] != name_of(id).as_bytes() {
+    if !name_matches(id, &bytes[16..]) {
         return Err(format!("raw row name mismatch for {id}").into());
     }
     Ok(balance)
 }
 
 fn check_typed(id: u64, row: &[Value], balance: i64) -> BenchResult<()> {
-    let expected = [
-        Value::Int64(i64::try_from(id)?),
-        Value::Text(name_of(id)),
-        Value::Int64(balance),
-    ];
-    if row != expected {
-        return Err(format!("typed row for {id} is {row:?}, expected {expected:?}").into());
+    let ok = match row {
+        [Value::Int64(got), Value::Text(name), Value::Int64(stored)] => {
+            *got == i64::try_from(id)? && name_matches(id, name.as_bytes()) && *stored == balance
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err(format!("typed row for {id} is {row:?}, expected balance {balance}").into());
+    }
+    Ok(())
+}
+
+fn check_ref(id: u64, row: &[ValueRef<'_>], balance: i64) -> BenchResult<()> {
+    let ok = match row {
+        [
+            ValueRef::Int64(got),
+            ValueRef::Text(name),
+            ValueRef::Int64(stored),
+        ] => *got == i64::try_from(id)? && name_matches(id, name.as_bytes()) && *stored == balance,
+        _ => false,
+    };
+    if !ok {
+        return Err(format!("borrowed row for {id} is {row:?}, expected balance {balance}").into());
     }
     Ok(())
 }
@@ -738,6 +770,7 @@ fn run_sql(
 
     let (mut point, mut range, mut update) = (Vec::new(), Vec::new(), Vec::new());
     let mut visit = Vec::new();
+    let mut visit_ref = Vec::new();
     for trial in 0..config.trials {
         let ids = trial_ids(0x1000 + trial as u64, rows, config.read_ops);
         let mut latencies = time_ops(ids.len(), |index| {
@@ -828,6 +861,47 @@ fn run_sql(
                 starts.len(),
                 summarize(&mut latencies),
             );
+
+            // The same prepared range through the borrowed visitor: values are not copied.
+            let mut latencies = time_ops(starts.len(), |index| {
+                let start = starts[index];
+                let mut next = start;
+                let mut failure = None;
+                let count = session.visit_prepared_ref(
+                    statement,
+                    &[
+                        Value::Int64(i64::try_from(start)?),
+                        Value::Int64(i64::try_from(start + READ_SPAN)?),
+                    ],
+                    VISIT_ROW_BYTES,
+                    |_, row| match check_ref(next, row, balance_of(next)) {
+                        Ok(()) => {
+                            next += 1;
+                            ControlFlow::Continue(())
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            ControlFlow::Break(())
+                        }
+                    },
+                )?;
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                if count != READ_SPAN {
+                    return Err(format!("visited {count} rows, expected {READ_SPAN}").into());
+                }
+                Ok(())
+            })?;
+            record(
+                &mut visit_ref,
+                "range_read",
+                "sql_visit_ref",
+                trial,
+                rows,
+                starts.len(),
+                summarize(&mut latencies),
+            );
         }
     }
     results.push((
@@ -851,6 +925,13 @@ fn run_sql(
             rows,
             config.read_ops,
             visit,
+        ));
+        results.push((
+            "range_read".into(),
+            "sql_visit_ref".into(),
+            rows,
+            config.read_ops,
+            visit_ref,
         ));
     }
 

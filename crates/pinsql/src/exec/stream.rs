@@ -3,19 +3,24 @@
 
 use std::{mem::size_of, ops::ControlFlow};
 
-use pincore::relational::Value;
+use pincore::relational::{Value, ValueRef};
 
-use crate::binder::Catalog;
-use crate::exec::{eval, run, store::Store};
+use crate::binder::{BoundExprKind, Catalog};
+use crate::exec::{eval, run, store::Store, store::Tuple};
 use crate::plan::PlanNode;
 use crate::{Error, ErrorKind, PreparedStatement, Result, ResultColumn};
+
+/// Visits a prepared SELECT with borrowed values. A value borrows the scanned row or, for a
+/// computed expression, a scratch buffer; either way it lives only for the callback.
+/// Projected rows up to this many columns are assembled without a heap allocation.
+const INLINE_COLUMNS: usize = 16;
 
 pub(super) fn visit<S: Store + Catalog>(
     store: &mut S,
     statement: &mut PreparedStatement,
     params: &[Value],
     max_row_bytes: usize,
-    consume: &mut impl FnMut(&[ResultColumn], &[Value]) -> ControlFlow<()>,
+    consume: &mut impl FnMut(&[ResultColumn], &[ValueRef<'_>]) -> ControlFlow<()>,
 ) -> Result<u64> {
     statement.validated_plan(store)?;
     statement.check_parameters(params)?;
@@ -29,15 +34,41 @@ pub(super) fn visit<S: Store + Catalog>(
     )
 }
 
+/// Visits a prepared SELECT with owned values: each row is copied into one reused buffer.
+pub(super) fn visit_owned<S: Store + Catalog>(
+    store: &mut S,
+    statement: &mut PreparedStatement,
+    params: &[Value],
+    max_row_bytes: usize,
+    consume: &mut impl FnMut(&[ResultColumn], &[Value]) -> ControlFlow<()>,
+) -> Result<u64> {
+    let mut owned = Vec::new();
+    visit(
+        store,
+        statement,
+        params,
+        max_row_bytes,
+        &mut |columns, row| {
+            owned.clear();
+            owned.extend(row.iter().copied().map(ValueRef::to_owned));
+            consume(columns, &owned)
+        },
+    )
+}
+
 /// Runs a SELECT plan (`Project`, optionally under `Limit`) one row at a time. Filter,
 /// projection, OFFSET and LIMIT are fused into the scan, so the scan stops at the last row
 /// LIMIT needs. `consume` sees each projected row and may stop early or fail.
+///
+/// A bare column is passed through as a value borrowed from the scanned row, so projection
+/// copies no TEXT or BLOB bytes. Other expressions are evaluated into a scratch buffer that is
+/// reused for every row.
 pub(super) fn visit_plan<S: Store + ?Sized>(
     store: &mut S,
     root: &PlanNode,
     params: &[Value],
     max_row_bytes: usize,
-    consume: &mut impl FnMut(&[Value]) -> Result<ControlFlow<()>>,
+    consume: &mut impl FnMut(&[ValueRef<'_>]) -> Result<ControlFlow<()>>,
 ) -> Result<u64> {
     let (project, count, offset) = match root {
         PlanNode::Limit {
@@ -68,7 +99,18 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
     let PlanNode::Scan { table, access } = scan else {
         return Err(unsupported());
     };
-    let mut projected = Vec::new();
+    let mut computed: Vec<Value> = Vec::new();
+    // When every output column is a bare column, rows are projected by position: no expression
+    // dispatch per value. The positions are resolved once per statement.
+    let mut positions = Tuple::<usize, INLINE_COLUMNS>::filled(columns.len(), || 0);
+    let mut bare = true;
+    for (slot, column) in positions.as_mut_slice().iter_mut().zip(columns) {
+        match column.expr.kind {
+            BoundExprKind::Column(position) => *slot = position,
+            _ => bare = false,
+        }
+    }
+    let positions = bare.then_some(positions);
     let mut delivered = 0;
     run::visit_scan(store, table, access, params, &mut |row| {
         let value_at = |position| row.value(position);
@@ -88,17 +130,65 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
             .checked_mul(size_of::<Value>())
             .ok_or_else(limit)?;
         let mut remaining = max_row_bytes.checked_sub(row_slots).ok_or_else(limit)?;
-        projected.clear();
-        projected
-            .try_reserve_exact(columns.len())
-            .map_err(|_| limit())?;
-        for column in columns {
-            let value = eval::eval_from(&column.expr, &value_at, params, remaining)?;
-            remaining -= eval::payload_size(value.as_ref());
-            projected.push(value);
+        // Rows up to INLINE_COLUMNS wide are built on the stack; wider rows use one allocation.
+        let mut inline = [ValueRef::Null; INLINE_COLUMNS];
+        let mut spilled = Vec::new();
+        let projected: &mut [ValueRef<'_>] = if columns.len() <= INLINE_COLUMNS {
+            &mut inline[..columns.len()]
+        } else {
+            spilled
+                .try_reserve_exact(columns.len())
+                .map_err(|_| limit())?;
+            spilled.resize(columns.len(), ValueRef::Null);
+            &mut spilled
+        };
+        if let Some(positions) = &positions {
+            let positions = positions.as_slice();
+            for ((slot, &position), column) in projected.iter_mut().zip(positions).zip(columns) {
+                let value = row.value(position)?.ok_or_else(unsupported)?;
+                let size = eval::payload_size(value);
+                if size > remaining {
+                    return Err(eval::memory_limit(column.expr.span));
+                }
+                remaining -= size;
+                *slot = value;
+            }
+            delivered += 1;
+            let stop = consume(projected)?.is_break() || delivered == take;
+            return Ok(if stop {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            });
+        }
+        // Columns are read and expressions evaluated left to right, so the first failing
+        // column reports the error. Computed values go to `computed` and stand as NULL in
+        // `projected` until every column has been evaluated.
+        computed.clear();
+        for (slot, column) in projected.iter_mut().zip(columns) {
+            // Each check bounds the payload by `remaining`, so the subtractions cannot wrap.
+            let value = match eval::column_ref(&column.expr, &value_at, remaining)? {
+                Some(value) => {
+                    remaining -= eval::payload_size(value);
+                    value
+                }
+                None => {
+                    let value = eval::eval_from(&column.expr, &value_at, params, remaining)?;
+                    remaining -= eval::payload_size(value.as_ref());
+                    computed.push(value);
+                    ValueRef::Null
+                }
+            };
+            *slot = value;
+        }
+        let mut owned = computed.iter();
+        for (slot, column) in projected.iter_mut().zip(columns) {
+            if !matches!(column.expr.kind, BoundExprKind::Column(_)) {
+                *slot = owned.next().ok_or_else(unsupported)?.as_ref();
+            }
         }
         delivered += 1;
-        let stop = consume(&projected)?.is_break() || delivered == take;
+        let stop = consume(projected)?.is_break() || delivered == take;
         Ok(if stop {
             ControlFlow::Break(())
         } else {

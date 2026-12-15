@@ -30,8 +30,8 @@ pub(crate) trait Store {
     fn visit_range(
         &mut self,
         table: &BoundTableRef,
-        lower: Bound<&[Value]>,
-        upper: Bound<&[Value]>,
+        lower: Bound<&[ValueRef<'_>]>,
+        upper: Bound<&[ValueRef<'_>]>,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()>;
 }
@@ -61,6 +61,60 @@ pub(crate) fn refs(values: &[Value]) -> Vec<ValueRef<'_>> {
     values.iter().map(Value::as_ref).collect()
 }
 
+/// Key tuples up to this many components are held without a heap allocation.
+const INLINE_KEY: usize = 4;
+
+/// A fixed-length tuple. Up to `N` components live inline; longer tuples use one allocation.
+/// Primary keys and most projections are short, so the common case allocates nothing.
+pub(crate) struct Tuple<T, const N: usize = INLINE_KEY> {
+    inline: [T; N],
+    len: usize,
+    heap: Vec<T>,
+}
+
+impl<T, const N: usize> Tuple<T, N> {
+    /// A tuple of `len` copies of `fill()`.
+    pub(crate) fn filled(len: usize, fill: impl Fn() -> T) -> Self {
+        let heap = if len > N {
+            (0..len).map(|_| fill()).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            inline: std::array::from_fn(|_| fill()),
+            len,
+            heap,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        if self.len > N {
+            &self.heap
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.len > N {
+            &mut self.heap
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+}
+
+impl Tuple<Value> {
+    /// Borrowed views of the components, in a tuple of the same length.
+    pub(crate) fn refs(&self) -> Tuple<ValueRef<'_>> {
+        let mut refs = Tuple::filled(self.len, || ValueRef::Null);
+        for (slot, value) in refs.as_mut_slice().iter_mut().zip(self.as_slice()) {
+            *slot = value.as_ref();
+        }
+        refs
+    }
+}
+
 /// The primary-key components of a full row, in primary-key order.
 pub(crate) fn primary_key(table: &BoundTableRef, row: &[Value]) -> Vec<Value> {
     table
@@ -83,14 +137,12 @@ impl Store for RelationalRead {
     fn visit_range(
         &mut self,
         table: &BoundTableRef,
-        lower: Bound<&[Value]>,
-        upper: Bound<&[Value]>,
+        lower: Bound<&[ValueRef<'_>]>,
+        upper: Bound<&[ValueRef<'_>]>,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
         let handle = self.open_table(&table.schema, &table.name)?;
-        let lower_refs = lower.map(refs);
-        let upper_refs = upper.map(refs);
-        let mut cursor = handle.scan(as_slice(&lower_refs), as_slice(&upper_refs))?;
+        let mut cursor = handle.scan(unbounded_as_empty(lower), unbounded_as_empty(upper))?;
         while let Some(row) = cursor.next_row()? {
             if visit(ScanRow::Borrowed(row))?.is_break() {
                 break;
@@ -113,13 +165,14 @@ impl Store for RelationalWrite<'_> {
     fn visit_range(
         &mut self,
         table: &BoundTableRef,
-        lower: Bound<&[Value]>,
-        upper: Bound<&[Value]>,
+        lower: Bound<&[ValueRef<'_>]>,
+        upper: Bound<&[ValueRef<'_>]>,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
         let page_limit = WRITE_PAGE.min(self.range_page_limit());
-        let upper_refs = upper.map(refs);
-        let mut start: Bound<Vec<Value>> = lower.map(<[Value]>::to_vec);
+        let upper_refs = upper.map(<[ValueRef<'_>]>::to_vec);
+        let mut start: Bound<Vec<Value>> =
+            lower.map(|values| values.iter().copied().map(ValueRef::to_owned).collect());
         loop {
             let start_refs = start.as_ref().map(|values| refs(values));
             let page = {
@@ -139,6 +192,14 @@ impl Store for RelationalWrite<'_> {
                 return Ok(());
             }
         }
+    }
+}
+
+/// `pincore` spells an unbounded side as an empty tuple.
+fn unbounded_as_empty<'a, 'v>(bound: Bound<&'a [ValueRef<'v>]>) -> Bound<&'a [ValueRef<'v>]> {
+    match bound {
+        Bound::Unbounded => Bound::Included(&[]),
+        bound => bound,
     }
 }
 

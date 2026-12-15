@@ -115,13 +115,24 @@ static uint64_t now_ns(void) {
     return (uint64_t)((double)counter.QuadPart * 1e9 / (double)frequency);
 }
 
+// Whether `got` (length `len`) equals name_of(id). Formats digits by hand, as sqlbench does, so
+// both harnesses spend the same work on the check inside the timed loop.
+static int name_matches(uint64_t id, const unsigned char *got, int len) {
+    static const char prefix[] = "acct-";
+    if (!got || len != 13 || memcmp(got, prefix, 5) != 0) return 0;
+    for (int i = 12; i >= 5; i--) {
+        if (got[i] != (unsigned char)('0' + id % 10)) return 0;
+        id /= 10;
+    }
+    return id == 0;
+}
+
 // Checks the current row of `stmt` against the fixture row (id, name, balance).
 static void check_row(sqlite3_stmt *stmt, uint64_t id, int64_t balance) {
-    char name[NAME_BYTES];
-    name_of(id, name);
-    const char *got = (const char *)sqlite3_column_text(stmt, 1);
+    const unsigned char *got = sqlite3_column_text(stmt, 1);
+    const int len = sqlite3_column_bytes(stmt, 1);
     if (sqlite3_column_count(stmt) != 3 || sqlite3_column_int64(stmt, 0) != (int64_t)id ||
-        !got || strcmp(got, name) != 0 || sqlite3_column_int64(stmt, 2) != balance) {
+        !name_matches(id, got, len) || sqlite3_column_int64(stmt, 2) != balance) {
         fprintf(stderr, "row mismatch for id %" PRIu64 "\n", id);
         exit(1);
     }

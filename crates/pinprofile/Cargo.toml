@@ -1,0 +1,17 @@
+[package]
+name = "pinprofile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Profiling harness for PinDB execution stages and query memory"
+
+[dependencies]
+pincore = { path = "../pincore" }
+pinsql = { path = "../pinsql" }
+
+[lints.rust]
+unsafe_code = "deny"

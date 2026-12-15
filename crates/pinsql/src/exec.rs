@@ -26,7 +26,7 @@ mod tests;
 
 use std::ops::ControlFlow;
 
-use pincore::relational::{RelationalDatabase, RelationalWrite, Value};
+use pincore::relational::{RelationalDatabase, RelationalWrite, Value, ValueRef};
 
 use crate::ast::Statement;
 use crate::plan::{PlanNode, TransactionControl};
@@ -178,9 +178,11 @@ impl<'db> Session<'db> {
 
     /// Visits a prepared SELECT in primary-key order without collecting its result.
     ///
-    /// The callback can stop early with `ControlFlow::Break`. Rows and columns are borrowed
-    /// for the callback. A partial result may already have been delivered when a later row
-    /// fails. The byte limit bounds projected row values and individual expression payloads.
+    /// The callback can stop early with `ControlFlow::Break`. Each row is copied into one owned
+    /// buffer that is reused for the next row; use [`Session::visit_prepared_ref`] to read the
+    /// values without copying them. A partial result may already have been delivered when a
+    /// later row fails. The byte limit bounds projected row values and individual expression
+    /// payloads.
     pub fn visit_prepared(
         &mut self,
         statement: &mut PreparedStatement,
@@ -188,12 +190,43 @@ impl<'db> Session<'db> {
         max_row_bytes: usize,
         mut visit: impl FnMut(&[ResultColumn], &[Value]) -> ControlFlow<()>,
     ) -> Result<u64> {
-        if !is_select(&statement.plan().root) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "row visits require a SELECT",
-            ));
+        require_select(statement)?;
+        if let Some(tx) = self.explicit.as_mut() {
+            return stream::visit_owned(tx, statement, params, max_row_bytes, &mut visit);
         }
+        let mut read = self.db.begin_read()?;
+        stream::visit_owned(&mut read, statement, params, max_row_bytes, &mut visit)
+    }
+
+    /// Visits a prepared SELECT with borrowed values: no TEXT or BLOB value is copied.
+    ///
+    /// Each [`ValueRef`] borrows the scanned row (or a scratch buffer for a computed column) and
+    /// is valid only during the callback call that receives it; the read snapshot outlives every
+    /// call. Convert a value with [`ValueRef::to_owned`] to keep it. Early stop, errors, partial
+    /// delivery and the byte limit behave as in [`Session::visit_prepared`].
+    ///
+    /// A borrowed value cannot leave the callback:
+    ///
+    /// ```compile_fail
+    /// # use std::ops::ControlFlow;
+    /// # use pincore::relational::{RelationalDatabase, Value, ValueRef};
+    /// # fn leak(session: &mut pinsql::Session<'_>, statement: &mut pinsql::PreparedStatement) {
+    /// let mut kept: Option<ValueRef<'_>> = None;
+    /// session.visit_prepared_ref(statement, &[], 4096, |_, row| {
+    ///     kept = Some(row[0]);
+    ///     ControlFlow::Continue(())
+    /// });
+    /// # let _ = kept;
+    /// # }
+    /// ```
+    pub fn visit_prepared_ref(
+        &mut self,
+        statement: &mut PreparedStatement,
+        params: &[Value],
+        max_row_bytes: usize,
+        mut visit: impl FnMut(&[ResultColumn], &[ValueRef<'_>]) -> ControlFlow<()>,
+    ) -> Result<u64> {
+        require_select(statement)?;
         if let Some(tx) = self.explicit.as_mut() {
             return stream::visit(tx, statement, params, max_row_bytes, &mut visit);
         }
@@ -237,6 +270,17 @@ impl<'db> Session<'db> {
 
 fn no_transaction() -> Error {
     Error::new(ErrorKind::Transaction, "no transaction is in progress")
+}
+
+fn require_select(statement: &PreparedStatement) -> Result<()> {
+    if is_select(&statement.plan().root) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "row visits require a SELECT",
+        ))
+    }
 }
 
 fn is_select(root: &PlanNode) -> bool {

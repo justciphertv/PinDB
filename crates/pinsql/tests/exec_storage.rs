@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use pincore::{
     database::TransactionConfig,
-    relational::{Column, DataType, RelationalDatabase, Value},
+    relational::{Column, DataType, RelationalDatabase, Value, ValueRef},
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
 };
@@ -1541,6 +1541,110 @@ fn owned_select_limit_does_not_evaluate_rows_past_the_limit() {
         fail(&mut session, "SELECT 10 / score FROM accounts").kind(),
         ErrorKind::DivisionByZero
     );
+    drop(session);
+    db.shutdown().unwrap();
+}
+
+fn visit_ref(
+    session: &mut Session<'_>,
+    sql: &str,
+    params: &[Value],
+    max_row_bytes: usize,
+) -> pinsql::Result<Vec<Vec<Value>>> {
+    let mut statement = session.prepare(sql)?;
+    let mut found = Vec::new();
+    session.visit_prepared_ref(&mut statement, params, max_row_bytes, |_, row| {
+        found.push(row.iter().map(|value| ValueRef::to_owned(*value)).collect());
+        std::ops::ControlFlow::Continue(())
+    })?;
+    Ok(found)
+}
+
+#[test]
+fn borrowed_visits_match_owned_results_in_and_out_of_transactions() {
+    let scratch = Scratch::new("stream-borrowed-parity");
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name, score) VALUES (1, 'a', 0), (2, NULL, 1), (3, 'ccc', 2), (4, 'd', 3)",
+    );
+    let queries: [(&str, &[Value]); 6] = [
+        ("SELECT * FROM accounts", &[]),
+        (
+            "SELECT name, id FROM accounts WHERE id >= ?",
+            &[Value::Int64(2)],
+        ),
+        (
+            "SELECT id, name || '!', score * 2 FROM accounts WHERE score > 0",
+            &[],
+        ),
+        (
+            "SELECT score, score, id FROM accounts LIMIT 2 OFFSET 1",
+            &[],
+        ),
+        ("SELECT name FROM accounts WHERE id = 2", &[]),
+        (
+            "SELECT name = ?, id FROM accounts WHERE id = 3",
+            &[Value::Text("p".into())],
+        ),
+    ];
+    let check = |session: &mut Session<'_>| {
+        for (sql, params) in queries {
+            let expected = rows(session.execute(sql, params).unwrap());
+            assert_eq!(
+                visit_ref(session, sql, params, 1 << 16).unwrap(),
+                expected,
+                "{sql}"
+            );
+        }
+    };
+    check(&mut session);
+    assert_eq!(db.stats().unwrap().active_readers, 0);
+
+    run(&mut session, "BEGIN");
+    run(&mut session, "DELETE FROM accounts WHERE id = 1");
+    run(&mut session, "UPDATE accounts SET name = 'zz' WHERE id = 3");
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name, score) VALUES (5, 'e', 9)",
+    );
+    check(&mut session);
+    let mut other = Session::new(&db);
+    assert_eq!(
+        ids(run(&mut other, "SELECT id FROM accounts")),
+        [1, 2, 3, 4]
+    );
+    run(&mut session, "ROLLBACK");
+    check(&mut session);
+    drop(other);
+    drop(session);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn borrowed_visits_enforce_the_row_budget_and_reject_non_select() {
+    use std::mem::size_of;
+
+    let scratch = Scratch::new("stream-borrowed-budget");
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name) VALUES (1, 'abcd')",
+    );
+    let sql = "SELECT name || name, name FROM accounts";
+    let error = visit_ref(&mut session, sql, &[], size_of::<Value>() * 2 + 10).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        visit_ref(&mut session, sql, &[], size_of::<Value>() * 2 + 12).unwrap(),
+        [[Value::Text("abcdabcd".into()), Value::Text("abcd".into())]]
+    );
+    assert!(visit_ref(&mut session, "DELETE FROM accounts", &[], 1 << 16).is_err());
+    assert_eq!(ids(run(&mut session, "SELECT id FROM accounts")), [1]);
+    assert_eq!(db.stats().unwrap().active_readers, 0);
     drop(session);
     db.shutdown().unwrap();
 }

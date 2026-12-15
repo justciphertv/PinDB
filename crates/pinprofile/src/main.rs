@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Profiling harness for PinDB. Not a benchmark of record: the counting allocator adds a few
+//! nanoseconds per allocation, so compare its numbers with each other, not with `sqlbench`.
+//!
+//! Usage: `pinprofile rows` or `pinprofile memory`. The work directory must come from `PINBENCH_WORK_DIR`; each run
+//! creates and removes its own subdirectory there.
+
+mod alloc;
+mod fixture;
+mod memory;
+mod rows;
+
+use std::{
+    env, fs,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use fixture::BenchResult;
+
+#[global_allocator]
+static GLOBAL: alloc::Counting = alloc::Counting;
+
+fn main() -> BenchResult<()> {
+    let command = env::args().nth(1).unwrap_or_default();
+    let base = PathBuf::from(
+        env::var_os("PINBENCH_WORK_DIR").ok_or("PINBENCH_WORK_DIR must name a directory")?,
+    );
+    if !base.is_dir() {
+        return Err(format!("{} is not a directory", base.display()).into());
+    }
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let scratch = base.join(format!("pinprofile-{}-{nonce}", std::process::id()));
+    fs::create_dir(&scratch)?;
+    let outcome = match command.as_str() {
+        "rows" => rows::run(&scratch),
+        "memory" => memory::run(&scratch),
+        _ => Err("usage: pinprofile rows|memory".into()),
+    };
+    let _ = fs::remove_dir_all(&scratch);
+    outcome
+}

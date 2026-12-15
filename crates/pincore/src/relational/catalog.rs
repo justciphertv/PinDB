@@ -151,9 +151,18 @@ impl CatalogSnapshot for WriteTransaction {
 /// Validated, immutable table descriptors. A cached entry is used only when its
 /// stored bytes are exactly the TABLE_TAG record visible to the caller, so the
 /// result is always what `decode_table` would produce for that snapshot.
+///
+/// It also remembers which table id a `(schema, table)` name resolved to. That mapping is only a
+/// hint: [`table_cached`] uses it to read the hinted table's TABLE_TAG record from the caller's
+/// snapshot, and accepts it only when those bytes match a cached descriptor whose schema and name
+/// are the ones requested. See the function for why that is equivalent to the full lookup.
+/// Remembered `schema -> table name -> (schema id, table id)` resolutions.
+type NameHints = HashMap<String, HashMap<String, (SchemaId, TableId)>>;
+
 #[derive(Default)]
 pub(crate) struct DescriptorCache {
     entries: RwLock<HashMap<u64, Vec<Entry>>>,
+    names: RwLock<NameHints>,
 }
 
 struct Entry {
@@ -205,6 +214,41 @@ impl DescriptorCache {
         });
     }
 
+    /// The table a name last resolved to, if remembered. A poisoned lock is treated as a miss.
+    fn resolution(&self, schema: &str, name: &str) -> Option<(SchemaId, TableId)> {
+        let names = self.names.read().ok()?;
+        names.get(schema)?.get(name).copied()
+    }
+
+    /// Remembers a validated resolution. A poisoned lock is treated as a skipped insert.
+    fn remember(&self, schema: &str, name: &str, table: &Table) {
+        let Ok(mut names) = self.names.write() else {
+            return;
+        };
+        let target = (table.schema, table.id);
+        if names
+            .get(schema)
+            .and_then(|tables| tables.get(name))
+            .is_some_and(|known| *known == target)
+        {
+            return;
+        }
+        if names.values().map(HashMap::len).sum::<usize>() >= MAX_CACHED_DESCRIPTORS {
+            names.clear();
+        }
+        names
+            .entry(schema.to_owned())
+            .or_default()
+            .insert(name.to_owned(), target);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolutions(&self) -> usize {
+        self.names
+            .read()
+            .map_or(0, |names| names.values().map(HashMap::len).sum())
+    }
+
     #[cfg(test)]
     pub(crate) fn versions(&self, id: u64) -> usize {
         self.entries
@@ -236,7 +280,47 @@ impl DescriptorCache {
 
 /// Resolves a table name to a validated descriptor, reusing a cached one when
 /// the snapshot's TABLE_TAG bytes match exactly.
+///
+/// The full lookup reads three records: the schema name, the table name and the table
+/// definition. When the cache remembers which table the name resolved to, one read suffices:
+/// the hinted table's TABLE_TAG record in this snapshot. It is accepted only when its bytes
+/// equal a cached descriptor that names the requested schema and table. That is equivalent to
+/// the full lookup because
+///
+/// * table ids are allocated from a counter and never reused, so a record under the hinted id
+///   is the hinted table in every snapshot that has it;
+/// * every DDL statement writes a table's name record and its TABLE_TAG record (which encodes
+///   the id, schema id and name) in one transaction, so a visible record naming `name` in schema
+///   `schema` means the name maps to that id in this snapshot. A drop deletes the record, and a
+///   rename rewrites it with the new name, so either one sends the lookup down the full path;
+/// * schemas are only ever created, never renamed or dropped, so a remembered schema id stays
+///   the schema of that name; a snapshot older than the schema has no table record under it.
+///
+/// Anything else, including a snapshot that predates the table, takes the full path.
 pub(crate) fn table_cached<S: CatalogSnapshot>(
+    snapshot: &S,
+    cache: &DescriptorCache,
+    schema: &str,
+    name: &str,
+) -> Result<Arc<Table>> {
+    if let Some((schema_id, id)) = cache.resolution(schema, name) {
+        let mut key = [TABLE_TAG; 9];
+        key[1..].copy_from_slice(&id.0.to_be_bytes());
+        let hit = snapshot
+            .value_with(&key, |bytes| cache.lookup(id.0, bytes))?
+            .flatten()
+            .filter(|table| table.id == id && table.schema == schema_id && table.name == name);
+        if let Some(table) = hit {
+            return Ok(table);
+        }
+    }
+    let table = table_resolved(snapshot, cache, schema, name)?;
+    cache.remember(schema, name, &table);
+    Ok(table)
+}
+
+/// The full lookup: schema name, table name, then the table definition.
+fn table_resolved<S: CatalogSnapshot>(
     snapshot: &S,
     cache: &DescriptorCache,
     schema: &str,
