@@ -86,3 +86,26 @@ Any WAL format change needs a new record magic or revision (as `PNWD` revision 2
 ## Recommendation
 
 Do not remove the journal barrier. Prototype **C (pipelined journal advance)** first, since it keeps every guarantee and targets the multi-writer case where tails were measured. Evaluate **D** per platform as a barrier-cost reduction. Treat **A/B** only as an explicit relaxed-durability mode after power-loss qualification exists, because their benefit is largest exactly on devices whose flushes are least trustworthy.
+
+## Phase 12 update (2026-12-15)
+
+The SQLite comparison ([SQL benchmarks](../SQL_BENCHMARKS.md)) puts a number on the cost this
+document describes. On the internal NVMe drive a prepared durable `update_one` took 1.53 ms in
+PinDB against 0.74 ms in SQLite 3.43.2 (WAL, `synchronous=FULL`). On the USB hard drive it was
+78.9 ms against 35.5 ms. Both ratios are about 2.1x, and they hold across a 50x difference in
+flush cost. SQL execution is a few microseconds of each update, so the gap is the barrier count:
+SQLite's WAL commit issues one flush, PinDB issues two.
+
+That makes the comparison a like-for-like statement of the trade in design A. SQLite in WAL mode
+cannot tell a lost acknowledged WAL tail from one that was never written; PinDB can, and pays one
+flush for it. Phase 12 does not change the recommendation:
+
+- **Default stays two barriers.** Nothing in this phase weakens lost-tail detection.
+- **C remains the first prototype.** It costs nothing for correctness and helps only
+  multi-writer throughput. A lone writer, which is what `update_one` measures, will not see it.
+- **A single-writer gain requires an explicit relaxed mode** (A or B), named, opt-in and
+  documented as matching SQLite WAL's guarantee. It should not ship before the power-loss
+  qualification in acceptance criterion 4, because the USB hard drive, where it would help most,
+  is the device class most likely to acknowledge a flush it has not completed.
+
+No WAL or journal format change was made in Phase 12.

@@ -199,6 +199,53 @@ On the USB HDD, prepared updates took 78.9 ms (PinDB, p50 75.0 ms) against 35.5 
 Not measured: concurrency, cold caches, SQLite's own checkpoint cost during updates, and newer
 SQLite releases. Raw data: [sqlite-sqlbench](../benchmarks/raw/sqlite-sqlbench/).
 
+## Phase 12A: borrowed rows (2026-12-15)
+
+Phase 12A (commit 20e016f) added `visit_prepared_ref`, positional projection and a remembered
+catalog name resolution. It also found a harness bias in the run above: `sqlbench` formatted the
+expected name into a new `String` for every row it checked, while `sqlite-sqlbench` used a stack
+buffer. Both harnesses now compare the name digit by digit without allocating. The fix changes
+both sides, so the table above is superseded by this one.
+
+To separate the harness fix from the engine change, three binaries ran in three alternating rounds
+on the NVMe drive (Intel SSDPEKNW010T8, i9-9900K): `base` is the b71315c engine with the fixed
+harness (built from a worktree, without the new `sql_visit_ref` path), `12A` is commit 20e016f, and
+SQLite is 3.43.2 with the fixed harness. Values are medians of the three rounds, each a median of
+three trials (mean ns/op, 100,000 rows, 10,000 reads, 300 updates).
+
+| Workload | Path | base | 12A | Change | SQLite prepared | 12A vs SQLite |
+|---|---|---:|---:|---:|---:|---|
+| point_read | relational_typed | 2,055 | 1,380 | -33% | 3,954 | PinDB 2.87x faster |
+| point_read | sql_prepared | 2,981 | 1,676 | -44% | 3,954 | PinDB 2.36x faster |
+| point_read | sql_unprepared | 8,304 | 6,058 | -27% | 6,844 (unprepared) | PinDB 1.13x faster |
+| range_read (32 rows) | sql_prepared | 14,822 | 10,059 | -32% | 8,643 | SQLite 1.16x faster |
+| range_read (32 rows) | sql_visit | 10,039 | 7,678 | -24% | 8,643 | PinDB 1.13x faster |
+| range_read (32 rows) | sql_visit_ref | n/a | 5,209 | new | 8,643 | PinDB 1.66x faster |
+| range_read (32 rows) | sql_unprepared | 19,457 | 15,579 | -20% | 12,916 (unprepared) | SQLite 1.21x faster |
+| update_one | sql_prepared | 1.92 ms | 1.56 ms | unchanged | 0.77 ms | SQLite 2.03x faster |
+
+Every 12A read row beat every base round for the same path; the per-round values are in the raw
+CSVs. One base update round measured 6.1 ms and is an outlier; the commit path did not change in
+12A, and the 12A update rounds were 1.560-1.563 ms.
+
+- **What the harness fix changed:** comparing the old table with `base`, PinDB prepared range
+  reads went from 19.7 to 14.8 µs and SQLite's from 11.0 to 8.6 µs. Roughly 30% of the range
+  gap reported earlier (8.7 µs, now 6.2 µs on these binaries) was the PinDB harness, not the engine.
+- **Borrowed rows:** `sql_visit_ref` is the comparable path to SQLite's `sqlite3_column_*`,
+  which also hands out values that are valid until the next step. It is 1.66x faster than SQLite
+  on the 32-row range. The owned `sql_prepared` result still trails SQLite by 1.16x, because it
+  allocates one `Vec` per row and one `String` per TEXT value that the caller keeps.
+- **Point reads:** typed opens no longer allocate (cached name resolution), and the prepared fast
+  path shares that.
+- **Unprepared reads:** PinDB point reads now beat SQLite's prepare-per-call; ranges do not.
+  A follow-up memoized bound tables, cutting bind allocations from 22 to 12 and end-to-end
+  unprepared point-read time by about 9% in `pinprofile frontend`
+  ([profile](../benchmarks/raw/sql-frontend/)); it is not in the sqlbench table above.
+- **Updates:** still two flushes against SQLite's one. See
+  [unified commit WAL research](research/UNIFIED_COMMIT_WAL.md).
+
+Raw data: [sql-borrowed-rows](../benchmarks/raw/sql-borrowed-rows/).
+
 ## What these numbers do not show
 
 - **Device.** The update rows measure a durable commit on a USB hard drive. They say nothing about
