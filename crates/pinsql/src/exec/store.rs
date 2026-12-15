@@ -4,10 +4,11 @@
 //! Row access for plan execution. [`Store`] is implemented for a read snapshot and for a write
 //! transaction, so one executor serves both. Every call goes through the relational API only.
 
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
-use pincore::relational::{RelationalRead, RelationalWrite, Value, ValueRef};
+use pincore::relational::{RelationalRead, RelationalWrite, RowRef, Value, ValueRef};
 
+use crate::Result;
 use crate::binder::BoundTableRef;
 
 /// Rows fetched per call when a write transaction scans. `pincore` refuses a `range` limit above
@@ -25,13 +26,35 @@ pub(crate) trait Store {
         key: &[Value],
     ) -> pincore::relational::Result<Option<Vec<Value>>>;
 
-    /// Every row between two bounds, in primary-key order.
-    fn scan(
+    /// Visits a range in primary-key order until the consumer stops or runs out of rows.
+    fn visit_range(
         &mut self,
         table: &BoundTableRef,
         lower: Bound<&[Value]>,
         upper: Bound<&[Value]>,
-    ) -> pincore::relational::Result<Vec<Vec<Value>>>;
+        visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()>;
+}
+
+pub(super) enum ScanRow<'row> {
+    Borrowed(RowRef<'row>),
+    Owned(Vec<Value>),
+}
+
+impl ScanRow<'_> {
+    pub(super) fn value(&self, position: usize) -> Result<Option<ValueRef<'_>>> {
+        match self {
+            Self::Borrowed(row) => Ok(Some(row.get(position)?)),
+            Self::Owned(values) => Ok(values.get(position).map(Value::as_ref)),
+        }
+    }
+
+    pub(super) fn into_owned(self) -> Result<Vec<Value>> {
+        match self {
+            Self::Borrowed(row) => Ok(row.to_owned()?),
+            Self::Owned(values) => Ok(values),
+        }
+    }
 }
 
 pub(crate) fn refs(values: &[Value]) -> Vec<ValueRef<'_>> {
@@ -57,21 +80,23 @@ impl Store for RelationalRead {
         handle.get(&refs(key))
     }
 
-    fn scan(
+    fn visit_range(
         &mut self,
         table: &BoundTableRef,
         lower: Bound<&[Value]>,
         upper: Bound<&[Value]>,
-    ) -> pincore::relational::Result<Vec<Vec<Value>>> {
+        visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let handle = self.open_table(&table.schema, &table.name)?;
         let lower_refs = lower.map(refs);
         let upper_refs = upper.map(refs);
         let mut cursor = handle.scan(as_slice(&lower_refs), as_slice(&upper_refs))?;
-        let mut rows = Vec::new();
         while let Some(row) = cursor.next_row()? {
-            rows.push(row.to_owned()?);
+            if visit(ScanRow::Borrowed(row))?.is_break() {
+                break;
+            }
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
@@ -85,28 +110,33 @@ impl Store for RelationalWrite<'_> {
         handle.get(&refs(key))
     }
 
-    fn scan(
+    fn visit_range(
         &mut self,
         table: &BoundTableRef,
         lower: Bound<&[Value]>,
         upper: Bound<&[Value]>,
-    ) -> pincore::relational::Result<Vec<Vec<Value>>> {
+        visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let page_limit = WRITE_PAGE.min(self.range_page_limit());
         let upper_refs = upper.map(refs);
         let mut start: Bound<Vec<Value>> = lower.map(<[Value]>::to_vec);
-        let mut rows = Vec::new();
         loop {
             let start_refs = start.as_ref().map(|values| refs(values));
             let page = {
                 let handle = self.open_table(&table.schema, &table.name)?;
-                handle.range(as_slice(&start_refs), as_slice(&upper_refs), WRITE_PAGE)?
+                handle.range(as_slice(&start_refs), as_slice(&upper_refs), page_limit)?
             };
-            let full = page.len() == WRITE_PAGE;
+            let full = page.len() == page_limit;
             if let Some(last) = page.last().filter(|_| full) {
                 start = Bound::Excluded(primary_key(table, last));
             }
-            rows.extend(page);
+            for row in page {
+                if visit(ScanRow::Owned(row))?.is_break() {
+                    return Ok(());
+                }
+            }
             if !full {
-                return Ok(rows);
+                return Ok(());
             }
         }
     }

@@ -20,8 +20,11 @@ mod eval;
 mod point;
 mod run;
 mod store;
+mod stream;
 #[cfg(test)]
 mod tests;
+
+use std::ops::ControlFlow;
 
 use pincore::relational::{RelationalDatabase, RelationalWrite, Value};
 
@@ -157,6 +160,31 @@ impl<'db> Session<'db> {
         let result = run::write(&mut tx, &stmt.plan().root, stmt.result_columns(), params)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Visits a prepared SELECT in primary-key order without collecting its result.
+    ///
+    /// The callback can stop early with `ControlFlow::Break`. Rows and columns are borrowed
+    /// for the callback. A partial result may already have been delivered when a later row
+    /// fails. The byte limit bounds projected row values and individual expression payloads.
+    pub fn visit_prepared(
+        &mut self,
+        statement: &mut PreparedStatement,
+        params: &[Value],
+        max_row_bytes: usize,
+        mut visit: impl FnMut(&[ResultColumn], &[Value]) -> ControlFlow<()>,
+    ) -> Result<u64> {
+        if !is_select(&statement.plan().root) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "row visits require a SELECT",
+            ));
+        }
+        if let Some(tx) = self.explicit.as_mut() {
+            return stream::visit(tx, statement, params, max_row_bytes, &mut visit);
+        }
+        let mut read = self.db.begin_read()?;
+        stream::visit(&mut read, statement, params, max_row_bytes, &mut visit)
     }
 
     fn control(&mut self, control: TransactionControl) -> Result<QueryResult> {

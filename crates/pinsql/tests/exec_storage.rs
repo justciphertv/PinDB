@@ -1281,3 +1281,171 @@ fn prepared_statement_cannot_access_a_different_database_with_matching_schema() 
     drop(session);
     other.shutdown().unwrap();
 }
+
+#[test]
+fn streaming_range_preserves_projection_filter_limit_and_offset() {
+    use std::ops::ControlFlow;
+
+    let scratch = Scratch::new("stream-range");
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name, score) VALUES (1, 'a', 0), (2, 'b', 1), (3, 'c', 2), (4, 'd', 3)",
+    );
+    let sql = "SELECT name AS owner, score + 1 FROM accounts WHERE id >= ? AND score > 0 LIMIT 2 OFFSET 1";
+    let params = [Value::Int64(1)];
+    let expected = rows(session.execute(sql, &params).unwrap());
+    let mut statement = session.prepare(sql).unwrap();
+    let mut found = Vec::new();
+
+    let counted = session
+        .visit_prepared(&mut statement, &params, 1024, |columns, row| {
+            assert_eq!(columns[0].name, "owner");
+            found.push(row.to_vec());
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(counted, 2);
+    assert_eq!(found, expected);
+    assert_eq!(db.stats().unwrap().active_readers, 0);
+    drop(session);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn streaming_stop_releases_the_snapshot_before_later_rows_are_evaluated() {
+    use std::ops::ControlFlow;
+
+    let scratch = Scratch::new("stream-stop");
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(&mut session, "INSERT INTO accounts (id) VALUES (1), (2)");
+    let sql = "SELECT 10 / (id - 2) FROM accounts";
+    let mut statement = session.prepare(sql).unwrap();
+    let count = session
+        .visit_prepared(&mut statement, &[], 1024, |_, row| {
+            assert_eq!(row, [Value::Int64(-10)]);
+            ControlFlow::Break(())
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(db.stats().unwrap().active_readers, 0);
+
+    let error = session
+        .visit_prepared(&mut statement, &[], 1024, |_, _| ControlFlow::Continue(()))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DivisionByZero);
+    assert_eq!(db.stats().unwrap().active_readers, 0);
+    drop(session);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn transactional_streams_see_writes_and_respect_the_write_key_budget() {
+    use std::ops::ControlFlow;
+
+    let scratch = Scratch::new("stream-small-write-budget");
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [9; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    let db = RelationalDatabase::create(
+        scratch.0.join("tree.pin"),
+        scratch.0.join("pages.pin"),
+        512,
+        start,
+        TransactionConfig {
+            max_write_keys: 4,
+            ..TransactionConfig::default()
+        },
+    )
+    .unwrap();
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    for id in 1..=8 {
+        run(
+            &mut session,
+            &format!("INSERT INTO accounts (id) VALUES ({id})"),
+        );
+    }
+
+    run(&mut session, "BEGIN");
+    run(&mut session, "DELETE FROM accounts WHERE id = 2");
+    run(&mut session, "INSERT INTO accounts (id) VALUES (9)");
+    let query = "SELECT id FROM accounts WHERE id >= 2";
+    let mut statement = session.prepare(query).unwrap();
+    let mut selected = Vec::new();
+    let count = session
+        .visit_prepared(&mut statement, &[], 1024, |_, row| {
+            selected.push(int(&row[0]));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(count, 7);
+    assert_eq!(selected, [3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(ids(run(&mut session, query)), selected);
+
+    let mut independent = Session::new(&db);
+    assert_eq!(ids(run(&mut independent, query)), [2, 3, 4, 5, 6, 7, 8]);
+    run(&mut session, "ROLLBACK");
+    assert_eq!(ids(run(&mut session, query)), [2, 3, 4, 5, 6, 7, 8]);
+    drop(independent);
+    drop(session);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn streaming_budget_checks_concatenation_and_the_combined_row() {
+    use std::{mem::size_of, ops::ControlFlow};
+
+    let scratch = Scratch::new("stream-memory");
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name) VALUES (1, 'abcd')",
+    );
+    let mut statement = session
+        .prepare("SELECT name || name, name FROM accounts")
+        .unwrap();
+    for bytes in [size_of::<Value>() * 2 + 6, size_of::<Value>() * 2 + 10] {
+        assert_eq!(
+            session
+                .visit_prepared(&mut statement, &[], bytes, |_, _| panic!(
+                    "over-budget row delivered"
+                ))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded,
+        );
+    }
+    assert_eq!(
+        session
+            .visit_prepared(
+                &mut statement,
+                &[],
+                size_of::<Value>() * 2 + 12,
+                |_, row| {
+                    assert_eq!(
+                        row,
+                        [Value::Text("abcdabcd".into()), Value::Text("abcd".into())]
+                    );
+                    ControlFlow::Continue(())
+                }
+            )
+            .unwrap(),
+        1,
+    );
+    drop(session);
+    db.shutdown().unwrap();
+}

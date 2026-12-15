@@ -56,6 +56,11 @@ impl RelationalWrite<'_> {
         self.identity
     }
 
+    /// Largest page of rows that a transactional range read can request.
+    pub fn range_page_limit(&self) -> usize {
+        self.config.max_write_keys
+    }
+
     fn tx(&self) -> &WriteTransaction {
         match &self.handle {
             WriteHandle::Owned(tx) => tx,

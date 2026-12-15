@@ -12,6 +12,7 @@
 //! * `relational_typed`: `RelationalDatabase` typed API, one transaction per operation.
 //! * `sql_unprepared`: `Session::execute` with the SQL text built per operation.
 //! * `sql_prepared`: `Session::prepare` once, then `execute_prepared` per operation.
+//! * `sql_visit`: the prepared range consumed through `Session::visit_prepared` (range only).
 //!
 //! Every operation checks the row it returned (identity and values). Read checks run inside the
 //! timed loop. Write checks read the row back after the timed section.
@@ -23,8 +24,8 @@
 //! output with the CSVs. See `docs/SQL_BENCHMARKS.md`.
 
 use std::{
-    cell::Cell, env, error::Error, fs, ops::Bound, path::PathBuf, process::Command, time::Instant,
-    time::SystemTime, time::UNIX_EPOCH,
+    cell::Cell, env, error::Error, fs, ops::Bound, ops::ControlFlow, path::PathBuf,
+    process::Command, time::Instant, time::SystemTime, time::UNIX_EPOCH,
 };
 
 use std::collections::BTreeMap;
@@ -41,6 +42,8 @@ use pinsql::{QueryResult, Session};
 type BenchResult<T> = Result<T, Box<dyn Error>>;
 
 const READ_SPAN: u64 = 32;
+/// Row budget for `sql_visit`: three value slots plus a short name.
+const VISIT_ROW_BYTES: usize = 4096;
 const BASE_OPS: usize = 10_000;
 const BASE_UPDATE_OPS: usize = 300;
 const DEFAULT_ROWS: u64 = 100_000;
@@ -734,6 +737,7 @@ fn run_sql(
     };
 
     let (mut point, mut range, mut update) = (Vec::new(), Vec::new(), Vec::new());
+    let mut visit = Vec::new();
     for trial in 0..config.trials {
         let ids = trial_ids(0x1000 + trial as u64, rows, config.read_ops);
         let mut latencies = time_ops(ids.len(), |index| {
@@ -782,6 +786,49 @@ fn run_sql(
             starts.len(),
             summarize(&mut latencies),
         );
+
+        // The same prepared range, consumed through the streaming row visitor.
+        if let Some(statement) = range_statement.as_mut() {
+            let mut latencies = time_ops(starts.len(), |index| {
+                let start = starts[index];
+                let mut next = start;
+                let mut failure = None;
+                let count = session.visit_prepared(
+                    statement,
+                    &[
+                        Value::Int64(i64::try_from(start)?),
+                        Value::Int64(i64::try_from(start + READ_SPAN)?),
+                    ],
+                    VISIT_ROW_BYTES,
+                    |_, row| match check_typed(next, row, balance_of(next)) {
+                        Ok(()) => {
+                            next += 1;
+                            ControlFlow::Continue(())
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            ControlFlow::Break(())
+                        }
+                    },
+                )?;
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                if count != READ_SPAN {
+                    return Err(format!("visited {count} rows, expected {READ_SPAN}").into());
+                }
+                Ok(())
+            })?;
+            record(
+                &mut visit,
+                "range_read",
+                "sql_visit",
+                trial,
+                rows,
+                starts.len(),
+                summarize(&mut latencies),
+            );
+        }
     }
     results.push((
         "point_read".into(),
@@ -797,6 +844,15 @@ fn run_sql(
         config.read_ops,
         range,
     ));
+    if !visit.is_empty() {
+        results.push((
+            "range_read".into(),
+            "sql_visit".into(),
+            rows,
+            config.read_ops,
+            visit,
+        ));
+    }
 
     for trial in 0..config.trials {
         let ids = trial_ids(0x3000 + trial as u64, rows, config.update_ops);

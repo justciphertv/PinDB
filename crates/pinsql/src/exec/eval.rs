@@ -10,7 +10,7 @@
 
 use std::cmp::Ordering;
 
-use pincore::relational::{DataType, Value};
+use pincore::relational::{DataType, Value, ValueRef};
 
 use crate::ast::BinaryOp;
 use crate::binder::{BoundExpr, BoundExprKind, SqlType};
@@ -19,31 +19,56 @@ use crate::{Error, ErrorKind, Result, Span};
 /// Evaluates `expr` against `row` (the columns of the input row, empty where no row exists) and
 /// the parameter values.
 pub(crate) fn eval(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Value> {
+    eval_from(
+        expr,
+        &|position| Ok(row.get(position).map(Value::as_ref)),
+        params,
+        usize::MAX,
+    )
+}
+
+pub(super) fn eval_from<'row>(
+    expr: &BoundExpr,
+    column: &impl Fn(usize) -> Result<Option<ValueRef<'row>>>,
+    params: &[Value],
+    max_payload: usize,
+) -> Result<Value> {
     match &expr.kind {
-        BoundExprKind::Literal(value) => Ok(value.clone()),
-        BoundExprKind::Parameter(index) => parameter(expr, *index, params),
-        BoundExprKind::Column(position) => row.get(*position).cloned().ok_or_else(|| {
-            internal(
-                expr.span,
-                format!("column {position} is outside the input row"),
-            )
-        }),
+        BoundExprKind::Literal(value) => own_value(value.as_ref(), max_payload, expr.span),
+        BoundExprKind::Parameter(index) => parameter(expr, *index, params, max_payload),
+        BoundExprKind::Column(position) => {
+            let value = column(*position)?.ok_or_else(|| {
+                internal(
+                    expr.span,
+                    format!("column {position} is outside the input row"),
+                )
+            })?;
+            own_value(value, max_payload, expr.span)
+        }
         BoundExprKind::Not(inner) => {
-            let value = eval(inner, row, params)?;
+            let value = eval_from(inner, column, params, max_payload)?;
             Ok(from_truth(truth(&value, inner.span)?.map(|b| !b)))
         }
-        BoundExprKind::Negate(inner) => negate(expr, eval(inner, row, params)?, inner.span),
-        BoundExprKind::Widen(inner) => widen(expr, eval(inner, row, params)?, inner.span),
+        BoundExprKind::Negate(inner) => negate(
+            expr,
+            eval_from(inner, column, params, max_payload)?,
+            inner.span,
+        ),
+        BoundExprKind::Widen(inner) => widen(
+            expr,
+            eval_from(inner, column, params, max_payload)?,
+            inner.span,
+        ),
         BoundExprKind::IsNull { operand, negated } => {
-            let value = eval(operand, row, params)?;
+            let value = eval_from(operand, column, params, max_payload)?;
             let is_null = matches!(value, Value::Null);
             Ok(Value::Boolean(is_null != *negated))
         }
         BoundExprKind::Binary { op, left, right } => {
             // Both operands are evaluated before the operator applies.
-            let l = eval(left, row, params)?;
-            let r = eval(right, row, params)?;
-            binary(expr, *op, &l, &r, left.span.to(right.span))
+            let l = eval_from(left, column, params, max_payload)?;
+            let r = eval_from(right, column, params, max_payload)?;
+            binary(expr, *op, &l, &r, left.span.to(right.span), max_payload)
         }
     }
 }
@@ -54,7 +79,7 @@ pub(crate) fn passes(predicate: &BoundExpr, row: &[Value], params: &[Value]) -> 
     Ok(truth(&value, predicate.span)? == Some(true))
 }
 
-fn parameter(expr: &BoundExpr, index: u32, params: &[Value]) -> Result<Value> {
+fn parameter(expr: &BoundExpr, index: u32, params: &[Value], max_payload: usize) -> Result<Value> {
     let value = params.get(index as usize).ok_or_else(|| {
         Error::at(
             ErrorKind::Parameter,
@@ -73,8 +98,31 @@ fn parameter(expr: &BoundExpr, index: u32, params: &[Value]) -> Result<Value> {
                 .cast_integer(target)
                 .map_err(|_| overflow(expr.span, "parameter does not fit its type"))
         }
-        (value, _) => Ok(value.clone()),
+        (value, _) => own_value(value.as_ref(), max_payload, expr.span),
     }
+}
+
+pub(super) fn payload_size(value: ValueRef<'_>) -> usize {
+    match value {
+        ValueRef::Text(text) => text.len(),
+        ValueRef::Blob(bytes) => bytes.len(),
+        _ => 0,
+    }
+}
+
+fn own_value(value: ValueRef<'_>, max_payload: usize, span: Span) -> Result<Value> {
+    if payload_size(value) > max_payload {
+        return Err(memory_limit(span));
+    }
+    Ok(value.to_owned())
+}
+
+fn memory_limit(span: Span) -> Error {
+    Error::at(
+        ErrorKind::LimitExceeded,
+        span,
+        "expression exceeds query value memory limit",
+    )
 }
 
 fn negate(expr: &BoundExpr, value: Value, operand: Span) -> Result<Value> {
@@ -108,7 +156,14 @@ fn widen(expr: &BoundExpr, value: Value, operand: Span) -> Result<Value> {
     })
 }
 
-fn binary(expr: &BoundExpr, op: BinaryOp, l: &Value, r: &Value, span: Span) -> Result<Value> {
+fn binary(
+    expr: &BoundExpr,
+    op: BinaryOp,
+    l: &Value,
+    r: &Value,
+    span: Span,
+    max_payload: usize,
+) -> Result<Value> {
     match op {
         BinaryOp::And => Ok(from_truth(logical_and(truth(l, span)?, truth(r, span)?))),
         BinaryOp::Or => Ok(from_truth(logical_or(truth(l, span)?, truth(r, span)?))),
@@ -127,10 +182,26 @@ fn binary(expr: &BoundExpr, op: BinaryOp, l: &Value, r: &Value, span: Span) -> R
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
                 return Ok(Value::Null);
             }
+            let size = payload_size(l.as_ref())
+                .checked_add(payload_size(r.as_ref()))
+                .filter(|&size| size <= max_payload)
+                .ok_or_else(|| memory_limit(span))?;
             match (l, r) {
-                (Value::Text(a), Value::Text(b)) => Ok(Value::Text(format!("{a}{b}"))),
+                (Value::Text(a), Value::Text(b)) => {
+                    let mut joined = String::new();
+                    joined
+                        .try_reserve_exact(size)
+                        .map_err(|_| memory_limit(span))?;
+                    joined.push_str(a);
+                    joined.push_str(b);
+                    Ok(Value::Text(joined))
+                }
                 (Value::Blob(a), Value::Blob(b)) => {
-                    let mut joined = a.clone();
+                    let mut joined = Vec::new();
+                    joined
+                        .try_reserve_exact(size)
+                        .map_err(|_| memory_limit(span))?;
+                    joined.extend_from_slice(a);
                     joined.extend_from_slice(b);
                     Ok(Value::Blob(joined))
                 }
@@ -147,7 +218,7 @@ fn binary(expr: &BoundExpr, op: BinaryOp, l: &Value, r: &Value, span: Span) -> R
 }
 
 /// The three-valued truth of a value: `None` for NULL. Anything but a Boolean is an error.
-fn truth(value: &Value, span: Span) -> Result<Option<bool>> {
+pub(super) fn truth(value: &Value, span: Span) -> Result<Option<bool>> {
     match value {
         Value::Null => Ok(None),
         Value::Boolean(b) => Ok(Some(*b)),

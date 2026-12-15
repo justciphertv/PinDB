@@ -5,7 +5,7 @@
 //! `UPDATE` or `DELETE` holds every target row before it writes anything (the Halloween rule).
 //! Access paths are evaluated once per call, before the scan.
 
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use pincore::relational::{RelationalWrite, Value};
 
@@ -13,7 +13,7 @@ use crate::binder::{BoundExpr, BoundTableRef};
 use crate::exec::QueryResult;
 use crate::exec::dml;
 use crate::exec::eval::{eval, passes};
-use crate::exec::store::Store;
+use crate::exec::store::{ScanRow, Store};
 use crate::plan::{AccessPath, KeyBound, PlanNode};
 use crate::prepared::ResultColumn;
 use crate::{Error, ErrorKind, Result};
@@ -153,33 +153,53 @@ fn scan<S: Store + ?Sized>(
     access: &AccessPath,
     params: &[Value],
 ) -> Result<Vec<Vec<Value>>> {
-    Ok(match access {
-        AccessPath::PointLookup { key } => match key_values(key, params)? {
-            Some(key) => store.get(table, &key)?.into_iter().collect(),
-            None => Vec::new(),
-        },
-        AccessPath::PrefixRange { prefix } => match key_values(prefix, params)? {
-            Some(prefix) => {
-                let slice = prefix.as_slice();
-                store.scan(table, Bound::Included(slice), Bound::Included(slice))?
+    let mut rows = Vec::new();
+    visit_scan(store, table, access, params, &mut |row| {
+        rows.push(row.into_owned()?);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(rows)
+}
+
+pub(super) fn visit_scan<S: Store + ?Sized>(
+    store: &mut S,
+    table: &BoundTableRef,
+    access: &AccessPath,
+    params: &[Value],
+    visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    match access {
+        AccessPath::PointLookup { key } => {
+            if let Some(key) = key_values(key, params)?
+                && let Some(row) = store.get(table, &key)?
+            {
+                let _ = visit(ScanRow::Owned(row))?;
             }
-            None => Vec::new(),
-        },
+        }
+        AccessPath::PrefixRange { prefix } => {
+            if let Some(prefix) = key_values(prefix, params)? {
+                let slice = prefix.as_slice();
+                store.visit_range(table, Bound::Included(slice), Bound::Included(slice), visit)?;
+            }
+        }
         AccessPath::Range { lower, upper } => {
             let lower = key_bound(lower.as_ref(), params)?;
             let upper = key_bound(upper.as_ref(), params)?;
-            match (lower, upper) {
-                (Some(lower), Some(upper)) => {
-                    store.scan(table, bound(&lower.0, lower.1), bound(&upper.0, upper.1))?
-                }
-                // A NULL bound matches no rows, on either side.
-                _ => Vec::new(),
+            // A NULL bound matches no rows, on either side.
+            if let (Some(lower), Some(upper)) = (lower, upper) {
+                store.visit_range(
+                    table,
+                    bound(&lower.0, lower.1),
+                    bound(&upper.0, upper.1),
+                    visit,
+                )?;
             }
         }
         AccessPath::FullScan => {
-            store.scan(table, Bound::Included(EMPTY), Bound::Included(EMPTY))?
+            store.visit_range(table, Bound::Included(EMPTY), Bound::Included(EMPTY), visit)?;
         }
-    })
+    }
+    Ok(())
 }
 
 /// Evaluates a key tuple. `None` when any component is NULL: a comparison with NULL matches no
@@ -217,7 +237,7 @@ fn bound(values: &[Value], inclusive: bool) -> Bound<&[Value]> {
 }
 
 /// A non-negative `LIMIT` or `OFFSET` count.
-fn row_count(expr: &BoundExpr, params: &[Value]) -> Result<u64> {
+pub(super) fn row_count(expr: &BoundExpr, params: &[Value]) -> Result<u64> {
     match eval(expr, EMPTY, params)? {
         Value::UInt64(count) => Ok(count),
         Value::Null => Err(Error::at(
