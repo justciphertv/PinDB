@@ -41,7 +41,7 @@ const OPS: usize = 10_000;
 const TRIALS: usize = 5;
 const ROW_BYTES: usize = 4096;
 
-fn starts(seed: u64) -> Vec<u64> {
+pub(crate) fn starts(seed: u64) -> Vec<u64> {
     let mut state = seed;
     (0..OPS)
         .map(|_| {
@@ -82,14 +82,17 @@ fn check_owned(id: u64, row: &[Value]) -> BenchResult<()> {
     }
 }
 
-struct Sample {
-    mean: f64,
-    p50: u64,
-    allocs: f64,
-    bytes: f64,
+pub(crate) struct Sample {
+    pub(crate) mean: f64,
+    pub(crate) p50: u64,
+    pub(crate) allocs: f64,
+    pub(crate) bytes: f64,
 }
 
-fn measure(starts: &[u64], mut op: impl FnMut(u64) -> BenchResult<()>) -> BenchResult<Sample> {
+pub(crate) fn measure(
+    starts: &[u64],
+    mut op: impl FnMut(u64) -> BenchResult<()>,
+) -> BenchResult<Sample> {
     for &start in &starts[..starts.len().min(500)] {
         op(start)?;
     }

@@ -4,11 +4,12 @@
 //! Profiling harness for PinDB. Not a benchmark of record: the counting allocator adds a few
 //! nanoseconds per allocation, so compare its numbers with each other, not with `sqlbench`.
 //!
-//! Usage: `pinprofile rows` or `pinprofile memory`. The work directory must come from `PINBENCH_WORK_DIR`; each run
+//! Usage: `pinprofile rows`, `pinprofile memory` or `pinprofile frontend`. The work directory must come from `PINBENCH_WORK_DIR`; each run
 //! creates and removes its own subdirectory there.
 
 mod alloc;
 mod fixture;
+mod frontend;
 mod memory;
 mod rows;
 
@@ -37,7 +38,8 @@ fn main() -> BenchResult<()> {
     let outcome = match command.as_str() {
         "rows" => rows::run(&scratch),
         "memory" => memory::run(&scratch),
-        _ => Err("usage: pinprofile rows|memory".into()),
+        "frontend" => frontend::run(&scratch),
+        _ => Err("usage: pinprofile rows|memory|frontend".into()),
     };
     let _ = fs::remove_dir_all(&scratch);
     outcome

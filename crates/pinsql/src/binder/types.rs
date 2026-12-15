@@ -3,7 +3,7 @@
 
 //! Output of the binder: resolved tables, typed expressions and bound statements.
 
-use std::{ptr, sync::Arc};
+use std::{cell::RefCell, ptr, sync::Arc};
 
 use pincore::relational::{Column, DataType, Table, TableDefinition, TableId, Value, ValueRef};
 
@@ -192,24 +192,29 @@ impl BoundColumn {
     }
 }
 
+/// Bound tables remembered per thread by [`BoundTableRef::from_descriptor`].
+const BOUND_MEMO: usize = 8;
+
 /// A table resolved in a catalog snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundTableRef {
     pub schema: String,
     pub name: String,
     pub stamp: SchemaStamp,
-    pub columns: Vec<BoundColumn>,
-    pub primary_key: Vec<usize>,
+    /// Shared so that cloning a bound table (once per bind of a cached descriptor) does not copy
+    /// the column list.
+    pub columns: Arc<[BoundColumn]>,
+    pub primary_key: Arc<[usize]>,
 }
 
 impl BoundTableRef {
     pub fn new(schema: &str, name: &str, id: ObjectId, definition: &TableDefinition) -> Self {
-        let columns: Vec<BoundColumn> = definition
+        let columns: Arc<[BoundColumn]> = definition
             .columns()
             .iter()
             .map(BoundColumn::from_column)
             .collect();
-        let primary_key = definition.primary_key().to_vec();
+        let primary_key: Arc<[usize]> = definition.primary_key().into();
         let stamp = SchemaStamp::new(id, name, &columns, &primary_key);
         Self {
             schema: schema.to_owned(),
@@ -220,7 +225,24 @@ impl BoundTableRef {
         }
     }
 
+    /// The bound form of a storage descriptor. Descriptors are immutable and shared through the
+    /// storage descriptor cache, so the result is memoized per descriptor: each thread keeps the
+    /// last [`BOUND_MEMO`] results. An entry holds its descriptor's `Arc`, so the allocation it is
+    /// keyed by cannot be freed and reused while the entry exists, and a pointer match means the
+    /// same descriptor, whose bound form is always the same.
     pub(crate) fn from_descriptor(schema: &str, table: &Arc<Table>) -> Self {
+        thread_local! {
+            static MEMO: RefCell<Vec<BoundTableRef>> = const { RefCell::new(Vec::new()) };
+        }
+        let hit = MEMO.with(|memo| {
+            let memo = memo.try_borrow().ok()?;
+            memo.iter()
+                .find(|bound| bound.schema == schema && bound.stamp.shares_descriptor(table))
+                .cloned()
+        });
+        if let Some(bound) = hit {
+            return bound;
+        }
         let mut bound = Self::new(
             schema,
             table.name(),
@@ -228,6 +250,14 @@ impl BoundTableRef {
             table.layout().definition(),
         );
         bound.stamp.descriptor = Some(Arc::clone(table));
+        MEMO.with(|memo| {
+            if let Ok(mut memo) = memo.try_borrow_mut() {
+                if memo.len() == BOUND_MEMO {
+                    memo.remove(0);
+                }
+                memo.push(bound.clone());
+            }
+        });
         bound
     }
 

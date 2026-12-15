@@ -1648,3 +1648,42 @@ fn borrowed_visits_enforce_the_row_budget_and_reject_non_select() {
     drop(session);
     db.shutdown().unwrap();
 }
+
+#[test]
+fn repeated_unprepared_binds_follow_schema_changes() {
+    let scratch = Scratch::new("bind-memo");
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name) VALUES (1, 'a')",
+    );
+    run(
+        &mut session,
+        "CREATE TABLE other (k BIGINT PRIMARY KEY, v TEXT)",
+    );
+    run(&mut session, "INSERT INTO other (k, v) VALUES (7, 'x')");
+    for _ in 0..3 {
+        assert_eq!(rows(run(&mut session, "SELECT * FROM accounts")).len(), 1);
+        assert_eq!(rows(run(&mut session, "SELECT * FROM other"))[0].len(), 2);
+    }
+    let before = rows(run(&mut session, "SELECT * FROM accounts"))[0].len();
+    run(&mut session, "DROP TABLE accounts");
+    run(
+        &mut session,
+        "CREATE TABLE accounts (id BIGINT PRIMARY KEY)",
+    );
+    run(&mut session, "INSERT INTO accounts (id) VALUES (5)");
+    assert_eq!(
+        rows(run(&mut session, "SELECT * FROM accounts")),
+        [[Value::Int64(5)]]
+    );
+    assert!(before > 1);
+    assert_eq!(
+        fail(&mut session, "SELECT name FROM accounts").kind(),
+        ErrorKind::UnknownColumn
+    );
+    drop(session);
+    db.shutdown().unwrap();
+}

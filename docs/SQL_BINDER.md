@@ -27,3 +27,15 @@ those stamps forward. A prepared statement checks the executing transaction's ca
 rebuild its plan from the stored AST.
 
 [Typing and NULL rules](SQL_SEMANTICS.md) · [Prepared statement revalidation](PREPARED_STATEMENTS.md)
+
+## Bound-table memo
+
+`Session::execute` binds every statement afresh, and binding resolves each table into a
+`BoundTableRef` (column list, primary key and the schema fingerprint used for revalidation).
+Storage descriptors are immutable `Arc<Table>` values shared through the descriptor cache, so
+`BoundTableRef::from_descriptor` memoizes its result per descriptor in a small per-thread list
+(8 entries). An entry holds its descriptor's `Arc`, so a pointer match always means the same
+descriptor and therefore the same bound form. A schema change produces a new descriptor and
+misses the memo. The column list and primary key are `Arc` slices, so a hit copies only the
+schema and table names. On the unprepared point read this took bind from 22 to 12 allocations
+([profile](../benchmarks/raw/sql-frontend/)).

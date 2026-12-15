@@ -1392,5 +1392,5 @@ fn select_binds_the_table_and_column_positions() {
     let select = select_of(&statement);
     assert_eq!(select.projection[0].expr.kind, BoundExprKind::Column(9));
     assert_eq!(expr_type(&select.projection[0].expr), DataType::Float64);
-    assert_eq!(select.table.primary_key, [0]);
+    assert_eq!(*select.table.primary_key, [0]);
 }

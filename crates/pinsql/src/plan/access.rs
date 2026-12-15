@@ -138,7 +138,7 @@ pub(super) fn choose(
         .map(|conjunct| comparison(conjunct, table))
         .collect();
     let mut used = vec![false; conjuncts.len()];
-    let key = table.primary_key.as_slice();
+    let key = &*table.primary_key;
 
     // Equalities on the leading key columns, in key order.
     let mut prefix: Vec<BoundExpr> = Vec::new();
