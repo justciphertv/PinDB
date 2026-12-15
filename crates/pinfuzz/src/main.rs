@@ -23,7 +23,7 @@ use std::{
     process::ExitCode,
     sync::{
         Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -52,12 +52,13 @@ struct Options {
 struct Current {
     target: &'static str,
     input: Vec<u8>,
+    started: Instant,
+    number: u64,
+    seed: u64,
 }
 
 static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
-/// Nanoseconds since `epoch()` at which the running case started, plus one.
-/// Zero means no case is running.
-static ACTIVE_SINCE: AtomicU64 = AtomicU64::new(0);
+static CASE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OUT_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Panic message and location, filled by the panic hook.
 static LAST_PANIC: Mutex<Option<(String, String)>> = Mutex::new(None);
@@ -74,15 +75,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
-}
-
-fn now_nanos() -> u64 {
-    u64::try_from(epoch().elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn main() -> ExitCode {
@@ -221,7 +213,7 @@ fn install_panic_hook() {
             || "unknown".to_owned(),
             |at| format!("{}:{}", at.file(), at.line()),
         );
-        if ACTIVE_SINCE.load(Ordering::Acquire) == 0 {
+        if !CASE_ACTIVE.load(Ordering::Acquire) {
             // Outside a case the panic is a harness bug, so report it directly.
             eprintln!("pinfuzz: panic outside a fuzz case at {location}: {message}");
         }
@@ -235,22 +227,60 @@ fn start_watchdog() {
     thread::spawn(|| {
         loop {
             thread::sleep(Duration::from_millis(50));
-            let since = ACTIVE_SINCE.load(Ordering::Acquire);
-            if since == 0 {
+            if !CASE_ACTIVE.load(Ordering::Acquire) {
                 continue;
             }
-            let elapsed = now_nanos().saturating_sub(since - 1);
-            if elapsed > u64::try_from(HANG_LIMIT.as_nanos()).unwrap_or(u64::MAX) {
-                let current = lock(&CURRENT).take();
-                if let (Some(current), Some(out)) = (current, OUT_DIR.get()) {
-                    let detail = format!("case exceeded {} s\n", HANG_LIMIT.as_secs_f64());
-                    let _ = save(out, current.target, "hang", &current.input, &detail);
-                    eprintln!("pinfuzz: {} hung; input saved", current.target);
+            let finding = {
+                let mut slot = lock(&CURRENT);
+                take_overdue(&mut slot, &CASE_ACTIVE, Instant::now()).map(|(current, elapsed)| {
+                    let detail = timeout_detail(&current, elapsed, "still running");
+                    (current, detail)
+                })
+            };
+            if let (Some((current, detail)), Some(out)) = (finding, OUT_DIR.get()) {
+                match save(out, current.target, "hang", &current.input, &detail) {
+                    Ok(path) => eprintln!(
+                        "pinfuzz: {} timed out: {detail}{}",
+                        current.target,
+                        path.display()
+                    ),
+                    Err(error) => eprintln!(
+                        "pinfuzz: {} timed out: {detail}saving input failed: {error}",
+                        current.target
+                    ),
                 }
                 std::process::exit(3);
             }
         }
     });
+}
+
+fn take_overdue(
+    slot: &mut Option<Current>,
+    active: &AtomicBool,
+    now: Instant,
+) -> Option<(Current, Duration)> {
+    let elapsed = now.saturating_duration_since(slot.as_ref()?.started);
+    if elapsed > HANG_LIMIT && active.load(Ordering::Acquire) {
+        return slot.take().map(|current| (current, elapsed));
+    }
+    None
+}
+
+fn timeout_detail(current: &Current, elapsed: Duration, outcome: &str) -> String {
+    let mut detail = format!(
+        "case {} (seed {}) {outcome} after {:.3} s (deadline {:.3} s)\n",
+        current.number,
+        current.seed,
+        elapsed.as_secs_f64(),
+        HANG_LIMIT.as_secs_f64()
+    );
+    if current.target == "sql_exec" {
+        detail.push_str("last SQL execution phase: ");
+        detail.push_str(sql::exec_phase());
+        detail.push('\n');
+    }
+    detail
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -392,14 +422,26 @@ fn run_case(
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         fs::write(directory.join("pending.bin"), input).map_err(|error| error.to_string())?;
     }
-    *lock(&CURRENT) = Some(Current {
-        target: name,
-        input: input.to_vec(),
-    });
+    let captured = input.to_vec();
     let base = alloc::begin_case();
-    ACTIVE_SINCE.store(now_nanos() + 1, Ordering::Release);
+    let started = Instant::now();
+    {
+        let mut current = lock(&CURRENT);
+        if name == "sql_exec" {
+            sql::schedule_exec_case();
+        }
+        *current = Some(Current {
+            target: name,
+            input: captured,
+            started,
+            number: stats.executions + 1,
+            seed: options.seed,
+        });
+        CASE_ACTIVE.store(true, Ordering::Release);
+    }
     let result = panic::catch_unwind(AssertUnwindSafe(|| target(input)));
-    ACTIVE_SINCE.store(0, Ordering::Release);
+    let elapsed = started.elapsed();
+    CASE_ACTIVE.store(false, Ordering::Release);
     stats.peak = stats.peak.max(alloc::peak_since(base));
     stats.executions += 1;
     let excess = alloc::take_excess();
@@ -429,5 +471,62 @@ fn run_case(
             }
         }
     }
+    if elapsed > HANG_LIMIT {
+        let mut slot = lock(&CURRENT);
+        // A watchdog that already took the case owns its reporting.
+        if let Some(current) = slot.take() {
+            let detail = timeout_detail(&current, elapsed, "finished");
+            let path = save(&options.out, name, "overrun", input, &detail)
+                .map_err(|error| format!("{detail}saving input failed: {error}"))?;
+            return Err(format!("{name}: {detail}input saved to {}", path.display()));
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    fn probe(started: Instant, number: u64) -> Option<Current> {
+        Some(Current {
+            target: "sql_exec",
+            input: vec![number as u8],
+            started,
+            number,
+            seed: 20261213,
+        })
+    }
+
+    #[test]
+    fn watchdog_deadline_follows_the_case_after_rollover() {
+        let first_started = Instant::now();
+        let now = first_started + Duration::from_secs(3);
+        let mut current = probe(now - Duration::from_millis(10), 2);
+        let active = AtomicBool::new(true);
+        assert!(take_overdue(&mut current, &active, now).is_none());
+        assert_eq!(current.unwrap().number, 2);
+    }
+
+    #[test]
+    fn watchdog_reports_and_owns_an_active_overdue_case() {
+        let started = Instant::now();
+        let mut current = probe(started, 1);
+        let active = AtomicBool::new(true);
+        let now = started + HANG_LIMIT + Duration::from_millis(1);
+        let (case, elapsed) = take_overdue(&mut current, &active, now).unwrap();
+        assert_eq!(case.input, [1]);
+        assert_eq!(elapsed, HANG_LIMIT + Duration::from_millis(1));
+        assert!(take_overdue(&mut current, &active, now).is_none());
+    }
+
+    #[test]
+    fn watchdog_leaves_completed_cases_for_the_runner() {
+        let started = Instant::now();
+        let now = started + HANG_LIMIT + Duration::from_millis(1);
+        let mut current = probe(started, 1);
+        let active = AtomicBool::new(false);
+        assert!(take_overdue(&mut current, &active, now).is_none());
+        assert_eq!(current.unwrap().number, 1);
+    }
 }

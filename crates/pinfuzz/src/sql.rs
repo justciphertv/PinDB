@@ -7,7 +7,15 @@
 //! over-limit allocation is a finding. `sql_exec` keeps its database in a per-process scratch
 //! directory under the run's `--out` directory and recreates it periodically.
 
-use std::{cell::RefCell, fs, path::PathBuf, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    fs,
+    path::PathBuf,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 use pincore::{
     database::TransactionConfig,
@@ -61,6 +69,47 @@ pub fn seeds() -> Vec<Vec<u8>> {
 }
 
 static SCRATCH_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static EXEC_PHASE: AtomicU8 = AtomicU8::new(0);
+
+#[repr(u8)]
+enum ExecPhase {
+    Scheduled,
+    Parse,
+    Close,
+    Remove,
+    Directory,
+    Create,
+    Seed,
+    Begin,
+    Execute,
+    Rollback,
+}
+
+impl ExecPhase {
+    fn enter(self) {
+        EXEC_PHASE.store(self as u8, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn schedule_exec_case() {
+    ExecPhase::Scheduled.enter();
+}
+
+pub(crate) fn exec_phase() -> &'static str {
+    match EXEC_PHASE.load(Ordering::Relaxed) {
+        n if n == ExecPhase::Scheduled as u8 => "scheduled",
+        n if n == ExecPhase::Parse as u8 => "lex and parse",
+        n if n == ExecPhase::Close as u8 => "close previous database",
+        n if n == ExecPhase::Remove as u8 => "remove previous database files",
+        n if n == ExecPhase::Directory as u8 => "prepare fixture directory",
+        n if n == ExecPhase::Create as u8 => "create and bootstrap fixture database",
+        n if n == ExecPhase::Seed as u8 => "commit fixture table definitions",
+        n if n == ExecPhase::Begin as u8 => "begin transaction",
+        n if n == ExecPhase::Execute as u8 => "run input statements",
+        n if n == ExecPhase::Rollback as u8 => "drop session",
+        _ => "unknown",
+    }
+}
 
 /// Sets the directory under which `sql_exec` creates its database. First call wins.
 pub fn set_scratch_root(root: PathBuf) {
@@ -207,7 +256,9 @@ thread_local! {
 
 impl ExecState {
     fn close(self) -> Result<(), String> {
+        ExecPhase::Close.enter();
         self.db.shutdown().map_err(|error| error.to_string())?;
+        ExecPhase::Remove.enter();
         fs::remove_dir_all(&self.directory)
             .map_err(|error| format!("{}: {error}", self.directory.display()))
     }
@@ -240,6 +291,7 @@ fn open_generation(generation: u64) -> Result<(PathBuf, RelationalDatabase), Str
     let directory = scratch_root()
         .join(format!("sql-exec-{}", std::process::id()))
         .join(format!("gen-{generation}"));
+    ExecPhase::Directory.enter();
     let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
     let start = WalStart {
@@ -252,6 +304,7 @@ fn open_generation(generation: u64) -> Result<(PathBuf, RelationalDatabase), Str
             commit_sequence: 1,
         },
     };
+    ExecPhase::Create.enter();
     let db = RelationalDatabase::create(
         directory.join("tree.pin"),
         directory.join("pages.pin"),
@@ -261,6 +314,7 @@ fn open_generation(generation: u64) -> Result<(PathBuf, RelationalDatabase), Str
     )
     .map_err(|error| error.to_string())?;
     {
+        ExecPhase::Seed.enter();
         let mut session = Session::with_limits(&db, LIMITS);
         for ddl in [
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT, balance BIGINT NOT NULL DEFAULT 0)",
@@ -275,6 +329,7 @@ fn open_generation(generation: u64) -> Result<(PathBuf, RelationalDatabase), Str
 }
 
 fn exec(input: &[u8]) {
+    ExecPhase::Parse.enter();
     let text = text_of(input);
     let Ok(statements) = parse_script(&text, &LIMITS) else {
         return;
@@ -303,9 +358,11 @@ fn exec(input: &[u8]) {
         state.cases += 1;
         let transactional = state.cases % AUTOCOMMIT_EVERY != 0;
         let mut session = Session::with_limits(&state.db, LIMITS);
+        ExecPhase::Begin.enter();
         if transactional {
             let _ = session.execute("BEGIN", &[]);
         }
+        ExecPhase::Execute.enter();
         let values = params();
         for statement in statements.iter().take(MAX_STATEMENTS) {
             if let Some(sql) = statement.statement.span().slice(&text) {
@@ -313,6 +370,46 @@ fn exec(input: &[u8]) {
             }
         }
         // Dropping the session rolls back an open transaction.
+        ExecPhase::Rollback.enter();
         drop(session);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pinsql::ErrorKind;
+
+    #[test]
+    fn saved_select_reaches_parameter_check_after_generation_rollover() {
+        let input = format!(
+            "SELECT id FROM accounts WHERE id > ? AND ? <= id--{}",
+            " 1".repeat(2_700)
+        );
+        let (directory, db) = open_generation(0).unwrap();
+        let old_directory = directory.clone();
+        EXEC.with(|cell| {
+            cell.replace(Some(ExecState {
+                generation: 0,
+                cases: RESET_EVERY,
+                directory,
+                db,
+            }));
+        });
+
+        exec(input.as_bytes());
+        assert!(!old_directory.exists());
+        EXEC.with(|cell| {
+            let state = cell.borrow();
+            let state = state.as_ref().unwrap();
+            assert_eq!((state.generation, state.cases), (1, 1));
+            let mut session = Session::with_limits(&state.db, LIMITS);
+            assert_eq!(
+                session.execute(&input, &params()).unwrap_err().kind(),
+                ErrorKind::Parameter,
+            );
+        });
+        finish_exec().unwrap();
+        assert!(!old_directory.parent().unwrap().exists());
+    }
 }

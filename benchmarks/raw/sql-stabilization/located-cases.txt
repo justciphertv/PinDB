@@ -1,0 +1,4 @@
+corpus 91
+hang-3f625b719fc44197.bin: loop_case=42915 accepted=1025 generation=4 generation_case=1 parse=2.2µs parameters=Ok([7])
+hang-997d0fb584ef498e.bin: loop_case=4145421 accepted=96513 generation=377 generation_case=1 parse=4.1µs parameters=Ok([2])
+matches (capped at 40): [1, 1]

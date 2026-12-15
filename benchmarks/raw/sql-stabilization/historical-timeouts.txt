@@ -1,0 +1,9 @@
+7b9cb5d baseline (hang-3f625b719fc44197):
+target: sql_exec
+bytes: 61
+case exceeded 2 s
+
+teardown candidate (hang-997d0fb584ef498e):
+target: sql_exec
+bytes: 5515
+case exceeded 2 s

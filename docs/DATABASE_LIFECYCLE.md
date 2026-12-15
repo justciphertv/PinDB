@@ -37,3 +37,5 @@ The Windows regression starts a child process, commits relational rows, stores t
 handle in TLS, and exits. The parent checks the status and reopens the files to verify the
 acknowledged rows. A second test varies handle drop order, leaves transactions alive after
 the last public handle, exercises conflict and maintenance, and verifies release and recovery.
+
+[Separate SQL execution watchdog investigation and device timing](FUZZING_REPORT.md)
