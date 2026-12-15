@@ -1,0 +1,2 @@
+"timestamp_utc","work_dir","drive","filesystem","model","bus","media","size_gib","free_gib","os","cpu"
+"2026-12-15T15:32:56.5709943Z","C:\Users\ciphe\AppData\Local\Temp\pindb-sqlite-cmp","C:","NTFS","INTEL SSDPEKNW010T8","NVMe","SSD","953","25.92","Microsoft Windows NT 10.0.26200.0","Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz"

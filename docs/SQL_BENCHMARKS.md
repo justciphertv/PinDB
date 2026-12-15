@@ -153,13 +153,59 @@ What the table shows, read with the caveats below:
   durable commit (about 67 ms p50 on this device). The numbers say the device is the bottleneck,
   not the SQL layer. Do not read differences in the update rows as engine differences.
 
+## SQLite comparison (2026-12-15)
+
+`benchmarks/sqlite-sqlbench.c` runs the same fixture, seeds, operation counts, row checks and CSV
+columns against SQLite, so its rows join with `sqlbench` rows on `(workload, rows, ops)`. SQLite is
+the Windows system library `winsqlite3` (3.43.2), opened with `journal_mode=WAL`,
+`synchronous=FULL`, `page_size=8192` and a 16 MiB cache, in autocommit mode. `sqlite_prepared`
+binds and resets statements prepared once. `sqlite_unprepared` prepares and finalizes the SQL text
+per operation. PinDB is commit fc7e7e1. Build and run:
+
+```sh
+gcc -O2 -std=c17 -Wall -Wextra -Werror -I<dir containing winsqlite/winsqlite3.h> \
+    benchmarks/sqlite-sqlbench.c "<Windows SDK>/Lib/<version>/um/x64/winsqlite3.lib" -o sqlite-sqlbench.exe
+PINBENCH_WORK_DIR=<dir on the measured volume> sqlite-sqlbench.exe --trials 3 --update-ops 300
+```
+
+Copy only `winsqlite3.h` into the include directory: the rest of the Windows SDK headers conflict
+with MinGW's. Three alternating PinDB/SQLite pairs ran on the NVMe drive (Intel SSDPEKNW010T8,
+i9-9900K) and one pair on the USB HDD with 100 updates per trial. Values are the median of the three
+NVMe runs, each itself a median over three trials of 10,000 reads or 300 updates (mean ns/op).
+
+| Workload | PinDB path | PinDB | SQLite path | SQLite | Ratio |
+|---|---|---:|---|---:|---|
+| point_read | sql_prepared | 3,257 ns | sqlite_prepared | 4,178 ns | PinDB 1.28x faster |
+| point_read | relational_typed | 2,220 ns | sqlite_prepared | 4,178 ns | PinDB 1.88x faster |
+| point_read | sql_unprepared | 8,352 ns | sqlite_unprepared | 7,311 ns | SQLite 1.14x faster |
+| range_read (32 rows) | sql_prepared | 19,654 ns | sqlite_prepared | 11,013 ns | SQLite 1.78x faster |
+| range_read (32 rows) | sql_visit | 15,097 ns | sqlite_prepared | 11,013 ns | SQLite 1.37x faster |
+| range_read (32 rows) | sql_unprepared | 24,904 ns | sqlite_unprepared | 15,377 ns | SQLite 1.62x faster |
+| update_one | sql_prepared | 1.53 ms | sqlite_prepared | 0.74 ms | SQLite 2.07x faster |
+| update_one | sql_unprepared | 1.62 ms | sqlite_unprepared | 0.79 ms | SQLite 2.05x faster |
+
+On the USB HDD, prepared updates took 78.9 ms (PinDB, p50 75.0 ms) against 35.5 ms (SQLite, p50
+33.5 ms). Reads on the HDD match NVMe within noise, because both fixtures are cache resident.
+
+- **Point reads:** the prepared fast path beats SQLite's prepared statement. Unprepared PinSQL
+  loses because parsing and binding cost more than SQLite's `prepare_v2`.
+- **Range reads:** SQLite is faster per row. PinSQL decodes each row into owned `Value`s, and the
+  owned path also collects a `Vec` of rows. The cheapest PinDB path (`sql_visit`) still pays about
+  3.6 µs more per 32-row range than SQLite. Per-row decoding is the next thing to profile.
+- **Updates:** a PinDB commit flushes twice (WAL, then journal), SQLite's WAL commit flushes once.
+  The roughly 2x gap on both devices matches that flush count, so the difference is commit
+  protocol, not SQL execution. Do not compare update rows across devices.
+
+Not measured: concurrency, cold caches, SQLite's own checkpoint cost during updates, and newer
+SQLite releases. Raw data: [sqlite-sqlbench](../benchmarks/raw/sqlite-sqlbench/).
+
 ## What these numbers do not show
 
 - **Device.** The update rows measure a durable commit on a USB hard drive. They say nothing about
   NVMe or other hardware. Read rows are CPU and cache bound and are much less sensitive to the device.
 - **Concurrency.** Every path is single-threaded. There is no contention, no group commit and no
   reader and writer mix.
-- **SQLite.** No SQLite comparison is in this run. The SQL paths are PinSQL only.
+- **SQLite.** The run above is PinSQL only. The SQLite comparison is in the next section.
 - **Cold cache.** The OS page cache is warm after fixture construction and the engine cache is not
   dropped, so reads measure buffer-pool and decoding cost, not disk reads.
 - **Fixture size and shape.** One table, 100,000 rows, dense integer keys, 32-row ranges. Larger

@@ -1,0 +1,22 @@
+# sqlbench (PinSQL Phase 11.9)
+# commit=fc7e7e1
+# os=windows arch=x86_64
+# work_dir=C:\Users\ciphe\AppData\Local\Temp\pindb-sqlite-cmp drive=C:
+# device=NVMe Intel SSDPEKNW010T8
+# cache_mib=16 rows=100000 trials=3 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,924.4,900,1600
+range_read,raw_autocommit,100000,10000,6547.7,6400,8900
+point_read,raw_read_txn,100000,10000,748.1,700,1200
+range_read,raw_read_txn,100000,10000,6492.6,6300,10400
+update_one,raw_autocommit,100000,300,1828292.0,1612400,8071500
+point_read,relational_typed,100000,10000,2188.4,2100,4000
+range_read,relational_typed,100000,10000,14009.0,13600,19400
+update_one,relational_typed,100000,300,1597636.3,1467700,3572900
+point_read,sql_unprepared,100000,10000,8352.2,8200,11400
+range_read,sql_unprepared,100000,10000,25146.3,24500,34500
+update_one,sql_unprepared,100000,300,1620243.0,1498100,3196400
+point_read,sql_prepared,100000,10000,3187.7,2800,7100
+range_read,sql_prepared,100000,10000,19090.5,18600,26600
+range_read,sql_visit,100000,10000,14497.7,14300,17800
+update_one,sql_prepared,100000,300,1519132.7,1438100,2405800

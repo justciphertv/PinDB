@@ -1,0 +1,13 @@
+# sqlite-sqlbench (SQLite counterpart of sqlbench)
+# sqlite=3.43.2 source_id=2023-10-10 12:14:04 4310099cce5a487035fa535dd3002c59ac7f1d1bec68d7cf317fd3e769484790
+# journal_mode=wal synchronous=full page_size=8192
+# work_dir=C:\Users\ciphe\AppData\Local\Temp\pindb-sqlite-cmp
+# device=NVMe Intel SSDPEKNW010T8
+# cache_mib=16 rows=100000 trials=3 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,sqlite_unprepared,100000,10000,7311.0,7200,9900
+range_read,sqlite_unprepared,100000,10000,15572.9,15200,21100
+update_one,sqlite_unprepared,100000,300,811592.3,730700,1713300
+point_read,sqlite_prepared,100000,10000,4271.6,4200,7200
+range_read,sqlite_prepared,100000,10000,11075.7,10800,14000
+update_one,sqlite_prepared,100000,300,739560.7,689800,1247900

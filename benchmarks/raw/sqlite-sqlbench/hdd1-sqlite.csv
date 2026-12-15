@@ -1,0 +1,13 @@
+# sqlite-sqlbench (SQLite counterpart of sqlbench)
+# sqlite=3.43.2 source_id=2023-10-10 12:14:04 4310099cce5a487035fa535dd3002c59ac7f1d1bec68d7cf317fd3e769484790
+# journal_mode=wal synchronous=full page_size=8192
+# work_dir=D:/pindb-build/bench
+# device=USB HDD Seagate ST12000DM0007
+# cache_mib=16 rows=100000 trials=3 read_ops=10000 update_ops=100
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,sqlite_unprepared,100000,10000,6052.7,5900,7900
+range_read,sqlite_unprepared,100000,10000,14101.5,13900,16200
+update_one,sqlite_unprepared,100000,100,34901870.0,33493800,41925000
+point_read,sqlite_prepared,100000,10000,3328.4,3300,4600
+range_read,sqlite_prepared,100000,10000,10103.9,9900,12000
+update_one,sqlite_prepared,100000,100,35494047.0,33522200,50248500
