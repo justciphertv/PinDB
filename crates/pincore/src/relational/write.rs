@@ -264,7 +264,7 @@ impl RelationalWrite<'_> {
         )?;
         let count = rows.len();
         if count == 0 {
-            self.tx_mut().delete(&marker)?;
+            self.tx_mut().delete_reserved(&marker)?;
         } else {
             self.tx_mut().apply(
                 rows.into_iter().map(|(key, _)| (key, None)).collect(),
@@ -340,6 +340,11 @@ impl WriteTable<'_> {
         self.with_row(key, |row| row.to_owned())
     }
 
+    /// Returns up to `limit` rows between two bounds in primary-key order, including this
+    /// transaction's uncommitted inserts, updates, and deletes.
+    ///
+    /// Bounds follow `ReadTable::scan`: each may name a full key or a leading prefix of its
+    /// primary-key columns, and an empty tuple is unbounded on its side.
     pub fn range(
         &self,
         lower: key::KeyBound<'_>,
@@ -358,6 +363,11 @@ impl WriteTable<'_> {
             .into_iter()
             .map(|(key, value)| self.table.layout.decode(&key, &value)?.to_owned())
             .collect()
+    }
+
+    /// Returns up to `limit` rows whose leading primary-key columns equal `values`.
+    pub fn range_prefix(&self, values: &[ValueRef<'_>], limit: usize) -> Result<Vec<Vec<Value>>> {
+        self.range(Bound::Included(values), Bound::Included(values), limit)
     }
 
     pub fn insert(&mut self, row: &[ValueRef<'_>]) -> Result<()> {

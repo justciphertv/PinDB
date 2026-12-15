@@ -26,7 +26,7 @@ Phase 10 is **accepted for engineering use** as the base for the Phase 11 SQL fr
 | Constraint enforcement | NOT NULL, primary key uniqueness, types, defaults and size limits implemented. UNIQUE, CHECK and foreign keys are future work, as documented | `CONSTRAINTS.md` |
 | Historical schema visibility | Implemented. Each snapshot decodes its own catalog; the descriptor cache is validated by exact bytes | `concurrent_ddl_and_dml_preserve_historical_schema`, descriptor cache tests |
 | Crash recovery | Implemented through the shared WAL, with modeled cuts | `relational_catalog_and_rows_recover_at_wal_and_publication_cuts` |
-| Storage-format compatibility | META, descriptor and row format bytes are checked; format 1 rows are always readable | `unsupported_catalog_version_and_corrupt_descriptor_are_explicit` plus new unknown-format tests |
+| Storage-format compatibility | META, descriptor and row format bytes are checked; format 1 rows are always readable | `damaged_catalog_records_are_reported_on_open` plus new unknown-format tests |
 
 ## Fixed during the audit
 
@@ -37,7 +37,7 @@ Phase 10 is **accepted for engineering use** as the base for the Phase 11 SQL fr
 
 1. **Composite-key prefix scans.** Scan bounds must be complete key tuples; a partial tuple returns `FieldCount`. A SQL planner can't serve `WHERE a = ?` on the leading column of a composite key with a range scan. This is the first Phase 11 task, ahead of the planner.
 2. **Interrupted bootstrap needs manual cleanup.** If the process crashes inside `RelationalDatabase::create` after the files exist but before the catalog commit, `create()` refuses the files and `open()` reports `RawDatabase`. No acknowledged data is involved. The crash matrix asserts this behavior and `CATALOG_ARCHITECTURE.md` documents it. A resumable bootstrap or an explicit repair entry point is planned.
-3. **The raw key-value API can write catalog keys.** A program can open the same files through the raw `Database` API and overwrite catalog records. Corrupt descriptors are reported on `open_table`, not silently misread. Reserved key prefixes should be restricted on the raw API before multi-API use is documented as supported.
+3. **Resolved: the raw key-value API cannot write relational keys.** On a relational database, raw `put`/`delete` return `DatabaseError::ReservedKey` for catalog tags 0-4 and row tag 0x20, and the META key is refused on every database; raw reads remain allowed. Covered by `raw_api_cannot_overwrite_catalog_records` and `reserved_keys_are_rejected_on_every_raw_write_method`.
 
 ## Minor items
 

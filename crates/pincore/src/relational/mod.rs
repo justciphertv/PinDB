@@ -13,6 +13,7 @@ mod key;
 mod row;
 mod types;
 mod write;
+pub(crate) use catalog::{META, is_reserved_key};
 pub use catalog::{SchemaId, Table};
 pub use database::{ReadTable, RelationalDatabase, RelationalRead, RowCursor};
 pub use key::{PrimaryKey, TableId};

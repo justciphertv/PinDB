@@ -2,6 +2,7 @@
 // Copyright © 2026 Hive Foundry LLC
 
 use super::*;
+use crate::relational::{Column, DataType, RelationalDatabase, TableDefinition, Value, ValueRef};
 use crate::{file_pages::tests::TempFile, wal::WalIdentity, wal_file::WalPosition};
 use std::ops::Bound::Unbounded;
 
@@ -872,4 +873,204 @@ fn check_keys_already_in_the_overlay_are_charged_bytes_once() {
     )
     .unwrap();
     assert!(matches!(tx.put(b"x", b""), Err(DatabaseError::WriteLimit)));
+}
+
+/// Creates a relational database, closes it, and reopens the files through the raw API.
+fn raw_handle_on_relational(main: &TempFile, wal: &TempFile, start: WalStart) -> Database {
+    let config = TransactionConfig::default();
+    RelationalDatabase::create(&main.path, &wal.path, 256, start, config)
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    Database::open(&main.path, &wal.path, 256, start, config).unwrap()
+}
+
+#[test]
+fn reserved_keys_are_rejected_on_every_raw_write_method() {
+    let (main, wal, start) = files();
+    let db = raw_handle_on_relational(&main, &wal, start);
+    // Catalog tags 0..=4 and the row tag 0x20; each key has a non-empty tail.
+    for tag in [0_u8, 1, 2, 3, 4, 0x20] {
+        let key = [tag, 7, 7, 7];
+        let mut tx = db.begin_write().unwrap();
+        assert!(matches!(
+            tx.put(&key, b"raw"),
+            Err(DatabaseError::ReservedKey)
+        ));
+        assert!(matches!(tx.delete(&key), Err(DatabaseError::ReservedKey)));
+        {
+            let mut save = tx.savepoint();
+            assert!(matches!(
+                save.put(&key, b"raw"),
+                Err(DatabaseError::ReservedKey)
+            ));
+            assert!(matches!(save.delete(&key), Err(DatabaseError::ReservedKey)));
+        }
+        let scoped: Result<(), DatabaseError> = tx.with_savepoint(|save| save.put(&key, b"raw"));
+        assert!(matches!(scoped, Err(DatabaseError::ReservedKey)));
+        // A refused write is not staged, so the overlay still shows nothing.
+        assert!(tx.get(&key).unwrap().is_none(), "tag {tag} was staged");
+        tx.rollback();
+    }
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn reserved_guard_covers_exactly_the_catalog_and_row_tags() {
+    let (main, wal, start) = files();
+    let db = raw_handle_on_relational(&main, &wal, start);
+    let mut tx = db.begin_write().unwrap();
+    // Boundary keys just outside the reserved tags, and the empty key, stay writable.
+    let keys: [&[u8]; 6] = [&[], &[5], &[0x1f], &[0x1f, 0], &[0x21], &[0xff]];
+    for key in keys {
+        tx.put(key, b"ok").unwrap();
+    }
+    tx.delete(&[0x21]).unwrap();
+    assert!(matches!(
+        tx.put(&[0x04], b"edge"),
+        Err(DatabaseError::ReservedKey)
+    ));
+    assert!(matches!(
+        tx.put(&[0x20], b"edge"),
+        Err(DatabaseError::ReservedKey)
+    ));
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn raw_guard_refuses_only_the_metadata_key_on_non_relational_databases() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = Database::create(&main.path, &wal.path, 256, start, config).unwrap();
+    // Big-endian integer keys (for example `0u32.to_be_bytes()`) start with 0x00
+    // and are ordinary data outside a relational database.
+    let mut tx = db.begin_write().unwrap();
+    let keys: [&[u8]; 5] = [&[0, 0, 0, 0], &[1], &[4, 9], &[0x20], &[0x21]];
+    for key in keys {
+        tx.put(key, b"data").unwrap();
+    }
+    assert!(matches!(
+        tx.put(&[0], b"meta"),
+        Err(DatabaseError::ReservedKey)
+    ));
+    assert!(matches!(tx.delete(&[0]), Err(DatabaseError::ReservedKey)));
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn relational_ddl_and_dml_work_through_the_guarded_storage() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let definition = || {
+        TableDefinition::new(
+            vec![
+                Column::new("id", DataType::Int64),
+                Column::new("name", DataType::Text),
+            ],
+            vec![0],
+        )
+        .unwrap()
+    };
+    let db = RelationalDatabase::create(&main.path, &wal.path, 256, start, config).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table("public", "items", definition()).unwrap();
+    {
+        let mut items = tx.open_table("public", "items").unwrap();
+        items
+            .insert(&[ValueRef::Int64(1), ValueRef::Text("one")])
+            .unwrap();
+        items
+            .insert(&[ValueRef::Int64(2), ValueRef::Text("two")])
+            .unwrap();
+        items
+            .update(
+                &[ValueRef::Int64(2)],
+                &[ValueRef::Int64(2), ValueRef::Text("TWO")],
+            )
+            .unwrap();
+        assert!(items.delete(&[ValueRef::Int64(1)]).unwrap());
+    }
+    tx.add_column(
+        "public",
+        "items",
+        Column::new("note", DataType::Text).nullable(),
+    )
+    .unwrap();
+    tx.rename_table("public", "items", "renamed").unwrap();
+    tx.commit().unwrap();
+
+    let mut tx = db.begin_write().unwrap();
+    let dropped = tx.drop_table("public", "renamed").unwrap();
+    assert_eq!(tx.dropped_tables(None, 8).unwrap(), vec![dropped]);
+    tx.commit().unwrap();
+    // The retired table keeps one row; purging removes it, then the marker.
+    let mut tx = db.begin_write().unwrap();
+    assert_eq!(tx.purge_dropped(dropped, 1).unwrap(), 1);
+    tx.commit().unwrap();
+    let mut tx = db.begin_write().unwrap();
+    assert_eq!(tx.purge_dropped(dropped, 8).unwrap(), 0);
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn raw_writes_cannot_forge_a_row_key() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = RelationalDatabase::create(&main.path, &wal.path, 256, start, config).unwrap();
+    let definition = TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("name", DataType::Text),
+        ],
+        vec![0],
+    )
+    .unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table("public", "items", definition).unwrap();
+    tx.open_table("public", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(1), ValueRef::Text("kept")])
+        .unwrap();
+    tx.commit().unwrap();
+    let row_key = {
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("public", "items").unwrap();
+        table
+            .prepare_key(&[ValueRef::Int64(1)])
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    };
+    db.shutdown().unwrap();
+
+    let raw = Database::open(&main.path, &wal.path, 256, start, config).unwrap();
+    // Row keys are written with the reserved tag, so the guard must see them as reserved.
+    assert!(row_key[0] == 0x20, "row key tag drifted from the guard");
+    let mut tx = raw.begin_write().unwrap();
+    assert!(matches!(
+        tx.put(&row_key, &[3, 1, 0]),
+        Err(DatabaseError::ReservedKey)
+    ));
+    assert!(matches!(
+        tx.delete(&row_key),
+        Err(DatabaseError::ReservedKey)
+    ));
+    tx.commit().unwrap();
+    raw.shutdown().unwrap();
+
+    let db = RelationalDatabase::open(&main.path, &wal.path, 256, start, config).unwrap();
+    let read = db.begin_read().unwrap();
+    assert_eq!(
+        read.open_table("public", "items")
+            .unwrap()
+            .get(&[ValueRef::Int64(1)])
+            .unwrap()
+            .unwrap()[1],
+        Value::Text("kept".into())
+    );
+    drop(read);
+    db.shutdown().unwrap();
 }

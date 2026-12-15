@@ -167,7 +167,9 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
 The Phase 10 Windows run passed **182 default tests**, **183 direct-journal tests**, **183 all-features tests**, and **five compile-fail doctests**. Modeled recovery tests cut across catalog bootstrap, WAL append, journal writes, and tree publication. Formatting and Clippy with warnings denied passed. [Validation evidence](RELATIONAL_PERFORMANCE.md#qualification) At revision `83a7213`, the default Windows suite passed **185 tests**, and formatting and warnings-denied Clippy passed.
 
-After the Phase 10 audit, the default Windows suite passed **228 tests**: 204 core library, 5 B+ tree model, 11 decoder corruption, 3 in other crates and 5 doctests. The all-features suite passed **229**. Formatting and warnings-denied Clippy passed. The 10 decoder fuzz targets are recorded in [FUZZING.md](FUZZING.md), and the audit in [PHASE10_AUDIT.md](PHASE10_AUDIT.md).
+After the Phase 10 audit, the default Windows suite passed **228 tests**: 204 core library, 5 B+ tree model, 11 decoder corruption, 3 in other crates and 5 doctests. The all-features suite passed **229**. Formatting and warnings-denied Clippy passed.
+
+After the first Phase 11 foundation fixes (composite-key prefix scans and the raw-API catalog guard), the default suite passes **239 tests** (215 core library) and the all-features suite **240**. The 10 decoder fuzz targets are recorded in [FUZZING.md](FUZZING.md), and the audit in [PHASE10_AUDIT.md](PHASE10_AUDIT.md).
 
 The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 10 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
 
@@ -204,8 +206,8 @@ PinDB is in active development. The storage and native relational APIs are avail
 | Write amplification | **In development.** Measure random batches and checkpoint traffic. |
 | Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
 | Transaction isolation | **Implemented for key-value transactions.** Qualify snapshot isolation under sustained histories and integrate with future SQL operators. |
-| Relational foundation | **Implemented and audited.** Native tables, typed data, and snapshot-visible schema changes. The [Phase 10 audit](PHASE10_AUDIT.md) found no critical issue; composite-key prefix scans, bootstrap repair and reserved catalog keys remain open. |
-| SQL execution and query optimization | **Next (Phase 11).** Start with composite-key prefix scans, then parsing, planning, execution, and conformance against SQLite. |
+| Relational foundation | **Implemented and audited.** Native tables, typed data, and snapshot-visible schema changes. The [Phase 10 audit](PHASE10_AUDIT.md) found no critical issue; composite-key prefix scans and the raw-API catalog guard are now in place; crash-safe bootstrap remains open. |
+| SQL execution and query optimization | **Next (Phase 11).** Prefix scans and the catalog guard are done; crash-safe bootstrap is next, then parsing, planning, execution, and conformance against SQLite. |
 | Production qualification | **Unverified.** Physical power-loss testing and Linux and macOS runtime suites remain open. Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
 | Developer ecosystem | **Planned.** Stabilize the native API and develop tooling and language bindings. |
 

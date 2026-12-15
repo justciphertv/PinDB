@@ -29,12 +29,13 @@ impl RelationalDatabase {
         let identity = start.identity.database_id;
         let storage = Database::create(tree, wal, max_pages, start, config)?;
         let mut bootstrap = storage.begin_write()?;
-        bootstrap.put(META, &catalog::meta(identity, 2))?;
-        bootstrap.put(
+        bootstrap.put_reserved(META, &catalog::meta(identity, 2))?;
+        bootstrap.put_reserved(
             &catalog::name_key(vec![SCHEMA_TAG], PUBLIC)?,
             &1_u64.to_le_bytes(),
         )?;
         bootstrap.commit()?;
+        storage.mark_relational();
         Ok(Self {
             storage,
             identity,
@@ -278,6 +279,17 @@ impl ReadTable<'_> {
         self.with_row(values, |row| row.to_owned())
     }
 
+    /// Scans every row whose leading primary-key columns equal `values`.
+    pub fn scan_prefix(&self, values: &[ValueRef<'_>]) -> Result<RowCursor<'_>> {
+        self.scan(Bound::Included(values), Bound::Included(values))
+    }
+
+    /// Scans rows between two bounds in primary-key order.
+    ///
+    /// Each bound may name a full primary key or a leading prefix of its columns. A prefix
+    /// bound matches every row whose leading columns equal those values: `Included` and
+    /// `Excluded` apply to the whole group, not to one row. An empty tuple is unbounded.
+    /// Tuples longer than the key, or values of the wrong type, are rejected.
     pub fn scan(
         &self,
         lower: key::KeyBound<'_>,

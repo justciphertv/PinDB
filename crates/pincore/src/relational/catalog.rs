@@ -23,7 +23,16 @@ pub(crate) const SCHEMA_TAG: u8 = 1;
 pub(crate) const NAME_TAG: u8 = 2;
 pub(crate) const TABLE_TAG: u8 = 3;
 pub(crate) const DROPPED_TAG: u8 = 4;
+/// First byte of every row key (`key::prefix`). Must match `key.rs`.
+pub(crate) const ROW_TAG: u8 = 0x20;
 pub(crate) const PUBLIC: &str = "public";
+
+/// Whether a key is owned by the relational layer: any catalog record
+/// (tags `0..=DROPPED_TAG`) or any row key (`ROW_TAG`). Bytes between the two
+/// ranges and empty keys are not reserved.
+pub(crate) fn is_reserved_key(key: &[u8]) -> bool {
+    matches!(key.first(), Some(&tag) if tag <= DROPPED_TAG || tag == ROW_TAG)
+}
 const FORMAT: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

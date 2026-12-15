@@ -340,7 +340,52 @@ fn retained_wal_recovers_torn_tree_with_catalog_and_cross_table_writes() {
 }
 
 #[test]
-fn unsupported_catalog_version_and_corrupt_descriptor_are_explicit() {
+fn raw_api_cannot_overwrite_catalog_records() {
+    let (tree, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    db.shutdown().unwrap();
+    let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let table_key = catalog::object_key(catalog::TABLE_TAG, 3);
+    let mut tx = raw.begin_write().unwrap();
+    assert!(matches!(
+        tx.put(&table_key, &[1, 2]),
+        Err(DatabaseError::ReservedKey)
+    ));
+    assert!(matches!(
+        tx.delete(&table_key),
+        Err(DatabaseError::ReservedKey)
+    ));
+    assert!(matches!(
+        tx.put(catalog::META, &[0; 4]),
+        Err(DatabaseError::ReservedKey)
+    ));
+    assert!(matches!(
+        tx.delete(catalog::META),
+        Err(DatabaseError::ReservedKey)
+    ));
+    // Raw reads of catalog keys remain allowed.
+    assert!(tx.get(catalog::META).unwrap().is_some());
+    tx.commit().unwrap();
+    raw.shutdown().unwrap();
+    let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let read = db.begin_read().unwrap();
+    assert_eq!(
+        read.open_table("app", "items")
+            .unwrap()
+            .get(&[ValueRef::Int64(1)])
+            .unwrap()
+            .unwrap()[1],
+        Value::Text("old".into())
+    );
+    drop(read);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn damaged_catalog_records_are_reported_on_open() {
+    // Out-of-band damage bypasses the raw guard through the relational-only writer.
     let (tree, wal, start) = files();
     let config = TransactionConfig::default();
     let db = database(&tree, &wal, start);
@@ -348,7 +393,7 @@ fn unsupported_catalog_version_and_corrupt_descriptor_are_explicit() {
     db.shutdown().unwrap();
     let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
     let mut tx = raw.begin_write().unwrap();
-    tx.put(&catalog::object_key(catalog::TABLE_TAG, 3), &[1, 2])
+    tx.put_reserved(&catalog::object_key(catalog::TABLE_TAG, 3), &[1, 2])
         .unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
@@ -362,7 +407,7 @@ fn unsupported_catalog_version_and_corrupt_descriptor_are_explicit() {
     let mut tx = raw.begin_write().unwrap();
     let mut marker = catalog::meta(start.identity.database_id, 5);
     marker[4] = 2;
-    tx.put(catalog::META, &marker).unwrap();
+    tx.put_reserved(catalog::META, &marker).unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
     assert!(matches!(
@@ -843,7 +888,7 @@ fn unknown_stored_row_format_is_unsupported_on_read() {
     db.shutdown().unwrap();
     let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
     let mut tx = raw.begin_write().unwrap();
-    tx.put(&row_key, &[3, 1, 0]).unwrap();
+    tx.put_reserved(&row_key, &[3, 1, 0]).unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
     let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
@@ -872,7 +917,7 @@ fn unknown_table_descriptor_format_is_unsupported_on_open() {
     db.shutdown().unwrap();
     let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
     let mut tx = raw.begin_write().unwrap();
-    tx.put(&catalog::object_key(catalog::TABLE_TAG, id), &[2, 0])
+    tx.put_reserved(&catalog::object_key(catalog::TABLE_TAG, id), &[2, 0])
         .unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
@@ -910,7 +955,8 @@ fn catalog_identity_disagreeing_with_the_wal_reports_corrupt_identity() {
     // Storage binds to `start`, so only the catalog marker carries the foreign identity.
     let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
     let mut tx = raw.begin_write().unwrap();
-    tx.put(catalog::META, &catalog::meta([18; 16], 5)).unwrap();
+    tx.put_reserved(catalog::META, &catalog::meta([18; 16], 5))
+        .unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
     assert!(matches!(

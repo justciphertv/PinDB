@@ -63,10 +63,31 @@ pub(crate) fn encode<'a>(
     definition: &TableDefinition,
     values: impl IntoIterator<Item = Result<ValueRef<'a>>>,
 ) -> Result<PrimaryKey> {
+    let (key, count) = encode_prefix(id, definition, values)?;
+    if count != definition.primary_key().len() {
+        return Err(Error::FieldCount);
+    }
+    Ok(PrimaryKey(key, database_id))
+}
+
+/// Encodes the leading components of a primary key, returning the namespace-qualified
+/// bytes and how many components were encoded.
+///
+/// Fails with `FieldCount` only when more values are supplied than the key has columns;
+/// callers that need a complete key check the returned count.
+fn encode_prefix<'a>(
+    id: TableId,
+    definition: &TableDefinition,
+    values: impl IntoIterator<Item = Result<ValueRef<'a>>>,
+) -> Result<(Vec<u8>, usize)> {
     let mut key = prefix(id);
     let mut values = values.into_iter();
+    let mut count = 0;
     for &position in definition.primary_key() {
-        let value = values.next().ok_or(Error::FieldCount)??;
+        let Some(value) = values.next() else {
+            break;
+        };
+        let value = value?;
         definition.columns()[position].validate_value(value)?;
         match value {
             ValueRef::Boolean(n) => key.push(u8::from(n)),
@@ -82,11 +103,12 @@ pub(crate) fn encode<'a>(
         if key.len() > MAX_KEY_SIZE {
             return Err(Error::KeyTooLarge);
         }
+        count += 1;
     }
     if values.next().is_some() {
         return Err(Error::FieldCount);
     }
-    Ok(PrimaryKey(key, database_id))
+    Ok((key, count))
 }
 
 fn variable(key: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
@@ -107,25 +129,72 @@ pub(crate) type KeyBound<'a> = Bound<&'a [ValueRef<'a>]>;
 
 type EncodedBound = Bound<Vec<u8>>;
 
+/// Encodes a bound tuple, reporting whether it names every primary-key column.
+fn encode_bound(
+    id: TableId,
+    definition: &TableDefinition,
+    values: &[ValueRef<'_>],
+) -> Result<(Vec<u8>, bool)> {
+    let (key, count) = encode_prefix(id, definition, values.iter().copied().map(Ok))?;
+    Ok((key, count == definition.primary_key().len()))
+}
+
+/// The shortest byte string sorting after every key that starts with `bytes`.
+///
+/// Trailing 0xFF bytes cannot be incremented, so they are stripped first. Stripping never
+/// enters the table namespace: if every component byte is 0xFF, no successor exists below
+/// the table, and `None` is returned so the caller can use `fence`.
+pub(crate) fn successor(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    while bytes.len() > NAMESPACE_LEN && bytes.last() == Some(&0xff) {
+        bytes.pop();
+    }
+    if bytes.len() == NAMESPACE_LEN {
+        return None;
+    }
+    *bytes.last_mut()? += 1;
+    Some(bytes)
+}
+
+/// Exclusive end of every key that starts with the encoded prefix `bytes`.
+fn past_prefix(id: TableId, bytes: Vec<u8>) -> Vec<u8> {
+    successor(bytes).unwrap_or_else(|| fence(id))
+}
+
+/// Converts caller bounds into encoded key bounds for one table.
+///
+/// A bound tuple may name any leading subset of the primary key. Full tuples bound exact
+/// keys; shorter tuples bound every key that starts with those values. An empty tuple is
+/// unbounded on its side. `_database_id` is accepted for call-site symmetry with `encode`.
 pub(crate) fn bounds(
     id: TableId,
-    database_id: [u8; 16],
+    _database_id: [u8; 16],
     definition: &TableDefinition,
     lower: KeyBound<'_>,
     upper: KeyBound<'_>,
 ) -> Result<(EncodedBound, EncodedBound)> {
-    let encode = |values: &[ValueRef<'_>]| {
-        self::encode(id, database_id, definition, values.iter().copied().map(Ok)).map(|key| key.0)
-    };
     let lower = match lower {
-        Bound::Included(values) => Bound::Included(encode(values)?),
-        Bound::Excluded(values) => Bound::Excluded(encode(values)?),
-        Bound::Unbounded => Bound::Included(prefix(id)),
+        Bound::Included(values) if !values.is_empty() => {
+            Bound::Included(encode_bound(id, definition, values)?.0)
+        }
+        Bound::Excluded(values) if !values.is_empty() => {
+            match encode_bound(id, definition, values)? {
+                (key, true) => Bound::Excluded(key),
+                (key, false) => Bound::Included(past_prefix(id, key)),
+            }
+        }
+        _ => Bound::Included(prefix(id)),
     };
     let upper = match upper {
-        Bound::Included(values) => Bound::Included(encode(values)?),
-        Bound::Excluded(values) => Bound::Excluded(encode(values)?),
-        Bound::Unbounded => Bound::Excluded(fence(id)),
+        Bound::Included(values) if !values.is_empty() => {
+            match encode_bound(id, definition, values)? {
+                (key, true) => Bound::Included(key),
+                (key, false) => Bound::Excluded(past_prefix(id, key)),
+            }
+        }
+        Bound::Excluded(values) if !values.is_empty() => {
+            Bound::Excluded(encode_bound(id, definition, values)?.0)
+        }
+        _ => Bound::Excluded(fence(id)),
     };
     Ok((lower, upper))
 }

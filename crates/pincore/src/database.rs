@@ -27,6 +27,7 @@ use crate::{
     file_pages::{FilePageError, SnapshotFile},
     format::{PAGE_SIZE, decode_page},
     pager::{PageRef, TreePager},
+    relational::{META, is_reserved_key},
     wal_file::{WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
         MAX_GROUP_COMMITS, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError, WalWriteBatch,
@@ -76,6 +77,10 @@ pub enum DatabaseError {
     SnapshotBusy,
     TransactionLimit,
     WriteLimit,
+    /// The raw API may not write catalog or row keys of a relational database.
+    /// The catalog metadata key is refused even on a non-relational database,
+    /// so a raw handle cannot make one relational.
+    ReservedKey,
     QueueFull,
     InvalidCommitWindow,
     Closed,
@@ -93,6 +98,7 @@ impl fmt::Display for DatabaseError {
             Self::SnapshotBusy => f.write_str("snapshot admission is paused for a bounded commit"),
             Self::TransactionLimit => f.write_str("active transaction or identifier limit reached"),
             Self::WriteLimit => f.write_str("transaction write-set or range-result limit reached"),
+            Self::ReservedKey => f.write_str("key is reserved for the relational catalog or rows"),
             Self::QueueFull => f.write_str("transaction queue is full"),
             Self::InvalidCommitWindow => {
                 f.write_str("commit coalescing window exceeds 250 microseconds")
@@ -183,6 +189,8 @@ struct Shared {
     profiled: bool,
     config: TransactionConfig,
     next_id: AtomicU64,
+    /// Set when the committed catalog exists. Never cleared.
+    relational: AtomicBool,
 }
 
 impl Drop for Shared {
@@ -309,7 +317,7 @@ impl Database {
                 )
             })
             .map_err(FilePageError::Io)?;
-        Ok(Self {
+        let database = Self {
             shared: Arc::new(Shared {
                 read,
                 commands: Some(commands),
@@ -317,8 +325,19 @@ impl Database {
                 profiled,
                 config,
                 next_id: AtomicU64::new(1),
+                relational: AtomicBool::new(false),
             }),
-        })
+        };
+        if database.begin_read()?.with_value(META, |_| ())?.is_some() {
+            database.mark_relational();
+        }
+        Ok(database)
+    }
+
+    /// Enables the reserved-key guard for this database. Called by the
+    /// relational layer after its catalog commit and when a catalog is found at open.
+    pub(crate) fn mark_relational(&self) {
+        self.shared.relational.store(true, Ordering::Release);
     }
 
     /// Captures one committed sequence and pins the versions it can reference.
@@ -741,12 +760,36 @@ impl WriteTransaction {
                 .count()
     }
 
+    /// Stages a write. Keys reserved by the relational layer are refused with
+    /// `ReservedKey` on relational databases. Reads of such keys remain allowed.
     pub fn put(&mut self, key: &[u8], bytes: &[u8]) -> Result<(), DatabaseError> {
+        self.reject_reserved(key)?;
         self.set(key, Some(bytes))
     }
 
+    /// Stages a deletion. Subject to the same reserved-key guard as `put`.
     pub fn delete(&mut self, key: &[u8]) -> Result<(), DatabaseError> {
+        self.reject_reserved(key)?;
         self.set(key, None)
+    }
+
+    /// Relational layer only: stages a write to a reserved key, bypassing the guard.
+    pub(crate) fn put_reserved(&mut self, key: &[u8], bytes: &[u8]) -> Result<(), DatabaseError> {
+        self.set(key, Some(bytes))
+    }
+
+    /// Relational layer only: stages a deletion of a reserved key, bypassing the guard.
+    pub(crate) fn delete_reserved(&mut self, key: &[u8]) -> Result<(), DatabaseError> {
+        self.set(key, None)
+    }
+
+    fn reject_reserved(&self, key: &[u8]) -> Result<(), DatabaseError> {
+        let relational = self.read.shared.relational.load(Ordering::Acquire);
+        if key == META || (relational && is_reserved_key(key)) {
+            Err(DatabaseError::ReservedKey)
+        } else {
+            Ok(())
+        }
     }
 
     fn set(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), DatabaseError> {

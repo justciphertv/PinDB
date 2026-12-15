@@ -9,7 +9,7 @@ use crate::{
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
 };
-use std::sync::Arc;
+use std::{cmp::Ordering, ops::Bound, sync::Arc};
 
 fn key_of(layout: &RowLayout, values: &[ValueRef<'_>]) -> PrimaryKey {
     let definition = layout.definition();
@@ -779,4 +779,487 @@ fn write_ddl_edits_an_owned_copy_of_a_shared_descriptor() {
     let renamed = now.open_table("public", "renamed").unwrap();
     assert_eq!(renamed.definition().name(), "renamed");
     assert_eq!(renamed.definition().id(), shared.definition().id());
+}
+
+fn int(value: i64) -> Value {
+    Value::Int64(value)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_owned())
+}
+
+fn int32(value: i32) -> Value {
+    Value::Int32(value)
+}
+
+/// Primary key (id INT64, label TEXT) with a payload column.
+fn pairs_definition() -> TableDefinition {
+    TableDefinition::new(
+        vec![
+            Column::new("a", DataType::Int64),
+            Column::new("b", DataType::Text),
+            Column::new("note", DataType::Int32),
+        ],
+        vec![0, 1],
+    )
+    .unwrap()
+}
+
+/// Primary key (a TEXT, b INT32, c INT64) with a payload column.
+fn triples_definition() -> TableDefinition {
+    TableDefinition::new(
+        vec![
+            Column::new("a", DataType::Text),
+            Column::new("b", DataType::Int32),
+            Column::new("c", DataType::Int64),
+            Column::new("note", DataType::Int32),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap()
+}
+
+fn pairs_rows() -> Vec<Vec<Value>> {
+    let a_values = [i64::MAX, 3, 2, 1, -1, i64::MIN];
+    let b_values = ["n\0", "m", "b", "abc", "ab\0", "ab", "a", ""];
+    let mut rows = Vec::new();
+    for (i, a) in a_values.into_iter().enumerate() {
+        for (j, b) in b_values.into_iter().enumerate() {
+            // Leave gaps so adjacent groups interleave with missing keys.
+            if (i + j) % 4 == 3 {
+                continue;
+            }
+            let note = i32::try_from(i * 10 + j).unwrap();
+            rows.push(vec![int(a), text(b), int32(note)]);
+        }
+    }
+    rows
+}
+
+fn triples_rows() -> Vec<Vec<Value>> {
+    let a_values = ["b", "ab\0", "ab", "abc", "a\0", "a", ""];
+    let b_values = [i32::MAX, 0, i32::MIN, 1];
+    let c_values = [i64::MIN, i64::MAX, -1, 0];
+    let mut rows = Vec::new();
+    for (i, a) in a_values.into_iter().enumerate() {
+        for (j, b) in b_values.into_iter().enumerate() {
+            for (k, c) in c_values.into_iter().enumerate() {
+                if (i + j + k) % 2 == 1 {
+                    continue;
+                }
+                let note = i32::try_from(i * 100 + j * 10 + k).unwrap();
+                rows.push(vec![text(a), int32(b), int(c), int32(note)]);
+            }
+        }
+    }
+    rows
+}
+
+fn create_with_rows(
+    db: &RelationalDatabase,
+    name: &str,
+    definition: TableDefinition,
+    rows: &[Vec<Value>],
+) {
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table("public", name, definition).unwrap();
+    {
+        let mut table = tx.open_table("public", name).unwrap();
+        // Insert out of key order so the scan order comes from the key, not insertion.
+        for row in rows.iter().rev() {
+            let refs: Vec<ValueRef<'_>> = row.iter().map(Value::as_ref).collect();
+            table.insert(&refs).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+fn refs(bound: &Bound<Vec<Value>>) -> Bound<Vec<ValueRef<'_>>> {
+    bound
+        .as_ref()
+        .map(|values| values.iter().map(Value::as_ref).collect())
+}
+
+fn slice<'a, 'b>(bound: &'b Bound<Vec<ValueRef<'a>>>) -> Bound<&'b [ValueRef<'a>]> {
+    bound.as_ref().map(Vec::as_slice)
+}
+
+fn scan_rows(
+    table: &ReadTable<'_>,
+    lower: &Bound<Vec<Value>>,
+    upper: &Bound<Vec<Value>>,
+) -> Vec<Vec<Value>> {
+    let (lower, upper) = (refs(lower), refs(upper));
+    let mut cursor = table.scan(slice(&lower), slice(&upper)).unwrap();
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next_row().unwrap() {
+        rows.push(row.to_owned().unwrap());
+    }
+    rows
+}
+
+fn range_rows(
+    table: &WriteTable<'_>,
+    lower: &Bound<Vec<Value>>,
+    upper: &Bound<Vec<Value>>,
+    limit: usize,
+) -> Vec<Vec<Value>> {
+    let (lower, upper) = (refs(lower), refs(upper));
+    table.range(slice(&lower), slice(&upper), limit).unwrap()
+}
+
+fn cmp_values(left: &Value, right: &Value) -> Ordering {
+    match (left, right) {
+        (Value::Int32(a), Value::Int32(b)) => a.cmp(b),
+        (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
+        (Value::Text(a), Value::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+        _ => panic!("unexpected key component pair {left:?} {right:?}"),
+    }
+}
+
+/// Compares a row with a bound tuple over the bound's length only.
+fn cmp_prefix(row: &[Value], bound: &[Value]) -> Ordering {
+    row.iter()
+        .zip(bound)
+        .map(|(a, b)| cmp_values(a, b))
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+/// Brute-force oracle: every row whose key lies inside the bounds, in key order.
+fn oracle(
+    rows: &[Vec<Value>],
+    lower: &Bound<Vec<Value>>,
+    upper: &Bound<Vec<Value>>,
+) -> Vec<Vec<Value>> {
+    let mut sorted = rows.to_vec();
+    sorted.sort_by(|a, b| cmp_prefix(a, b));
+    sorted.retain(|row| {
+        let above = match lower {
+            Bound::Unbounded => true,
+            Bound::Included(bound) | Bound::Excluded(bound) if bound.is_empty() => true,
+            Bound::Included(bound) => cmp_prefix(row, bound) != Ordering::Less,
+            Bound::Excluded(bound) => cmp_prefix(row, bound) == Ordering::Greater,
+        };
+        let below = match upper {
+            Bound::Unbounded => true,
+            Bound::Included(bound) | Bound::Excluded(bound) if bound.is_empty() => true,
+            Bound::Included(bound) => cmp_prefix(row, bound) != Ordering::Greater,
+            Bound::Excluded(bound) => cmp_prefix(row, bound) == Ordering::Less,
+        };
+        above && below
+    });
+    sorted
+}
+
+fn assert_scan(
+    table: &ReadTable<'_>,
+    rows: &[Vec<Value>],
+    lower: Bound<Vec<Value>>,
+    upper: Bound<Vec<Value>>,
+) {
+    let expected = oracle(rows, &lower, &upper);
+    let actual = scan_rows(table, &lower, &upper);
+    assert_eq!(actual, expected, "lower {lower:?} upper {upper:?}");
+}
+
+fn scan_error(table: &ReadTable<'_>, lower: &[ValueRef<'_>], upper: &[ValueRef<'_>]) -> Error {
+    match table.scan(Bound::Included(lower), Bound::Included(upper)) {
+        Err(error) => error,
+        Ok(_) => panic!("scan accepted invalid bounds"),
+    }
+}
+
+#[test]
+fn successor_handles_trailing_ff_and_the_namespace_floor() {
+    let id = TableId(7);
+    let with = |tail: &[u8]| {
+        let mut bytes = key::prefix(id);
+        bytes.extend_from_slice(tail);
+        bytes
+    };
+    assert_eq!(
+        key::successor(with(&[0x61, 0x00, 0x00])),
+        Some(with(&[0x61, 0x00, 0x01]))
+    );
+    assert_eq!(
+        key::successor(with(&[0x80, 0xff, 0xff])),
+        Some(with(&[0x81]))
+    );
+    assert_eq!(key::successor(with(&[0xff, 0xff])), None);
+    assert_eq!(key::successor(with(&[0xff])), None);
+    assert_eq!(key::successor(key::prefix(id)), None);
+    assert_eq!(key::fence(id), key::prefix(TableId(8)));
+}
+
+#[test]
+fn prefix_scans_match_brute_force_on_int_text_keys() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    let rows = pairs_rows();
+    create_with_rows(&db, "pairs", pairs_definition(), &rows);
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "pairs").unwrap();
+
+    use Bound::{Excluded as Exc, Included as Inc, Unbounded as Unb};
+    let cases = [
+        // Prefix equality on the leading column.
+        (Inc(vec![int(2)]), Inc(vec![int(2)])),
+        (Inc(vec![int(-1)]), Inc(vec![int(-1)])),
+        // Exclusive lower prefix skips the whole group.
+        (Exc(vec![int(2)]), Unb),
+        (Exc(vec![int(2)]), Exc(vec![int(3)])),
+        // Inclusive upper prefix includes the whole group.
+        (Unb, Inc(vec![int(3)])),
+        (Unb, Exc(vec![int(3)])),
+        (Exc(vec![int(1)]), Inc(vec![int(2)])),
+        // Mixed-length bounds.
+        (Inc(vec![int(2)]), Inc(vec![int(3), text("m")])),
+        (Inc(vec![int(2)]), Exc(vec![int(3), text("m")])),
+        (Exc(vec![int(2)]), Exc(vec![int(3), text("m")])),
+        (Exc(vec![int(2), text("ab")]), Inc(vec![int(2)])),
+        // Full-key bounds keep their exact semantics.
+        (Inc(vec![int(2), text("ab")]), Inc(vec![int(2), text("ab")])),
+        (
+            Exc(vec![int(2), text("ab")]),
+            Inc(vec![int(2), text("ab\0")]),
+        ),
+        (
+            Inc(vec![int(2), text("ab")]),
+            Exc(vec![int(2), text("ab\0")]),
+        ),
+        (Inc(vec![int(1), text("a")]), Exc(vec![int(2), text("ab")])),
+        // Text prefixes that share bytes with each other do not leak into one another.
+        (Inc(vec![int(1), text("")]), Inc(vec![int(1), text("")])),
+        // Empty tuples are unbounded on their side.
+        (Inc(vec![]), Inc(vec![])),
+        (Exc(vec![]), Exc(vec![])),
+        (Exc(vec![]), Inc(vec![int(0)])),
+        // i64 boundaries, where the successor of a prefix leaves the value space.
+        (Inc(vec![int(i64::MIN)]), Inc(vec![int(i64::MIN)])),
+        (Exc(vec![int(i64::MIN)]), Unb),
+        (Unb, Exc(vec![int(i64::MIN)])),
+        (Unb, Inc(vec![int(i64::MAX)])),
+        (Inc(vec![int(i64::MAX)]), Inc(vec![int(i64::MAX)])),
+        (Exc(vec![int(i64::MAX)]), Unb),
+        (Exc(vec![int(i64::MAX)]), Inc(vec![int(i64::MAX)])),
+        (Exc(vec![int(i64::MIN)]), Exc(vec![int(i64::MAX)])),
+    ];
+    for (lower, upper) in cases {
+        assert_scan(&table, &rows, lower, upper);
+    }
+
+    let prefix = [ValueRef::Int64(2)];
+    let mut cursor = table.scan_prefix(&prefix).unwrap();
+    let mut scanned = Vec::new();
+    while let Some(row) = cursor.next_row().unwrap() {
+        scanned.push(row.to_owned().unwrap());
+    }
+    assert_eq!(
+        scanned,
+        oracle(&rows, &Inc(vec![int(2)]), &Inc(vec![int(2)]))
+    );
+    assert!(scanned.iter().all(|row| row[0] == int(2)));
+    assert_eq!(scanned.len(), 6);
+}
+
+#[test]
+fn prefix_scans_distinguish_text_values_sharing_bytes() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    let rows = triples_rows();
+    create_with_rows(&db, "triples", triples_definition(), &rows);
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "triples").unwrap();
+
+    use Bound::{Excluded as Exc, Included as Inc, Unbounded as Unb};
+    let cases = [
+        // "ab" must not match "ab\0" or "abc" even though their bytes share a prefix.
+        (Inc(vec![text("ab")]), Inc(vec![text("ab")])),
+        (Inc(vec![text("ab\0")]), Inc(vec![text("ab\0")])),
+        (Inc(vec![text("a")]), Inc(vec![text("a")])),
+        (Inc(vec![text("a\0")]), Inc(vec![text("a\0")])),
+        (Inc(vec![text("")]), Inc(vec![text("")])),
+        (Exc(vec![text("ab")]), Unb),
+        (Unb, Exc(vec![text("ab")])),
+        (Exc(vec![text("a")]), Exc(vec![text("abc")])),
+        (Inc(vec![text("ab")]), Inc(vec![text("ab\0")])),
+        // Mixed-length prefixes over the Text-Int32-Int64 key.
+        (
+            Inc(vec![text("ab"), int32(0)]),
+            Inc(vec![text("ab"), int32(0)]),
+        ),
+        (
+            Exc(vec![text("ab"), int32(0)]),
+            Exc(vec![text("ab"), int32(0)]),
+        ),
+        (Inc(vec![text("ab")]), Inc(vec![text("ab"), int32(0)])),
+        (
+            Exc(vec![text("ab"), int32(0)]),
+            Inc(vec![text("ab"), int32(1)]),
+        ),
+        (
+            Inc(vec![text("ab"), int32(0)]),
+            Exc(vec![text("ab"), int32(1)]),
+        ),
+        // Int32 and Int64 boundaries inside a text group.
+        (
+            Inc(vec![text("ab"), int32(i32::MAX)]),
+            Inc(vec![text("ab"), int32(i32::MAX)]),
+        ),
+        (Exc(vec![text("ab"), int32(i32::MAX)]), Unb),
+        (Unb, Inc(vec![text("ab"), int32(i32::MIN)])),
+        (
+            Inc(vec![text("ab"), int32(0), int(i64::MIN)]),
+            Inc(vec![text("ab"), int32(0), int(i64::MIN)]),
+        ),
+        (
+            Exc(vec![text("ab"), int32(0), int(i64::MAX)]),
+            Inc(vec![text("ab"), int32(1)]),
+        ),
+        (
+            Inc(vec![text("a"), int32(i32::MAX), int(i64::MAX)]),
+            Exc(vec![text("ab")]),
+        ),
+    ];
+    for (lower, upper) in cases {
+        assert_scan(&table, &rows, lower, upper);
+    }
+}
+
+#[test]
+fn prefix_bounds_reject_invalid_tuples() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_with_rows(&db, "pairs", pairs_definition(), &pairs_rows());
+    create_with_rows(&db, "triples", triples_definition(), &triples_rows());
+    let read = db.begin_read().unwrap();
+    let pairs = read.open_table("public", "pairs").unwrap();
+    let triples = read.open_table("public", "triples").unwrap();
+
+    let too_many = [ValueRef::Int64(1), ValueRef::Text("a"), ValueRef::Int32(3)];
+    assert!(matches!(
+        scan_error(&pairs, &too_many, &[]),
+        Error::FieldCount
+    ));
+    assert!(matches!(
+        scan_error(&pairs, &[], &too_many),
+        Error::FieldCount
+    ));
+    assert!(matches!(
+        pairs.scan_prefix(&too_many),
+        Err(Error::FieldCount)
+    ));
+
+    assert!(matches!(
+        scan_error(&pairs, &[ValueRef::Text("x")], &[]),
+        Error::TypeMismatch
+    ));
+    assert!(matches!(
+        scan_error(&pairs, &[ValueRef::Int64(1), ValueRef::Int64(2)], &[]),
+        Error::TypeMismatch
+    ));
+    assert!(matches!(
+        scan_error(&pairs, &[], &[ValueRef::Int64(1), ValueRef::Int32(2)]),
+        Error::TypeMismatch
+    ));
+    assert!(matches!(
+        triples.scan_prefix(&[ValueRef::Int32(1)]),
+        Err(Error::TypeMismatch)
+    ));
+
+    let long = "x".repeat(1100);
+    assert!(matches!(
+        triples.scan_prefix(&[ValueRef::Text(&long)]),
+        Err(Error::KeyTooLarge)
+    ));
+    assert!(matches!(
+        scan_error(&triples, &[ValueRef::Text("a")], &[ValueRef::Text(&long)]),
+        Error::KeyTooLarge
+    ));
+    // A text prefix that fits leaves room for the rest of the key.
+    let fits = "x".repeat(900);
+    assert!(triples.scan_prefix(&[ValueRef::Text(&fits)]).is_ok());
+}
+
+#[test]
+fn write_overlay_range_prefixes_see_uncommitted_changes() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    let mut model = pairs_rows();
+    create_with_rows(&db, "pairs", pairs_definition(), &model);
+    // Range results are capped by the transaction's key limit.
+    let limit = TransactionConfig::default().max_write_keys;
+
+    let mut tx = db.begin_write().unwrap();
+    {
+        let mut table = tx.open_table("public", "pairs").unwrap();
+        // Delete the whole a=2 group and one row from a=3, then add rows around it.
+        for row in model.clone().iter().filter(|row| row[0] == int(2)) {
+            let key = [row[0].as_ref(), row[1].as_ref()];
+            assert!(table.delete(&key).unwrap());
+        }
+        model.retain(|row| row[0] != int(2));
+        assert!(
+            table
+                .delete(&[ValueRef::Int64(3), ValueRef::Text("m")])
+                .unwrap()
+        );
+        model.retain(|row| row[0] != int(3) || row[1] != text("m"));
+        for (a, b, note) in [
+            (2, "ab\0x", 900),
+            (2, "c", 901),
+            (3, "m", 902),
+            (1, "zz", 903),
+        ] {
+            let row = vec![int(a), text(b), int32(note)];
+            let refs: Vec<ValueRef<'_>> = row.iter().map(Value::as_ref).collect();
+            table.insert(&refs).unwrap();
+            model.push(row);
+        }
+
+        use Bound::{Excluded as Exc, Included as Inc, Unbounded as Unb};
+        let cases = [
+            (Inc(vec![int(2)]), Inc(vec![int(2)])),
+            (Exc(vec![int(1)]), Inc(vec![int(3), text("m")])),
+            (Unb, Exc(vec![int(3)])),
+            (Inc(vec![int(3), text("")]), Unb),
+            (Exc(vec![int(2), text("ab\0x")]), Unb),
+        ];
+        for (lower, upper) in cases {
+            assert_eq!(
+                range_rows(&table, &lower, &upper, limit),
+                oracle(&model, &lower, &upper),
+                "lower {lower:?} upper {upper:?}"
+            );
+        }
+        let limited = range_rows(&table, &Bound::Included(vec![int(1)]), &Bound::Unbounded, 3);
+        assert_eq!(
+            limited,
+            oracle(&model, &Bound::Included(vec![int(1)]), &Bound::Unbounded)[..3]
+        );
+        let prefix = [ValueRef::Int64(2)];
+        assert_eq!(
+            table.range_prefix(&prefix, limit).unwrap(),
+            oracle(
+                &model,
+                &Bound::Included(vec![int(2)]),
+                &Bound::Included(vec![int(2)])
+            )
+        );
+    }
+    tx.commit().unwrap();
+
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "pairs").unwrap();
+    for (lower, upper) in [
+        (Bound::Included(vec![int(2)]), Bound::Included(vec![int(2)])),
+        (
+            Bound::Excluded(vec![int(1)]),
+            Bound::Included(vec![int(3), text("m")]),
+        ),
+    ] {
+        assert_scan(&table, &model, lower, upper);
+    }
 }
