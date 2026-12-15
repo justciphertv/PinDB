@@ -879,22 +879,22 @@ fn main() -> BenchResult<()> {
     // The read-transaction path reads from the same fixture in a separate pass. The update
     // workload runs last on each fixture, so reads always see the original balances.
     run_raw(&raw, &config, false, "raw_read_txn", &mut results)?;
-    drop(raw);
+    raw.shutdown()?;
     let raw = raw_fixture(&scratch, &config)?;
     run_raw_update(&raw, &config, &mut results)?;
-    drop(raw);
+    raw.shutdown()?;
 
     let typed = relational_fixture(&scratch, &config)?;
     run_typed(&typed, &config, &mut results)?;
-    drop(typed);
+    typed.shutdown()?;
 
     let sql = relational_fixture(&scratch, &config)?;
     run_sql(&sql, &config, false, &mut results)?;
-    drop(sql);
+    sql.shutdown()?;
 
     let sql = relational_fixture(&scratch, &config)?;
     run_sql(&sql, &config, true, &mut results)?;
-    drop(sql);
+    sql.shutdown()?;
 
     for (workload, path, rows, ops, trials) in &results {
         print_median(workload, path, *rows, *ops, trials);

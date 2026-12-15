@@ -26,15 +26,11 @@ impl RelationalDatabase {
         start: WalStart,
         config: TransactionConfig,
     ) -> Result<Self> {
-        let identity = start.identity.database_id;
         let storage = Database::create(tree, wal, max_pages, start, config)?;
-        write_bootstrap(&storage, identity)?;
-        storage.mark_relational();
-        Ok(Self {
-            storage,
-            identity,
-            config,
-            cache: Arc::new(DescriptorCache::new()),
+        Self::initialize(storage, start, config, |storage, identity| {
+            write_bootstrap(storage, identity)?;
+            storage.mark_relational();
+            Ok(())
         })
     }
 
@@ -53,25 +49,26 @@ impl RelationalDatabase {
         start: WalStart,
         config: TransactionConfig,
     ) -> Result<Self> {
-        let identity = start.identity.database_id;
         let storage = Database::open_repairing_tail(tree, wal, max_pages, start, config)?;
-        let has_meta = {
-            let read = storage.begin_read()?;
-            if read.with_value(META, |_| ())?.is_some() {
-                true
-            } else {
-                let mut cursor = read.scan(Bound::Unbounded, Bound::Unbounded)?;
-                if cursor.next_entry()?.is_some() {
-                    return Err(Error::RawDatabase);
+        Self::initialize(storage, start, config, |storage, identity| {
+            let has_meta = {
+                let read = storage.begin_read()?;
+                if read.with_value(META, |_| ())?.is_some() {
+                    true
+                } else {
+                    let mut cursor = read.scan(Bound::Unbounded, Bound::Unbounded)?;
+                    if cursor.next_entry()?.is_some() {
+                        return Err(Error::RawDatabase);
+                    }
+                    false
                 }
-                false
+            };
+            if !has_meta {
+                write_bootstrap(storage, identity)?;
+                storage.mark_relational();
             }
-        };
-        if !has_meta {
-            write_bootstrap(&storage, identity)?;
-            storage.mark_relational();
-        }
-        Self::verify(storage, start, config)
+            Self::verify(storage, identity)
+        })
     }
 
     pub fn open(
@@ -81,10 +78,11 @@ impl RelationalDatabase {
         start: WalStart,
         config: TransactionConfig,
     ) -> Result<Self> {
-        Self::verify(
+        Self::initialize(
             Database::open(tree, wal, max_pages, start, config)?,
             start,
             config,
+            Self::verify,
         )
     }
 
@@ -96,22 +94,25 @@ impl RelationalDatabase {
         start: WalStart,
         config: TransactionConfig,
     ) -> Result<Self> {
-        Self::verify(
+        Self::initialize(
             Database::open_repairing_tail(tree, wal, max_pages, start, config)?,
             start,
             config,
+            Self::verify,
         )
     }
 
-    fn verify(storage: Database, start: WalStart, config: TransactionConfig) -> Result<Self> {
+    fn initialize(
+        storage: Database,
+        start: WalStart,
+        config: TransactionConfig,
+        initialize: impl FnOnce(&Database, [u8; 16]) -> Result<()>,
+    ) -> Result<Self> {
         let identity = start.identity.database_id;
-        let read = storage.begin_read()?;
-        read.with_value(META, |bytes| catalog::next_id(bytes, identity))?
-            .ok_or(Error::RawDatabase)??;
-        match catalog::schema_id(&|k| Ok(read.get(k)?), PUBLIC) {
-            Ok(SchemaId(1)) => {}
-            Ok(_) | Err(Error::NotFound) => return Err(Error::Corrupt("default schema")),
-            Err(error) => return Err(error),
+        if let Err(error) = initialize(&storage, identity) {
+            // A failed open still releases its exclusive file lock before returning.
+            storage.shutdown()?;
+            return Err(error);
         }
         Ok(Self {
             storage,
@@ -119,6 +120,17 @@ impl RelationalDatabase {
             config,
             cache: Arc::new(DescriptorCache::new()),
         })
+    }
+
+    fn verify(storage: &Database, identity: [u8; 16]) -> Result<()> {
+        let read = storage.begin_read()?;
+        read.with_value(META, |bytes| catalog::next_id(bytes, identity))?
+            .ok_or(Error::RawDatabase)??;
+        match catalog::schema_id(&|k| Ok(read.get(k)?), PUBLIC) {
+            Ok(SchemaId(1)) => Ok(()),
+            Ok(_) | Err(Error::NotFound) => Err(Error::Corrupt("default schema")),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn identity(&self) -> [u8; 16] {

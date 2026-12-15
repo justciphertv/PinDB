@@ -86,12 +86,18 @@ fn now_nanos() -> u64 {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("pinfuzz: {message}");
-            ExitCode::from(2)
-        }
+    let run = run();
+    let cleanup = sql::finish_exec();
+    for error in [&run, &cleanup]
+        .into_iter()
+        .filter_map(|result| result.as_ref().err())
+    {
+        eprintln!("pinfuzz: {error}");
+    }
+    if run.is_ok() && cleanup.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
     }
 }
 

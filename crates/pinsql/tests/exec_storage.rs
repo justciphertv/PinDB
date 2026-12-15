@@ -1126,3 +1126,59 @@ fn arithmetic_and_concatenation_in_projections() {
         vec![vec![Value::Boolean(false), Value::Boolean(true)]]
     );
 }
+
+#[test]
+fn prepared_statement_outlives_session_and_reuses_plan_after_reopen() {
+    let scratch = Scratch::new("prepared-lifecycle");
+
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, name) VALUES (1, 'kept')",
+    );
+    let mut prepared = session
+        .prepare("SELECT name FROM accounts WHERE id = ?")
+        .unwrap();
+    let dropped_first = session.prepare("SELECT id FROM accounts").unwrap();
+    drop(dropped_first);
+    run(&mut session, "BEGIN");
+    run(
+        &mut session,
+        "UPDATE accounts SET name = 'rolled back' WHERE id = 1",
+    );
+    drop(session);
+    db.shutdown().unwrap();
+
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [9; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    let reopened = RelationalDatabase::open(
+        scratch.0.join("tree.pin"),
+        scratch.0.join("pages.pin"),
+        512,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut session = Session::new(&reopened);
+    assert_eq!(
+        rows(
+            session
+                .execute_prepared(&mut prepared, &[Value::Int64(1)])
+                .unwrap()
+        ),
+        vec![vec![Value::Text("kept".into())]],
+    );
+    drop(session);
+    reopened.shutdown().unwrap();
+    drop(prepared);
+}

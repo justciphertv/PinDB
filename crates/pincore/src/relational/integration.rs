@@ -1032,3 +1032,182 @@ fn open_completing_bootstrap_completes_an_empty_raw_database_as_an_interrupted_c
     drop(read);
     db.shutdown().unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn tls_database_is_destroyed_during_process_exit() {
+    use std::{
+        cell::RefCell,
+        env,
+        process::{self, Command},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const TREE: &str = "PINDB_TEST_TEARDOWN_TREE";
+    const WAL: &str = "PINDB_TEST_TEARDOWN_WAL";
+    thread_local! {
+        static DATABASE: RefCell<Option<RelationalDatabase>> = const { RefCell::new(None) };
+    }
+
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [17; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    let config = TransactionConfig::default();
+    if let (Some(tree), Some(wal)) = (env::var_os(TREE), env::var_os(WAL)) {
+        let db = RelationalDatabase::create(tree, wal, 256, start, config).unwrap();
+        setup(&db);
+        DATABASE.with(|slot| *slot.borrow_mut() = Some(db));
+        process::exit(0);
+    }
+
+    let (tree, wal, _) = files();
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "relational::integration::tls_database_is_destroyed_during_process_exit",
+            "--nocapture",
+        ])
+        .env(TREE, &tree.path)
+        .env(WAL, &wal.path)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("database TLS destructor blocked during process exit");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        status.success(),
+        "database TLS destructor exited with {status}"
+    );
+
+    let reopened = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
+    let read = reopened.begin_read().unwrap();
+    let table = read.open_table("app", "items").unwrap();
+    assert_eq!(
+        table.get(&[ValueRef::Int64(1)]).unwrap(),
+        Some(vec![Value::Int64(1), Value::Text("old".into())])
+    );
+    drop(read);
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn cloned_handles_and_transactions_release_the_database_in_varied_orders() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use crate::{file_pages::FilePageError, wal_tree::WalTreeError};
+
+    let config = TransactionConfig::default();
+    let mut random = 0x48b2_fcd7_u32;
+    for _ in 0..24 {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+
+        let (tree, wal, start) = files();
+        let db = database(&tree, &wal, start);
+        setup(&db);
+        let clone = db.clone();
+        let old = db.begin_read().unwrap();
+        let mut winner = clone.begin_write().unwrap();
+        let mut loser = db.begin_write().unwrap();
+
+        winner
+            .open_table("app", "items")
+            .unwrap()
+            .update(
+                &[ValueRef::Int64(1)],
+                &[ValueRef::Int64(1), ValueRef::Text("durable")],
+            )
+            .unwrap();
+        loser
+            .open_table("app", "items")
+            .unwrap()
+            .update(
+                &[ValueRef::Int64(1)],
+                &[ValueRef::Int64(1), ValueRef::Text("conflict")],
+            )
+            .unwrap();
+        assert!(matches!(
+            db.clone().shutdown(),
+            Err(Error::Storage(DatabaseError::InUse))
+        ));
+
+        if random & 1 == 0 {
+            drop(clone);
+            drop(db);
+        } else {
+            thread::scope(|scope| {
+                let checkpoint = scope.spawn(move || clone.checkpoint().unwrap());
+                drop(db);
+                checkpoint.join().unwrap();
+            });
+        }
+
+        // Transactions own the database even after every public handle is gone.
+        winner.commit().unwrap();
+        assert!(matches!(
+            loser.commit(),
+            Err(Error::Storage(DatabaseError::Conflict))
+        ));
+        let table = old.open_table("app", "items").unwrap();
+        let mut scan = table.scan(Unbounded, Unbounded).unwrap();
+        assert_eq!(
+            scan.next_row().unwrap().unwrap().get(1).unwrap(),
+            ValueRef::Text("old")
+        );
+        assert!(scan.next_row().unwrap().is_none());
+        drop(scan);
+        drop(old);
+
+        // Ordinary Drop signals shutdown. Reopen may race the final file release.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reopened = loop {
+            match RelationalDatabase::open(&tree.path, &wal.path, 256, start, config) {
+                Ok(reopened) => break reopened,
+                Err(Error::Storage(DatabaseError::Storage(error)))
+                    if matches!(error.as_ref(), WalTreeError::Page(FilePageError::Busy))
+                        && Instant::now() < deadline =>
+                {
+                    thread::yield_now();
+                }
+                Err(error) => panic!("reopen after drop: {error:?}"),
+            }
+        };
+        if random & 2 != 0 {
+            reopened.rotate_wal().unwrap();
+        }
+        reopened.shutdown().unwrap();
+
+        let reopened = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
+        let read = reopened.begin_read().unwrap();
+        assert_eq!(
+            read.open_table("app", "items")
+                .unwrap()
+                .get(&[ValueRef::Int64(1)])
+                .unwrap(),
+            Some(vec![Value::Int64(1), Value::Text("durable".into())]),
+        );
+        drop(read);
+        reopened.shutdown().unwrap();
+    }
+}

@@ -193,12 +193,20 @@ struct Shared {
     relational: AtomicBool,
 }
 
+impl Shared {
+    fn close_commands(&mut self) {
+        drop(self.commands.take());
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+}
+
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.commands.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Windows process teardown can destroy thread-local handles after it
+        // has terminated the coordinator. Only explicit shutdown joins it.
+        self.close_commands();
     }
 }
 
@@ -279,6 +287,7 @@ impl Database {
         if window > Duration::from_micros(250) {
             return Err(DatabaseError::InvalidCommitWindow);
         }
+        let relational = tree.with_value(META, |_| ())?.is_some();
         let (btree, file, sequence, pages) = tree.shared_read_parts()?;
         let cache = NodeCache::with_config(btree.root(), config.buffer_pool)
             .map_err(FilePageError::from)?;
@@ -317,7 +326,7 @@ impl Database {
                 )
             })
             .map_err(FilePageError::Io)?;
-        let database = Self {
+        Ok(Self {
             shared: Arc::new(Shared {
                 read,
                 commands: Some(commands),
@@ -325,13 +334,9 @@ impl Database {
                 profiled,
                 config,
                 next_id: AtomicU64::new(1),
-                relational: AtomicBool::new(false),
+                relational: AtomicBool::new(relational),
             }),
-        };
-        if database.begin_read()?.with_value(META, |_| ())?.is_some() {
-            database.mark_relational();
-        }
-        Ok(database)
+        })
     }
 
     /// Enables the reserved-key guard for this database. Called by the
@@ -415,7 +420,7 @@ impl Database {
     /// Waits for the writer and releases the files when this is the sole handle.
     pub fn shutdown(self) -> Result<(), DatabaseError> {
         let mut shared = Arc::try_unwrap(self.shared).map_err(|_| DatabaseError::InUse)?;
-        shared.commands.take();
+        shared.close_commands();
         if let Some(worker) = shared.worker.take() {
             worker.join().map_err(|_| DatabaseError::Closed)?;
         }
@@ -431,7 +436,11 @@ impl Database {
             .map_err(|error| match error {
                 TrySendError::Full(_) => DatabaseError::QueueFull,
                 TrySendError::Disconnected(_) => DatabaseError::Closed,
-            })
+            })?;
+        if let Some(worker) = &self.shared.worker {
+            worker.thread().unpark();
+        }
+        Ok(())
     }
 }
 
@@ -1056,7 +1065,7 @@ fn coordinate(
 ) {
     let mut barrier = None;
     loop {
-        match barrier.take().or_else(|| pending.recv().ok()) {
+        match barrier.take().or_else(|| next_command(&pending)) {
             Some(Command::Write(first)) => {
                 let mut group = Vec::with_capacity(MAX_GROUP_COMMITS);
                 let drain_start = samples.as_ref().map(|_| Instant::now());
@@ -1124,6 +1133,18 @@ fn coordinate(
                 let _ = reply.send(maintenance(read, || tree.rotate_wal()));
             }
             None => return,
+        }
+    }
+}
+
+fn next_command(pending: &Receiver<Command>) -> Option<Command> {
+    // Parking outside the channel keeps its receiver-waiter lock off the
+    // destruction path. Unpark supplies a token even before the worker parks.
+    loop {
+        match pending.try_recv() {
+            Ok(command) => return Some(command),
+            Err(TryRecvError::Disconnected) => return None,
+            Err(TryRecvError::Empty) => thread::park(),
         }
     }
 }

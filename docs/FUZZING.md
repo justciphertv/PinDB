@@ -151,4 +151,4 @@ how far the sequence goes, so reruns of different length are not identical. Fail
 - Dropping a `RelationalDatabase` on the main thread while the process exits (through a
   thread-local destructor) made the process abort with `thread local panicked on drop`. The
   panic comes from the teardown path, not from a PinSQL call. `pinfuzz` keeps the last database
-  alive with `ManuallyDrop` to avoid it. The cause is not diagnosed, and `pincore` was not changed.
+  alive with `ManuallyDrop` during that run. The coordinator shutdown fix removed the workaround. [Database lifecycle](DATABASE_LIFECYCLE.md)

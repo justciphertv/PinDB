@@ -26,6 +26,8 @@ fn update(tree: WalTree) -> Result<(), DatabaseError> {
 }
 ```
 
+Use `shutdown()` on the sole remaining handle to wait for file release before reopening or moving the database. Live transactions and clones retain ownership and cause `InUse`. Ordinary destruction signals the coordinator to finish asynchronously. [Database lifecycle](DATABASE_LIFECYCLE.md)
+
 Use `with_value` for a borrowed point value and `scan` for a lending cursor. A long, one-pass scan can opt out of sibling admission. Owned point reads remain available through `get`. Write transactions add put, delete, a bounded owned merged range, rollback and cancellation. A write savepoint can be released or rolled back explicitly. Dropping it restores its saved overlay. One active savepoint is supported at a time, and its copied write set is bounded by the transaction limits.
 
 `Conflict`, `HistoryFull` and `QueueFull` indicate the transaction did not reach durable commit. The commit call consumes its write transaction. The application can rebuild those operations using a fresh snapshot. Never automatically retry an `OutcomeUnknown` operation. Reopen with the original file identity and reconcile the application intent against recovered state.

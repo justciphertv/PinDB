@@ -810,6 +810,8 @@ fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
                 assert!(matches!(table, Err(Error::NotFound)));
             }
         }
+        drop(read);
+        db.shutdown().unwrap();
     };
     let appended = after.wal.len() - before.wal.len();
     for cut in [1, 64, PAGE_SIZE, appended - 1] {

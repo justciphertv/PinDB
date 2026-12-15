@@ -7,7 +7,7 @@
 //! over-limit allocation is a finding. `sql_exec` keeps its database in a per-process scratch
 //! directory under the run's `--out` directory and recreates it periodically.
 
-use std::{cell::RefCell, fs, mem::ManuallyDrop, path::PathBuf, sync::OnceLock};
+use std::{cell::RefCell, fs, path::PathBuf, sync::OnceLock};
 
 use pincore::{
     database::TransactionConfig,
@@ -202,10 +202,30 @@ struct ExecState {
 }
 
 thread_local! {
-    /// The last generation is never dropped during thread teardown. Dropping a `RelationalDatabase`
-    /// from a thread-local destructor panics inside pincore's worker join while the process exits,
-    /// so the process ends with the database still open. Resets drop the old generation explicitly.
-    static EXEC: RefCell<Option<ManuallyDrop<ExecState>>> = const { RefCell::new(None) };
+    static EXEC: RefCell<Option<ExecState>> = const { RefCell::new(None) };
+}
+
+impl ExecState {
+    fn close(self) -> Result<(), String> {
+        self.db.shutdown().map_err(|error| error.to_string())?;
+        fs::remove_dir_all(&self.directory)
+            .map_err(|error| format!("{}: {error}", self.directory.display()))
+    }
+}
+
+pub(crate) fn finish_exec() -> Result<(), String> {
+    EXEC.with(|cell| {
+        if let Some(state) = cell.take() {
+            let parent = state
+                .directory
+                .parent()
+                .expect("generation directory")
+                .to_owned();
+            state.close()?;
+            fs::remove_dir(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        Ok(())
+    })
 }
 
 fn scratch_root() -> PathBuf {
@@ -265,20 +285,19 @@ fn exec(input: &[u8]) {
         if fresh {
             let generation = slot.as_ref().map_or(0, |state| state.generation + 1);
             if let Some(old) = slot.take() {
-                let ExecState { directory, db, .. } = ManuallyDrop::into_inner(old);
-                drop(db);
-                let _ = fs::remove_dir_all(&directory);
+                old.close()
+                    .unwrap_or_else(|error| panic!("sql_exec database teardown: {error}"));
             }
             let (directory, db) = match open_generation(generation) {
                 Ok(opened) => opened,
                 Err(message) => panic!("sql_exec could not create its database: {message}"),
             };
-            *slot = Some(ManuallyDrop::new(ExecState {
+            *slot = Some(ExecState {
                 generation,
                 cases: 0,
                 directory,
                 db,
-            }));
+            });
         }
         let state = slot.as_mut().expect("state was just created");
         state.cases += 1;
