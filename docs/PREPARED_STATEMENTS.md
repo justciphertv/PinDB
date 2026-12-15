@@ -2,7 +2,7 @@
 
 A prepared statement is parsed once, bound and planned against a catalog, and then revalidated
 before each execution. This document describes the Phase 11.7 implementation in
-`crates/pinsql/src/prepared.rs`. Execution (Phase 11.8) is not part of it.
+`crates/pinsql/src/prepared.rs`. Execution (Phase 11.8) is in `exec::Session`, which calls the same revalidation before it runs a plan; see SQL_ARCHITECTURE.md (Execution).
 
 For the pipeline see [SQL_ARCHITECTURE.md](SQL_ARCHITECTURE.md). For types, NULL and conversions see
 [SQL_SEMANTICS.md](SQL_SEMANTICS.md), especially "Parameters" and "Binder decisions".

@@ -9,6 +9,7 @@
 pub mod ast;
 pub mod binder;
 mod error;
+pub mod exec;
 pub mod lexer;
 mod limits;
 pub mod parser;
@@ -21,6 +22,7 @@ pub use parser::{parse, parse_script};
 
 pub use binder::{Catalog, MemoryCatalog, bind};
 pub use error::{Error, ErrorKind, Result};
+pub use exec::{QueryResult, Session};
 pub use limits::Limits;
 pub use plan::{AccessPath, KeyBound, LogicalPlan, PlanNode, TransactionControl, plan};
 pub use prepared::{PreparedStatement, ResultColumn, Revalidation, prepare};

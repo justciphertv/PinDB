@@ -25,8 +25,8 @@ SQL text ─▶ Lexer ─▶ Parser (recursive descent + Pratt) ─▶ AST
 | Parser | `parser` | tokens | `ast::Statement` with spans | No |
 | Binder | `binder` | AST + catalog snapshot | `bound::Statement`: resolved table id, column positions, types, parameter types, schema version | Reads catalog only |
 | Planner | `plan` | bound statement | `plan::LogicalPlan`: a `PlanNode` tree with an access path (point lookup, prefix range, range, full scan) | No |
-| Executor | `exec` | plan + parameter values + transaction | rows / affected count | Yes, through the relational API only |
-| Session | `session` | SQL text | executes statements; owns autocommit and `BEGIN`/`COMMIT` state | Yes |
+| Executor | `exec` (`run`, `dml`, `eval`, `store`) | plan + parameter values + transaction | `QueryResult`: rows, affected count, DDL or transaction-control marker | Yes, through the relational API only |
+| Session | `exec::Session` | SQL text | parses, prepares, checks parameters, runs statements; owns autocommit and the `BEGIN` write transaction | Yes |
 | Prepared | `prepared` | SQL text once | a reusable bound plan with a schema guard | Rebinds when the guard fails |
 
 Every stage returns `pinsql::Error`, which carries an error kind, a message, and an optional byte `Span` into the original SQL.
@@ -41,11 +41,26 @@ Every stage returns `pinsql::Error`, which carries an error kind, a message, and
 
 Access selection is rule-based and has no cost model. A WHERE conjunct becomes a key bound only when it has the form `column op value`, with `op` one of `=`, `<`, `<=`, `>`, `>=`. The value must be a non-NULL literal or a parameter of the column's exact type, and it may be written on either side. Everything else stays in the filter, including `<>`, `OR`, `NOT`, `IS NULL`, comparisons with NULL, column-to-column comparisons, and mismatched or widened types. A key expression that evaluates to NULL matches no rows. Each plan keeps the bound statement's `SchemaStamp`s and `ParameterSlot`s so prepared statements can revalidate it.
 
+## Execution
+
+`exec::Session` executes SQL against one `RelationalDatabase`. Every statement is parsed once, bound and planned against the catalog of the transaction it runs in, revalidated, checked against its parameter values, and then interpreted.
+
+- **Entry points.** `Session::execute(sql, params)` prepares and runs one statement. `Session::prepare(sql)` returns a `PreparedStatement`, and `Session::execute_prepared(&mut stmt, params)` revalidates and runs it. Both forms call `validated_plan` with the transaction the statement runs in, then `check_parameters`, before any row is read or written.
+- **Plan interpretation** (`exec/run.rs`). A row source is a `Scan` with one access path, under optional `Filter`, `Project` and `Limit` nodes. `PointLookup` calls `get`. `PrefixRange` calls a prefix scan. `Range` calls a bounded scan, where an absent bound is an empty tuple and a NULL bound matches no rows. `FullScan` scans the table. Residual predicates are evaluated per row, and only TRUE passes. Each node materializes its rows before its parent runs.
+- **Row access** (`exec/store.rs`). The `Store` trait is implemented for `RelationalRead` (a snapshot) and for `RelationalWrite` (a transaction, which includes its own uncommitted writes). A write-transaction scan pages through `WriteTable::range` in chunks of 512 rows, resuming after the last primary key returned. Keys are always full primary-key tuples in key order.
+- **Expressions** (`exec/eval.rs`). Values are owned `pincore::relational::Value`s. Integer arithmetic is checked in `i128` and then range-checked against the expression's bound type. Division and remainder use Rust's truncating operators, so the remainder keeps the dividend's sign. Float operators are IEEE. Comparisons are evaluated under three-valued logic, and every comparison with a NULL operand yields NULL. A parameter whose value is an integer of another width is converted to the slot's type. The conversion has already been checked to fit.
+- **Writes** (`exec/dml.rs`). `INSERT` evaluates every row, checks NOT NULL and types, and inserts through `WriteTable::insert`. `UPDATE` and `DELETE` first collect every target row, so each target is written once and no row is revisited after it moves (the Halloween rule). Each assignment reads the old row. A changed primary key is applied through `WriteTable::update`, which removes the old key and inserts the new one, and an occupied new key fails with a duplicate-key error. Counts are the rows written, removed, or selected.
+- **DDL.** `CREATE TABLE` and `DROP TABLE` call the `pincore` catalog operations in the same write transaction. `IF [NOT] EXISTS` uses the binder's `already_exists` and `existed` flags, so a no-op does nothing.
+
 ## Transactions
 
-PinSQL has no transaction system of its own. A session either runs each statement in its own `RelationalWrite` (autocommit) or holds one `RelationalWrite` between `BEGIN` and `COMMIT`/`ROLLBACK`. Read-only statements in autocommit use a `RelationalRead` snapshot. MVCC, snapshot isolation, transaction-local write sets, primary-key uniqueness, constraints, atomic commit, crash recovery and durability all come from `pincore` unchanged. PinSQL does not claim serializable isolation.
+PinSQL has no transaction system of its own. `pincore` provides MVCC, snapshot isolation, write sets, primary-key uniqueness, constraints, commit conflict detection, atomic commit, recovery and durability, unchanged. PinSQL does not claim serializable isolation.
 
-Each statement inside an explicit transaction runs inside a `pincore` savepoint, so a failing statement leaves no partial effects and the transaction remains usable (statement-level atomicity). SQL `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` need named savepoints that outlive one call; the current `pincore` savepoint API is scoped to a borrow. Phase 11.8 decides whether to add a non-scoped overlay mark to `pincore` or keep those statements parsed and bound but not executable. The support matrix in [SQL_DIALECT.md](SQL_DIALECT.md) records which.
+- **Autocommit.** A statement outside `BEGIN` runs in its own transaction. A `SELECT` uses a `RelationalRead` snapshot. A write or DDL statement uses a `RelationalWrite` and commits before the call returns. If the statement fails, its transaction is dropped and rolled back.
+- **Explicit transactions.** `BEGIN` opens one `RelationalWrite` (owned, `'static`, so the session can hold it without a lifetime tie) and records its snapshot. `COMMIT` commits it. `ROLLBACK` drops it. A commit conflict is returned as an `Engine` error, and the transaction is gone. `BEGIN` inside a transaction and `COMMIT` or `ROLLBACK` outside one are `Transaction` errors.
+- **Statement atomicity.** Inside a transaction, each write or DDL statement runs in a `pincore` savepoint through `with_savepoint`. A failing statement leaves no partial effects, and the transaction stays usable. The statement's own error is kept, and a placeholder storage error triggers the rollback. Reads inside a transaction run without a savepoint.
+- **Savepoints are not executable.** `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are parsed and bound. Execution returns `ErrorKind::Unsupported`. The reason is that `pincore`'s savepoint is a scoped closure (`WriteSavepoint` borrows its transaction and is released or rolled back when dropped), so a named savepoint cannot survive across separate statements. Adding such a mark would mean changing `pincore`'s overlay, which Phase 11.8 did not do. The support status is recorded in [SQL_DIALECT.md](SQL_DIALECT.md).
+- **Snapshot rule.** A transaction reads the snapshot taken at its `BEGIN`, plus its own writes. A read that started before a commit does not see it.
 
 ## Identity and schema versions
 
@@ -71,5 +86,5 @@ Recursion in the parser is bounded by the depth limit, so malicious nesting cann
 
 - [SQL_GRAMMAR.md](SQL_GRAMMAR.md): the accepted grammar.
 - [SQL_SEMANTICS.md](SQL_SEMANTICS.md): types, NULL, conversions, overflow, comparison, transactions.
-- [SQL_DIALECT.md](SQL_DIALECT.md): feature-support matrix and differences from SQLite and PostgreSQL.
-- [SQL_PARSER.md](SQL_PARSER.md), [SQL_BINDER.md](SQL_BINDER.md), [PREPARED_STATEMENTS.md](PREPARED_STATEMENTS.md), [SQL_BENCHMARKS.md](SQL_BENCHMARKS.md).
+- [SQL_DIALECT.md](SQL_DIALECT.md): feature-support matrix and intentional differences from SQLite.
+- [PREPARED_STATEMENTS.md](PREPARED_STATEMENTS.md). [SQL_PARSER.md](SQL_PARSER.md), [SQL_BINDER.md](SQL_BINDER.md) and [SQL_BENCHMARKS.md](SQL_BENCHMARKS.md) are planned and do not exist yet.

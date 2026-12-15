@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Plan interpretation. Each node produces its rows in full before its parent runs, so an
+//! `UPDATE` or `DELETE` holds every target row before it writes anything (the Halloween rule).
+//! Access paths are evaluated once per call, before the scan.
+
+use std::ops::Bound;
+
+use pincore::relational::{RelationalWrite, Value};
+
+use crate::binder::{BoundExpr, BoundTableRef};
+use crate::exec::QueryResult;
+use crate::exec::dml;
+use crate::exec::eval::{eval, passes};
+use crate::exec::store::Store;
+use crate::plan::{AccessPath, KeyBound, PlanNode};
+use crate::prepared::ResultColumn;
+use crate::{Error, ErrorKind, Result};
+
+const EMPTY: &[Value] = &[];
+
+/// Runs a `SELECT` plan (a `Project`, optionally under a `Limit`) against a store.
+pub(crate) fn select<S: Store + ?Sized>(
+    store: &mut S,
+    root: &PlanNode,
+    columns: &[ResultColumn],
+    params: &[Value],
+) -> Result<QueryResult> {
+    let rows = rows_of(store, root, params)?;
+    Ok(QueryResult::Select {
+        columns: columns.to_vec(),
+        rows,
+    })
+}
+
+/// Runs any non-transaction plan inside a write transaction. The caller decides whether the call
+/// is wrapped in a savepoint.
+pub(crate) fn write(
+    tx: &mut RelationalWrite<'_>,
+    root: &PlanNode,
+    columns: &[ResultColumn],
+    params: &[Value],
+) -> Result<QueryResult> {
+    match root {
+        PlanNode::CreateTable(create) => {
+            if !create.already_exists {
+                tx.create_table(&create.schema, &create.name, create.definition.clone())?;
+            }
+            Ok(QueryResult::Ddl)
+        }
+        PlanNode::DropTable(drop) => {
+            if drop.existed {
+                tx.drop_table(&drop.schema, &drop.name)?;
+            }
+            Ok(QueryResult::Ddl)
+        }
+        PlanNode::Insert { table, rows } => {
+            Ok(QueryResult::Affected(dml::insert(tx, table, rows, params)?))
+        }
+        PlanNode::Update {
+            input,
+            table,
+            assignments,
+        } => {
+            let targets = rows_of(tx, input, params)?;
+            Ok(QueryResult::Affected(dml::update(
+                tx,
+                table,
+                assignments,
+                targets,
+                params,
+            )?))
+        }
+        PlanNode::Delete { input, table } => {
+            let targets = rows_of(tx, input, params)?;
+            Ok(QueryResult::Affected(dml::delete(tx, table, targets)?))
+        }
+        PlanNode::Project { .. } | PlanNode::Limit { .. } => select(tx, root, columns, params),
+        PlanNode::Scan { .. } | PlanNode::Filter { .. } | PlanNode::Transaction(_) => {
+            Err(Error::new(
+                ErrorKind::Semantic,
+                "internal error: plan root is not a statement",
+            ))
+        }
+    }
+}
+
+/// Produces the rows of a row-source subtree: scans, filters, projections and limits.
+pub(crate) fn rows_of<S: Store + ?Sized>(
+    store: &mut S,
+    node: &PlanNode,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>> {
+    match node {
+        PlanNode::Scan { table, access } => scan(store, table, access, params),
+        PlanNode::Filter { input, predicates } => {
+            let mut kept = Vec::new();
+            for row in rows_of(store, input, params)? {
+                let mut keep = true;
+                for predicate in predicates {
+                    if !passes(predicate, &row, params)? {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep {
+                    kept.push(row);
+                }
+            }
+            Ok(kept)
+        }
+        PlanNode::Project { input, columns } => {
+            let mut out = Vec::new();
+            for row in rows_of(store, input, params)? {
+                let projected = columns
+                    .iter()
+                    .map(|column| eval(&column.expr, &row, params))
+                    .collect::<Result<Vec<Value>>>()?;
+                out.push(projected);
+            }
+            Ok(out)
+        }
+        PlanNode::Limit {
+            input,
+            count,
+            offset,
+        } => {
+            let rows = rows_of(store, input, params)?;
+            let skip = match offset {
+                Some(expr) => row_count(expr, params)?,
+                None => 0,
+            };
+            let take = match count {
+                Some(expr) => row_count(expr, params)?,
+                None => u64::MAX,
+            };
+            let skip = usize::try_from(skip).unwrap_or(usize::MAX);
+            let take = usize::try_from(take).unwrap_or(usize::MAX);
+            Ok(rows.into_iter().skip(skip).take(take).collect())
+        }
+        _ => Err(Error::new(
+            ErrorKind::Semantic,
+            "internal error: plan node does not produce rows",
+        )),
+    }
+}
+
+/// Reads one table through its access path.
+fn scan<S: Store + ?Sized>(
+    store: &mut S,
+    table: &BoundTableRef,
+    access: &AccessPath,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>> {
+    Ok(match access {
+        AccessPath::PointLookup { key } => match key_values(key, params)? {
+            Some(key) => store.get(table, &key)?.into_iter().collect(),
+            None => Vec::new(),
+        },
+        AccessPath::PrefixRange { prefix } => match key_values(prefix, params)? {
+            Some(prefix) => {
+                let slice = prefix.as_slice();
+                store.scan(table, Bound::Included(slice), Bound::Included(slice))?
+            }
+            None => Vec::new(),
+        },
+        AccessPath::Range { lower, upper } => {
+            let lower = key_bound(lower.as_ref(), params)?;
+            let upper = key_bound(upper.as_ref(), params)?;
+            match (lower, upper) {
+                (Some(lower), Some(upper)) => {
+                    store.scan(table, bound(&lower.0, lower.1), bound(&upper.0, upper.1))?
+                }
+                // A NULL bound matches no rows, on either side.
+                _ => Vec::new(),
+            }
+        }
+        AccessPath::FullScan => {
+            store.scan(table, Bound::Included(EMPTY), Bound::Included(EMPTY))?
+        }
+    })
+}
+
+/// Evaluates a key tuple. `None` when any component is NULL: a comparison with NULL matches no
+/// row, so the whole access path is empty.
+fn key_values(exprs: &[BoundExpr], params: &[Value]) -> Result<Option<Vec<Value>>> {
+    let mut values = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        let value = eval(expr, EMPTY, params)?;
+        if matches!(value, Value::Null) {
+            return Ok(None);
+        }
+        values.push(value);
+    }
+    Ok(Some(values))
+}
+
+/// Evaluates one end of a range. `Ok(None)` means the end is NULL. An absent end is an empty
+/// tuple, which is unbounded.
+fn key_bound(bound: Option<&KeyBound>, params: &[Value]) -> Result<Option<(Vec<Value>, bool)>> {
+    match bound {
+        None => Ok(Some((Vec::new(), true))),
+        Some(bound) => {
+            Ok(key_values(&bound.values, params)?.map(|values| (values, bound.inclusive)))
+        }
+    }
+}
+
+/// The `pincore` bound for an evaluated tuple. An empty tuple is unbounded on its side.
+fn bound(values: &[Value], inclusive: bool) -> Bound<&[Value]> {
+    if inclusive || values.is_empty() {
+        Bound::Included(values)
+    } else {
+        Bound::Excluded(values)
+    }
+}
+
+/// A non-negative `LIMIT` or `OFFSET` count.
+fn row_count(expr: &BoundExpr, params: &[Value]) -> Result<u64> {
+    match eval(expr, EMPTY, params)? {
+        Value::UInt64(count) => Ok(count),
+        Value::Null => Err(Error::at(
+            ErrorKind::Parameter,
+            expr.span,
+            "LIMIT and OFFSET cannot be NULL",
+        )),
+        _ => Err(Error::at(
+            ErrorKind::TypeMismatch,
+            expr.span,
+            "LIMIT and OFFSET take an unsigned integer",
+        )),
+    }
+}

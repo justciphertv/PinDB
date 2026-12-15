@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Statement execution: [`Session`] runs SQL against a [`RelationalDatabase`].
+//!
+//! Every statement is prepared (or revalidated) against the catalog of the transaction it runs in,
+//! checked against its parameter values, and then interpreted over the relational API. See
+//! `docs/SQL_ARCHITECTURE.md` (execution) and `docs/SQL_SEMANTICS.md` (statements and
+//! transactions).
+//!
+//! * Outside `BEGIN`, a read runs on a `RelationalRead` snapshot. A write or DDL statement runs in
+//!   its own `RelationalWrite` and commits before the call returns.
+//! * `BEGIN` opens one `RelationalWrite` that the session holds until `COMMIT` or `ROLLBACK`.
+//!   Each statement inside it runs in a `pincore` savepoint, so a failing statement leaves no
+//!   partial effects.
+//! * Isolation is snapshot isolation. Nothing here provides serializability.
+
+mod dml;
+mod eval;
+mod run;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use pincore::relational::{RelationalDatabase, RelationalWrite, Value};
+
+use crate::plan::{PlanNode, TransactionControl};
+use crate::prepared::{PreparedStatement, ResultColumn, prepare_parsed};
+use crate::{Error, ErrorKind, Limits, Result, parse};
+
+/// The outcome of one statement.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum QueryResult {
+    /// A `SELECT`: its output columns and its rows, in primary-key order.
+    Select {
+        columns: Vec<ResultColumn>,
+        rows: Vec<Vec<Value>>,
+    },
+    /// An `INSERT`, `UPDATE` or `DELETE`: the number of rows written, removed or matched.
+    /// `UPDATE` counts every row its predicate selected, including rows whose values did not
+    /// change.
+    Affected(u64),
+    /// `CREATE TABLE` or `DROP TABLE`. `IF [NOT] EXISTS` that did nothing also returns this.
+    Ddl,
+    /// `BEGIN`, `COMMIT` or `ROLLBACK`.
+    Transaction,
+}
+
+/// A connection-like handle on one [`RelationalDatabase`].
+///
+/// Without `BEGIN` every statement is its own transaction (autocommit). `BEGIN` holds one write
+/// transaction until `COMMIT` or `ROLLBACK`. Dropping the session rolls back an open transaction.
+pub struct Session<'db> {
+    db: &'db RelationalDatabase,
+    limits: Limits,
+    explicit: Option<RelationalWrite<'static>>,
+}
+
+impl<'db> Session<'db> {
+    /// A session with [`Limits::DEFAULT`] and autocommit.
+    pub fn new(db: &'db RelationalDatabase) -> Self {
+        Self::with_limits(db, Limits::DEFAULT)
+    }
+
+    pub fn with_limits(db: &'db RelationalDatabase, limits: Limits) -> Self {
+        Self {
+            db,
+            limits,
+            explicit: None,
+        }
+    }
+
+    /// Whether a `BEGIN` transaction is open.
+    pub fn in_transaction(&self) -> bool {
+        self.explicit.is_some()
+    }
+
+    /// Parses and binds `sql` against the catalog of the transaction a later execution would use:
+    /// the open `BEGIN` transaction, or else a fresh read snapshot. The result is revalidated on
+    /// each execution.
+    pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
+        let parsed = parse(sql, &self.limits)?;
+        if let Some(tx) = self.explicit.as_mut() {
+            return prepare_parsed(parsed, &mut *tx);
+        }
+        let mut read = self.db.begin_read()?;
+        prepare_parsed(parsed, &mut read)
+    }
+
+    /// Prepares and runs `sql` once. Parameter values are checked against the statement.
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        let parsed = parse(sql, &self.limits)?;
+        let mut stmt = if let Some(tx) = self.explicit.as_mut() {
+            prepare_parsed(parsed, &mut *tx)?
+        } else {
+            let mut read = self.db.begin_read()?;
+            prepare_parsed(parsed, &mut read)?
+        };
+        self.execute_prepared(&mut stmt, params)
+    }
+
+    /// Runs a prepared statement. The statement is revalidated against the transaction it runs in
+    /// (`SchemaChanged` or `UnknownTable` if the schema moved), then its parameters are checked.
+    pub fn execute_prepared(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        if let PlanNode::Transaction(control) = &stmt.plan().root {
+            let control = control.clone();
+            stmt.check_parameters(params)?;
+            return self.control(control);
+        }
+        let select = is_select(&stmt.plan().root);
+
+        if let Some(tx) = self.explicit.as_mut() {
+            stmt.validated_plan(&mut *tx)?;
+            stmt.check_parameters(params)?;
+            let root = &stmt.plan().root;
+            let columns = stmt.result_columns();
+            return if select {
+                run::select(&mut *tx, root, columns, params)
+            } else {
+                in_savepoint(tx, |inner| run::write(inner, root, columns, params))
+            };
+        }
+
+        if select {
+            let mut read = self.db.begin_read()?;
+            stmt.validated_plan(&mut read)?;
+            stmt.check_parameters(params)?;
+            return run::select(&mut read, &stmt.plan().root, stmt.result_columns(), params);
+        }
+        let mut tx = self.db.begin_write()?;
+        stmt.validated_plan(&mut tx)?;
+        stmt.check_parameters(params)?;
+        let result = run::write(&mut tx, &stmt.plan().root, stmt.result_columns(), params)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn control(&mut self, control: TransactionControl) -> Result<QueryResult> {
+        match control {
+            TransactionControl::Begin => {
+                if self.explicit.is_some() {
+                    return Err(Error::new(
+                        ErrorKind::Transaction,
+                        "a transaction is already in progress",
+                    ));
+                }
+                self.explicit = Some(self.db.begin_write()?);
+                Ok(QueryResult::Transaction)
+            }
+            TransactionControl::Commit => {
+                let tx = self.explicit.take().ok_or_else(no_transaction)?;
+                // A conflict surfaces here as an engine error. The transaction is gone either way.
+                tx.commit()?;
+                Ok(QueryResult::Transaction)
+            }
+            TransactionControl::Rollback => {
+                let tx = self.explicit.take().ok_or_else(no_transaction)?;
+                tx.rollback();
+                Ok(QueryResult::Transaction)
+            }
+            TransactionControl::Savepoint { .. }
+            | TransactionControl::RollbackTo { .. }
+            | TransactionControl::Release { .. } => Err(Error::new(
+                ErrorKind::Unsupported,
+                "SAVEPOINT, RELEASE and ROLLBACK TO are parsed and bound but not executable: \
+                 pincore savepoints are scoped to one call (see docs/SQL_DIALECT.md)",
+            )),
+        }
+    }
+}
+
+fn no_transaction() -> Error {
+    Error::new(ErrorKind::Transaction, "no transaction is in progress")
+}
+
+fn is_select(root: &PlanNode) -> bool {
+    matches!(root, PlanNode::Project { .. } | PlanNode::Limit { .. })
+}
+
+/// Runs one write statement under a `pincore` savepoint: its effects are kept on success and
+/// discarded on any error, and the transaction stays usable.
+///
+/// `pincore` savepoints roll back only when their closure returns an error, so the statement's
+/// own error is parked in `failure` and a placeholder storage error is returned to trigger the
+/// rollback. The placeholder is never surfaced.
+fn in_savepoint<T>(
+    tx: &mut RelationalWrite<'static>,
+    run: impl FnOnce(&mut RelationalWrite<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut failure = None;
+    let outcome = tx.with_savepoint(|inner| {
+        run(inner).map_err(|error| {
+            failure = Some(error);
+            pincore::relational::Error::LimitExceeded
+        })
+    });
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(storage) => Err(failure.unwrap_or_else(|| Error::from(storage))),
+    }
+}

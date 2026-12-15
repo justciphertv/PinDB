@@ -1,0 +1,147 @@
+# PinSQL dialect: feature support and differences
+
+This document records what PinSQL accepts, binds and executes after Phase 11.8. The grammar is in
+[SQL_GRAMMAR.md](SQL_GRAMMAR.md), the semantics in [SQL_SEMANTICS.md](SQL_SEMANTICS.md), and the
+execution design in [SQL_ARCHITECTURE.md](SQL_ARCHITECTURE.md).
+
+## Column meanings
+
+| Column | Meaning |
+| --- | --- |
+| Parsed | The lexer and parser accept the form. |
+| Bound | The binder resolves it against a catalog, types it, and the planner plans it. |
+| Executable | `pinsql::Session` runs it and returns the result. |
+| Experimental | Executable, but the API or behavior may still change without notice. |
+| Unsupported | Rejected with an error. Not parsed, or parsed and then refused. |
+
+"Yes" means the form has the property. "No" means it does not. "Rejected" means the parser refuses it
+with an `Unsupported` or `Syntax` error, so none of the later columns apply.
+
+## Statements
+
+| Form | Parsed | Bound | Executable | Experimental | Unsupported |
+| --- | --- | --- | --- | --- | --- |
+| `CREATE TABLE [IF NOT EXISTS] t (...)` | Yes | Yes | Yes | No | No |
+| Column constraints `NOT NULL`, `NULL`, `PRIMARY KEY`, `DEFAULT literal` | Yes | Yes | Yes | No | No |
+| Table constraint `PRIMARY KEY (a, b, ...)` | Yes | Yes | Yes | No | No |
+| `DROP TABLE [IF EXISTS] t` | Yes | Yes | Yes | No | No |
+| `INSERT INTO t [(cols)] VALUES (...), ...` | Yes | Yes | Yes | No | No |
+| `SELECT list FROM t [WHERE e] [LIMIT e [OFFSET e]]` | Yes | Yes | Yes | No | No |
+| `SELECT` list: `*`, expressions, `AS alias` | Yes | Yes | Yes | No | No |
+| `SELECT` without `FROM` | Yes | No | No | No | Rejected (syntax) |
+| `UPDATE t SET c = e, ... [WHERE e]` | Yes | Yes | Yes | No | No |
+| `DELETE FROM t [WHERE e]` | Yes | Yes | Yes | No | No |
+| `BEGIN [TRANSACTION \| WORK]` | Yes | Yes | Yes | No | No |
+| `COMMIT [TRANSACTION \| WORK]` | Yes | Yes | Yes | No | No |
+| `ROLLBACK [TRANSACTION \| WORK]` | Yes | Yes | Yes | No | No |
+| `SAVEPOINT s` | Yes | Yes | No | No | Yes (`Unsupported` at execution) |
+| `RELEASE [SAVEPOINT] s` | Yes | Yes | No | No | Yes (`Unsupported` at execution) |
+| `ROLLBACK [TRANSACTION] TO [SAVEPOINT] s` | Yes | Yes | No | No | Yes (`Unsupported` at execution) |
+| `Session::prepare` / `execute_prepared` | Yes | Yes | Yes | Yes | No |
+| `INSERT ... SELECT`, `ALTER`, `ORDER BY`, `GROUP BY`, `HAVING`, `DISTINCT`, joins | No | No | No | No | Rejected (unsupported) |
+
+`SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are "parsed and bound but not executable". Their
+`pincore` counterpart, `WriteTransaction::with_savepoint`, is scoped to a single closure and cannot
+outlive one call, so PinSQL cannot hold a named savepoint across statements. Those statements return
+`ErrorKind::Unsupported` and leave the transaction untouched. This decision is recorded in
+`SQL_ARCHITECTURE.md` (Transactions).
+
+Transaction control outside its valid state is an `ErrorKind::Transaction` error: `BEGIN` inside a
+transaction, and `COMMIT` or `ROLLBACK` outside one.
+
+## Types and column definitions
+
+| Form | Parsed | Bound | Executable | Experimental | Unsupported |
+| --- | --- | --- | --- | --- | --- |
+| `BOOLEAN` | Yes | Yes | Yes | No | No |
+| `TINYINT`, `SMALLINT`, `INT`/`INTEGER`, `BIGINT` | Yes | Yes | Yes | No | No |
+| `UBIGINT` | Yes | Yes | Yes | No | No |
+| `REAL`/`FLOAT`, `DOUBLE`/`DOUBLE PRECISION` | Yes | Yes | Yes | No | No |
+| `TEXT`, `VARCHAR` (no length) | Yes | Yes | Yes | No | No |
+| `BLOB`, `BYTEA` | Yes | Yes | Yes | No | No |
+| `VARCHAR(n)` | Yes | No | No | No | Rejected (length not enforced) |
+| `DECIMAL`, `NUMERIC` | No | No | No | No | Rejected (no exact decimal type) |
+| `FLOAT` or `DOUBLE` as a primary-key column | Yes | No | No | No | Rejected (floats cannot be keys) |
+
+## Expressions
+
+| Form | Parsed | Bound | Executable | Experimental | Unsupported |
+| --- | --- | --- | --- | --- | --- |
+| Integer literal | Yes | Yes | Yes | No | No |
+| Decimal literal (`1.5`, `2e3`) | Yes | Yes | Yes | No | No (binary float; no decimal type) |
+| String literal `'...'` | Yes | Yes | Yes | No | No |
+| Blob literal `X'..'` | Yes | Yes | Yes | No | No |
+| `TRUE`, `FALSE`, `NULL` | Yes | Yes | Yes | No | No |
+| Parameters `?` and `$N` | Yes | Yes | Yes | No | No |
+| Column reference `c`, `t.c` | Yes | Yes | Yes | No | No |
+| Unary `-`, `+` | Yes | Yes | Yes | No | No |
+| `NOT`, `AND`, `OR` | Yes | Yes | Yes | No | No |
+| Comparisons `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=` | Yes | Yes | Yes | No | No |
+| Arithmetic `+ - * / %` | Yes | Yes | Yes | No | No |
+| Concatenation `\|\|` (TEXT or BLOB only) | Yes | Yes | Yes | No | No |
+| `IS [NOT] NULL` | Yes | Yes | Yes | No | No |
+| Parentheses | Yes | Yes | Yes | No | No |
+| Chained comparison `a < b < c`, `a = b IS NULL` | No | No | No | No | Rejected (syntax) |
+| `BETWEEN`, `IN`, `LIKE`, `CAST`, function calls, subqueries | No | No | No | No | Rejected (unsupported) |
+
+Access paths: comparisons of the form `key-column op value` are consumed by the access path only
+for `=`, `<`, `<=`, `>`, `>=`, and only when the value is a non-NULL literal or a parameter of the
+column's exact type. Everything else, including `<>`, is evaluated as a residual filter. Results
+are the same either way; this affects only which rows are read.
+
+## Transactions
+
+| Form | Parsed | Bound | Executable | Experimental | Unsupported |
+| --- | --- | --- | --- | --- | --- |
+| Autocommit (no `BEGIN`) | Yes | Yes | Yes | No | No |
+| Explicit `BEGIN ... COMMIT` | Yes | Yes | Yes | No | No |
+| Statement atomicity inside `BEGIN` | Yes | Yes | Yes | No | No |
+| Snapshot reads (`SELECT` in autocommit on a read snapshot) | Yes | Yes | Yes | No | No |
+| Serializable isolation | No | No | No | No | Not provided |
+
+## Intentional differences from SQLite
+
+PinSQL is not SQLite-compatible. These are deliberate:
+
+- **Strict typing, no affinity.** Every expression has one static type. `'1' = 1` is a type error,
+  not `0` (false). A value is never converted between type families.
+- **Integer overflow is an error.** `+ - *`, `/` (for `MIN / -1`) and unary `-` on integers are
+  checked and fail with `NumericOverflow`. SQLite instead converts an overflowing sum or product to
+  REAL.
+- **Division by zero is an error.** Integer `/` and `%` by zero fail with `DivisionByZero`. SQLite
+  returns NULL. Float division follows IEEE 754 and returns infinity or NaN.
+- **Integer division truncates toward zero and `%` takes the dividend's sign.** This matches SQLite.
+- **No DECIMAL or NUMERIC.** Decimal literals are binary floating point. Exact decimal arithmetic is
+  not offered.
+- **Floats cannot be primary keys.** SQLite allows any type as a key.
+- **Booleans are a type.** `WHERE 1` is a type error. SQLite has no boolean type and accepts it.
+- **`SELECT` requires `FROM`.** `SELECT 1` is rejected.
+- **Savepoints are not executable.** SQLite supports them.
+- **Snapshot isolation, not serializable.** Write skew is possible. Conflicting commits fail at
+  `COMMIT` with `ErrorKind::Engine`, and the transaction is gone. SQLite's default is serializable.
+- **Row order is primary-key order.** There is no `ORDER BY`. SQLite usually returns table scans in
+  rowid order, but the order is not guaranteed without `ORDER BY`. Here every scan is in
+  primary-key order.
+- **Both operands of `AND` and `OR` are always evaluated.** An error in the right operand is raised
+  even when the left operand decides the result. Within `WHERE`, conjuncts are evaluated in order,
+  and a row rejected by an earlier conjunct is not evaluated by later ones.
+- **`UPDATE` is row-at-a-time in primary-key order.** The target rows are collected before any write
+  (so no row is updated twice), and a row may move only onto a key that is free at the moment it
+  moves. Moving a row onto a key that a later target row still occupies fails with `DuplicateKey`.
+  A set-based engine could accept that statement.
+- **`UPDATE` reports the rows it selected.** The count includes rows whose values did not change.
+- **Statements are atomic inside a transaction.** A failing statement is undone, and the transaction
+  continues. This matches SQLite's statement rollback and differs from PostgreSQL, which aborts the
+  whole transaction.
+- **Identifiers fold ASCII only.** Unquoted names fold to ASCII lowercase, and quoted names keep
+  their bytes. Both must satisfy the catalog naming rule (see SQL_SEMANTICS.md).
+- **Named types only.** Column types are the fixed set above. SQLite accepts any type name.
+- **DDL is transactional.** `CREATE TABLE` and `DROP TABLE` inside `BEGIN` are invisible to other
+  sessions until commit and are undone by rollback.
+
+## Execution limits of this phase
+
+- A `SELECT` materializes its rows before `LIMIT` and `OFFSET` apply. Scans are not streamed.
+- A write transaction scans in pages of 512 rows, so a scan does not exceed the transaction's key
+  budget (`pincore`'s `max_write_keys` default is 4096).
+- `LIMIT` and `OFFSET` counts are `u64` and checked. `u64::MAX` is a valid count.

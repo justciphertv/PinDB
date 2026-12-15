@@ -66,6 +66,15 @@ pub struct PreparedStatement {
 pub fn prepare(sql: &str, limits: &Limits, catalog: &mut dyn Catalog) -> Result<PreparedStatement> {
     let parsed = parse(sql, limits)?;
     note_parse();
+    prepare_parsed(parsed, catalog)
+}
+
+/// Binds and plans an already parsed statement; [`prepare`] is this plus the parse. The executor
+/// uses it so it can read the statement's kind before it chooses a transaction.
+pub(crate) fn prepare_parsed(
+    parsed: ParsedStatement,
+    catalog: &mut dyn Catalog,
+) -> Result<PreparedStatement> {
     let compiled = compile(&parsed, catalog)?;
     Ok(PreparedStatement {
         parsed,

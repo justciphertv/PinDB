@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Expression evaluation over owned values. It implements `docs/SQL_SEMANTICS.md`: checked
+//! integer arithmetic, IEEE floats, three-valued logic and NULL propagation.
+//!
+//! The binder has already decided every type and every widening, so this module only checks
+//! operand types as a defence and never invents a conversion. Both operands of `AND` and `OR`
+//! are always evaluated; errors are not short-circuited.
+
+use std::cmp::Ordering;
+
+use pincore::relational::{DataType, Value};
+
+use crate::ast::BinaryOp;
+use crate::binder::{BoundExpr, BoundExprKind, SqlType};
+use crate::{Error, ErrorKind, Result, Span};
+
+/// Evaluates `expr` against `row` (the columns of the input row, empty where no row exists) and
+/// the parameter values.
+pub(crate) fn eval(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Value> {
+    match &expr.kind {
+        BoundExprKind::Literal(value) => Ok(value.clone()),
+        BoundExprKind::Parameter(index) => parameter(expr, *index, params),
+        BoundExprKind::Column(position) => row.get(*position).cloned().ok_or_else(|| {
+            internal(
+                expr.span,
+                format!("column {position} is outside the input row"),
+            )
+        }),
+        BoundExprKind::Not(inner) => {
+            let value = eval(inner, row, params)?;
+            Ok(from_truth(truth(&value, inner.span)?.map(|b| !b)))
+        }
+        BoundExprKind::Negate(inner) => negate(expr, eval(inner, row, params)?, inner.span),
+        BoundExprKind::Widen(inner) => widen(expr, eval(inner, row, params)?, inner.span),
+        BoundExprKind::IsNull { operand, negated } => {
+            let value = eval(operand, row, params)?;
+            let is_null = matches!(value, Value::Null);
+            Ok(Value::Boolean(is_null != *negated))
+        }
+        BoundExprKind::Binary { op, left, right } => {
+            // Both operands are evaluated before the operator applies.
+            let l = eval(left, row, params)?;
+            let r = eval(right, row, params)?;
+            binary(expr, *op, &l, &r, left.span.to(right.span))
+        }
+    }
+}
+
+/// Evaluates a predicate as a `WHERE` clause does: only TRUE passes.
+pub(crate) fn passes(predicate: &BoundExpr, row: &[Value], params: &[Value]) -> Result<bool> {
+    let value = eval(predicate, row, params)?;
+    Ok(truth(&value, predicate.span)? == Some(true))
+}
+
+fn parameter(expr: &BoundExpr, index: u32, params: &[Value]) -> Result<Value> {
+    let value = params.get(index as usize).ok_or_else(|| {
+        Error::at(
+            ErrorKind::Parameter,
+            expr.span,
+            format!("parameter {} has no value", index + 1),
+        )
+    })?;
+    match (value, expr.ty) {
+        // An integer of another width is converted to the slot type. The check that ran before
+        // execution has already proved that it fits.
+        (value, SqlType::Known(target))
+            if value_type(value).is_some_and(is_integer) && value_type(value) != Some(target) =>
+        {
+            value
+                .as_ref()
+                .cast_integer(target)
+                .map_err(|_| overflow(expr.span, "parameter does not fit its type"))
+        }
+        (value, _) => Ok(value.clone()),
+    }
+}
+
+fn negate(expr: &BoundExpr, value: Value, operand: Span) -> Result<Value> {
+    Ok(match value {
+        Value::Null => Value::Null,
+        Value::Float32(v) => Value::Float32(-v),
+        Value::Float64(v) => Value::Float64(-v),
+        other => {
+            let target = known_type(expr)?;
+            let number = integer_of(&other, operand)?;
+            let negated = number
+                .checked_neg()
+                .ok_or_else(|| overflow(expr.span, "negation overflows"))?;
+            integer_value(negated, target)
+                .ok_or_else(|| overflow(expr.span, "negation overflows"))?
+        }
+    })
+}
+
+fn widen(expr: &BoundExpr, value: Value, operand: Span) -> Result<Value> {
+    let target = known_type(expr)?;
+    Ok(match (value, target) {
+        (Value::Null, _) => Value::Null,
+        (Value::Float32(v), DataType::Float64) => Value::Float64(f64::from(v)),
+        (other, target) if is_integer(target) => {
+            let number = integer_of(&other, operand)?;
+            integer_value(number, target)
+                .ok_or_else(|| overflow(expr.span, "widening does not fit the target"))?
+        }
+        _ => return Err(type_error(expr.span, "a lossless widening")),
+    })
+}
+
+fn binary(expr: &BoundExpr, op: BinaryOp, l: &Value, r: &Value, span: Span) -> Result<Value> {
+    match op {
+        BinaryOp::And => Ok(from_truth(logical_and(truth(l, span)?, truth(r, span)?))),
+        BinaryOp::Or => Ok(from_truth(logical_or(truth(l, span)?, truth(r, span)?))),
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq => {
+            if matches!(l, Value::Null) || matches!(r, Value::Null) {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Boolean(holds(op, ordering(l, r, span)?)))
+        }
+        BinaryOp::Concat => {
+            if matches!(l, Value::Null) || matches!(r, Value::Null) {
+                return Ok(Value::Null);
+            }
+            match (l, r) {
+                (Value::Text(a), Value::Text(b)) => Ok(Value::Text(format!("{a}{b}"))),
+                (Value::Blob(a), Value::Blob(b)) => {
+                    let mut joined = a.clone();
+                    joined.extend_from_slice(b);
+                    Ok(Value::Blob(joined))
+                }
+                _ => Err(type_error(span, "two TEXT or two BLOB operands for ||")),
+            }
+        }
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+            if matches!(l, Value::Null) || matches!(r, Value::Null) {
+                return Ok(Value::Null);
+            }
+            arithmetic(expr, op, l, r, span)
+        }
+    }
+}
+
+/// The three-valued truth of a value: `None` for NULL. Anything but a Boolean is an error.
+fn truth(value: &Value, span: Span) -> Result<Option<bool>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Boolean(b) => Ok(Some(*b)),
+        _ => Err(type_error(span, "a BOOLEAN operand")),
+    }
+}
+
+fn from_truth(truth: Option<bool>) -> Value {
+    match truth {
+        Some(b) => Value::Boolean(b),
+        None => Value::Null,
+    }
+}
+
+/// `FALSE` dominates `AND`; `TRUE` dominates `OR`.
+fn logical_and(l: Option<bool>, r: Option<bool>) -> Option<bool> {
+    match (l, r) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+fn logical_or(l: Option<bool>, r: Option<bool>) -> Option<bool> {
+    match (l, r) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// The ordering of two non-NULL values of one type family. `None` only for floats with a NaN.
+fn ordering(l: &Value, r: &Value, span: Span) -> Result<Option<Ordering>> {
+    if let (Some(a), Some(b)) = (integer_opt(l), integer_opt(r)) {
+        // Integers of different widths compare by value.
+        return Ok(Some(a.cmp(&b)));
+    }
+    Ok(match (l, r) {
+        (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
+        (Value::Float32(a), Value::Float32(b)) => a.partial_cmp(b),
+        (Value::Float64(a), Value::Float64(b)) => a.partial_cmp(b),
+        (Value::Text(a), Value::Text(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+        (Value::Blob(a), Value::Blob(b)) => Some(a.cmp(b)),
+        _ => return Err(type_error(span, "operands of one type family")),
+    })
+}
+
+/// IEEE semantics: every comparison with NaN is false except `<>`.
+fn holds(op: BinaryOp, ordering: Option<Ordering>) -> bool {
+    match op {
+        BinaryOp::Eq => ordering == Some(Ordering::Equal),
+        BinaryOp::NotEq => ordering != Some(Ordering::Equal),
+        BinaryOp::Lt => ordering == Some(Ordering::Less),
+        BinaryOp::LtEq => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
+        BinaryOp::Gt => ordering == Some(Ordering::Greater),
+        BinaryOp::GtEq => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
+        _ => false,
+    }
+}
+
+fn arithmetic(expr: &BoundExpr, op: BinaryOp, l: &Value, r: &Value, span: Span) -> Result<Value> {
+    let target = known_type(expr)?;
+    if is_integer(target) {
+        let a = integer_of(l, span)?;
+        let b = integer_of(r, span)?;
+        let result = match op {
+            BinaryOp::Add => a.checked_add(b),
+            BinaryOp::Sub => a.checked_sub(b),
+            BinaryOp::Mul => a.checked_mul(b),
+            BinaryOp::Div | BinaryOp::Rem if b == 0 => {
+                return Err(Error::at(
+                    ErrorKind::DivisionByZero,
+                    span,
+                    "division by zero",
+                ));
+            }
+            // Truncates toward zero; the remainder takes the sign of the dividend.
+            BinaryOp::Div => a.checked_div(b),
+            BinaryOp::Rem => a.checked_rem(b),
+            _ => unreachable!("arithmetic is only called for arithmetic operators"),
+        };
+        let result = result.ok_or_else(|| overflow(span, "integer arithmetic overflows"))?;
+        return integer_value(result, target)
+            .ok_or_else(|| overflow(span, "integer arithmetic overflows"));
+    }
+    match (l, r) {
+        (Value::Float32(a), Value::Float32(b)) => Ok(Value::Float32(match op {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => a - b,
+            BinaryOp::Mul => a * b,
+            BinaryOp::Div => a / b,
+            _ => a % b,
+        })),
+        (Value::Float64(a), Value::Float64(b)) => Ok(Value::Float64(match op {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => a - b,
+            BinaryOp::Mul => a * b,
+            BinaryOp::Div => a / b,
+            _ => a % b,
+        })),
+        _ => Err(type_error(span, "two numeric operands of one type")),
+    }
+}
+
+fn known_type(expr: &BoundExpr) -> Result<DataType> {
+    match expr.ty {
+        SqlType::Known(data_type) => Ok(data_type),
+        SqlType::Null => Err(internal(expr.span, "expression has no type")),
+    }
+}
+
+fn is_integer(data_type: DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt64
+    )
+}
+
+fn integer_opt(value: &Value) -> Option<i128> {
+    Some(match value {
+        Value::Int8(v) => i128::from(*v),
+        Value::Int16(v) => i128::from(*v),
+        Value::Int32(v) => i128::from(*v),
+        Value::Int64(v) => i128::from(*v),
+        Value::UInt64(v) => i128::from(*v),
+        _ => return None,
+    })
+}
+
+fn integer_of(value: &Value, span: Span) -> Result<i128> {
+    integer_opt(value).ok_or_else(|| type_error(span, "an integer operand"))
+}
+
+/// The value of `number` in `target`, or `None` if it does not fit.
+fn integer_value(number: i128, target: DataType) -> Option<Value> {
+    match target {
+        DataType::Int8 => i8::try_from(number).ok().map(Value::Int8),
+        DataType::Int16 => i16::try_from(number).ok().map(Value::Int16),
+        DataType::Int32 => i32::try_from(number).ok().map(Value::Int32),
+        DataType::Int64 => i64::try_from(number).ok().map(Value::Int64),
+        DataType::UInt64 => u64::try_from(number).ok().map(Value::UInt64),
+        _ => None,
+    }
+}
+
+fn overflow(span: Span, reason: &str) -> Error {
+    Error::at(ErrorKind::NumericOverflow, span, reason)
+}
+
+fn type_error(span: Span, expected: &str) -> Error {
+    Error::at(
+        ErrorKind::TypeMismatch,
+        span,
+        format!("expected {expected}"),
+    )
+}
+
+fn internal(span: Span, message: impl Into<String>) -> Error {
+    Error::at(
+        ErrorKind::Semantic,
+        span,
+        format!("internal error: {}", message.into()),
+    )
+}
+
+/// The `DataType` of a non-NULL value.
+pub(crate) fn value_type(value: &Value) -> Option<DataType> {
+    value.as_ref().data_type()
+}

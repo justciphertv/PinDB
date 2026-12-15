@@ -1,0 +1,1128 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! End-to-end execution against a real `RelationalDatabase`: CRUD, access-path differential
+//! testing, transactions, prepared statements, and the update and limit edge cases.
+
+use std::path::PathBuf;
+
+use pincore::{
+    database::TransactionConfig,
+    relational::{Column, DataType, RelationalDatabase, Value},
+    wal::WalIdentity,
+    wal_file::{WalPosition, WalStart},
+};
+use pinsql::{ErrorKind, QueryResult, Session, plan::AccessPath, plan::PlanNode};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("pinsql-exec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn database(scratch: &Scratch) -> RelationalDatabase {
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [9; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    RelationalDatabase::create(
+        scratch.0.join("tree.pin"),
+        scratch.0.join("pages.pin"),
+        512,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap()
+}
+
+fn run(session: &mut Session<'_>, sql: &str) -> QueryResult {
+    session
+        .execute(sql, &[])
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn run_with(session: &mut Session<'_>, sql: &str, params: &[Value]) -> QueryResult {
+    session
+        .execute(sql, params)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn fail(session: &mut Session<'_>, sql: &str) -> pinsql::Error {
+    match session.execute(sql, &[]) {
+        Ok(result) => panic!("{sql} unexpectedly succeeded: {result:?}"),
+        Err(error) => error,
+    }
+}
+
+fn rows(result: QueryResult) -> Vec<Vec<Value>> {
+    match result {
+        QueryResult::Select { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+fn affected(result: QueryResult) -> u64 {
+    match result {
+        QueryResult::Affected(count) => count,
+        other => panic!("expected an affected count, got {other:?}"),
+    }
+}
+
+fn int(value: &Value) -> i64 {
+    match value {
+        Value::Int64(v) => *v,
+        other => panic!("expected BIGINT, got {other:?}"),
+    }
+}
+
+fn ids(result: QueryResult) -> Vec<i64> {
+    rows(result).iter().map(|row| int(&row[0])).collect()
+}
+
+fn is_engine_duplicate(error: &pinsql::Error) -> bool {
+    matches!(
+        error.engine_error(),
+        Some(pincore::relational::Error::DuplicateKey)
+    )
+}
+
+fn accounts(session: &mut Session<'_>) {
+    run(
+        session,
+        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT, score INT NOT NULL DEFAULT 0)",
+    );
+}
+
+#[test]
+fn crud_round_trip_with_affected_counts() {
+    let scratch = Scratch::new("crud");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+
+    assert_eq!(
+        affected(run(
+            &mut s,
+            "INSERT INTO accounts (id, name, score) VALUES (1, 'ann', 10), (2, 'bob', 20), (3, NULL, 30)"
+        )),
+        3
+    );
+    let all = rows(run(&mut s, "SELECT id, name, score FROM accounts"));
+    assert_eq!(
+        all,
+        vec![
+            vec![Value::Int64(1), Value::Text("ann".into()), Value::Int32(10)],
+            vec![Value::Int64(2), Value::Text("bob".into()), Value::Int32(20)],
+            vec![Value::Int64(3), Value::Null, Value::Int32(30)],
+        ]
+    );
+
+    assert_eq!(
+        affected(run(
+            &mut s,
+            "UPDATE accounts SET score = score + 1 WHERE id >= 2"
+        )),
+        2
+    );
+    assert_eq!(
+        rows(run(&mut s, "SELECT score FROM accounts WHERE id = 2")),
+        vec![vec![Value::Int32(21)]]
+    );
+
+    assert_eq!(
+        affected(run(&mut s, "DELETE FROM accounts WHERE name IS NULL")),
+        1
+    );
+    assert_eq!(
+        affected(run(&mut s, "DELETE FROM accounts WHERE id = 99")),
+        0
+    );
+    assert_eq!(ids(run(&mut s, "SELECT id FROM accounts")), vec![1, 2]);
+}
+
+#[test]
+fn defaults_fill_omitted_columns_and_projection_names_columns() {
+    let scratch = Scratch::new("defaults");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    run(&mut s, "INSERT INTO accounts (id) VALUES (7)");
+    let result = run(&mut s, "SELECT id AS k, score * 2 FROM accounts");
+    match result {
+        QueryResult::Select { columns, rows } => {
+            assert_eq!(columns[0].name, "k");
+            assert_eq!(columns[1].name, "");
+            assert_eq!(rows, vec![vec![Value::Int64(7), Value::Int32(0)]]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn not_null_and_primary_key_are_enforced() {
+    let scratch = Scratch::new("constraints");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    run(&mut s, "INSERT INTO accounts (id, score) VALUES (1, 5)");
+
+    // A NULL literal for a NOT NULL column is refused by the binder.
+    assert_eq!(
+        fail(&mut s, "INSERT INTO accounts (id, score) VALUES (2, NULL)").kind(),
+        ErrorKind::Semantic
+    );
+    // A NULL parameter is refused before execution.
+    let error = s
+        .execute(
+            "INSERT INTO accounts (id, score) VALUES (?, 1)",
+            &[Value::Null],
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Parameter);
+    // A NULL parameter for the primary key is refused too.
+    let error = s
+        .execute("UPDATE accounts SET id = ? WHERE id = 1", &[Value::Null])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Parameter);
+
+    let duplicate = fail(&mut s, "INSERT INTO accounts (id, score) VALUES (1, 9)");
+    assert!(is_engine_duplicate(&duplicate), "{duplicate}");
+    assert_eq!(duplicate.kind(), ErrorKind::Engine);
+}
+
+/// Seeds `pairs (k1 BIGINT, k2 TEXT, v BIGINT, PRIMARY KEY (k1, k2))`.
+fn seed_pairs(s: &mut Session<'_>) {
+    run(
+        s,
+        "CREATE TABLE pairs (k1 BIGINT, k2 TEXT, v BIGINT, PRIMARY KEY (k1, k2))",
+    );
+    let texts = ["", "a", "aa", "ab", "b", "ba"];
+    let mut values = Vec::new();
+    for k1 in -3_i64..=4 {
+        for (index, k2) in texts.iter().enumerate() {
+            let v = if (k1 + index as i64) % 4 == 0 {
+                "NULL".to_owned()
+            } else {
+                (k1 * 3 + index as i64).to_string()
+            };
+            values.push(format!("({k1}, '{k2}', {v})"));
+        }
+    }
+    run(
+        s,
+        &format!("INSERT INTO pairs VALUES {}", values.join(", ")),
+    );
+}
+
+#[test]
+fn composite_key_queries_return_expected_rows() {
+    let scratch = Scratch::new("composite");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed_pairs(&mut s);
+
+    assert_eq!(
+        rows(run(
+            &mut s,
+            "SELECT k2 FROM pairs WHERE k1 = 1 AND k2 > 'a'"
+        )),
+        vec![
+            vec![Value::Text("aa".into())],
+            vec![Value::Text("ab".into())],
+            vec![Value::Text("b".into())],
+            vec![Value::Text("ba".into())],
+        ]
+    );
+    assert_eq!(
+        rows(run(
+            &mut s,
+            "SELECT k2 FROM pairs WHERE k1 = 1 AND k2 = 'ab'"
+        ))
+        .len(),
+        1
+    );
+    assert_eq!(
+        rows(run(&mut s, "SELECT k1 FROM pairs WHERE k1 > 2")).len(),
+        12
+    );
+}
+
+/// Generates random predicates over the composite key and the nullable value column. Each
+/// predicate is built as SQL text and a parameter list in matching order.
+struct Generator {
+    state: u64,
+}
+
+impl Generator {
+    fn next(&mut self) -> u64 {
+        // xorshift64: fixed seed, no dependency.
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len() as u64) as usize]
+    }
+
+    fn op(&mut self) -> &'static str {
+        const OPS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
+        OPS[self.below(OPS.len() as u64) as usize]
+    }
+
+    /// An integer operand: a literal, a parameter, or a NULL parameter.
+    fn int_operand(&mut self, sql: &mut String, params: &mut Vec<Value>) {
+        match self.below(10) {
+            0 => {
+                sql.push_str("NULL");
+            }
+            1 | 2 => {
+                sql.push('?');
+                let value = match self.below(4) {
+                    0 => Value::Int32(self.below(10) as i32 - 4),
+                    1 => Value::Null,
+                    _ => Value::Int64(self.below(10) as i64 - 4),
+                };
+                params.push(value);
+            }
+            _ => sql.push_str(&(self.below(10) as i64 - 4).to_string()),
+        }
+    }
+
+    fn text_operand(&mut self, sql: &mut String, params: &mut Vec<Value>) {
+        if self.below(5) == 0 {
+            sql.push('?');
+            let value = if self.below(6) == 0 {
+                Value::Null
+            } else {
+                Value::Text(self.pick(&["", "a", "aa", "ab", "b", "ba", "c"]).to_owned())
+            };
+            params.push(value);
+        } else {
+            sql.push('\'');
+            sql.push_str(self.pick(&["", "a", "aa", "ab", "b", "ba", "c"]));
+            sql.push('\'');
+        }
+    }
+
+    fn predicate(&mut self, depth: u32, sql: &mut String, params: &mut Vec<Value>) {
+        let choice = if depth == 0 {
+            self.below(6)
+        } else {
+            self.below(11)
+        };
+        match choice {
+            0 => {
+                sql.push_str("k1 ");
+                sql.push_str(self.op());
+                sql.push(' ');
+                self.int_operand(sql, params);
+            }
+            1 => {
+                self.int_operand(sql, params);
+                sql.push(' ');
+                sql.push_str(self.op());
+                sql.push_str(" k1");
+            }
+            2 => {
+                sql.push_str("k2 ");
+                sql.push_str(self.op());
+                sql.push(' ');
+                self.text_operand(sql, params);
+            }
+            3 => {
+                sql.push_str("v ");
+                sql.push_str(self.op());
+                sql.push(' ');
+                self.int_operand(sql, params);
+            }
+            4 => {
+                let column = self.pick(&["k1", "v"]);
+                sql.push_str(column);
+                sql.push_str(if self.below(2) == 0 {
+                    " IS NULL"
+                } else {
+                    " IS NOT NULL"
+                });
+            }
+            5 => {
+                // Equalities and a range on the key, in various shapes.
+                sql.push_str("k1 = ");
+                self.int_operand(sql, params);
+                sql.push_str(" AND k2 ");
+                sql.push_str(self.op());
+                sql.push(' ');
+                self.text_operand(sql, params);
+            }
+            6 => {
+                sql.push('(');
+                self.predicate(depth - 1, sql, params);
+                sql.push_str(") AND (");
+                self.predicate(depth - 1, sql, params);
+                sql.push(')');
+            }
+            7 => {
+                sql.push('(');
+                self.predicate(depth - 1, sql, params);
+                sql.push_str(") OR (");
+                self.predicate(depth - 1, sql, params);
+                sql.push(')');
+            }
+            8 => {
+                sql.push_str("NOT (");
+                self.predicate(depth - 1, sql, params);
+                sql.push(')');
+            }
+            9 => {
+                // Leading-prefix ranges and bounds on the second key column.
+                sql.push_str("k1 >= ");
+                self.int_operand(sql, params);
+                sql.push_str(" AND k1 < ");
+                self.int_operand(sql, params);
+                sql.push_str(" AND k2 ");
+                sql.push_str(self.op());
+                sql.push(' ');
+                self.text_operand(sql, params);
+            }
+            _ => {
+                sql.push_str("(k1 = ");
+                self.int_operand(sql, params);
+                sql.push_str(") AND (k2 = ");
+                self.text_operand(sql, params);
+                sql.push_str(") AND v IS NOT NULL");
+            }
+        }
+    }
+}
+
+/// The access path of a planned `SELECT`, by kind.
+fn access_kind(root: &PlanNode) -> &'static str {
+    match root {
+        PlanNode::Project { input, .. } | PlanNode::Limit { input, .. } => access_kind(input),
+        PlanNode::Filter { input, .. } => access_kind(input),
+        PlanNode::Scan { access, .. } => match access {
+            AccessPath::PointLookup { .. } => "point",
+            AccessPath::PrefixRange { .. } => "prefix",
+            AccessPath::Range { .. } => "range",
+            AccessPath::FullScan => "full",
+        },
+        _ => "none",
+    }
+}
+
+#[test]
+fn every_access_path_returns_the_same_rows_as_a_full_scan() {
+    let scratch = Scratch::new("differential");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed_pairs(&mut s);
+
+    let mut generator = Generator {
+        state: 0x9E37_79B9_7F4A_7C15,
+    };
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut nonempty = 0;
+    let queries = 3_000;
+    for _ in 0..queries {
+        let mut predicate = String::new();
+        let mut params = Vec::new();
+        generator.predicate(3, &mut predicate, &mut params);
+
+        let planned = format!("SELECT k1, k2, v FROM pairs WHERE {predicate}");
+        // `OR FALSE` is a top-level OR, so the planner cannot use any key conjunct: this query
+        // is always a full scan with the predicate as its residual filter.
+        let full = format!("SELECT k1, k2, v FROM pairs WHERE ({predicate}) OR FALSE");
+
+        let mut prepared = s
+            .prepare(&planned)
+            .unwrap_or_else(|e| panic!("{planned}: {e}"));
+        kinds.insert(access_kind(&prepared.plan().root));
+
+        let via_path = rows(run_with(&mut s, &planned, &params));
+        let via_scan = rows(run_with(&mut s, &full, &params));
+        assert_eq!(via_path, via_scan, "{planned} with {params:?}");
+
+        // The prepared path must agree with the unprepared path on the same parameters.
+        let via_prepared = rows(s.execute_prepared(&mut prepared, &params).unwrap());
+        assert_eq!(via_prepared, via_path, "prepared {planned}");
+        if !via_path.is_empty() {
+            nonempty += 1;
+        }
+    }
+
+    for kind in ["point", "prefix", "range", "full"] {
+        assert!(
+            kinds.contains(kind),
+            "generator never produced a {kind} access path"
+        );
+    }
+    assert!(
+        nonempty > queries / 4,
+        "too few non-empty results: {nonempty}"
+    );
+}
+
+#[test]
+fn autocommit_statements_are_visible_to_other_sessions_immediately() {
+    let scratch = Scratch::new("autocommit");
+    let db = database(&scratch);
+    let mut a = Session::new(&db);
+    let mut b = Session::new(&db);
+    accounts(&mut a);
+    run(&mut a, "INSERT INTO accounts (id) VALUES (1)");
+    assert_eq!(ids(run(&mut b, "SELECT id FROM accounts")), vec![1]);
+    assert!(!a.in_transaction());
+}
+
+#[test]
+fn begin_commit_publishes_and_rollback_discards() {
+    let scratch = Scratch::new("begin-commit");
+    let db = database(&scratch);
+    let mut a = Session::new(&db);
+    let mut b = Session::new(&db);
+    accounts(&mut a);
+
+    run(&mut a, "BEGIN");
+    assert!(a.in_transaction());
+    run(&mut a, "INSERT INTO accounts (id) VALUES (1)");
+    assert_eq!(
+        ids(run(&mut a, "SELECT id FROM accounts")),
+        vec![1],
+        "own writes"
+    );
+    assert!(
+        ids(run(&mut b, "SELECT id FROM accounts")).is_empty(),
+        "uncommitted"
+    );
+    run(&mut a, "COMMIT");
+    assert!(!a.in_transaction());
+    assert_eq!(ids(run(&mut b, "SELECT id FROM accounts")), vec![1]);
+
+    run(&mut a, "BEGIN");
+    run(&mut a, "INSERT INTO accounts (id) VALUES (2)");
+    run(&mut a, "ROLLBACK");
+    assert_eq!(ids(run(&mut b, "SELECT id FROM accounts")), vec![1]);
+}
+
+#[test]
+fn a_transaction_does_not_see_commits_made_after_it_began() {
+    let scratch = Scratch::new("snapshot");
+    let db = database(&scratch);
+    let mut a = Session::new(&db);
+    let mut b = Session::new(&db);
+    accounts(&mut a);
+    run(&mut a, "INSERT INTO accounts (id) VALUES (1)");
+
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(run(&mut a, "SELECT id FROM accounts")), vec![1]);
+    run(&mut b, "INSERT INTO accounts (id) VALUES (2)");
+    assert_eq!(
+        ids(run(&mut a, "SELECT id FROM accounts")),
+        vec![1],
+        "snapshot taken at BEGIN"
+    );
+    run(&mut a, "COMMIT");
+    assert_eq!(ids(run(&mut a, "SELECT id FROM accounts")), vec![1, 2]);
+}
+
+#[test]
+fn a_failing_statement_inside_a_transaction_undoes_only_itself() {
+    let scratch = Scratch::new("stmt-atomic");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+
+    run(&mut s, "BEGIN");
+    run(&mut s, "INSERT INTO accounts (id) VALUES (1)");
+    let duplicate = fail(&mut s, "INSERT INTO accounts (id) VALUES (1)");
+    assert!(is_engine_duplicate(&duplicate));
+    assert!(s.in_transaction(), "the transaction stays usable");
+    run(&mut s, "COMMIT");
+
+    assert_eq!(ids(run(&mut s, "SELECT id FROM accounts")), vec![1]);
+}
+
+#[test]
+fn a_multi_row_insert_that_fails_midway_leaves_no_rows() {
+    let scratch = Scratch::new("multi-row");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    run(&mut s, "INSERT INTO accounts (id) VALUES (3)");
+
+    // Inside a transaction: rows 1 and 2 are written before row 3 collides.
+    run(&mut s, "BEGIN");
+    let error = fail(
+        &mut s,
+        "INSERT INTO accounts (id) VALUES (1), (2), (3), (4)",
+    );
+    assert!(is_engine_duplicate(&error));
+    assert_eq!(ids(run(&mut s, "SELECT id FROM accounts")), vec![3]);
+    run(&mut s, "COMMIT");
+    assert_eq!(ids(run(&mut s, "SELECT id FROM accounts")), vec![3]);
+
+    // In autocommit the whole statement is one transaction.
+    let error = fail(&mut s, "INSERT INTO accounts (id) VALUES (5), (6), (3)");
+    assert!(is_engine_duplicate(&error));
+    assert_eq!(ids(run(&mut s, "SELECT id FROM accounts")), vec![3]);
+}
+
+#[test]
+fn write_write_conflict_between_sessions_fails_one_commit() {
+    let scratch = Scratch::new("conflict");
+    let db = database(&scratch);
+    let mut a = Session::new(&db);
+    let mut b = Session::new(&db);
+    accounts(&mut a);
+    run(&mut a, "INSERT INTO accounts (id, score) VALUES (1, 0)");
+
+    run(&mut a, "BEGIN");
+    run(&mut b, "BEGIN");
+    run(&mut a, "UPDATE accounts SET score = 1 WHERE id = 1");
+    run(&mut b, "UPDATE accounts SET score = 2 WHERE id = 1");
+    run(&mut a, "COMMIT");
+    let error = b.execute("COMMIT", &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Engine, "{error}");
+    assert!(!b.in_transaction(), "a failed commit ends the transaction");
+
+    assert_eq!(
+        rows(run(&mut a, "SELECT score FROM accounts WHERE id = 1")),
+        vec![vec![Value::Int32(1)]]
+    );
+}
+
+#[test]
+fn ddl_inside_a_transaction_is_invisible_until_commit_and_rollback_undoes_it() {
+    let scratch = Scratch::new("ddl");
+    let db = database(&scratch);
+    let mut a = Session::new(&db);
+    let mut b = Session::new(&db);
+
+    run(&mut a, "BEGIN");
+    run(&mut a, "CREATE TABLE t2 (id BIGINT PRIMARY KEY)");
+    run(&mut a, "INSERT INTO t2 (id) VALUES (1)");
+    assert_eq!(
+        b.execute("SELECT id FROM t2", &[]).unwrap_err().kind(),
+        ErrorKind::UnknownTable
+    );
+    run(&mut a, "ROLLBACK");
+    assert_eq!(
+        b.execute("SELECT id FROM t2", &[]).unwrap_err().kind(),
+        ErrorKind::UnknownTable
+    );
+
+    run(&mut a, "BEGIN");
+    run(&mut a, "CREATE TABLE t2 (id BIGINT PRIMARY KEY)");
+    run(&mut a, "COMMIT");
+    assert!(ids(run(&mut b, "SELECT id FROM t2")).is_empty());
+
+    run(&mut a, "BEGIN");
+    run(&mut a, "DROP TABLE t2");
+    assert_eq!(
+        a.execute("SELECT id FROM t2", &[]).unwrap_err().kind(),
+        ErrorKind::UnknownTable
+    );
+    run(&mut a, "ROLLBACK");
+    assert!(ids(run(&mut b, "SELECT id FROM t2")).is_empty());
+}
+
+#[test]
+fn create_and_drop_if_exists_do_nothing_when_the_table_state_already_matches() {
+    let scratch = Scratch::new("if-exists");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE IF NOT EXISTS t (id BIGINT PRIMARY KEY)",
+    );
+    run(
+        &mut s,
+        "CREATE TABLE IF NOT EXISTS t (id BIGINT PRIMARY KEY)",
+    );
+    run(&mut s, "DROP TABLE IF EXISTS missing");
+    let error = fail(&mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    assert_eq!(error.kind(), ErrorKind::Semantic);
+}
+
+#[test]
+fn transaction_control_state_errors() {
+    let scratch = Scratch::new("tx-state");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    assert_eq!(
+        s.execute("COMMIT", &[]).unwrap_err().kind(),
+        ErrorKind::Transaction
+    );
+    assert_eq!(
+        s.execute("ROLLBACK", &[]).unwrap_err().kind(),
+        ErrorKind::Transaction
+    );
+
+    run(&mut s, "BEGIN");
+    assert_eq!(
+        s.execute("BEGIN", &[]).unwrap_err().kind(),
+        ErrorKind::Transaction
+    );
+    assert!(
+        s.in_transaction(),
+        "a rejected BEGIN leaves the transaction open"
+    );
+    run(&mut s, "ROLLBACK");
+    assert!(!s.in_transaction());
+}
+
+#[test]
+fn savepoint_family_is_parsed_and_bound_but_not_executable() {
+    let scratch = Scratch::new("savepoint");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+
+    for sql in [
+        "SAVEPOINT s1",
+        "RELEASE SAVEPOINT s1",
+        "ROLLBACK TO SAVEPOINT s1",
+    ] {
+        assert_eq!(
+            s.execute(sql, &[]).unwrap_err().kind(),
+            ErrorKind::Unsupported,
+            "{sql}"
+        );
+    }
+    run(&mut s, "BEGIN");
+    assert_eq!(
+        s.execute("SAVEPOINT s1", &[]).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert!(s.in_transaction(), "the transaction is unaffected");
+    run(&mut s, "COMMIT");
+}
+
+#[test]
+fn prepared_statements_are_reused_across_parameter_values() {
+    let scratch = Scratch::new("prepared-reuse");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    for id in 0..50 {
+        run(
+            &mut s,
+            &format!("INSERT INTO accounts (id, score) VALUES ({id}, {id})"),
+        );
+    }
+
+    let mut lookup = s
+        .prepare("SELECT id, score FROM accounts WHERE id = ?")
+        .unwrap();
+    for id in 0..60_i64 {
+        let result = s
+            .execute_prepared(&mut lookup, &[Value::Int64(id)])
+            .unwrap();
+        let found = rows(result);
+        if id < 50 {
+            assert_eq!(found, vec![vec![Value::Int64(id), Value::Int32(id as i32)]]);
+        } else {
+            assert!(found.is_empty());
+        }
+    }
+
+    let mut range = s
+        .prepare("SELECT id FROM accounts WHERE id >= ? AND id < ? LIMIT ? OFFSET ?")
+        .unwrap();
+    let got = rows(
+        s.execute_prepared(
+            &mut range,
+            &[
+                Value::Int64(10),
+                Value::Int64(20),
+                Value::UInt64(3),
+                Value::UInt64(2),
+            ],
+        )
+        .unwrap(),
+    );
+    assert_eq!(got.len(), 3);
+    assert_eq!(int(&got[0][0]), 12);
+}
+
+#[test]
+fn integer_parameters_of_another_width_convert_and_bad_values_are_refused() {
+    let scratch = Scratch::new("param-widths");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    run(&mut s, "INSERT INTO accounts (id) VALUES (5)");
+
+    let found = rows(
+        s.execute("SELECT id FROM accounts WHERE id = ?", &[Value::Int32(5)])
+            .unwrap(),
+    );
+    assert_eq!(found, vec![vec![Value::Int64(5)]]);
+
+    let error = s
+        .execute(
+            "SELECT id FROM accounts WHERE id = ?",
+            &[Value::Text("5".into())],
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Parameter);
+
+    let error = s
+        .execute("SELECT id FROM accounts WHERE id = ?", &[])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Parameter);
+}
+
+#[test]
+fn prepared_statement_detects_a_dropped_table() {
+    let scratch = Scratch::new("prep-unknown");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    let mut stmt = s
+        .prepare("SELECT id, score FROM accounts WHERE id = ?")
+        .unwrap();
+    run(&mut s, "DROP TABLE accounts");
+    let error = s
+        .execute_prepared(&mut stmt, &[Value::Int64(1)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnknownTable);
+
+    // A table recreated with the same shape is a new object: the statement rebinds and runs.
+    accounts(&mut s);
+    run(&mut s, "INSERT INTO accounts (id, score) VALUES (1, 4)");
+    assert_eq!(
+        rows(s.execute_prepared(&mut stmt, &[Value::Int64(1)]).unwrap()),
+        vec![vec![Value::Int64(1), Value::Int32(4)]]
+    );
+}
+
+#[test]
+fn prepared_statement_detects_a_changed_result_shape_outside_and_inside_a_transaction() {
+    let scratch = Scratch::new("prep-changed");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    let mut star = s.prepare("SELECT * FROM accounts WHERE id = ?").unwrap();
+
+    // A committed ADD COLUMN made by another writer, through pincore directly.
+    let mut tx = db.begin_write().unwrap();
+    tx.add_column(
+        "public",
+        "accounts",
+        Column::new("extra", DataType::Text).nullable(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let error = s
+        .execute_prepared(&mut star, &[Value::Int64(1)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::SchemaChanged, "{error}");
+
+    // Inside a transaction: the same statement, after DROP and a different CREATE.
+    let mut again = s.prepare("SELECT * FROM accounts WHERE id = ?").unwrap();
+    run(&mut s, "BEGIN");
+    run(&mut s, "DROP TABLE accounts");
+    run(
+        &mut s,
+        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, other TEXT)",
+    );
+    let error = s
+        .execute_prepared(&mut again, &[Value::Int64(1)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::SchemaChanged);
+    run(&mut s, "ROLLBACK");
+    assert!(s.execute_prepared(&mut again, &[Value::Int64(1)]).is_ok());
+}
+
+#[test]
+fn update_that_moves_primary_keys_and_refuses_collisions() {
+    let scratch = Scratch::new("pk-move");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    run(
+        &mut s,
+        "INSERT INTO accounts (id, name) VALUES (1, 'one'), (2, 'two'), (9, 'nine')",
+    );
+
+    assert_eq!(
+        affected(run(&mut s, "UPDATE accounts SET id = 5 WHERE id = 1")),
+        1
+    );
+    assert_eq!(ids(run(&mut s, "SELECT id FROM accounts")), vec![2, 5, 9]);
+    assert_eq!(
+        rows(run(&mut s, "SELECT name FROM accounts WHERE id = 5")),
+        vec![vec![Value::Text("one".into())]]
+    );
+
+    // Moving onto an occupied key fails and the whole statement is undone.
+    let error = fail(&mut s, "UPDATE accounts SET id = 9 WHERE id = 2");
+    assert!(is_engine_duplicate(&error));
+    assert_eq!(ids(run(&mut s, "SELECT id FROM accounts")), vec![2, 5, 9]);
+
+    // Inside a transaction a failed move is also undone, and the transaction continues.
+    run(&mut s, "BEGIN");
+    run(&mut s, "UPDATE accounts SET name = 'x' WHERE id = 5");
+    assert!(is_engine_duplicate(&fail(
+        &mut s,
+        "UPDATE accounts SET id = 2 WHERE id = 5"
+    )));
+    run(&mut s, "COMMIT");
+    assert_eq!(
+        rows(run(&mut s, "SELECT name FROM accounts WHERE id = 5")),
+        vec![vec![Value::Text("x".into())]]
+    );
+}
+
+#[test]
+fn halloween_update_moves_each_selected_row_exactly_once() {
+    let scratch = Scratch::new("halloween");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE seq (id BIGINT PRIMARY KEY, tag TEXT)");
+    run(
+        &mut s,
+        "INSERT INTO seq (id, tag) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')",
+    );
+
+    // Each selected row moves to a key past the rows still being scanned. A scan that saw its own
+    // writes would move 11 again.
+    assert_eq!(
+        affected(run(&mut s, "UPDATE seq SET id = id + 10 WHERE id < 4")),
+        3
+    );
+    assert_eq!(
+        ids(run(&mut s, "SELECT id FROM seq")),
+        vec![4, 5, 11, 12, 13]
+    );
+    assert_eq!(
+        rows(run(&mut s, "SELECT tag FROM seq WHERE id = 12")),
+        vec![vec![Value::Text("b".into())]]
+    );
+}
+
+#[test]
+fn consecutive_shift_collides_and_leaves_the_table_unchanged() {
+    let scratch = Scratch::new("shift");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE seq (id BIGINT PRIMARY KEY)");
+    run(
+        &mut s,
+        "INSERT INTO seq (id) VALUES (1), (2), (3), (4), (5)",
+    );
+
+    // Row 1 is processed first and its target (2) is still occupied by an unprocessed row, so the
+    // statement fails. The row-at-a-time rule is documented in SQL_DIALECT.md.
+    let error = fail(&mut s, "UPDATE seq SET id = id + 1");
+    assert!(is_engine_duplicate(&error));
+    assert_eq!(ids(run(&mut s, "SELECT id FROM seq")), vec![1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn update_reads_the_old_row_for_every_assignment() {
+    let scratch = Scratch::new("old-row");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+    );
+    run(&mut s, "INSERT INTO t (id, a, b) VALUES (1, 10, 20)");
+    run(&mut s, "UPDATE t SET a = b, b = a WHERE id = 1");
+    assert_eq!(
+        rows(run(&mut s, "SELECT a, b FROM t")),
+        vec![vec![Value::Int64(20), Value::Int64(10)]]
+    );
+}
+
+#[test]
+fn limit_and_offset_edges() {
+    let scratch = Scratch::new("limit");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    accounts(&mut s);
+    run(
+        &mut s,
+        "INSERT INTO accounts (id) VALUES (1), (2), (3), (4)",
+    );
+
+    assert!(ids(run(&mut s, "SELECT id FROM accounts LIMIT 0")).is_empty());
+    assert_eq!(
+        ids(run(&mut s, "SELECT id FROM accounts LIMIT 2")),
+        vec![1, 2]
+    );
+    assert_eq!(
+        ids(run(&mut s, "SELECT id FROM accounts LIMIT 100")),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        ids(run(&mut s, "SELECT id FROM accounts LIMIT 100 OFFSET 2")),
+        vec![3, 4]
+    );
+    assert!(ids(run(&mut s, "SELECT id FROM accounts LIMIT 100 OFFSET 4")).is_empty());
+    assert!(ids(run(&mut s, "SELECT id FROM accounts LIMIT 100 OFFSET 400")).is_empty());
+    assert_eq!(
+        ids(run(&mut s, "SELECT id FROM accounts LIMIT 1 OFFSET 1")),
+        vec![2]
+    );
+
+    let max = "18446744073709551615";
+    assert_eq!(
+        ids(run(&mut s, &format!("SELECT id FROM accounts LIMIT {max}"))),
+        vec![1, 2, 3, 4]
+    );
+    assert!(
+        ids(run(
+            &mut s,
+            &format!("SELECT id FROM accounts LIMIT 100 OFFSET {max}")
+        ))
+        .is_empty()
+    );
+
+    let params = [Value::UInt64(u64::MAX), Value::UInt64(u64::MAX)];
+    assert!(
+        rows(run_with(
+            &mut s,
+            "SELECT id FROM accounts LIMIT ? OFFSET ?",
+            &params
+        ))
+        .is_empty()
+    );
+    let params = [Value::UInt64(u64::MAX), Value::Int64(1)];
+    assert_eq!(
+        ids(run_with(
+            &mut s,
+            "SELECT id FROM accounts LIMIT ? OFFSET ?",
+            &params
+        )),
+        vec![2, 3, 4]
+    );
+
+    // A NULL count is refused before execution.
+    let error = s
+        .execute("SELECT id FROM accounts LIMIT ?", &[Value::Null])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Parameter);
+}
+
+#[test]
+fn runtime_arithmetic_errors_surface_from_expressions() {
+    let scratch = Scratch::new("runtime-errors");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)");
+    run(&mut s, "INSERT INTO t (id, v) VALUES (1, 1)");
+
+    assert_eq!(
+        s.execute("SELECT v / 0 FROM t", &[]).unwrap_err().kind(),
+        ErrorKind::DivisionByZero
+    );
+    let overflow = s
+        .execute("UPDATE t SET v = v + 9223372036854775807", &[])
+        .unwrap_err();
+    assert_eq!(overflow.kind(), ErrorKind::NumericOverflow);
+    // The failed update left no effect.
+    assert_eq!(
+        rows(run(&mut s, "SELECT v FROM t")),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        rows(run(&mut s, "SELECT v % 2 FROM t WHERE id = 1")),
+        vec![vec![Value::Int64(1)]]
+    );
+}
+
+#[test]
+fn point_and_prefix_lookups_on_an_empty_table_and_missing_keys() {
+    let scratch = Scratch::new("empty");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed_pairs(&mut s);
+    assert!(
+        rows(run(
+            &mut s,
+            "SELECT k2 FROM pairs WHERE k1 = 100 AND k2 = 'a'"
+        ))
+        .is_empty()
+    );
+    assert!(rows(run(&mut s, "SELECT k2 FROM pairs WHERE k1 = 100")).is_empty());
+    // A NULL key matches nothing, through either a point or a range.
+    assert!(rows(run(&mut s, "SELECT k2 FROM pairs WHERE k1 = NULL")).is_empty());
+    assert!(
+        rows(run(
+            &mut s,
+            "SELECT k2 FROM pairs WHERE k1 > NULL AND k2 = 'a'"
+        ))
+        .is_empty()
+    );
+}
+
+#[test]
+fn dropping_a_session_rolls_back_its_open_transaction() {
+    let scratch = Scratch::new("drop-session");
+    let db = database(&scratch);
+    {
+        let mut a = Session::new(&db);
+        accounts(&mut a);
+        run(&mut a, "BEGIN");
+        run(&mut a, "INSERT INTO accounts (id) VALUES (1)");
+    }
+    let mut b = Session::new(&db);
+    assert!(ids(run(&mut b, "SELECT id FROM accounts")).is_empty());
+}
+
+#[test]
+fn arithmetic_and_concatenation_in_projections() {
+    let scratch = Scratch::new("projection");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, v BIGINT)",
+    );
+    run(&mut s, "INSERT INTO t (id, name, v) VALUES (-7, 'ab', 2)");
+    assert_eq!(
+        rows(run(
+            &mut s,
+            "SELECT id / 2, id % 2, name || 'c', v * v - 1, -id FROM t"
+        )),
+        vec![vec![
+            Value::Int64(-3),
+            Value::Int64(-1),
+            Value::Text("abc".into()),
+            Value::Int64(3),
+            Value::Int64(7),
+        ]]
+    );
+    assert_eq!(
+        rows(run(&mut s, "SELECT v IS NULL, name IS NOT NULL FROM t")),
+        vec![vec![Value::Boolean(false), Value::Boolean(true)]]
+    );
+}
