@@ -19,5 +19,8 @@ OFFSET skips matching rows before projection. LIMIT ends the visit as soon as th
 number is delivered.
 
 Later errors can follow rows already delivered. An early stop leaves later rows unevaluated.
-The owned `execute` and `execute_prepared` APIs retain their eager statement behavior.
+The owned `execute` and `execute_prepared` APIs run a SELECT through the same fused pipeline
+and collect the rows, so LIMIT stops their scan too and rows past it are never evaluated. They
+still return all rows or an error, never a partial result. Collected rows are charged against
+`Limits::max_result_bytes` ([Query memory](QUERY_MEMORY.md)).
 Row visits accept SELECT only. [Execution model decision](adr/0012-snapshot-row-visits.md)

@@ -22,6 +22,7 @@ const LIMITS: Limits = Limits {
     max_parameters: 64,
     max_list_items: 256,
     max_insert_rows: 64,
+    max_result_bytes: 1 << 20,
 };
 
 const CASES_PER_TARGET: usize = 2_000;

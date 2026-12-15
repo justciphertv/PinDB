@@ -108,6 +108,7 @@ impl<'db> Session<'db> {
                 &statement.plan().root,
                 statement.result_columns(),
                 params,
+                self.limits.max_result_bytes,
             );
         }
         let mut stmt = if let Some(tx) = self.explicit.as_mut() {
@@ -132,6 +133,7 @@ impl<'db> Session<'db> {
             return self.control(control);
         }
         let select = is_select(&stmt.plan().root);
+        let budget = self.limits.max_result_bytes;
 
         if let Some(tx) = self.explicit.as_mut() {
             stmt.validated_plan(&mut *tx)?;
@@ -139,9 +141,9 @@ impl<'db> Session<'db> {
             let root = &stmt.plan().root;
             let columns = stmt.result_columns();
             return if select {
-                run::select(&mut *tx, root, columns, params)
+                run::select(&mut *tx, root, columns, params, budget)
             } else {
-                in_savepoint(tx, |inner| run::write(inner, root, columns, params))
+                in_savepoint(tx, |inner| run::write(inner, root, columns, params, budget))
             };
         }
 
@@ -152,12 +154,24 @@ impl<'db> Session<'db> {
             }
             stmt.validated_plan(&mut read)?;
             stmt.check_parameters(params)?;
-            return run::select(&mut read, &stmt.plan().root, stmt.result_columns(), params);
+            return run::select(
+                &mut read,
+                &stmt.plan().root,
+                stmt.result_columns(),
+                params,
+                budget,
+            );
         }
         let mut tx = self.db.begin_write()?;
         stmt.validated_plan(&mut tx)?;
         stmt.check_parameters(params)?;
-        let result = run::write(&mut tx, &stmt.plan().root, stmt.result_columns(), params)?;
+        let result = run::write(
+            &mut tx,
+            &stmt.plan().root,
+            stmt.result_columns(),
+            params,
+            budget,
+        )?;
         tx.commit()?;
         Ok(result)
     }

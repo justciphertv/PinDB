@@ -18,6 +18,11 @@ pub struct Limits {
     pub max_list_items: usize,
     /// Maximum rows in one `INSERT ... VALUES`.
     pub max_insert_rows: usize,
+    /// Maximum bytes of row values one statement holds in memory: the rows a `SELECT` returns
+    /// through `execute`, and the target rows an `UPDATE` or `DELETE` collects before writing.
+    /// Each row is charged its vector header, one `Value` slot per column and its TEXT and BLOB
+    /// bytes. Row visits use their own per-row budget instead.
+    pub max_result_bytes: usize,
 }
 
 impl Limits {
@@ -28,6 +33,7 @@ impl Limits {
         max_parameters: 1_024,
         max_list_items: 4_096,
         max_insert_rows: 4_096,
+        max_result_bytes: 256 << 20,
     };
 }
 

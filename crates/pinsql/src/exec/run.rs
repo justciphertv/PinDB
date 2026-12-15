@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-//! Plan interpretation. Each node produces its rows in full before its parent runs, so an
-//! `UPDATE` or `DELETE` holds every target row before it writes anything (the Halloween rule).
+//! Plan interpretation. A `SELECT` runs through the fused row pipeline in `stream` and collects
+//! its output. An `UPDATE` or `DELETE` holds every target row before it writes anything (the
+//! Halloween rule). Both are charged against [`Limits::max_result_bytes`](crate::Limits).
 //! Access paths are evaluated once per call, before the scan.
 
+use std::mem::{size_of, size_of_val};
 use std::ops::{Bound, ControlFlow};
 
 use pincore::relational::{RelationalWrite, Value};
@@ -12,26 +14,56 @@ use pincore::relational::{RelationalWrite, Value};
 use crate::binder::{BoundExpr, BoundTableRef};
 use crate::exec::QueryResult;
 use crate::exec::dml;
-use crate::exec::eval::{eval, passes};
+use crate::exec::eval::{eval, passes, payload_size};
 use crate::exec::store::{ScanRow, Store};
+use crate::exec::stream;
 use crate::plan::{AccessPath, KeyBound, PlanNode};
 use crate::prepared::ResultColumn;
 use crate::{Error, ErrorKind, Result};
 
 const EMPTY: &[Value] = &[];
 
-/// Runs a `SELECT` plan (a `Project`, optionally under a `Limit`) against a store.
+/// Runs a `SELECT` plan (a `Project`, optionally under a `Limit`) against a store and collects
+/// its rows. The collected rows are charged against `budget` bytes.
 pub(crate) fn select<S: Store + ?Sized>(
     store: &mut S,
     root: &PlanNode,
     columns: &[ResultColumn],
     params: &[Value],
+    budget: usize,
 ) -> Result<QueryResult> {
-    let rows = rows_of(store, root, params)?;
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut remaining = budget;
+    stream::visit_plan(store, root, params, budget, &mut |row| {
+        charge(&mut remaining, row)?;
+        rows.try_reserve(1).map_err(|_| result_limit())?;
+        rows.push(row.to_vec());
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(QueryResult::Select {
         columns: columns.to_vec(),
         rows,
     })
+}
+
+/// Deducts one held row from a statement budget: its vector header, one `Value` slot per column
+/// and its TEXT and BLOB bytes.
+pub(super) fn charge(remaining: &mut usize, row: &[Value]) -> Result<()> {
+    let cost = row
+        .iter()
+        .try_fold(size_of::<Vec<Value>>() + size_of_val(row), |sum, value| {
+            sum.checked_add(payload_size(value.as_ref()))
+        })
+        .ok_or_else(result_limit)?;
+    *remaining = remaining.checked_sub(cost).ok_or_else(result_limit)?;
+    Ok(())
+}
+
+fn result_limit() -> Error {
+    Error::new(
+        ErrorKind::LimitExceeded,
+        "statement exceeds query result memory limit",
+    )
 }
 
 /// Runs any non-transaction plan inside a write transaction. The caller decides whether the call
@@ -41,6 +73,7 @@ pub(crate) fn write(
     root: &PlanNode,
     columns: &[ResultColumn],
     params: &[Value],
+    budget: usize,
 ) -> Result<QueryResult> {
     match root {
         PlanNode::CreateTable(create) => {
@@ -63,7 +96,7 @@ pub(crate) fn write(
             table,
             assignments,
         } => {
-            let targets = rows_of(tx, input, params)?;
+            let targets = rows_of(tx, input, params, &mut { budget })?;
             Ok(QueryResult::Affected(dml::update(
                 tx,
                 table,
@@ -73,10 +106,12 @@ pub(crate) fn write(
             )?))
         }
         PlanNode::Delete { input, table } => {
-            let targets = rows_of(tx, input, params)?;
+            let targets = rows_of(tx, input, params, &mut { budget })?;
             Ok(QueryResult::Affected(dml::delete(tx, table, targets)?))
         }
-        PlanNode::Project { .. } | PlanNode::Limit { .. } => select(tx, root, columns, params),
+        PlanNode::Project { .. } | PlanNode::Limit { .. } => {
+            select(tx, root, columns, params, budget)
+        }
         PlanNode::Scan { .. } | PlanNode::Filter { .. } | PlanNode::Transaction(_) => {
             Err(Error::new(
                 ErrorKind::Semantic,
@@ -91,12 +126,13 @@ pub(crate) fn rows_of<S: Store + ?Sized>(
     store: &mut S,
     node: &PlanNode,
     params: &[Value],
+    budget: &mut usize,
 ) -> Result<Vec<Vec<Value>>> {
     match node {
-        PlanNode::Scan { table, access } => scan(store, table, access, params),
+        PlanNode::Scan { table, access } => scan(store, table, access, params, budget),
         PlanNode::Filter { input, predicates } => {
             let mut kept = Vec::new();
-            for row in rows_of(store, input, params)? {
+            for row in rows_of(store, input, params, budget)? {
                 let mut keep = true;
                 for predicate in predicates {
                     if !passes(predicate, &row, params)? {
@@ -112,7 +148,7 @@ pub(crate) fn rows_of<S: Store + ?Sized>(
         }
         PlanNode::Project { input, columns } => {
             let mut out = Vec::new();
-            for row in rows_of(store, input, params)? {
+            for row in rows_of(store, input, params, budget)? {
                 let projected = columns
                     .iter()
                     .map(|column| eval(&column.expr, &row, params))
@@ -126,7 +162,7 @@ pub(crate) fn rows_of<S: Store + ?Sized>(
             count,
             offset,
         } => {
-            let rows = rows_of(store, input, params)?;
+            let rows = rows_of(store, input, params, budget)?;
             let skip = match offset {
                 Some(expr) => row_count(expr, params)?,
                 None => 0,
@@ -152,10 +188,14 @@ fn scan<S: Store + ?Sized>(
     table: &BoundTableRef,
     access: &AccessPath,
     params: &[Value],
+    budget: &mut usize,
 ) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     visit_scan(store, table, access, params, &mut |row| {
-        rows.push(row.into_owned()?);
+        let row = row.into_owned()?;
+        charge(budget, &row)?;
+        rows.try_reserve(1).map_err(|_| result_limit())?;
+        rows.push(row);
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(rows)

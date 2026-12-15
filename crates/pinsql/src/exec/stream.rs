@@ -19,7 +19,27 @@ pub(super) fn visit<S: Store + Catalog>(
 ) -> Result<u64> {
     statement.validated_plan(store)?;
     statement.check_parameters(params)?;
-    let (project, count, offset) = match &statement.plan().root {
+    let statement = &*statement;
+    visit_plan(
+        store,
+        &statement.plan().root,
+        params,
+        max_row_bytes,
+        &mut |row| Ok(consume(statement.result_columns(), row)),
+    )
+}
+
+/// Runs a SELECT plan (`Project`, optionally under `Limit`) one row at a time. Filter,
+/// projection, OFFSET and LIMIT are fused into the scan, so the scan stops at the last row
+/// LIMIT needs. `consume` sees each projected row and may stop early or fail.
+pub(super) fn visit_plan<S: Store + ?Sized>(
+    store: &mut S,
+    root: &PlanNode,
+    params: &[Value],
+    max_row_bytes: usize,
+    consume: &mut impl FnMut(&[Value]) -> Result<ControlFlow<()>>,
+) -> Result<u64> {
+    let (project, count, offset) = match root {
         PlanNode::Limit {
             input,
             count,
@@ -78,7 +98,7 @@ pub(super) fn visit<S: Store + Catalog>(
             projected.push(value);
         }
         delivered += 1;
-        let stop = consume(statement.result_columns(), &projected).is_break() || delivered == take;
+        let stop = consume(&projected)?.is_break() || delivered == take;
         Ok(if stop {
             ControlFlow::Break(())
         } else {

@@ -1449,3 +1449,98 @@ fn streaming_budget_checks_concatenation_and_the_combined_row() {
     drop(session);
     db.shutdown().unwrap();
 }
+
+#[test]
+fn owned_results_and_write_targets_respect_the_statement_budget() {
+    use std::mem::size_of;
+
+    let scratch = Scratch::new("result-budget");
+    let db = database(&scratch);
+    let mut setup = Session::new(&db);
+    accounts(&mut setup);
+    for id in 1..=20 {
+        run(
+            &mut setup,
+            &format!("INSERT INTO accounts (id, name) VALUES ({id}, 'name{id:02}')"),
+        );
+    }
+    drop(setup);
+
+    // One `SELECT id` row costs a vector header plus one value slot.
+    let row = size_of::<Vec<Value>>() + size_of::<Value>();
+    let mut session = Session::with_limits(
+        &db,
+        pinsql::Limits {
+            max_result_bytes: row * 5,
+            ..pinsql::Limits::DEFAULT
+        },
+    );
+    assert_eq!(
+        fail(&mut session, "SELECT id FROM accounts").kind(),
+        ErrorKind::LimitExceeded
+    );
+    // LIMIT stops the scan, so only the returned rows are held.
+    assert_eq!(
+        ids(run(
+            &mut session,
+            "SELECT id FROM accounts LIMIT 5 OFFSET 10"
+        )),
+        [11, 12, 13, 14, 15]
+    );
+    assert_eq!(
+        ids(run(&mut session, "SELECT id FROM accounts WHERE id > 16")),
+        [17, 18, 19, 20]
+    );
+
+    // DELETE collects whole target rows first; an over-budget statement writes nothing.
+    assert_eq!(
+        fail(&mut session, "DELETE FROM accounts WHERE id > 2").kind(),
+        ErrorKind::LimitExceeded
+    );
+    run(&mut session, "BEGIN");
+    assert_eq!(
+        fail(&mut session, "UPDATE accounts SET name = 'x' WHERE id > 2").kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        affected(run(&mut session, "DELETE FROM accounts WHERE id = 20")),
+        1
+    );
+    run(&mut session, "COMMIT");
+
+    let mut check = Session::new(&db);
+    assert_eq!(
+        ids(run(&mut check, "SELECT id FROM accounts")),
+        (1..=19).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rows(run(&mut check, "SELECT name FROM accounts WHERE id = 3")),
+        [[Value::Text("name03".into())]]
+    );
+    drop(check);
+    drop(session);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn owned_select_limit_does_not_evaluate_rows_past_the_limit() {
+    let scratch = Scratch::new("owned-limit");
+    let db = database(&scratch);
+    let mut session = Session::new(&db);
+    accounts(&mut session);
+    run(
+        &mut session,
+        "INSERT INTO accounts (id, score) VALUES (1, 1), (2, 0)",
+    );
+    // Row 2 divides by zero. The fused pipeline stops after the first row, as row visits do.
+    assert_eq!(
+        rows(run(&mut session, "SELECT 10 / score FROM accounts LIMIT 1")),
+        [[Value::Int32(10)]]
+    );
+    assert_eq!(
+        fail(&mut session, "SELECT 10 / score FROM accounts").kind(),
+        ErrorKind::DivisionByZero
+    );
+    drop(session);
+    db.shutdown().unwrap();
+}

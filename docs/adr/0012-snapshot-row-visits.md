@@ -22,4 +22,8 @@ behavior. In a row visit, validation precedes delivery and row errors occur as r
 consumed. An explicit per-row budget bounds projection slots and value payloads. Future
 blocking operators need separate accounting for retained rows and operator state.
 
+Amendment (2026-12-15): owned SELECT execution now reuses the fused visit pipeline and
+collects its rows under `Limits::max_result_bytes`. It still returns all rows or an error, but
+rows past LIMIT are no longer evaluated. UPDATE and DELETE target rows share that budget.
+
 [SQL execution](../SQL_EXECUTION.md) · [Query memory](../QUERY_MEMORY.md)
