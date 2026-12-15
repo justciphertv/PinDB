@@ -49,7 +49,7 @@ Each statement inside an explicit transaction runs inside a `pincore` savepoint,
 
 ## Identity and schema versions
 
-A bound statement records each table's `TableId`, its `schema_version()` (the number of `ADD COLUMN` generations) and the column positions it uses. Column positions are stable identifiers because columns are only appended. A prepared statement compares the recorded `(TableId, schema_version)` with the table visible in the executing transaction's snapshot. If either differs, or the name now resolves to a different table, the statement is rebound from its stored AST; if rebinding fails, execution returns the binding error. Bound statements are never executed against a schema they were not bound to.
+A bound statement records, for each table it reads or writes, a `SchemaStamp`: the table's id plus a fingerprint of its name, columns, types, nullability, defaults and primary key. pincore tables carry no schema-version counter, so the fingerprint stands in for one. A prepared statement also keeps the schema and name it resolved, and `CREATE`/`DROP TABLE ... IF [NOT] EXISTS` keep an "absent" guard. Before execution, `PreparedStatement::validated_plan` looks each name up in the executing transaction's snapshot and compares stamps. If any differ, the statement is rebound from its stored AST. The rebind is accepted only if parameter types and result columns are unchanged; otherwise it returns `SchemaChanged`. A dropped or renamed-away table returns `UnknownTable`. Bound statements are never executed against a schema they were not bound to. See PREPARED_STATEMENTS.md.
 
 ## Resource limits
 

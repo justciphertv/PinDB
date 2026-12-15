@@ -30,7 +30,7 @@ There is no exact decimal type yet. `DECIMAL`/`NUMERIC` are rejected. Decimal li
 
 ## Parameters
 
-A parameter's type is inferred from its context, exactly like a literal: `id = ?` takes `id`'s type; a `VALUES` position takes the target column's type; `LIMIT ?`/`OFFSET ?` are UInt64. A parameter whose type cannot be inferred (`SELECT ? FROM t`, `? = ?`) is a bind error. Executing a statement requires exactly as many values as parameters; each value must be NULL or have the inferred type, except that integer values of another integer type are accepted when they fit (range-checked at execution). Anything else is a parameter error. Floats are never converted to integers.
+A parameter's type is inferred from its context, exactly like a literal: `id = ?` takes `id`'s type; a `VALUES` position takes the target column's type; `LIMIT ?`/`OFFSET ?` are UInt64. A parameter whose type cannot be inferred (`SELECT ? FROM t`, `? = ?`) is a bind error. Executing a statement requires exactly as many values as parameters; each value must be NULL or have the inferred type, except that integer values of another integer type are accepted when they fit (range-checked at execution). Anything else is a parameter error. Floats are never converted to integers. A REAL value is not accepted for a DOUBLE parameter (no widening of parameter values). NULL is refused before execution for a parameter written directly to a NOT NULL or primary-key column, and for a `LIMIT`/`OFFSET` parameter.
 
 ## Arithmetic
 

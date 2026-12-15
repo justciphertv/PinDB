@@ -37,6 +37,9 @@ pub enum ErrorKind {
     DivisionByZero,
     /// Wrong number of parameter values, or a value of the wrong type.
     Parameter,
+    /// A prepared statement's schema changed so that it no longer binds to the same parameter
+    /// types or result columns. The statement must be prepared again.
+    SchemaChanged,
     /// Any other semantic error (duplicate assignment, bad key definition, ...).
     Semantic,
     /// A transaction-control statement used in the wrong state.
