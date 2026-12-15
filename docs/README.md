@@ -20,7 +20,7 @@
 
 ## Overview
 
-PinCore is a dependency-free Rust library for local data. It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. SQL execution is planned. [Relational API](RELATIONAL_API.md)
+PinCore is a dependency-free Rust library for local data. It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. PinSQL adds single-table SQL and prepared statements over that API. [Relational API](RELATIONAL_API.md) · [SQL dialect](SQL_DIALECT.md)
 
 ## Getting started
 
@@ -53,6 +53,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Use native tables
 
 Create and query typed tables using the [native Rust API example](RELATIONAL_API.md). The same shared transaction owns schema and row changes.
+
+### Use PinSQL
+
+Given a `RelationalDatabase` opened through the [native API](RELATIONAL_API.md), create a
+session and prepare a query. Keep the session and statement to reuse the plan with new values.
+
+```rust
+use pincore::relational::{RelationalDatabase, Value};
+use pinsql::{QueryResult, Session};
+
+fn read_account(db: &RelationalDatabase, id: i64) -> pinsql::Result<QueryResult> {
+    let mut sql = Session::new(db);
+    sql.execute(
+        "CREATE TABLE IF NOT EXISTS accounts (id BIGINT PRIMARY KEY, name TEXT)",
+        &[],
+    )?;
+    let mut select = sql.prepare("SELECT name FROM accounts WHERE id = ?")?;
+    sql.execute_prepared(&mut select, &[Value::Int64(id)])
+}
+```
+
+An absent key gives an empty result. [Prepared statements](PREPARED_STATEMENTS.md)
 
 ### Run PinBench
 
@@ -89,6 +111,8 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 [Projection and cache profile](RELATIONAL_PROFILE.md) · [Product and event fixtures](RELATIONAL_PERFORMANCE.md#product-and-event-fixtures) · [Paired cache timings](../benchmarks/raw/relational-cache-paired)
 
 ### Phase results
+
+Phase 11 warm point reads on the 100,000-row USB HDD fixture took **2.26 µs** through the typed API, **4.77 µs** through prepared SQL, and **10.27 µs** through unprepared SQL. These are medians of trial means. [SQL benchmark report](SQL_BENCHMARKS.md)
 
 Phase 10 measured **1.79 million native account projections/s** and **395,257 32-row ranges/s** at 16,384 rows with a 16 MiB cache budget. SQLite 3.55.0 prepared SQL reached **2.90 million projections/s** and **279,139 ranges/s** on the same fixture. At ten million rows with a 128 MiB budget, PinDB achieved **94,469 projections/s** versus SQLite's **192,279/s**. [Phase 10 benchmark report](RELATIONAL_PERFORMANCE.md)
 
@@ -137,7 +161,7 @@ In the historical runs above, SQLite led point lookup throughput at one million 
 
 The relational layer stores table definitions and ordered row namespaces in one B+ tree. It validates schema dependencies before commit and resolves historical descriptors through MVCC. [Relational architecture](RELATIONAL_ARCHITECTURE.md)
 
-The shared database handle provides repeatable snapshots and private write transactions over PinCore. Concurrent readers resolve committed page versions while one writer stages and publishes durable groups. A snapshot can remain active through checkpointing and WAL rotation. The SQL compiler, executor, query optimization and language bindings remain in the roadmap. [Architecture specification](pindb.md#4-system-architecture) · [Committed read cache decision](adr/0003-committed-read-cache.md)
+The shared database handle provides repeatable snapshots and private write transactions over PinCore. Concurrent readers resolve committed page versions while one writer stages and publishes durable groups. A snapshot can remain active through checkpointing and WAL rotation. PinSQL compiles statements and selects primary-key access paths before executing against that same transaction layer. [SQL architecture](SQL_ARCHITECTURE.md) [Architecture specification](pindb.md#4-system-architecture) · [Committed read cache decision](adr/0003-committed-read-cache.md)
 
 ## Capabilities
 
@@ -151,7 +175,9 @@ The shared database handle provides repeatable snapshots and private write trans
 | Performance | Implemented | Bounded node cache, borrowed reads, group commit, and PinBench. |
 | Windows direct journal | Experimental | Opt-in aligned, unbuffered journal writes on Windows. |
 | Native relational API | Implemented | Catalog, typed tables, transactional DDL, binary rows, composite primary keys and range scans. |
-| SQL and query execution | Planned | Parser, planner, executor, and SQL conformance. |
+| SQL and query execution | Implemented subset | Single-table CREATE/DROP, INSERT, SELECT, UPDATE and DELETE. Primary-key point, prefix and range reads and full scans. |
+| SQL sessions | Implemented subset | Autocommit, BEGIN/COMMIT/ROLLBACK, and reusable prepared statements with snapshot-aware schema checks. |
+| Broader SQL operators | Open | Joins, aggregates, ORDER BY and executable named savepoints. |
 | Platform support | Unverified | Windows runtime checks passed locally. Linux and macOS cross-target checks passed. Native runtime verification remains open on those platforms. |
 
 ## Reliability and validation
@@ -169,7 +195,7 @@ The Phase 10 Windows run passed **182 default tests**, **183 direct-journal test
 
 After the Phase 10 audit, the default Windows suite passed **228 tests**: 204 core library, 5 B+ tree model, 11 decoder corruption, 3 in other crates and 5 doctests. The all-features suite passed **229**. Formatting and warnings-denied Clippy passed.
 
-After the first Phase 11 foundation fixes (composite-key prefix scans, the raw-API catalog guard and crash-safe bootstrap), the default suite passes **242 tests** (218 core library) and the all-features suite **243**. The 10 decoder fuzz targets are recorded in [FUZZING.md](FUZZING.md), and the audit in [PHASE10_AUDIT.md](PHASE10_AUDIT.md).
+Phase 11 passed **532 default tests** and **533 all-features tests**. Five SQL stages were fuzzed for ten minutes, and 15,000 generated statements matched SQLite within the shared subset. [Phase 11 report](PHASE11_REPORT.md) · [Fuzzing](FUZZING.md)
 
 The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 10 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
 
@@ -186,6 +212,7 @@ PinDB is in active development. The storage and native relational APIs are avail
 
 | Resource | Coverage |
 | --- | --- |
+| [PinSQL architecture](SQL_ARCHITECTURE.md) · [SQL dialect](SQL_DIALECT.md) · [Phase 11 report](PHASE11_REPORT.md) | Supported SQL, implementation, performance and validation. |
 | [Transaction API](TRANSACTION_API.md) · [Transaction isolation](TRANSACTION_ISOLATION.md) | Shared handles, versioned snapshots, write semantics and recovery outcomes. |
 | [Engineering specification](pindb.md) | Architecture, transaction design, release scope, and contributor standards. |
 | [Storage format](STORAGE_FORMAT.md) | Page encoding, WAL frames, recovery boundaries, and compatibility. |
@@ -205,9 +232,9 @@ PinDB is in active development. The storage and native relational APIs are avail
 | Scalable buffer pool | **In development.** Paired trials kept direct mapping as the default. Next, reduce misses for working sets larger than the pool. |
 | Write amplification | **In development.** Measure random batches and checkpoint traffic. |
 | Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
-| Transaction isolation | **Implemented for key-value transactions.** Qualify snapshot isolation under sustained histories and integrate with future SQL operators. |
+| Transaction isolation | **Implemented for key-value, relational and SQL transactions.** Qualify snapshot isolation under sustained histories. |
 | Relational foundation | **Implemented and audited.** Native tables, typed data, and snapshot-visible schema changes. The [Phase 10 audit](PHASE10_AUDIT.md) found no critical issue; composite-key prefix scans, the raw-API catalog guard and recovery of an interrupted `create` (`open_completing_bootstrap`) are now in place. |
-| SQL execution and query optimization | **Next (Phase 11).** The foundation fixes (prefix scans, catalog guard, crash-safe bootstrap) are done; parsing, planning, execution, and conformance against SQLite are next. |
+| SQL execution and query optimization | **Implemented for the Phase 11 subset.** The current planner uses primary-key rules. Broader SQL operators and query optimization are future work. |
 | Production qualification | **Unverified.** Physical power-loss testing and Linux and macOS runtime suites remain open. Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
 | Developer ecosystem | **Planned.** Stabilize the native API and develop tooling and language bindings. |
 

@@ -384,3 +384,20 @@ At eight direct-journal producers, the optional 80 µs yielding window increased
 ## Phase 10 native relational API
 
 PinBench runs typed account rows against PinDB's native Rust API, then reads identical persisted keys through raw shared snapshots. A standalone SQLite build runs prepared SQL over the same logical accounts. See the [full Phase 10 report](RELATIONAL_PERFORMANCE.md) for figures, storage and WAL metrics, and reproduction commands. Historical measurements above retain their original fixtures and durability configurations.
+
+## Phase 11 PinSQL
+
+The verified `sqlbench` fixture uses 100,000 account rows, a 16 MiB buffer pool and three
+warm, single-threaded trials. The table reports medians of trial means.
+
+| Path | Point read (µs/op) | 32-row range (µs/op) |
+| --- | ---: | ---: |
+| Raw autocommit | 1.01 | 6.42 |
+| Raw shared read transaction | 0.72 | 6.32 |
+| Typed relational API | 2.26 | 14.01 |
+| Prepared SQL | 4.77 | 22.87 |
+| Unprepared SQL | 10.27 | 29.42 |
+
+Durable single-row updates averaged about 73–74 ms across paths on the D: USB HDD. These
+results apply to that device and workload. The SQLite differential run measures correctness
+within a shared subset. [SQL benchmark methods](SQL_BENCHMARKS.md) · [Raw results](../benchmarks/raw/sql-phase-11)

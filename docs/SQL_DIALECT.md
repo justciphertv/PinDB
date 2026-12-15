@@ -188,7 +188,8 @@ Excluded, with the reason for each:
 | Comparisons across types (for example `int = 'x'`) | Type error | Affinity rules | Intentional difference. Comparisons are same-type only. |
 | Bare integer as a predicate (`WHERE 1`) | Type error | Truthy | Intentional difference. Not generated. |
 | Savepoints (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`) | `Unsupported` | Supported | PinSQL does not execute them. Not generated. |
-| Parameters, `ORDER BY`, joins, aggregates, `IN`, `BETWEEN`, `LIKE`, functions | Rejected or unsupported | Supported | Not in the PinSQL subset. Not generated. |
+| Bound parameters | Supported | Supported | The generator emits SQL scripts with literal values. |
+| `ORDER BY`, joins, aggregates, `IN`, `BETWEEN`, `LIKE`, functions | Unsupported | Supported | Outside the generated workload. |
 | Concurrent sessions and isolation | Snapshot isolation | Serializable by default | One connection only. |
 
 Error comparison is by class only: `constraint` (duplicate key, NOT NULL violation), `no_table`

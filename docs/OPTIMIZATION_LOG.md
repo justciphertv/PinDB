@@ -77,3 +77,16 @@ The shared tree and immutable table descriptors reuse existing storage and avoid
 ## Relational profile follow-up
 
 Paired snapshot reads found that pool capacity dominated decoded projection on the million-account fixture. The same fixture attributed 17 MB to leaf row keys and measured 89.25% mean leaf occupancy. Single-INT64 typed lookup now avoids a heap allocation and improved the 16,384-row test 15.9%. The file format stays unchanged. [Method and evidence](RELATIONAL_PROFILE.md)
+
+## Phase 11 PinSQL
+
+| Revision | Change | Evidence |
+| --- | --- | --- |
+| `d8a6b1a` | Explicit-stack Pratt parser with bounded output depth | Small-stack tests exercise deep parentheses, unary operators and long binary chains. |
+| `3db9ecd` | Primary-key point, prefix and range access paths | Generated predicates compare access results and residual filters with a full scan. |
+| `19e7cb3` | Reused AST and plans with snapshot-aware schema guards | Tests cover old and new snapshots. Prepared point reads took 4.77 µs versus 10.27 µs unprepared on the warm fixture. |
+| `4c27d17` | Execution through existing relational transactions | Storage tests cover statement rollback and key-changing updates. Row sources materialize, and write scans page through key space. |
+| `84f908e` | Measured SQL against raw and typed operations | Published timings, fuzz results and SQLite differential data. |
+
+Prepared and unprepared timings include parameter checks and schema validation. Each timing
+measures an end-to-end call. [SQL benchmark methods](SQL_BENCHMARKS.md)

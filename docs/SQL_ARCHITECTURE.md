@@ -21,9 +21,9 @@ SQL text ─▶ Lexer ─▶ Parser (recursive descent + Pratt) ─▶ AST
 
 | Stage | Module | Input | Output | Touches storage |
 | --- | --- | --- | --- | --- |
-| Lexer | `lexer` | `&str` | `Token { kind, span }` stream, borrowing the source | No |
-| Parser | `parser` | tokens | `ast::Statement` with spans | No |
-| Binder | `binder` | AST + catalog snapshot | `bound::Statement`: resolved table id, column positions, types, parameter types, schema version | Reads catalog only |
+| Lexer | `lexer` | `&str` | `Vec<Token>` with kinds and source spans | No |
+| Parser | `parser` | tokens | owned `ast::ParsedStatement` with spans | No |
+| Binder | `binder` | AST + catalog snapshot | `binder::BoundStatement` with resolved tables, column positions, static types, parameter slots and schema stamps | Reads catalog only |
 | Planner | `plan` | bound statement | `plan::LogicalPlan`: a `PlanNode` tree with an access path (point lookup, prefix range, range, full scan) | No |
 | Executor | `exec` (`run`, `dml`, `eval`, `store`) | plan + parameter values + transaction | `QueryResult`: rows, affected count, DDL or transaction-control marker | Yes, through the relational API only |
 | Session | `exec::Session` | SQL text | parses, prepares, checks parameters, runs statements; owns autocommit and the `BEGIN` write transaction | Yes |
@@ -43,7 +43,7 @@ Access selection is rule-based and has no cost model. A WHERE conjunct becomes a
 
 ## Execution
 
-`exec::Session` executes SQL against one `RelationalDatabase`. Every statement is parsed once, bound and planned against the catalog of the transaction it runs in, revalidated, checked against its parameter values, and then interpreted.
+`exec::Session` executes SQL against one `RelationalDatabase`. Preparation parses the statement once and binds and plans against the open write transaction or a fresh read snapshot. Execution checks parameters and revalidates catalog-dependent plans against the transaction that runs them.
 
 - **Entry points.** `Session::execute(sql, params)` prepares and runs one statement. `Session::prepare(sql)` returns a `PreparedStatement`, and `Session::execute_prepared(&mut stmt, params)` revalidates and runs it. Both forms call `validated_plan` with the transaction the statement runs in, then `check_parameters`, before any row is read or written.
 - **Plan interpretation** (`exec/run.rs`). A row source is a `Scan` with one access path, under optional `Filter`, `Project` and `Limit` nodes. `PointLookup` calls `get`. `PrefixRange` calls a prefix scan. `Range` calls a bounded scan, where an absent bound is an empty tuple and a NULL bound matches no rows. `FullScan` scans the table. Residual predicates are evaluated per row, and only TRUE passes. Each node materializes its rows before its parent runs.
@@ -62,29 +62,33 @@ PinSQL has no transaction system of its own. `pincore` provides MVCC, snapshot i
 - **Savepoints are not executable.** `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are parsed and bound. Execution returns `ErrorKind::Unsupported`. The reason is that `pincore`'s savepoint is a scoped closure (`WriteSavepoint` borrows its transaction and is released or rolled back when dropped), so a named savepoint cannot survive across separate statements. Adding such a mark would mean changing `pincore`'s overlay, which Phase 11.8 did not do. The support status is recorded in [SQL_DIALECT.md](SQL_DIALECT.md).
 - **Snapshot rule.** A transaction reads the snapshot taken at its `BEGIN`, plus its own writes. A read that started before a commit does not see it.
 
-## Identity and schema versions
+## Identity and schema stamps
 
 A bound statement records, for each table it reads or writes, a `SchemaStamp`: the table's id plus a fingerprint of its name, columns, types, nullability, defaults and primary key. pincore tables carry no schema-version counter, so the fingerprint stands in for one. A prepared statement also keeps the schema and name it resolved, and `CREATE`/`DROP TABLE ... IF [NOT] EXISTS` keep an "absent" guard. Before execution, `PreparedStatement::validated_plan` looks each name up in the executing transaction's snapshot and compares stamps. If any differ, the statement is rebound from its stored AST. The rebind is accepted only if parameter types and result columns are unchanged; otherwise it returns `SchemaChanged`. A dropped or renamed-away table returns `UnknownTable`. Bound statements are never executed against a schema they were not bound to. See PREPARED_STATEMENTS.md.
 
 ## Resource limits
 
-All limits are fields of `pinsql::Limits` with documented defaults; exceeding one returns `ErrorKind::LimitExceeded` and never panics.
+The lexer and parser enforce the configured fields of `pinsql::Limits`. A configured bound violation returns `ErrorKind::LimitExceeded`. The binder checks identifiers separately against the catalog naming rules.
 
 | Limit | Default |
 | --- | --- |
 | SQL text length | 1 MiB |
-| Tokens per statement batch | 65,536 |
+| Tokens per source text | 65,536 |
 | Expression nesting depth | 128 |
 | Parameters per statement | 1,024 |
 | Identifier length | 63 bytes (catalog rule) |
 | Items in a list (columns, values, assignments) | 4,096 |
 | Rows per `INSERT ... VALUES` | 4,096 |
 
-Recursion in the parser is bounded by the depth limit, so malicious nesting cannot exhaust the stack. Every parser loop consumes a token or exits, so the parser cannot loop forever. Input is `&str`, so malformed UTF-8 is rejected by the caller's conversion; the `&[u8]` entry point validates UTF-8 first.
+The Pratt expression parser uses an explicit stack. The expression limit bounds parser nesting and the height of the output tree that the binder and evaluator walk recursively. The parser accepts `&str`. The lexer's `tokenize_bytes` validates UTF-8 for byte inputs.
 
 ## Documents
 
 - [SQL_GRAMMAR.md](SQL_GRAMMAR.md): the accepted grammar.
 - [SQL_SEMANTICS.md](SQL_SEMANTICS.md): types, NULL, conversions, overflow, comparison, transactions.
 - [SQL_DIALECT.md](SQL_DIALECT.md): feature-support matrix and intentional differences from SQLite.
-- [PREPARED_STATEMENTS.md](PREPARED_STATEMENTS.md). [SQL_PARSER.md](SQL_PARSER.md), [SQL_BINDER.md](SQL_BINDER.md) and [SQL_BENCHMARKS.md](SQL_BENCHMARKS.md) are planned and do not exist yet.
+- [Parser implementation](SQL_PARSER.md)
+- [Binder implementation](SQL_BINDER.md)
+- [Prepared statements](PREPARED_STATEMENTS.md)
+- [Benchmark methods and results](SQL_BENCHMARKS.md)
+- [Phase 11 report](PHASE11_REPORT.md)
