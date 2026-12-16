@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Secondary-index benchmark for PinSQL. `benchmarks/sqlite-idxbench.c` runs the same fixture,
+//! statements, seeds and checks against SQLite, so the two CSVs line up row for row.
+//!
+//! Fixture: `items(id BIGINT PRIMARY KEY, email TEXT, grp BIGINT, score BIGINT, note TEXT)` with
+//! `UNIQUE by_email(email)`, `by_grp_score(grp, score)` and `by_score(score)`, plus `plain`, the
+//! same table with no secondary index. For `n` rows (a power of ten):
+//!
+//! * `email = "u<id:08>@x.test"` (unique)
+//! * `grp = id % (n / 16)` (16 rows per group, spread over the primary key)
+//! * `score = id * 7919 % n` (a permutation of `0..n`)
+//!
+//! Workloads (prepared statements; reads use autocommit snapshots):
+//!
+//! | workload | statement | rows |
+//! | --- | --- | --- |
+//! | `pk_point` | `WHERE id = $1` | 1 |
+//! | `unique_point` | `WHERE email = $1` | 1 |
+//! | `prefix_eq16` | `WHERE grp = $1` (composite leftmost prefix) | 16 |
+//! | `composite_eq_range` | `WHERE grp = $1 AND score < $2` | about 8 |
+//! | `range32` / `range1024` | `WHERE score >= $1 AND score < $2` | 32 / 1024 |
+//! | `update_indexed` | durable `UPDATE items SET score = $2 WHERE id = $1` | 1 |
+//! | `insert_indexed` / `insert_plain` | 500 INSERTs in one durable transaction, per row | 500 |
+//!
+//! Paths: `pindb_prepared` (owned `QueryResult`) and `pindb_visit_ref` (borrowed rows, reads
+//! only). Every read checks every returned row inside the timed loop.
+//!
+//! Usage: `idxbench [--rows N] [--trials T] [--ops N] [--update-ops N] [--insert-batches N]
+//! [--cache-mib N]` (buffer pool size, default 16).
+//! Output as in `sqlbench`: a `#` header (including the `EXPLAIN` of each read), then
+//! `workload,path,rows,ops,ns_per_op,p50_ns,p99_ns` medians on stdout and per-trial rows on
+//! stderr. The work directory comes from `PINBENCH_WORK_DIR`.
+
+use std::{
+    env, error::Error, fs, ops::ControlFlow, path::PathBuf, process::Command, time::Instant,
+    time::SystemTime, time::UNIX_EPOCH,
+};
+
+use pincore::{
+    btree::BufferPoolConfig,
+    database::TransactionConfig,
+    relational::{RelationalDatabase, Value, ValueRef},
+    wal::WalIdentity,
+    wal_file::{WalPosition, WalStart},
+};
+use pinsql::{PreparedStatement, QueryResult, Session};
+
+type BenchResult<T> = Result<T, Box<dyn Error>>;
+
+const INSERT_BATCH: u64 = 500;
+const LOAD_BATCH: u64 = 800;
+const DEFAULT_CACHE_MIB: usize = 16;
+const ROW_BYTES: usize = 4096;
+
+struct Config {
+    rows: u64,
+    trials: usize,
+    ops: usize,
+    update_ops: usize,
+    insert_batches: usize,
+    cache_mib: usize,
+}
+
+fn parse_args() -> BenchResult<Config> {
+    let mut config = Config {
+        rows: 100_000,
+        trials: 3,
+        ops: 10_000,
+        update_ops: 200,
+        insert_batches: 5,
+        cache_mib: DEFAULT_CACHE_MIB,
+    };
+    let mut args = env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let value: u64 = args
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value"))?
+            .parse()?;
+        match flag.as_str() {
+            "--rows" => config.rows = value,
+            "--trials" => config.trials = value.try_into()?,
+            "--ops" => config.ops = value.try_into()?,
+            "--update-ops" => config.update_ops = value.try_into()?,
+            "--insert-batches" => config.insert_batches = value.try_into()?,
+            "--cache-mib" => config.cache_mib = value.try_into()?,
+            _ => return Err(format!("unknown flag {flag}").into()),
+        }
+    }
+    if config.rows < 10_000 || !config.rows.is_multiple_of(16) || config.rows.is_multiple_of(7919) {
+        return Err("--rows must be at least 10000, a multiple of 16, coprime with 7919".into());
+    }
+    if config.trials == 0 || config.ops == 0 {
+        return Err("--trials and --ops must be positive".into());
+    }
+    Ok(config)
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % bound
+    }
+}
+
+fn draws(seed: u64, bound: u64, count: usize) -> Vec<u64> {
+    let mut rng = Rng(seed | 1);
+    (0..count).map(|_| rng.below(bound)).collect()
+}
+
+fn email_of(id: u64) -> String {
+    format!("u{id:08}@x.test")
+}
+
+const NOTE: &str = "indexed-fixture-row-note";
+
+struct Fixture {
+    rows: u64,
+    groups: u64,
+}
+
+impl Fixture {
+    fn grp(&self, id: u64) -> u64 {
+        id % self.groups
+    }
+    fn score(&self, id: u64) -> u64 {
+        id * 7919 % self.rows
+    }
+    /// The ids of group `g`, ascending.
+    fn group(&self, g: u64) -> impl Iterator<Item = u64> + '_ {
+        (0..16).map(move |k| g + k * self.groups)
+    }
+}
+
+fn int(v: u64) -> Value {
+    Value::Int64(i64::try_from(v).expect("fits i64"))
+}
+
+fn get_u64(value: &Value) -> BenchResult<u64> {
+    match value {
+        Value::Int64(v) => Ok(u64::try_from(*v)?),
+        other => Err(format!("expected BIGINT, got {other:?}").into()),
+    }
+}
+
+fn ref_u64(value: ValueRef<'_>) -> BenchResult<u64> {
+    match value {
+        ValueRef::Int64(v) => Ok(u64::try_from(v)?),
+        other => Err(format!("expected BIGINT, got {other:?}").into()),
+    }
+}
+
+struct Trial {
+    mean_ns: f64,
+    p50_ns: u64,
+    p99_ns: u64,
+}
+
+fn summarize(latencies: &mut [u64]) -> Trial {
+    let total: u128 = latencies.iter().map(|&ns| u128::from(ns)).sum();
+    latencies.sort_unstable();
+    let pick = |pct: usize| latencies[(latencies.len() * pct).div_ceil(100).max(1) - 1];
+    Trial {
+        mean_ns: total as f64 / latencies.len() as f64,
+        p50_ns: pick(50),
+        p99_ns: pick(99),
+    }
+}
+
+fn time_ops(count: usize, mut op: impl FnMut(usize) -> BenchResult<()>) -> BenchResult<Vec<u64>> {
+    let mut latencies = Vec::with_capacity(count);
+    for index in 0..count {
+        let started = Instant::now();
+        op(index)?;
+        latencies.push(u64::try_from(started.elapsed().as_nanos())?);
+    }
+    Ok(latencies)
+}
+
+type Results = Vec<(String, String, usize, Vec<Trial>)>;
+
+fn record(results: &mut Results, workload: &str, path: &str, ops: usize, trial: usize, t: Trial) {
+    eprintln!(
+        "trial,{workload},{path},{trial},{ops},{:.1},{},{}",
+        t.mean_ns, t.p50_ns, t.p99_ns
+    );
+    if let Some(entry) = results
+        .iter_mut()
+        .find(|(w, p, _, _)| w == workload && p == path)
+    {
+        entry.3.push(t);
+    } else {
+        results.push((workload.to_owned(), path.to_owned(), ops, vec![t]));
+    }
+}
+
+fn median<T: Copy>(mut values: Vec<T>, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) -> T {
+    values.sort_by(cmp);
+    values[values.len() / 2]
+}
+
+/// A read workload: statement text, how many operations, and how to draw and check one.
+struct Read {
+    name: &'static str,
+    sql: &'static str,
+    ops: usize,
+}
+
+fn reads(config: &Config) -> Vec<Read> {
+    let few = (config.ops / 10).max(1);
+    vec![
+        Read {
+            name: "pk_point",
+            sql: "SELECT id, score FROM items WHERE id = $1",
+            ops: config.ops,
+        },
+        Read {
+            name: "unique_point",
+            sql: "SELECT id, score FROM items WHERE email = $1",
+            ops: config.ops,
+        },
+        Read {
+            name: "prefix_eq16",
+            sql: "SELECT id, score FROM items WHERE grp = $1",
+            ops: config.ops,
+        },
+        Read {
+            name: "composite_eq_range",
+            sql: "SELECT id, score FROM items WHERE grp = $1 AND score < $2",
+            ops: config.ops,
+        },
+        Read {
+            name: "range32",
+            sql: "SELECT id, score FROM items WHERE score >= $1 AND score < $2",
+            ops: config.ops,
+        },
+        Read {
+            name: "range1024",
+            sql: "SELECT id, score FROM items WHERE score >= $1 AND score < $2",
+            ops: few,
+        },
+    ]
+}
+
+/// Parameters for operation `draw` of a workload, and the expected `(id, score)` rows in any
+/// order.
+fn operation(fx: &Fixture, name: &str, draw: u64) -> (Vec<Value>, Vec<(u64, u64)>) {
+    match name {
+        "pk_point" => (vec![int(draw)], vec![(draw, fx.score(draw))]),
+        "unique_point" => (
+            vec![Value::Text(email_of(draw))],
+            vec![(draw, fx.score(draw))],
+        ),
+        "prefix_eq16" | "composite_eq_range" => {
+            let g = draw % fx.groups;
+            let limit = fx.rows / 2;
+            let expect = fx
+                .group(g)
+                .map(|id| (id, fx.score(id)))
+                .filter(|&(_, s)| name == "prefix_eq16" || s < limit)
+                .collect();
+            let mut params = vec![int(g)];
+            if name == "composite_eq_range" {
+                params.push(int(limit));
+            }
+            (params, expect)
+        }
+        _ => {
+            let span = if name == "range32" { 32 } else { 1024 };
+            let start = draw % (fx.rows - span);
+            // score is a permutation: s = id * 7919 % n, so id = s * inverse % n.
+            let expect = (start..start + span)
+                .map(|s| (id_of_score(fx, s), s))
+                .collect();
+            (vec![int(start), int(start + span)], expect)
+        }
+    }
+}
+
+fn id_of_score(fx: &Fixture, score: u64) -> u64 {
+    // Modular inverse of 7919 mod n by extended Euclid, computed once per call; n is fixed.
+    fn inverse(a: i128, n: i128) -> i128 {
+        let (mut t, mut new_t, mut r, mut new_r) = (0i128, 1i128, n, a);
+        while new_r != 0 {
+            let q = r / new_r;
+            (t, new_t) = (new_t, t - q * new_t);
+            (r, new_r) = (new_r, r - q * new_r);
+        }
+        t.rem_euclid(n)
+    }
+    let n = i128::from(fx.rows);
+    let inv = inverse(7919, n);
+    u64::try_from(i128::from(score) * inv % n).expect("id")
+}
+
+/// `expect` is sorted when the operation is drawn, outside the timed loop.
+fn check(mut got: Vec<(u64, u64)>, expect: &[(u64, u64)]) -> BenchResult<()> {
+    got.sort_unstable();
+    if got == expect {
+        Ok(())
+    } else {
+        Err(format!(
+            "wrong rows: got {} rows, expected {}",
+            got.len(),
+            expect.len()
+        )
+        .into())
+    }
+}
+
+fn database(dir: &PathBuf, rows: u64, cache_mib: usize) -> BenchResult<RelationalDatabase> {
+    fs::create_dir(dir)?;
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [0x5c; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    let config = TransactionConfig {
+        buffer_pool: BufferPoolConfig {
+            memory_budget_bytes: cache_mib << 20,
+            ..BufferPoolConfig::default()
+        },
+        ..TransactionConfig::default()
+    };
+    let max_pages = usize::try_from(rows / 4 + 4096)?;
+    Ok(RelationalDatabase::create(
+        dir.join("tree"),
+        dir.join("wal"),
+        max_pages,
+        start,
+        config,
+    )?)
+}
+
+const COLUMNS: &str = "(id BIGINT PRIMARY KEY, email TEXT NOT NULL, grp BIGINT NOT NULL, \
+                       score BIGINT NOT NULL, note TEXT NOT NULL)";
+
+fn load(db: &RelationalDatabase, fx: &Fixture) -> BenchResult<()> {
+    let mut s = Session::new(db);
+    s.execute(&format!("CREATE TABLE items {COLUMNS}"), &[])?;
+    s.execute(&format!("CREATE TABLE plain {COLUMNS}"), &[])?;
+    s.execute("CREATE UNIQUE INDEX by_email ON items (email)", &[])?;
+    s.execute("CREATE INDEX by_grp_score ON items (grp, score)", &[])?;
+    s.execute("CREATE INDEX by_score ON items (score)", &[])?;
+    for table in ["items", "plain"] {
+        let mut id = 0;
+        while id < fx.rows {
+            let end = (id + LOAD_BATCH).min(fx.rows);
+            let emails: Vec<String> = (id..end).map(email_of).collect();
+            let rows: Vec<[ValueRef<'_>; 5]> = (id..end)
+                .zip(&emails)
+                .map(|(row, email)| {
+                    [
+                        ValueRef::Int64(row as i64),
+                        ValueRef::Text(email),
+                        ValueRef::Int64(fx.grp(row) as i64),
+                        ValueRef::Int64(fx.score(row) as i64),
+                        ValueRef::Text(NOTE),
+                    ]
+                })
+                .collect();
+            let mut tx = db.begin_write()?;
+            tx.open_table("public", table)?
+                .insert_batch(rows.iter().map(|row| row.as_slice()))?;
+            tx.commit()?;
+            id = end;
+        }
+    }
+    db.checkpoint()?;
+    Ok(())
+}
+
+fn explain(s: &mut Session<'_>, sql: &str) -> BenchResult<Vec<String>> {
+    let QueryResult::Select { rows, .. } = s.execute(&format!("EXPLAIN {sql}"), &[])? else {
+        return Err("EXPLAIN returned no rows".into());
+    };
+    Ok(rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Text(line) => line.clone(),
+            _ => String::new(),
+        })
+        .collect())
+}
+
+fn run_reads(
+    db: &RelationalDatabase,
+    fx: &Fixture,
+    config: &Config,
+    results: &mut Results,
+) -> BenchResult<()> {
+    let mut s = Session::new(db);
+    for read in reads(config) {
+        let mut stmt: PreparedStatement = s.prepare(read.sql)?;
+        for trial in 0..config.trials {
+            let seed = 0x1D_0000 + trial as u64 * 31 + read.name.len() as u64;
+            let ops: Vec<_> = draws(seed, fx.rows, read.ops)
+                .into_iter()
+                .map(|d| {
+                    let (params, mut expect) = operation(fx, read.name, d);
+                    expect.sort_unstable();
+                    (params, expect)
+                })
+                .collect();
+            let mut lat = time_ops(read.ops, |i| {
+                let (params, expect) = &ops[i];
+                let QueryResult::Select { rows, .. } = s.execute_prepared(&mut stmt, params)?
+                else {
+                    return Err("not a SELECT".into());
+                };
+                let got = rows
+                    .iter()
+                    .map(|row| Ok((get_u64(&row[0])?, get_u64(&row[1])?)))
+                    .collect::<BenchResult<Vec<_>>>()?;
+                check(got, expect)
+            })?;
+            record(
+                results,
+                read.name,
+                "pindb_prepared",
+                read.ops,
+                trial,
+                summarize(&mut lat),
+            );
+
+            let mut lat = time_ops(read.ops, |i| {
+                let (params, expect) = &ops[i];
+                let mut got = Vec::with_capacity(expect.len());
+                let mut failure = None;
+                s.visit_prepared_ref(&mut stmt, params, ROW_BYTES, |_, row| {
+                    match (ref_u64(row[0]), ref_u64(row[1])) {
+                        (Ok(id), Ok(score)) => got.push((id, score)),
+                        (Err(e), _) | (_, Err(e)) => failure = Some(e),
+                    }
+                    ControlFlow::Continue(())
+                })?;
+                if let Some(e) = failure {
+                    return Err(e);
+                }
+                check(got, expect)
+            })?;
+            record(
+                results,
+                read.name,
+                "pindb_visit_ref",
+                read.ops,
+                trial,
+                summarize(&mut lat),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_writes(
+    db: &RelationalDatabase,
+    fx: &Fixture,
+    config: &Config,
+    results: &mut Results,
+) -> BenchResult<()> {
+    let mut s = Session::new(db);
+    let mut update = s.prepare("UPDATE items SET score = $2 WHERE id = $1")?;
+    let mut next_score = fx.rows;
+    for trial in 0..config.trials {
+        let ids = draws(0x0B_0000 + trial as u64, fx.rows, config.update_ops);
+        let mut lat = time_ops(config.update_ops, |i| {
+            next_score += 1;
+            match s.execute_prepared(&mut update, &[int(ids[i]), int(next_score)])? {
+                QueryResult::Affected(1) => Ok(()),
+                other => Err(format!("update affected {other:?}").into()),
+            }
+        })?;
+        record(
+            results,
+            "update_indexed",
+            "pindb_prepared",
+            config.update_ops,
+            trial,
+            summarize(&mut lat),
+        );
+    }
+
+    let mut next_id = fx.rows * 2;
+    for table in ["items", "plain"] {
+        let mut insert = s.prepare(&format!("INSERT INTO {table} VALUES ($1, $2, $3, $4, $5)"))?;
+        let workload = format!(
+            "insert_{}",
+            if table == "items" { "indexed" } else { "plain" }
+        );
+        for trial in 0..config.trials {
+            let mut per_row = Vec::with_capacity(config.insert_batches);
+            for _ in 0..config.insert_batches {
+                let started = Instant::now();
+                s.execute("BEGIN", &[])?;
+                for _ in 0..INSERT_BATCH {
+                    let id = next_id;
+                    next_id += 1;
+                    let params = [
+                        int(id),
+                        Value::Text(email_of(id)),
+                        int(fx.grp(id)),
+                        int(id),
+                        Value::Text(NOTE.to_owned()),
+                    ];
+                    s.execute_prepared(&mut insert, &params)?;
+                }
+                s.execute("COMMIT", &[])?;
+                per_row.push(u64::try_from(started.elapsed().as_nanos())? / INSERT_BATCH);
+            }
+            record(
+                results,
+                &workload,
+                "pindb_prepared",
+                config.insert_batches,
+                trial,
+                summarize(&mut per_row),
+            );
+        }
+    }
+    // The writes are checked by reading back the last updated row and the last inserted id.
+    let QueryResult::Select { rows, .. } = s.execute(
+        "SELECT score FROM items WHERE score = $1",
+        &[int(next_score)],
+    )?
+    else {
+        return Err("readback".into());
+    };
+    if rows.len() != 1 {
+        return Err("last update not visible".into());
+    }
+    let QueryResult::Select { rows, .. } =
+        s.execute("SELECT id FROM plain WHERE id = $1", &[int(next_id - 1)])?
+    else {
+        return Err("readback".into());
+    };
+    if rows.len() != 1 {
+        return Err("last insert not visible".into());
+    }
+    Ok(())
+}
+
+fn git_commit() -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn main() -> BenchResult<()> {
+    let config = parse_args()?;
+    let base = PathBuf::from(env::var_os("PINBENCH_WORK_DIR").ok_or("set PINBENCH_WORK_DIR")?);
+    if !base.is_dir() {
+        return Err(format!("{} is not a directory", base.display()).into());
+    }
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let scratch = base.join(format!("idxbench-{}-{nonce}", std::process::id()));
+    fs::create_dir(&scratch)?;
+    let outcome = run(&config, &scratch);
+    let _ = fs::remove_dir_all(&scratch);
+    outcome
+}
+
+fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
+    let fx = Fixture {
+        rows: config.rows,
+        groups: config.rows / 16,
+    };
+    let started = Instant::now();
+    let db = database(&scratch.join("db"), config.rows, config.cache_mib)?;
+    load(&db, &fx)?;
+    println!("# idxbench (PinSQL Phase 13)");
+    println!("# commit={}", git_commit());
+    println!("# os={} arch={}", env::consts::OS, env::consts::ARCH);
+    println!(
+        "# rows={} trials={} ops={} update_ops={} insert_batches={}x{INSERT_BATCH} cache_mib={}",
+        config.rows,
+        config.trials,
+        config.ops,
+        config.update_ops,
+        config.insert_batches,
+        config.cache_mib
+    );
+    println!("# load_s={:.1}", started.elapsed().as_secs_f64());
+    {
+        let mut s = Session::new(&db);
+        for read in reads(config) {
+            for line in explain(&mut s, read.sql)? {
+                println!("# plan {}: {line}", read.name);
+            }
+        }
+    }
+    println!("workload,path,rows,ops,ns_per_op,p50_ns,p99_ns");
+    eprintln!("trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns");
+    let mut results = Results::new();
+    run_reads(&db, &fx, config, &mut results)?;
+    run_writes(&db, &fx, config, &mut results)?;
+    db.shutdown()?;
+    for (workload, path, ops, trials) in &results {
+        println!(
+            "{workload},{path},{},{ops},{:.1},{},{}",
+            config.rows,
+            median(trials.iter().map(|t| t.mean_ns).collect(), f64::total_cmp),
+            median(trials.iter().map(|t| t.p50_ns).collect(), Ord::cmp),
+            median(trials.iter().map(|t| t.p99_ns).collect(), Ord::cmp),
+        );
+    }
+    Ok(())
+}

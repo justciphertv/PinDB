@@ -40,7 +40,7 @@ fn key(writer: u64, slot: u64) -> [u8; 8] {
     (writer * 1_000_000 + slot).to_be_bytes()
 }
 
-fn wal_bytes(wal: &Path) -> u64 {
+pub(crate) fn wal_bytes(wal: &Path) -> u64 {
     let alternate = {
         let mut name = wal.as_os_str().to_owned();
         name.push(".alternate");
