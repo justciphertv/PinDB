@@ -32,6 +32,8 @@ pub struct TableName {
 pub enum Statement {
     CreateTable(CreateTable),
     DropTable(DropTable),
+    CreateIndex(CreateIndex),
+    DropIndex(DropIndex),
     Insert(Insert),
     Select(Select),
     Update(Update),
@@ -62,6 +64,8 @@ impl Statement {
         match self {
             Self::CreateTable(s) => s.span,
             Self::DropTable(s) => s.span,
+            Self::CreateIndex(s) => s.span,
+            Self::DropIndex(s) => s.span,
             Self::Insert(s) => s.span,
             Self::Select(s) => s.span,
             Self::Update(s) => s.span,
@@ -118,6 +122,28 @@ pub struct CreateTable {
 pub struct DropTable {
     pub if_exists: bool,
     pub table: TableName,
+    pub span: Span,
+}
+
+/// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON [schema.]table (column [ASC], ...)`.
+///
+/// The index lives in the table's schema. `DESC` columns are rejected by the parser.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateIndex {
+    pub unique: bool,
+    pub if_not_exists: bool,
+    pub name: Ident,
+    pub table: TableName,
+    pub columns: Vec<Ident>,
+    pub span: Span,
+}
+
+/// `DROP INDEX [IF EXISTS] [schema.]name`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropIndex {
+    pub if_exists: bool,
+    /// The index name, qualified by its schema when one is given.
+    pub name: TableName,
     pub span: Span,
 }
 

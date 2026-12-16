@@ -32,7 +32,8 @@ Some reserved words (`JOIN`, `GROUP`, `LIKE`, …) exist only so the parser can 
 
 ```
 script        = statement { ';' statement } [';']
-statement     = create_table | drop_table | insert | select | update | delete
+statement     = create_table | drop_table | create_index | drop_index
+              | insert | select | update | delete
               | begin | commit | rollback | savepoint | release
 
 create_table  = CREATE TABLE [IF NOT EXISTS] table_name
@@ -42,6 +43,10 @@ column_def    = ident type_name { column_constraint }
 column_constraint = NOT NULL | NULL | PRIMARY KEY | DEFAULT literal_expr
 
 drop_table    = DROP TABLE [IF EXISTS] table_name
+
+create_index  = CREATE [UNIQUE] INDEX [IF NOT EXISTS] ident ON table_name
+                '(' ident [ASC] { ',' ident [ASC] } ')'
+drop_index    = DROP INDEX [IF EXISTS] [ident '.'] ident
 
 insert        = INSERT INTO table_name [ '(' ident { ',' ident } ')' ]
                 VALUES row { ',' row }

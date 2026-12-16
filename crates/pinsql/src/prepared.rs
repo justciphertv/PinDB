@@ -296,6 +296,7 @@ fn guards_for(bound: &BoundStatement, catalog: &mut dyn Catalog) -> Result<Vec<T
         BoundStatementKind::DropTable(drop) => {
             vec![TableGuard::lookup(catalog, &drop.schema, &drop.name)?]
         }
+        BoundStatementKind::CreateIndex(create) => vec![TableGuard::present(&create.table)],
         _ => Vec::new(),
     })
 }

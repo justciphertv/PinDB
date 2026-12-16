@@ -72,6 +72,21 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
             "{pad}DropTable {}.{} if_exists={} existed={}",
             drop.schema, drop.name, drop.if_exists, drop.existed
         ),
+        PlanNode::CreateIndex(create) => writeln!(
+            f,
+            "{pad}CreateIndex {}.{} on {} unique={} if_not_exists={} columns={:?}",
+            create.table.schema,
+            create.name,
+            create.table.name,
+            create.definition.is_unique(),
+            create.if_not_exists,
+            create.definition.columns()
+        ),
+        PlanNode::DropIndex(drop) => writeln!(
+            f,
+            "{pad}DropIndex {}.{} if_exists={}",
+            drop.schema, drop.name, drop.if_exists
+        ),
         PlanNode::Insert { table, rows } => {
             writeln!(
                 f,

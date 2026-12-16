@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! `CREATE [UNIQUE] INDEX` and `DROP INDEX` executed against a real `RelationalDatabase`.
+
+use std::path::PathBuf;
+
+use pincore::{
+    database::TransactionConfig,
+    relational::{IndexState, RelationalDatabase},
+    wal::WalIdentity,
+    wal_file::{WalPosition, WalStart},
+};
+use pinsql::{ErrorKind, QueryResult, Session};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("pinsql-index-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn database(scratch: &Scratch) -> RelationalDatabase {
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [7; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    RelationalDatabase::create(
+        scratch.0.join("tree.pin"),
+        scratch.0.join("pages.pin"),
+        512,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap()
+}
+
+fn run(session: &mut Session<'_>, sql: &str) -> QueryResult {
+    session
+        .execute(sql, &[])
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn fail(session: &mut Session<'_>, sql: &str) -> pinsql::Error {
+    match session.execute(sql, &[]) {
+        Ok(result) => panic!("{sql} unexpectedly succeeded: {result:?}"),
+        Err(error) => error,
+    }
+}
+
+/// `(name, columns, unique, ready)` for every index on `public.t`.
+fn indexes(db: &RelationalDatabase) -> Vec<(String, Vec<usize>, bool, bool)> {
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "t").unwrap();
+    let check = table.verify_indexes().unwrap();
+    assert!(check.is_consistent(), "{check:?}");
+    table
+        .definition()
+        .indexes()
+        .iter()
+        .map(|index| {
+            (
+                index.name().to_owned(),
+                index.columns().to_vec(),
+                index.is_unique(),
+                index.state() == IndexState::Ready,
+            )
+        })
+        .collect()
+}
+
+fn seed(session: &mut Session<'_>) {
+    run(
+        session,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, email TEXT, team INT NOT NULL, score DOUBLE)",
+    );
+    run(
+        session,
+        "INSERT INTO t VALUES (1, 'a@x', 1, 1.0), (2, 'b@x', 1, 2.0), (3, NULL, 2, 3.0), \
+         (4, NULL, 2, 4.0)",
+    );
+}
+
+#[test]
+fn create_and_drop_index_round_trip() {
+    let scratch = Scratch::new("round-trip");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed(&mut s);
+
+    assert!(matches!(
+        run(&mut s, "CREATE INDEX by_team ON t (team ASC, email)"),
+        QueryResult::Ddl
+    ));
+    run(&mut s, "CREATE UNIQUE INDEX by_email ON public.t (email)");
+    assert_eq!(
+        indexes(&db),
+        vec![
+            ("by_team".to_owned(), vec![2, 1], false, true),
+            ("by_email".to_owned(), vec![1], true, true),
+        ]
+    );
+
+    // Existing name: an error, or a no-op with IF NOT EXISTS (even with different columns).
+    let error = fail(&mut s, "CREATE INDEX by_team ON t (id)");
+    assert_eq!(error.kind(), ErrorKind::Semantic, "{error}");
+    run(&mut s, "CREATE INDEX IF NOT EXISTS by_team ON t (id)");
+    assert_eq!(indexes(&db).len(), 2);
+
+    run(&mut s, "DROP INDEX by_team");
+    run(&mut s, "DROP INDEX IF EXISTS by_team");
+    let error = fail(&mut s, "DROP INDEX by_team");
+    assert_eq!(error.kind(), ErrorKind::UnknownTable, "{error}");
+    run(&mut s, "DROP INDEX public.by_email");
+    assert!(indexes(&db).is_empty());
+}
+
+#[test]
+fn unique_index_is_enforced_and_allows_repeated_nulls() {
+    let scratch = Scratch::new("unique");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed(&mut s);
+    run(&mut s, "CREATE UNIQUE INDEX by_email ON t (email)");
+
+    let error = fail(&mut s, "INSERT INTO t VALUES (5, 'a@x', 3, 0.0)");
+    assert!(
+        matches!(
+            error.engine_error(),
+            Some(pincore::relational::Error::UniqueViolation(_))
+        ),
+        "{error}"
+    );
+    let error = fail(&mut s, "UPDATE t SET email = 'b@x' WHERE id = 1");
+    assert!(
+        matches!(
+            error.engine_error(),
+            Some(pincore::relational::Error::UniqueViolation(_))
+        ),
+        "{error}"
+    );
+    // NULLs are distinct, and moving a value off and back on works.
+    run(&mut s, "INSERT INTO t VALUES (5, NULL, 3, 0.0)");
+    run(&mut s, "UPDATE t SET email = 'c@x' WHERE id = 1");
+    run(&mut s, "INSERT INTO t VALUES (6, 'a@x', 3, 0.0)");
+    assert_eq!(indexes(&db).len(), 1);
+}
+
+#[test]
+fn unique_build_over_duplicates_fails_and_leaves_no_index() {
+    let scratch = Scratch::new("bad-build");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed(&mut s);
+
+    let error = fail(&mut s, "CREATE UNIQUE INDEX by_team ON t (team)");
+    assert!(
+        matches!(
+            error.engine_error(),
+            Some(pincore::relational::Error::UniqueViolation(_))
+        ),
+        "{error}"
+    );
+    assert!(indexes(&db).is_empty());
+    // The name is free again.
+    run(&mut s, "CREATE INDEX by_team ON t (team)");
+    assert_eq!(indexes(&db).len(), 1);
+}
+
+#[test]
+fn index_ddl_follows_transaction_outcome() {
+    let scratch = Scratch::new("tx");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed(&mut s);
+
+    run(&mut s, "BEGIN");
+    run(&mut s, "CREATE INDEX by_team ON t (team)");
+    run(&mut s, "INSERT INTO t VALUES (9, 'z@x', 5, 0.0)");
+    run(&mut s, "ROLLBACK");
+    assert!(indexes(&db).is_empty());
+
+    run(&mut s, "BEGIN");
+    run(&mut s, "CREATE INDEX by_team ON t (team)");
+    run(&mut s, "INSERT INTO t VALUES (9, 'z@x', 5, 0.0)");
+    run(&mut s, "COMMIT");
+    assert_eq!(indexes(&db).len(), 1);
+
+    // A failed statement inside a transaction leaves earlier index DDL intact.
+    run(&mut s, "BEGIN");
+    run(&mut s, "DROP INDEX by_team");
+    fail(&mut s, "CREATE UNIQUE INDEX dup ON t (team)");
+    run(&mut s, "COMMIT");
+    assert!(indexes(&db).is_empty());
+}
+
+#[test]
+fn invalid_index_definitions_are_rejected_before_execution() {
+    let scratch = Scratch::new("invalid");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed(&mut s);
+
+    for (sql, kind) in [
+        ("CREATE INDEX i ON t (score)", ErrorKind::Semantic),
+        ("CREATE INDEX i ON t (team, team)", ErrorKind::Semantic),
+        ("CREATE INDEX i ON t (missing)", ErrorKind::UnknownColumn),
+        ("CREATE INDEX i ON nope (id)", ErrorKind::UnknownTable),
+        ("CREATE INDEX i ON t (team DESC)", ErrorKind::Unsupported),
+        ("DROP INDEX nope.i", ErrorKind::UnknownTable),
+    ] {
+        let error = fail(&mut s, sql);
+        assert_eq!(error.kind(), kind, "{sql}: {error}");
+    }
+    assert!(indexes(&db).is_empty());
+}
+
+#[test]
+fn prepared_index_ddl_rechecks_existence_at_execution() {
+    let scratch = Scratch::new("prepared");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    seed(&mut s);
+
+    let mut create = s
+        .prepare("CREATE INDEX IF NOT EXISTS by_team ON t (team)")
+        .unwrap();
+    let mut drop = s.prepare("DROP INDEX IF EXISTS by_team").unwrap();
+    for _ in 0..2 {
+        s.execute_prepared(&mut create, &[]).unwrap();
+        s.execute_prepared(&mut create, &[]).unwrap();
+        assert_eq!(indexes(&db).len(), 1);
+        s.execute_prepared(&mut drop, &[]).unwrap();
+        s.execute_prepared(&mut drop, &[]).unwrap();
+        assert!(indexes(&db).is_empty());
+    }
+}

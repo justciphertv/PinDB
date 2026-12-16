@@ -15,9 +15,9 @@ mod display;
 mod tests;
 
 use crate::binder::{
-    BoundAssignment, BoundCreateTable, BoundDelete, BoundDropTable, BoundExpr, BoundProjection,
-    BoundSelect, BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate, ParameterSlot,
-    SchemaStamp,
+    BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
+    BoundDropTable, BoundExpr, BoundProjection, BoundSelect, BoundStatement, BoundStatementKind,
+    BoundTableRef, BoundUpdate, ParameterSlot, SchemaStamp,
 };
 
 /// A planned statement.
@@ -38,6 +38,8 @@ pub struct LogicalPlan {
 pub enum PlanNode {
     CreateTable(Box<BoundCreateTable>),
     DropTable(BoundDropTable),
+    CreateIndex(Box<BoundCreateIndex>),
+    DropIndex(BoundDropIndex),
     /// Rows of expressions, one per table column in table order. Omitted columns are already
     /// filled with their default or NULL by the binder.
     Insert {
@@ -141,6 +143,8 @@ pub fn plan(bound: BoundStatement) -> LogicalPlan {
     let root = match kind {
         BoundStatementKind::CreateTable(create) => PlanNode::CreateTable(create),
         BoundStatementKind::DropTable(drop) => PlanNode::DropTable(drop),
+        BoundStatementKind::CreateIndex(create) => PlanNode::CreateIndex(create),
+        BoundStatementKind::DropIndex(drop) => PlanNode::DropIndex(drop),
         BoundStatementKind::Insert(insert) => PlanNode::Insert {
             table: insert.table,
             rows: insert.rows,

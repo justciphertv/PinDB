@@ -20,6 +20,13 @@ pub trait Catalog {
     /// Resolves `schema.name`, or returns `Ok(None)` if either does not exist.
     fn table(&mut self, schema: &str, name: &str) -> Result<Option<BoundTableRef>>;
 
+    /// The table that owns index `name` in `schema`, or `Ok(None)` if no such index exists.
+    /// Catalogs without indexes keep the default.
+    fn index_table(&mut self, schema: &str, name: &str) -> Result<Option<String>> {
+        let _ = (schema, name);
+        Ok(None)
+    }
+
     /// A persistent database identity when this catalog is tied to a database.
     fn database_identity(&self) -> Option<[u8; 16]> {
         None
@@ -61,6 +68,13 @@ impl Catalog for RelationalRead {
         }
     }
 
+    fn index_table(&mut self, schema: &str, name: &str) -> Result<Option<String>> {
+        match RelationalRead::index_table(self, schema, name) {
+            Err(error) if is_not_found(&error) => Ok(None),
+            other => Ok(other?),
+        }
+    }
+
     fn database_identity(&self) -> Option<[u8; 16]> {
         Some(RelationalRead::database_identity(self))
     }
@@ -98,6 +112,13 @@ impl Catalog for RelationalWrite<'_> {
             ))),
             Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    fn index_table(&mut self, schema: &str, name: &str) -> Result<Option<String>> {
+        match RelationalWrite::index_table(self, schema, name) {
+            Err(error) if is_not_found(&error) => Ok(None),
+            other => Ok(other?),
         }
     }
 

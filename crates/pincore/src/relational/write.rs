@@ -258,6 +258,16 @@ impl RelationalWrite<'_> {
             .ok_or(Error::NotFound)?
     }
 
+    /// The name of the table that owns index `name` in `schema`, or `None` if no such index is
+    /// visible.
+    pub fn index_table(&self, schema: &str, name: &str) -> Result<Option<String>> {
+        match self.index_location(schema, name) {
+            Ok((table, _)) => Ok(Some(self.table_by_id(table)?.name.clone())),
+            Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Creates an index and fills it from every visible row in this transaction.
     ///
     /// The whole build must fit the transaction's write limits; larger tables use

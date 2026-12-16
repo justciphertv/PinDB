@@ -16,8 +16,9 @@ mod tests;
 use std::fmt::Display;
 
 use crate::ast::{
-    Assignment, ColumnDef, CreateTable, Delete, DropTable, Expr, ExprKind, Ident, Insert, Literal,
-    ParsedStatement, Select, SelectItem, Statement, TableName, TypeName, Update,
+    Assignment, ColumnDef, CreateIndex, CreateTable, Delete, DropIndex, DropTable, Expr, ExprKind,
+    Ident, Insert, Literal, ParsedStatement, Select, SelectItem, Statement, TableName, TypeName,
+    Update,
 };
 use crate::lexer::{Keyword, Token, TokenKind, identifier_text, tokenize};
 use crate::{Error, ErrorKind, Limits, Result, Span};
@@ -138,12 +139,22 @@ impl<'a> Parser<'a> {
         match keyword {
             Keyword::Create => {
                 let start = self.advance();
+                if self.eat_kw(Keyword::Unique) {
+                    self.expect_word("index")?;
+                    return self.create_index(start, true);
+                }
+                if self.eat_word("index") {
+                    return self.create_index(start, false);
+                }
                 self.check_unsupported_object(start, "CREATE")?;
                 self.expect_kw(Keyword::Table)?;
                 self.create_table(start)
             }
             Keyword::Drop => {
                 let start = self.advance();
+                if self.eat_word("index") {
+                    return self.drop_index(start);
+                }
                 self.check_unsupported_object(start, "DROP")?;
                 self.expect_kw(Keyword::Table)?;
                 self.drop_table(start)
@@ -206,7 +217,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `CREATE INDEX`, `CREATE VIEW` and their `DROP` forms are recognized but unsupported.
+    /// `CREATE VIEW` and `DROP VIEW` are recognized but unsupported.
     fn check_unsupported_object(&self, verb: Span, verb_name: &str) -> Result<()> {
         let Some(token) = self.peek() else {
             return Ok(());
@@ -378,6 +389,60 @@ impl<'a> Parser<'a> {
         Ok(Statement::DropTable(DropTable {
             if_exists,
             table,
+            span: self.span_from(start),
+        }))
+    }
+
+    /// `CREATE [UNIQUE] INDEX` after the `INDEX` word.
+    fn create_index(&mut self, start: Span, unique: bool) -> Result<Statement> {
+        let if_not_exists = if self.eat_kw(Keyword::If) {
+            self.expect_kw(Keyword::Not)?;
+            self.expect_kw(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        if let Some(token) = self.peek()
+            && token.kind == TokenKind::Keyword(Keyword::On)
+        {
+            return Err(self.found_error(token, "an index name"));
+        }
+        let name = self.ident()?;
+        self.expect_kw(Keyword::On)?;
+        let table = self.table_name()?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let max = self.limits.max_list_items;
+        let columns = self.comma_list(max, "index columns", |p| {
+            let column = p.ident()?;
+            if p.peek_kind() == Some(TokenKind::Keyword(Keyword::Desc)) {
+                return Err(unsupported_at(p.current_span(), "DESC index columns"));
+            }
+            p.eat_kw(Keyword::Asc);
+            Ok(column)
+        })?;
+        self.expect(TokenKind::RParen, "`)`")?;
+        Ok(Statement::CreateIndex(CreateIndex {
+            unique,
+            if_not_exists,
+            name,
+            table,
+            columns,
+            span: self.span_from(start),
+        }))
+    }
+
+    /// `DROP INDEX` after the `INDEX` word.
+    fn drop_index(&mut self, start: Span) -> Result<Statement> {
+        let if_exists = if self.eat_kw(Keyword::If) {
+            self.expect_kw(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.table_name()?;
+        Ok(Statement::DropIndex(DropIndex {
+            if_exists,
+            name,
             span: self.span_from(start),
         }))
     }
@@ -605,6 +670,25 @@ impl<'a> Parser<'a> {
     /// Whether `token` is an unquoted identifier spelled `word`, ignoring ASCII case.
     fn is_word(&self, token: Token, word: &str) -> bool {
         token.kind == TokenKind::Identifier && identifier_text(self.source, &token) == word
+    }
+
+    /// Consumes an unquoted identifier spelled `word` if it is next.
+    fn eat_word(&mut self, word: &str) -> bool {
+        match self.peek() {
+            Some(token) if self.is_word(token, word) => {
+                self.advance();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<()> {
+        if self.eat_word(word) {
+            Ok(())
+        } else {
+            Err(self.unexpected(&format!("`{}`", word.to_ascii_uppercase())))
+        }
     }
 
     /// A comma-separated list with at least one item. Fails with a limit error before the item

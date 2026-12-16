@@ -317,6 +317,25 @@ impl RelationalRead {
         })
     }
 
+    /// The name of the table that owns index `name` in `schema`, or `None` if no such index is
+    /// visible in this snapshot.
+    pub fn index_table(&self, schema: &str, name: &str) -> Result<Option<String>> {
+        let schema = self.schema(schema)?;
+        let key = catalog::name_key(catalog::object_key(catalog::INDEX_NAME_TAG, schema.0), name)?;
+        let Some(location) = self
+            .transaction
+            .with_value(&key, catalog::decode_index_name_value)?
+        else {
+            return Ok(None);
+        };
+        let (table, _) = location?;
+        Ok(Some(
+            catalog::table_by_id(&self.transaction, &self.cache, table)?
+                .name
+                .clone(),
+        ))
+    }
+
     /// Visits schemas in name order without accumulating an unbounded list.
     pub fn visit_schemas(&self, mut visit: impl FnMut(&str, SchemaId) -> Result<()>) -> Result<()> {
         let mut cursor = self

@@ -25,6 +25,9 @@ with an `Unsupported` or `Syntax` error, so none of the later columns apply.
 | Column constraints `NOT NULL`, `NULL`, `PRIMARY KEY`, `DEFAULT literal` | Yes | Yes | Yes | No | No |
 | Table constraint `PRIMARY KEY (a, b, ...)` | Yes | Yes | Yes | No | No |
 | `DROP TABLE [IF EXISTS] t` | Yes | Yes | Yes | No | No |
+| `CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a [ASC], ...)` | Yes | Yes | Yes | No | No |
+| `DESC` index columns, indexes on `REAL`/`DOUBLE` columns | Yes | No | No | No | Yes |
+| `DROP INDEX [IF EXISTS] [s.]i` | Yes | Yes | Yes | No | No |
 | `INSERT INTO t [(cols)] VALUES (...), ...` | Yes | Yes | Yes | No | No |
 | `SELECT list FROM t [WHERE e] [LIMIT e [OFFSET e]]` | Yes | Yes | Yes | No | No |
 | `SELECT` list: `*`, expressions, `AS alias` | Yes | Yes | Yes | No | No |
@@ -136,8 +139,13 @@ PinSQL is not SQLite-compatible. These are deliberate:
 - **Identifiers fold ASCII only.** Unquoted names fold to ASCII lowercase, and quoted names keep
   their bytes. Both must satisfy the catalog naming rule (see SQL_SEMANTICS.md).
 - **Named types only.** Column types are the fixed set above. SQLite accepts any type name.
-- **DDL is transactional.** `CREATE TABLE` and `DROP TABLE` inside `BEGIN` are invisible to other
-  sessions until commit and are undone by rollback.
+- **DDL is transactional.** `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and `DROP INDEX` inside
+  `BEGIN` are invisible to other sessions until commit and are undone by rollback.
+- **Index names are per schema.** As in PostgreSQL, an index name is unique within its table's
+  schema, and `DROP INDEX` takes the schema, not the table.
+- **SQL `CREATE INDEX` builds in the statement's transaction.** The whole build must fit the
+  transaction write limits; larger tables use the bounded `RelationalDatabase::create_index`
+  build (see INDEX_MAINTENANCE.md).
 
 ## Execution limits of this phase
 

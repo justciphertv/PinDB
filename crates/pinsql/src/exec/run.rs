@@ -101,6 +101,43 @@ pub(crate) fn write(
             }
             Ok(QueryResult::Ddl)
         }
+        PlanNode::CreateIndex(create) => {
+            let table = &create.table;
+            match tx.index_table(&table.schema, &create.name)? {
+                Some(_) if create.if_not_exists => {}
+                Some(_) => {
+                    return Err(Error::new(
+                        ErrorKind::Semantic,
+                        format!("index `{}` already exists", create.name),
+                    ));
+                }
+                None => {
+                    tx.create_index(
+                        &table.schema,
+                        &table.name,
+                        &create.name,
+                        create.definition.clone(),
+                    )?;
+                }
+            }
+            Ok(QueryResult::Ddl)
+        }
+        PlanNode::DropIndex(drop) => {
+            match tx.index_table(&drop.schema, &drop.name) {
+                Ok(Some(_)) => {
+                    tx.drop_index(&drop.schema, &drop.name)?;
+                }
+                Ok(None) | Err(pincore::relational::Error::NotFound) if drop.if_exists => {}
+                Ok(None) | Err(pincore::relational::Error::NotFound) => {
+                    return Err(Error::new(
+                        ErrorKind::UnknownTable,
+                        format!("index `{}` does not exist", drop.name),
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            Ok(QueryResult::Ddl)
+        }
         PlanNode::Insert { table, rows } => {
             Ok(QueryResult::Affected(dml::insert(tx, table, rows, params)?))
         }

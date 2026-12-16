@@ -730,18 +730,12 @@ fn unsupported_expressions() {
 
 #[test]
 fn unsupported_ddl_and_statements() {
-    assert_unsupported("CREATE INDEX i ON t (a)", "CREATE INDEX", "CREATE INDEX");
-    assert_unsupported(
-        "CREATE UNIQUE INDEX i ON t (a)",
-        "CREATE INDEX",
-        "CREATE UNIQUE",
-    );
+    assert_unsupported("CREATE INDEX i ON t (a DESC)", "DESC index columns", "DESC");
     assert_unsupported(
         "CREATE VIEW v AS SELECT a FROM t",
         "CREATE VIEW",
         "CREATE VIEW",
     );
-    assert_unsupported("DROP INDEX i", "DROP INDEX", "DROP INDEX");
     assert_unsupported("DROP VIEW v", "DROP VIEW", "DROP VIEW");
     assert_unsupported("ALTER TABLE t ADD COLUMN c INT", "ALTER TABLE", "ALTER");
     assert_unsupported("alter table t drop column c", "ALTER TABLE", "alter");
@@ -1611,4 +1605,35 @@ fn tokens_are_consumed_so_loops_terminate_on_repeated_separators() {
         check_input(sql);
         assert!(parse_script(sql, &Limits::DEFAULT).is_err() || sql.starts_with(';'));
     }
+}
+
+#[test]
+fn create_and_drop_index() {
+    let Statement::CreateIndex(create) =
+        one("create unique index if not exists by_email on app.users (email asc, id)")
+    else {
+        panic!("not CREATE INDEX");
+    };
+    assert!(create.unique && create.if_not_exists);
+    assert_eq!(create.name.name, "by_email");
+    assert_eq!(create.table.schema.as_ref().unwrap().name, "app");
+    assert_eq!(create.table.name.name, "users");
+    let columns: Vec<_> = create.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(columns, ["email", "id"]);
+
+    let Statement::CreateIndex(create) = one("CREATE INDEX i ON t (a)") else {
+        panic!("not CREATE INDEX");
+    };
+    assert!(!create.unique && !create.if_not_exists && create.table.schema.is_none());
+
+    let Statement::DropIndex(drop) = one("DROP INDEX IF EXISTS app.i") else {
+        panic!("not DROP INDEX");
+    };
+    assert!(drop.if_exists);
+    assert_eq!(drop.name.name.name, "i");
+
+    assert_syntax("CREATE INDEX i t (a)");
+    assert_syntax("CREATE INDEX i ON t ()");
+    assert_syntax("CREATE UNIQUE TABLE t (a INT PRIMARY KEY)");
+    assert_syntax("CREATE INDEX ON t (a)");
 }

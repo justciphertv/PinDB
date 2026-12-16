@@ -3,20 +3,20 @@
 
 //! Statement binding: DDL, DML and transaction pass-through.
 
-use pincore::relational::{Column, DataType, TableDefinition, Value};
+use pincore::relational::{Column, DataType, IndexDefinition, TableDefinition, Value};
 
 use super::Binder;
 use super::DEFAULT_SCHEMA;
 use super::check_name;
 use super::expr::{Pre, Scope, type_name};
 use super::types::{
-    BoundAssignment, BoundCreateTable, BoundDelete, BoundDropTable, BoundExpr, BoundExprKind,
-    BoundInsert, BoundProjection, BoundSelect, BoundStatementKind, BoundTableRef, BoundUpdate,
-    SqlType,
+    BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
+    BoundDropTable, BoundExpr, BoundExprKind, BoundInsert, BoundProjection, BoundSelect,
+    BoundStatementKind, BoundTableRef, BoundUpdate, SqlType,
 };
 use crate::ast::{
-    CreateTable, Delete, DropTable, Expr, ExprKind, Ident, Insert, Select, SelectItem, Statement,
-    TableName, TypeName, UnaryOp, Update,
+    CreateIndex, CreateTable, Delete, DropIndex, DropTable, Expr, ExprKind, Ident, Insert, Select,
+    SelectItem, Statement, TableName, TypeName, UnaryOp, Update,
 };
 use crate::{Error, ErrorKind, Result, Span};
 
@@ -42,6 +42,10 @@ impl Binder<'_> {
                 BoundStatementKind::CreateTable(Box::new(self.create_table(create)?))
             }
             Statement::DropTable(drop) => BoundStatementKind::DropTable(self.drop_table(drop)?),
+            Statement::CreateIndex(create) => {
+                BoundStatementKind::CreateIndex(Box::new(self.create_index(create)?))
+            }
+            Statement::DropIndex(drop) => BoundStatementKind::DropIndex(self.drop_index(drop)?),
             Statement::Insert(insert) => BoundStatementKind::Insert(Box::new(self.insert(insert)?)),
             Statement::Select(select) => BoundStatementKind::Select(Box::new(self.select(select)?)),
             Statement::Update(update) => BoundStatementKind::Update(Box::new(self.update(update)?)),
@@ -311,6 +315,75 @@ impl Binder<'_> {
             name,
             if_exists: drop.if_exists,
             existed,
+        })
+    }
+
+    fn create_index(&mut self, create: &CreateIndex) -> Result<BoundCreateIndex> {
+        let table = self.resolve_table(&create.table)?;
+        check_name(&create.name)?;
+        if !create.if_not_exists
+            && self
+                .catalog
+                .index_table(&table.schema, &create.name.name)?
+                .is_some()
+        {
+            return Err(Error::at(
+                ErrorKind::Semantic,
+                create.name.span,
+                format!("index `{}` already exists", create.name.name),
+            ));
+        }
+        let mut columns = Vec::with_capacity(create.columns.len());
+        for ident in &create.columns {
+            let position = Self::table_column(&table, ident)?;
+            if columns.contains(&position) {
+                return Err(Error::at(
+                    ErrorKind::Semantic,
+                    ident.span,
+                    format!("column `{}` appears twice in the index", ident.name),
+                ));
+            }
+            if matches!(
+                table.columns[position].data_type,
+                DataType::Float32 | DataType::Float64
+            ) {
+                return Err(Error::at(
+                    ErrorKind::Semantic,
+                    ident.span,
+                    format!(
+                        "column `{}` is floating point and cannot be indexed",
+                        ident.name
+                    ),
+                ));
+            }
+            columns.push(position);
+        }
+        let mut definition = IndexDefinition::new(columns);
+        if create.unique {
+            definition = definition.unique();
+        }
+        Ok(BoundCreateIndex {
+            table,
+            name: create.name.name.clone(),
+            if_not_exists: create.if_not_exists,
+            definition,
+        })
+    }
+
+    fn drop_index(&mut self, drop: &DropIndex) -> Result<BoundDropIndex> {
+        let (schema, name) = self.qualified_name(&drop.name)?;
+        if !drop.if_exists && self.catalog.index_table(&schema, &name)?.is_none() {
+            let message = if self.catalog.schema_exists(&schema)? {
+                format!("index `{name}` does not exist")
+            } else {
+                format!("schema `{schema}` does not exist")
+            };
+            return Err(Error::at(ErrorKind::UnknownTable, drop.name.span, message));
+        }
+        Ok(BoundDropIndex {
+            schema,
+            name,
+            if_exists: drop.if_exists,
         })
     }
 

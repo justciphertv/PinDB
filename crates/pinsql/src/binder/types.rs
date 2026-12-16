@@ -5,7 +5,9 @@
 
 use std::{cell::RefCell, ptr, sync::Arc};
 
-use pincore::relational::{Column, DataType, Table, TableDefinition, TableId, Value, ValueRef};
+use pincore::relational::{
+    Column, DataType, IndexDefinition, Table, TableDefinition, TableId, Value, ValueRef,
+};
 
 use crate::Span;
 use crate::ast::BinaryOp;
@@ -336,6 +338,8 @@ pub struct BoundStatement {
 pub enum BoundStatementKind {
     CreateTable(Box<BoundCreateTable>),
     DropTable(BoundDropTable),
+    CreateIndex(Box<BoundCreateIndex>),
+    DropIndex(BoundDropIndex),
     Insert(Box<BoundInsert>),
     Select(Box<BoundSelect>),
     Update(Box<BoundUpdate>),
@@ -366,6 +370,25 @@ pub struct BoundDropTable {
     pub if_exists: bool,
     /// The table exists. If false, `IF EXISTS` was given and the executor must do nothing.
     pub existed: bool,
+}
+
+/// `CREATE [UNIQUE] INDEX`. Whether the index already exists is decided at execution, so a
+/// prepared statement never acts on a stale answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundCreateIndex {
+    pub table: BoundTableRef,
+    pub name: String,
+    pub if_not_exists: bool,
+    /// Column positions in the table, in index order.
+    pub definition: IndexDefinition,
+}
+
+/// `DROP INDEX`. The owning table is found at execution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundDropIndex {
+    pub schema: String,
+    pub name: String,
+    pub if_exists: bool,
 }
 
 /// Each row has one expression per table column, in table order. Omitted columns are already
