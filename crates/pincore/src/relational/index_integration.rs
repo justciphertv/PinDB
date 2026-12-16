@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Secondary indexes through the relational transaction API.
+
+use super::*;
+use crate::{
+    database::{DatabaseError, TransactionConfig},
+    file_pages::tests::TempFile,
+    wal::WalIdentity,
+    wal_file::{WalPosition, WalStart},
+};
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+struct Files {
+    tree: TempFile,
+    wal: TempFile,
+    start: WalStart,
+}
+
+fn files() -> Files {
+    let tree = TempFile::new();
+    let mut wal = TempFile::new();
+    wal.track_extra(wal.path.with_file_name("pages.pin.boundary"));
+    wal.track_extra(wal.path.with_file_name("pages.pin.alternate"));
+    Files {
+        tree,
+        wal,
+        start: WalStart {
+            identity: WalIdentity {
+                database_id: [23; 16],
+                epoch: 1,
+            },
+            position: WalPosition {
+                first_lsn: 1,
+                commit_sequence: 1,
+            },
+        },
+    }
+}
+
+fn create(files: &Files, config: TransactionConfig) -> RelationalDatabase {
+    RelationalDatabase::create(&files.tree.path, &files.wal.path, 4096, files.start, config)
+        .unwrap()
+}
+
+fn open(files: &Files) -> RelationalDatabase {
+    RelationalDatabase::open(
+        &files.tree.path,
+        &files.wal.path,
+        4096,
+        files.start,
+        TransactionConfig::default(),
+    )
+    .unwrap()
+}
+
+/// accounts(id BIGINT PRIMARY KEY, email TEXT NULL, status TEXT, balance BIGINT)
+fn accounts() -> TableDefinition {
+    TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("email", DataType::Text).nullable(),
+            Column::new("status", DataType::Text),
+            Column::new("balance", DataType::Int64),
+        ],
+        vec![0],
+    )
+    .unwrap()
+}
+
+fn row(id: i64, email: Option<&str>, status: &str, balance: i64) -> Vec<Value> {
+    vec![
+        Value::Int64(id),
+        email.map_or(Value::Null, |e| Value::Text(e.into())),
+        Value::Text(status.into()),
+        Value::Int64(balance),
+    ]
+}
+
+fn refs(values: &[Value]) -> Vec<ValueRef<'_>> {
+    values.iter().map(Value::as_ref).collect()
+}
+
+fn setup(db: &RelationalDatabase) {
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table("public", "accounts", accounts()).unwrap();
+    tx.commit().unwrap();
+}
+
+fn insert(db: &RelationalDatabase, values: &[Value]) -> Result<()> {
+    let mut tx = db.begin_write()?;
+    tx.open_table("public", "accounts")?.insert(&refs(values))?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn index_id(db: &RelationalDatabase, name: &str) -> IndexId {
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "accounts").unwrap();
+    table.definition().index(name).unwrap().id()
+}
+
+/// Rows through an index scan, in index order.
+fn scan(
+    db: &RelationalDatabase,
+    name: &str,
+    equal: &[Value],
+    lower: Bound<Value>,
+    upper: Bound<Value>,
+) -> Vec<Vec<Value>> {
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "accounts").unwrap();
+    let id = table.definition().index(name).unwrap().id();
+    let Some(mut cursor) = table
+        .scan_index(
+            id,
+            &refs(equal),
+            lower.as_ref().map(Value::as_ref),
+            upper.as_ref().map(Value::as_ref),
+        )
+        .unwrap()
+    else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next_row(|_, row| row.to_owned()).unwrap() {
+        rows.push(row);
+    }
+    rows
+}
+
+fn verify(db: &RelationalDatabase) -> IndexCheck {
+    let read = db.begin_read().unwrap();
+    let report = read
+        .open_table("public", "accounts")
+        .unwrap()
+        .verify_indexes()
+        .unwrap();
+    assert!(report.is_consistent(), "{report:?}");
+    report
+}
+
+#[test]
+fn writes_maintain_indexes_and_scans_match_filters() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    for id in 0..40 {
+        let status = ["active", "closed", "frozen"][id as usize % 3];
+        let email = (id % 7 != 0).then(|| format!("u{id}@x"));
+        insert(&db, &row(id, email.as_deref(), status, id * 10 - 100)).unwrap();
+    }
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_status",
+        IndexDefinition::new(vec![2]),
+    )
+    .unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_balance",
+        IndexDefinition::new(vec![3]),
+    )
+    .unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_email",
+        IndexDefinition::new(vec![1]).unique(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(verify(&db).entries, 120);
+
+    // Updates of indexed and non-indexed columns, key moves, deletes and upserts.
+    let mut tx = db.begin_write().unwrap();
+    let mut table = tx.open_table("public", "accounts").unwrap();
+    table
+        .update(
+            &[ValueRef::Int64(1)],
+            &refs(&row(1, Some("u1@x"), "closed", 5)),
+        )
+        .unwrap();
+    table
+        .update(
+            &[ValueRef::Int64(2)],
+            &refs(&row(102, Some("moved@x"), "frozen", 20)),
+        )
+        .unwrap();
+    assert!(table.delete(&[ValueRef::Int64(3)]).unwrap());
+    table.upsert(&refs(&row(4, None, "active", 7))).unwrap();
+    table
+        .upsert(&refs(&row(500, Some("new@x"), "active", 0)))
+        .unwrap();
+    tx.commit().unwrap();
+    verify(&db);
+
+    let all: Vec<Vec<Value>> = {
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("public", "accounts").unwrap();
+        let mut cursor = table.scan(Included(&[]), Included(&[])).unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next_row().unwrap() {
+            rows.push(row.to_owned().unwrap());
+        }
+        rows
+    };
+    let text = |s: &str| Value::Text(s.into());
+    let mut want: Vec<_> = all
+        .iter()
+        .filter(|r| r[2] == text("frozen"))
+        .cloned()
+        .collect();
+    let got = scan(&db, "by_status", &[text("frozen")], Unbounded, Unbounded);
+    assert_eq!(got, want, "equality scans return rows in primary-key order");
+
+    want = all
+        .iter()
+        .filter(|r| matches!(r[3], Value::Int64(b) if (0..=100).contains(&b)))
+        .cloned()
+        .collect();
+    want.sort_by_key(|r| match (&r[3], &r[0]) {
+        (Value::Int64(b), Value::Int64(id)) => (*b, *id),
+        _ => unreachable!(),
+    });
+    let got = scan(
+        &db,
+        "by_balance",
+        &[],
+        Included(Value::Int64(0)),
+        Included(Value::Int64(100)),
+    );
+    assert_eq!(got, want);
+    let below = scan(
+        &db,
+        "by_balance",
+        &[],
+        Unbounded,
+        Excluded(Value::Int64(-80)),
+    );
+    // Row 1 moved from -90 to 5, so only row 0 (-100) remains below -80.
+    assert_eq!(below, vec![row(0, None, "active", -100)]);
+
+    let got = scan(&db, "by_email", &[text("moved@x")], Unbounded, Unbounded);
+    assert_eq!(got, vec![row(102, Some("moved@x"), "frozen", 20)]);
+    assert!(scan(&db, "by_email", &[Value::Null], Unbounded, Unbounded).is_empty());
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn unique_indexes_reject_duplicates_but_allow_nulls_and_same_row_rewrites() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_email",
+        IndexDefinition::new(vec![1]).unique(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    insert(&db, &row(1, Some("a@x"), "active", 0)).unwrap();
+    insert(&db, &row(2, None, "active", 0)).unwrap();
+    insert(&db, &row(3, None, "active", 0)).unwrap();
+    assert!(matches!(
+        insert(&db, &row(4, Some("a@x"), "active", 0)),
+        Err(Error::UniqueViolation(name)) if name == "by_email"
+    ));
+
+    let mut tx = db.begin_write().unwrap();
+    let mut table = tx.open_table("public", "accounts").unwrap();
+    // Rewriting the same row with the same value, and moving its key, are not violations.
+    table
+        .update(
+            &[ValueRef::Int64(1)],
+            &refs(&row(1, Some("a@x"), "closed", 1)),
+        )
+        .unwrap();
+    table
+        .update(
+            &[ValueRef::Int64(1)],
+            &refs(&row(10, Some("a@x"), "closed", 1)),
+        )
+        .unwrap();
+    assert!(matches!(
+        table.update(
+            &[ValueRef::Int64(2)],
+            &refs(&row(2, Some("a@x"), "active", 0))
+        ),
+        Err(Error::UniqueViolation(_))
+    ));
+    // A value freed earlier in the same transaction can be reused.
+    table.delete(&[ValueRef::Int64(10)]).unwrap();
+    table
+        .insert(&refs(&row(11, Some("a@x"), "active", 0)))
+        .unwrap();
+    // A batch is validated as a whole: an internal duplicate stages nothing.
+    let batch = [row(20, Some("b@x"), "x", 0), row(21, Some("b@x"), "x", 0)];
+    let refs_batch: Vec<Vec<ValueRef<'_>>> = batch.iter().map(|r| refs(r)).collect();
+    assert!(matches!(
+        table.insert_batch(refs_batch.iter().map(Vec::as_slice)),
+        Err(Error::UniqueViolation(_))
+    ));
+    assert!(table.get(&[ValueRef::Int64(20)]).unwrap().is_none());
+    tx.commit().unwrap();
+    verify(&db);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn rollback_and_savepoints_discard_index_changes() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_status",
+        IndexDefinition::new(vec![2]),
+    )
+    .unwrap();
+    tx.open_table("public", "accounts")
+        .unwrap()
+        .insert(&refs(&row(1, None, "kept", 0)))
+        .unwrap();
+    tx.with_savepoint(|tx| {
+        let mut table = tx.open_table("public", "accounts")?;
+        table.insert(&refs(&row(2, None, "dropped", 0)))?;
+        table.update(&[ValueRef::Int64(1)], &refs(&row(1, None, "changed", 0)))?;
+        Err::<(), _>(Error::LimitExceeded)
+    })
+    .unwrap_err();
+    tx.commit().unwrap();
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(
+        scan(&db, "by_status", &[text("kept")], Unbounded, Unbounded).len(),
+        1
+    );
+    assert!(scan(&db, "by_status", &[text("dropped")], Unbounded, Unbounded).is_empty());
+    assert!(scan(&db, "by_status", &[text("changed")], Unbounded, Unbounded).is_empty());
+
+    let mut tx = db.begin_write().unwrap();
+    tx.open_table("public", "accounts")
+        .unwrap()
+        .delete(&[ValueRef::Int64(1)])
+        .unwrap();
+    tx.rollback();
+    assert_eq!(verify(&db).entries, 1);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn concurrent_inserts_of_one_unique_value_commit_at_most_once() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_email",
+        IndexDefinition::new(vec![1]).unique(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    // Both transactions see no holder of the value in their snapshots.
+    let mut first = db.begin_write().unwrap();
+    let mut second = db.begin_write().unwrap();
+    first
+        .open_table("public", "accounts")
+        .unwrap()
+        .insert(&refs(&row(1, Some("same@x"), "a", 0)))
+        .unwrap();
+    second
+        .open_table("public", "accounts")
+        .unwrap()
+        .insert(&refs(&row(2, Some("same@x"), "a", 0)))
+        .unwrap();
+    first.commit().unwrap();
+    assert!(matches!(
+        second.commit(),
+        Err(Error::Storage(DatabaseError::Conflict))
+    ));
+    // Non-unique entries of different rows never conflict.
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_status",
+        IndexDefinition::new(vec![2]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let mut a = db.begin_write().unwrap();
+    let mut b = db.begin_write().unwrap();
+    a.open_table("public", "accounts")
+        .unwrap()
+        .insert(&refs(&row(3, None, "dup", 0)))
+        .unwrap();
+    b.open_table("public", "accounts")
+        .unwrap()
+        .insert(&refs(&row(4, None, "dup", 0)))
+        .unwrap();
+    a.commit().unwrap();
+    b.commit().unwrap();
+    verify(&db);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn index_ddl_conflicts_with_stale_writers_and_concurrent_row_changes() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, None, "a", 0)).unwrap();
+
+    // A writer that loaded the descriptor before the index was published cannot commit
+    // rows without entries.
+    let mut stale = db.begin_write().unwrap();
+    stale
+        .open_table("public", "accounts")
+        .unwrap()
+        .insert(&refs(&row(2, None, "b", 0)))
+        .unwrap();
+    let mut ddl = db.begin_write().unwrap();
+    ddl.create_index(
+        "public",
+        "accounts",
+        "by_status",
+        IndexDefinition::new(vec![2]),
+    )
+    .unwrap();
+    ddl.commit().unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(Error::Storage(DatabaseError::Conflict))
+    ));
+
+    // A single-transaction build conflicts with a row committed after its snapshot.
+    let mut ddl = db.begin_write().unwrap();
+    ddl.create_index(
+        "public",
+        "accounts",
+        "by_balance",
+        IndexDefinition::new(vec![3]),
+    )
+    .unwrap();
+    let mut writer = db.begin_write().unwrap();
+    writer
+        .open_table("public", "accounts")
+        .unwrap()
+        .update(&[ValueRef::Int64(1)], &refs(&row(1, None, "a", 99)))
+        .unwrap();
+    writer.commit().unwrap();
+    assert!(matches!(
+        ddl.commit(),
+        Err(Error::Storage(DatabaseError::Conflict))
+    ));
+    verify(&db);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn bounded_build_survives_concurrent_writers_and_publishes_a_consistent_index() {
+    let files = files();
+    let config = TransactionConfig {
+        max_write_keys: 64,
+        ..TransactionConfig::default()
+    };
+    let db = create(&files, config);
+    setup(&db);
+    for chunk in 0..20 {
+        let mut tx = db.begin_write().unwrap();
+        let mut table = tx.open_table("public", "accounts").unwrap();
+        for id in chunk * 25..(chunk + 1) * 25 {
+            table
+                .insert(&refs(&row(id, Some(&format!("e{id}")), "s", id % 17)))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    // The single-transaction build cannot fit 500 entries in 64 keys.
+    let mut tx = db.begin_write().unwrap();
+    assert!(matches!(
+        tx.create_index(
+            "public",
+            "accounts",
+            "too_big",
+            IndexDefinition::new(vec![3])
+        ),
+        Err(Error::Storage(DatabaseError::WriteLimit) | Error::LimitExceeded)
+    ));
+    drop(tx);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let db = db.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut n = 0_i64;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                let id = n * 7 % 600;
+                let mut tx = db.begin_write().unwrap();
+                let Ok(mut table) = tx.open_table("public", "accounts") else {
+                    continue;
+                };
+                let result = if n % 3 == 0 {
+                    table.delete(&[ValueRef::Int64(id)]).map(|_| ())
+                } else {
+                    table.upsert(&refs(&row(id, Some(&format!("w{n}")), "s", n % 23)))
+                };
+                if result.is_ok() {
+                    let _ = tx.commit();
+                }
+            }
+            n
+        })
+    };
+    db.create_index(
+        "public",
+        "accounts",
+        "by_balance",
+        IndexDefinition::new(vec![3]),
+    )
+    .unwrap();
+    db.create_index(
+        "public",
+        "accounts",
+        "by_email",
+        IndexDefinition::new(vec![1]).unique(),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    stop.store(true, Ordering::Relaxed);
+    assert!(writer.join().unwrap() > 0);
+    let report = verify(&db);
+    assert_eq!(report.entries, report.rows * 2);
+    {
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("public", "accounts").unwrap();
+        assert!(table.definition().indexes().iter().all(Index::is_ready));
+    }
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn failed_bounded_build_removes_the_index_and_duplicates_are_reported() {
+    let files = files();
+    let config = TransactionConfig {
+        max_write_keys: 16,
+        ..TransactionConfig::default()
+    };
+    let db = create(&files, config);
+    setup(&db);
+    for id in 0..40 {
+        insert(&db, &row(id, None, if id == 33 { "dup" } else { "x" }, id)).unwrap();
+    }
+    insert(&db, &row(40, None, "dup", 0)).unwrap();
+    assert!(matches!(
+        db.create_index(
+            "public",
+            "accounts",
+            "by_status",
+            IndexDefinition::new(vec![2]).unique()
+        ),
+        Err(Error::UniqueViolation(_))
+    ));
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "accounts").unwrap();
+    assert!(table.definition().indexes().is_empty());
+    drop(table);
+    drop(read);
+    let mut tx = db.begin_write().unwrap();
+    let dropped = tx.dropped_indexes(None, 8).unwrap();
+    assert_eq!(dropped.len(), 1);
+    while tx.purge_dropped_index(dropped[0], 8).unwrap() > 0 {}
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn indexes_persist_across_reopen_and_drops_keep_old_snapshots_readable() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    for id in 0..10 {
+        insert(&db, &row(id, Some(&format!("e{id}")), "s", id)).unwrap();
+    }
+    db.create_index(
+        "public",
+        "accounts",
+        "by_email",
+        IndexDefinition::new(vec![1]).unique(),
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+    db.rotate_wal().unwrap();
+    insert(&db, &row(10, Some("e10"), "s", 10)).unwrap();
+    db.shutdown().unwrap();
+
+    let db = open(&files);
+    assert_eq!(verify(&db).entries, 11);
+    let old = db.begin_read().unwrap();
+    let id = index_id(&db, "by_email");
+    let mut tx = db.begin_write().unwrap();
+    assert_eq!(tx.drop_index("public", "by_email").unwrap(), id);
+    assert!(matches!(
+        tx.drop_index("public", "by_email"),
+        Err(Error::NotFound)
+    ));
+    tx.commit().unwrap();
+    let mut tx = db.begin_write().unwrap();
+    while tx.purge_dropped_index(id, 4).unwrap() > 0 {}
+    tx.commit().unwrap();
+    // The older snapshot still sees the index and its entries.
+    let table = old.open_table("public", "accounts").unwrap();
+    let mut cursor = table
+        .scan_index(id, &[ValueRef::Text("e3")], Unbounded, Unbounded)
+        .unwrap()
+        .unwrap();
+    let found = cursor.next_row(|_, row| row.to_owned()).unwrap().unwrap();
+    assert_eq!(found[0], Value::Int64(3));
+    drop(cursor);
+    drop(table);
+    drop(old);
+    let read = db.begin_read().unwrap();
+    assert!(
+        read.open_table("public", "accounts")
+            .unwrap()
+            .definition()
+            .indexes()
+            .is_empty()
+    );
+    drop(read);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn drop_table_retires_its_indexes_and_names() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, Some("a"), "s", 1)).unwrap();
+    db.create_index(
+        "public",
+        "accounts",
+        "by_status",
+        IndexDefinition::new(vec![2]),
+    )
+    .unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.drop_table("public", "accounts").unwrap();
+    assert!(matches!(
+        tx.index_location("public", "by_status"),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(tx.dropped_indexes(None, 8).unwrap().len(), 1);
+    // The name is free again.
+    tx.create_table("public", "accounts", accounts()).unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_status",
+        IndexDefinition::new(vec![2]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn index_definitions_are_validated() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index("public", "accounts", "a", IndexDefinition::new(vec![2]))
+        .unwrap();
+    assert!(matches!(
+        tx.create_index("public", "accounts", "a", IndexDefinition::new(vec![3])),
+        Err(Error::AlreadyExists)
+    ));
+    assert!(matches!(
+        tx.create_index("public", "accounts", "pin_x", IndexDefinition::new(vec![3])),
+        Err(Error::InvalidName)
+    ));
+    assert!(matches!(
+        tx.create_index("public", "accounts", "b", IndexDefinition::new(vec![9])),
+        Err(Error::ColumnOutOfRange)
+    ));
+    for n in 1..MAX_INDEXES {
+        tx.create_index(
+            "public",
+            "accounts",
+            &format!("i{n}"),
+            IndexDefinition::new(vec![n % 4]),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        tx.create_index("public", "accounts", "over", IndexDefinition::new(vec![0])),
+        Err(Error::LimitExceeded)
+    ));
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+}

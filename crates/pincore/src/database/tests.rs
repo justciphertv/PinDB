@@ -307,6 +307,7 @@ fn submit(db: &Database, edit: WriteTransaction) -> Receiver<Result<CommitReceip
         id: edit.id,
         writes: edit.writes,
         checked: edit.checked,
+        ranges: edit.ranges,
         reply,
         submitted: None,
     }))
@@ -712,6 +713,7 @@ fn coalescing_stops_at_the_first_maintenance_barrier() {
             id: edit.id,
             writes: edit.writes,
             checked: edit.checked,
+            ranges: edit.ranges,
             reply: sync_channel(1).0,
             submitted: None,
         }
@@ -784,6 +786,7 @@ fn dependency_checks_preserve_group_order_without_claiming_the_dependency_key() 
         id: tx.id,
         writes: tx.writes,
         checked: tx.checked,
+        ranges: tx.ranges,
         reply: sync_channel(1).0,
         submitted: None,
     };
@@ -815,6 +818,92 @@ fn dependency_checks_preserve_group_order_without_claiming_the_dependency_key() 
     .unwrap_err();
     assert!(tx.checked.is_empty());
     assert_eq!(tx.bytes, 0);
+}
+
+#[test]
+fn range_checks_detect_later_commits_inside_the_range_only() {
+    let (tree, wal, start) = files();
+    let db = Database::create(
+        &tree.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let checker = |db: &Database| {
+        let mut tx = db.begin_write().unwrap();
+        tx.check_range(b"m".to_vec(), b"n".to_vec()).unwrap();
+        tx.put(b"z-out", b"1").unwrap();
+        tx
+    };
+    // A commit outside the range does not conflict, at either bound.
+    let tx = checker(&db);
+    let mut other = db.begin_write().unwrap();
+    other.put(b"n", b"edge").unwrap();
+    other.put(b"l", b"below").unwrap();
+    other.commit().unwrap();
+    tx.commit().unwrap();
+
+    // A later commit of a new key inside the range conflicts.
+    let tx = checker(&db);
+    let mut other = db.begin_write().unwrap();
+    other.put(b"m", b"inclusive lower").unwrap();
+    other.commit().unwrap();
+    assert!(matches!(tx.commit(), Err(DatabaseError::Conflict)));
+
+    // So does a later deletion inside the range.
+    let tx = checker(&db);
+    let mut other = db.begin_write().unwrap();
+    other.delete(b"m").unwrap();
+    other.commit().unwrap();
+    assert!(matches!(tx.commit(), Err(DatabaseError::Conflict)));
+
+    // Commits that precede the snapshot are visible, not conflicts.
+    let mut other = db.begin_write().unwrap();
+    other.put(b"m-early", b"x").unwrap();
+    other.commit().unwrap();
+    checker(&db).commit().unwrap();
+
+    // An earlier request in the same group conflicts with a later range check.
+    let writer = {
+        let mut tx = db.begin_write().unwrap();
+        tx.put(b"m-group", b"x").unwrap();
+        tx
+    };
+    let ranged = checker(&db);
+    let request = |tx: WriteTransaction| WriteRequest {
+        snapshot: tx.read.pager,
+        id: tx.id,
+        writes: tx.writes,
+        checked: tx.checked,
+        ranges: tx.ranges,
+        reply: sync_channel(1).0,
+        submitted: None,
+    };
+    assert_eq!(
+        select_requests(&db.shared.read, &[request(writer), request(ranged)]).unwrap(),
+        vec![0]
+    );
+
+    // Savepoint rollback discards the range and its charge.
+    let mut tx = db.begin_write().unwrap();
+    tx.with_savepoint(|savepoint| {
+        savepoint
+            .transaction_mut()
+            .check_range(b"a".to_vec(), b"b".to_vec())?;
+        Err::<(), _>(DatabaseError::Conflict)
+    })
+    .unwrap_err();
+    assert!(tx.ranges.is_empty());
+    assert_eq!(tx.bytes, 0);
+    // Empty ranges and duplicates are not registered or charged twice.
+    tx.check_range(b"b".to_vec(), b"a".to_vec()).unwrap();
+    tx.check_range(b"a".to_vec(), b"b".to_vec()).unwrap();
+    tx.check_range(b"a".to_vec(), b"b".to_vec()).unwrap();
+    assert_eq!((tx.ranges.len(), tx.bytes), (1, 2));
+    drop(tx);
+    db.shutdown().unwrap();
 }
 
 #[test]
@@ -921,19 +1010,17 @@ fn reserved_guard_covers_exactly_the_catalog_and_row_tags() {
     let db = raw_handle_on_relational(&main, &wal, start);
     let mut tx = db.begin_write().unwrap();
     // Boundary keys just outside the reserved tags, and the empty key, stay writable.
-    let keys: [&[u8]; 6] = [&[], &[5], &[0x1f], &[0x1f, 0], &[0x21], &[0xff]];
+    let keys: [&[u8]; 6] = [&[], &[7], &[0x1f], &[0x1f, 0], &[0x22], &[0xff]];
     for key in keys {
         tx.put(key, b"ok").unwrap();
     }
-    tx.delete(&[0x21]).unwrap();
-    assert!(matches!(
-        tx.put(&[0x04], b"edge"),
-        Err(DatabaseError::ReservedKey)
-    ));
-    assert!(matches!(
-        tx.put(&[0x20], b"edge"),
-        Err(DatabaseError::ReservedKey)
-    ));
+    tx.delete(&[0x22]).unwrap();
+    for edge in [&[0x04][..], &[0x05], &[0x06], &[0x20], &[0x21, 0]] {
+        assert!(matches!(
+            tx.put(edge, b"edge"),
+            Err(DatabaseError::ReservedKey)
+        ));
+    }
     tx.commit().unwrap();
     db.shutdown().unwrap();
 }

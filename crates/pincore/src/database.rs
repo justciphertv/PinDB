@@ -362,6 +362,7 @@ impl Database {
             id,
             writes: BTreeMap::new(),
             checked: BTreeSet::new(),
+            ranges: Vec::new(),
             bytes: 0,
         })
     }
@@ -764,8 +765,16 @@ pub struct WriteTransaction {
     id: u64,
     writes: Writes,
     checked: BTreeSet<Vec<u8>>,
+    ranges: Vec<CheckedRange>,
     bytes: usize,
 }
+
+/// A half-open key range `[lower, upper)` validated at commit: the commit fails with
+/// `Conflict` if any key in it was committed after this transaction's snapshot.
+pub(crate) type CheckedRange = (Vec<u8>, Vec<u8>);
+
+/// A saved write overlay: writes, checked keys, checked ranges and the byte charge.
+type Overlay = (Writes, BTreeSet<Vec<u8>>, Vec<CheckedRange>, usize);
 
 impl WriteTransaction {
     pub fn transaction_id(&self) -> u64 {
@@ -778,6 +787,7 @@ impl WriteTransaction {
     /// Distinct keys held by the overlay or a commit-time check, each counted once.
     fn key_count(&self) -> usize {
         self.writes.len()
+            + self.ranges.len()
             + self
                 .checked
                 .iter()
@@ -887,6 +897,31 @@ impl WriteTransaction {
         Ok(())
     }
 
+    /// Registers a phantom check over `[lower, upper)`. The commit fails with `Conflict` if a
+    /// transaction that committed after this snapshot wrote any key in the range. The range is
+    /// charged as one key plus its bound bytes against the write limits. A range identical to one
+    /// already registered is not charged again.
+    pub(crate) fn check_range(
+        &mut self,
+        lower: Vec<u8>,
+        upper: Vec<u8>,
+    ) -> Result<(), DatabaseError> {
+        if lower >= upper || self.ranges.iter().any(|(l, u)| *l == lower && *u == upper) {
+            return Ok(());
+        }
+        let config = self.read.shared.config;
+        let bytes = self
+            .bytes
+            .checked_add(lower.len() + upper.len())
+            .ok_or(DatabaseError::WriteLimit)?;
+        if bytes > config.max_write_bytes || self.key_count() >= config.max_write_keys {
+            return Err(DatabaseError::WriteLimit);
+        }
+        self.ranges.push((lower, upper));
+        self.bytes = bytes;
+        Ok(())
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DatabaseError> {
         self.with_value(key, <[u8]>::to_vec)
     }
@@ -956,7 +991,12 @@ impl WriteTransaction {
 
     /// Opens a savepoint. Dropping it restores the bounded write overlay.
     pub fn savepoint(&mut self) -> WriteSavepoint<'_> {
-        let original = Some((self.writes.clone(), self.checked.clone(), self.bytes));
+        let original = Some((
+            self.writes.clone(),
+            self.checked.clone(),
+            self.ranges.clone(),
+            self.bytes,
+        ));
         WriteSavepoint {
             transaction: self,
             original,
@@ -987,6 +1027,7 @@ impl WriteTransaction {
             id,
             writes,
             checked,
+            ranges,
             ..
         } = self;
         let ReadTransaction { pager, shared } = read;
@@ -997,6 +1038,7 @@ impl WriteTransaction {
             id,
             writes,
             checked,
+            ranges,
             reply,
             submitted: db.shared.profiled.then(Instant::now),
         }))?;
@@ -1009,7 +1051,7 @@ impl WriteTransaction {
 /// A single private rollback boundary borrowing its write transaction.
 pub struct WriteSavepoint<'a> {
     transaction: &'a mut WriteTransaction,
-    original: Option<(Writes, BTreeSet<Vec<u8>>, usize)>,
+    original: Option<Overlay>,
 }
 
 impl WriteSavepoint<'_> {
@@ -1048,9 +1090,10 @@ impl WriteSavepoint<'_> {
 
 impl Drop for WriteSavepoint<'_> {
     fn drop(&mut self) {
-        if let Some((writes, checked, bytes)) = self.original.take() {
+        if let Some((writes, checked, ranges, bytes)) = self.original.take() {
             self.transaction.writes = writes;
             self.transaction.checked = checked;
+            self.transaction.ranges = ranges;
             self.transaction.bytes = bytes;
         }
     }
@@ -1061,6 +1104,7 @@ struct WriteRequest {
     id: u64,
     writes: Writes,
     checked: BTreeSet<Vec<u8>>,
+    ranges: Vec<CheckedRange>,
     reply: SyncSender<Result<CommitReceipt, DatabaseError>>,
     submitted: Option<Instant>,
 }
@@ -1227,12 +1271,23 @@ fn select_requests(read: &ReadState, group: &[WriteRequest]) -> Result<Vec<usize
     let mut earlier = BTreeSet::new();
     let mut selected = Vec::new();
     for (index, request) in group.iter().enumerate() {
+        let sequence = request.snapshot.pin.sequence;
         let conflict = request.writes.keys().chain(&request.checked).any(|key| {
             earlier.contains(key.as_slice())
                 || state
                     .keys
                     .get(key.as_slice())
-                    .is_some_and(|version| *version > request.snapshot.pin.sequence)
+                    .is_some_and(|version| *version > sequence)
+        }) || request.ranges.iter().any(|(lower, upper)| {
+            let bounds = (
+                Bound::Included(lower.as_slice()),
+                Bound::Excluded(upper.as_slice()),
+            );
+            earlier.range::<[u8], _>(bounds).next().is_some()
+                || state
+                    .keys
+                    .range::<[u8], _>(bounds)
+                    .any(|(_, version)| *version > sequence)
         });
         if !conflict {
             selected.push(index);

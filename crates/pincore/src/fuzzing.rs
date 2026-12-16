@@ -1188,6 +1188,7 @@ fn catalog_seeds() -> Vec<Vec<u8>> {
         id: TableId(2),
         schema: SchemaId(1),
         name: "users".to_owned(),
+        indexes: Vec::new(),
         layout: RowLayout::new(definition(
             vec![
                 Column::new("id", DataType::Int64),
@@ -1201,6 +1202,7 @@ fn catalog_seeds() -> Vec<Vec<u8>> {
         id: TableId(5),
         schema: SchemaId(1),
         name: "_events".to_owned(),
+        indexes: Vec::new(),
         layout: RowLayout::with_versions(
             definition(
                 vec![

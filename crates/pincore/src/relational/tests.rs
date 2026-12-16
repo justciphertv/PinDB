@@ -390,11 +390,12 @@ fn unknown_table_descriptor_format_is_unsupported() {
         id: TableId(2),
         schema: SchemaId(1),
         name: "items".into(),
+        indexes: Vec::new(),
         layout: RowLayout::new(items_definition()),
     };
     let valid = catalog::encode_table(&table).unwrap();
     assert!(catalog::decode_table(&valid).is_ok());
-    for format in [0_u8, 2, 255] {
+    for format in [0_u8, 3, 255] {
         let mut bytes = valid.clone();
         bytes[0] = format;
         assert!(
@@ -704,6 +705,7 @@ fn descriptor_cache_total_is_bounded_and_poisoning_is_a_miss() {
         id: TableId(2),
         schema: SchemaId(1),
         name: "items".into(),
+        indexes: Vec::new(),
         layout: RowLayout::new(items_definition()),
     });
     let cache = catalog::DescriptorCache::new();
@@ -750,6 +752,7 @@ fn cached_descriptor_with_different_bytes_is_never_returned() {
         id: TableId(id),
         schema: SchemaId(1),
         name: "impostor".into(),
+        indexes: Vec::new(),
         layout: RowLayout::new(
             TableDefinition::new(vec![Column::new("id", DataType::Int64)], vec![0]).unwrap(),
         ),

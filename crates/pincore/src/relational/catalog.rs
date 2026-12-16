@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use super::index::{self, ENCODING, INDEX_TAG, Index, IndexDefinition, IndexId, IndexState};
 use super::types::{MAX_COLUMNS, decode_value, identifier};
 use super::{
     Column, DataType, Error, Result, RowLayout, TableDefinition, TableId, Value, ValueRef,
@@ -23,15 +24,21 @@ pub(crate) const SCHEMA_TAG: u8 = 1;
 pub(crate) const NAME_TAG: u8 = 2;
 pub(crate) const TABLE_TAG: u8 = 3;
 pub(crate) const DROPPED_TAG: u8 = 4;
+/// Big-endian schema ID, then index name -> little-endian table ID and index ID.
+pub(crate) const INDEX_NAME_TAG: u8 = 5;
+/// Big-endian retired index ID -> empty tombstone until its entries are purged.
+pub(crate) const DROPPED_INDEX_TAG: u8 = 6;
+/// Highest catalog record tag.
+pub(crate) const LAST_CATALOG_TAG: u8 = DROPPED_INDEX_TAG;
 /// First byte of every row key (`key::prefix`). Must match `key.rs`.
 pub(crate) const ROW_TAG: u8 = 0x20;
 pub(crate) const PUBLIC: &str = "public";
 
 /// Whether a key is owned by the relational layer: any catalog record
-/// (tags `0..=DROPPED_TAG`) or any row key (`ROW_TAG`). Bytes between the two
-/// ranges and empty keys are not reserved.
+/// (tags `0..=LAST_CATALOG_TAG`), any row key (`ROW_TAG`) or any index entry (`INDEX_TAG`).
+/// Other bytes and empty keys are not reserved.
 pub(crate) fn is_reserved_key(key: &[u8]) -> bool {
-    matches!(key.first(), Some(&tag) if tag <= DROPPED_TAG || tag == ROW_TAG)
+    matches!(key.first(), Some(&tag) if tag <= LAST_CATALOG_TAG || tag == ROW_TAG || tag == INDEX_TAG)
 }
 const FORMAT: u16 = 1;
 
@@ -51,6 +58,8 @@ pub struct Table {
     pub(crate) schema: SchemaId,
     pub(crate) name: String,
     pub(crate) layout: RowLayout,
+    /// Secondary indexes in creation order, including ones still being built.
+    pub(crate) indexes: Vec<Index>,
 }
 
 impl Table {
@@ -65,6 +74,17 @@ impl Table {
     }
     pub fn layout(&self) -> &RowLayout {
         &self.layout
+    }
+    /// Every secondary index, in creation order. Includes indexes still being built, which
+    /// writers maintain but queries must not use.
+    pub fn indexes(&self) -> &[Index] {
+        &self.indexes
+    }
+    pub fn index(&self, name: &str) -> Option<&Index> {
+        self.indexes.iter().find(|index| index.name == name)
+    }
+    pub fn index_by_id(&self, id: IndexId) -> Option<&Index> {
+        self.indexes.iter().find(|index| index.id == id)
     }
 }
 
@@ -319,6 +339,48 @@ pub(crate) fn table_cached<S: CatalogSnapshot>(
     Ok(table)
 }
 
+/// Loads a table descriptor by identifier, reusing a cached descriptor for identical bytes.
+pub(crate) fn table_by_id<S: CatalogSnapshot>(
+    snapshot: &S,
+    cache: &DescriptorCache,
+    id: TableId,
+) -> Result<Arc<Table>> {
+    let probe = snapshot
+        .value_with(&object_key(TABLE_TAG, id.0), |bytes| {
+            cache
+                .lookup(id.0, bytes)
+                .map_or_else(|| Probe::Miss(bytes.to_vec()), Probe::Hit)
+        })?
+        .ok_or(Error::NotFound)?;
+    let table = match probe {
+        Probe::Hit(table) => table,
+        Probe::Miss(bytes) => {
+            let table = Arc::new(decode_table(&bytes)?);
+            cache.insert(id.0, &bytes, &table);
+            table
+        }
+    };
+    if table.id != id {
+        return Err(Error::Corrupt("table identifier mapping"));
+    }
+    Ok(table)
+}
+
+/// Encodes an index name record value: the owning table and the index.
+pub(crate) fn index_name_value(table: TableId, index: IndexId) -> Vec<u8> {
+    let mut value = table.0.to_le_bytes().to_vec();
+    value.extend(index.0.to_le_bytes());
+    value
+}
+
+pub(crate) fn decode_index_name_value(bytes: &[u8]) -> Result<(TableId, IndexId)> {
+    let mut input = Input(bytes);
+    let table = TableId(input.id()?);
+    let index = IndexId(input.id()?);
+    input.finish()?;
+    Ok((table, index))
+}
+
 /// The full lookup: schema name, table name, then the table definition.
 fn table_resolved<S: CatalogSnapshot>(
     snapshot: &S,
@@ -357,8 +419,17 @@ fn table_resolved<S: CatalogSnapshot>(
     Ok(table)
 }
 
+/// Descriptor section holding the secondary indexes (format 2).
+const SECTION_INDEXES: u8 = 1;
+const FLAG_UNIQUE: u8 = 1;
+const FLAG_BUILDING: u8 = 2;
+const FLAG_CONSTRAINT: u8 = 4;
+
+/// Format 1 is written while a table has no format-2 sections, so databases that never
+/// create an index stay readable by earlier releases.
 pub(crate) fn encode_table(table: &Table) -> Result<Vec<u8>> {
-    let mut out = vec![1];
+    let format = if table.indexes.is_empty() { 1 } else { 2 };
+    let mut out = vec![format];
     out.extend(table.id.0.to_le_bytes());
     out.extend(table.schema.0.to_le_bytes());
     write_name(&mut out, &table.name);
@@ -391,7 +462,88 @@ pub(crate) fn encode_table(table: &Table) -> Result<Vec<u8>> {
             return Err(Error::CatalogTooLarge);
         }
     }
+    if !table.indexes.is_empty() {
+        let mut section = vec![table.indexes.len() as u8];
+        for index in &table.indexes {
+            section.extend(index.id.0.to_le_bytes());
+            write_name(&mut section, &index.name);
+            let mut flags = 0;
+            if index.is_unique() {
+                flags |= FLAG_UNIQUE;
+            }
+            if index.state == IndexState::Building {
+                flags |= FLAG_BUILDING;
+            }
+            if index.constraint {
+                flags |= FLAG_CONSTRAINT;
+            }
+            section.push(flags);
+            section.push(ENCODING);
+            section.push(index.columns().len() as u8);
+            section.extend(index.columns().iter().map(|&n| n as u8));
+        }
+        write_section(&mut out, SECTION_INDEXES, &section)?;
+    }
+    if out.len() > MAX_VALUE_SIZE {
+        return Err(Error::CatalogTooLarge);
+    }
     Ok(out)
+}
+
+fn write_section(out: &mut Vec<u8>, tag: u8, payload: &[u8]) -> Result<()> {
+    let len = u16::try_from(payload.len()).map_err(|_| Error::CatalogTooLarge)?;
+    out.push(tag);
+    out.extend(len.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn decode_indexes(payload: &[u8], definition: &TableDefinition) -> Result<Vec<Index>> {
+    let mut input = Input(payload);
+    let count = usize::from(input.u8()?);
+    if count == 0 || count > index::MAX_INDEXES {
+        return Err(Error::Corrupt("index count"));
+    }
+    let mut indexes: Vec<Index> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = IndexId(input.id()?);
+        let name = input.name()?.to_owned();
+        let flags = input.u8()?;
+        if flags & !(FLAG_UNIQUE | FLAG_BUILDING | FLAG_CONSTRAINT) != 0 {
+            return Err(Error::Corrupt("index flags"));
+        }
+        let encoding = input.u8()?;
+        if encoding != ENCODING {
+            return Err(Error::UnsupportedFormat(encoding.into()));
+        }
+        let len = usize::from(input.u8()?);
+        let columns = input.take(len)?.iter().copied().map(usize::from).collect();
+        let mut index_definition = IndexDefinition::new(columns);
+        index_definition.unique = flags & FLAG_UNIQUE != 0;
+        index_definition
+            .validate(definition)
+            .map_err(|_| Error::Corrupt("index definition"))?;
+        if id.0 < 2
+            || indexes
+                .iter()
+                .any(|other| other.id == id || other.name == name)
+        {
+            return Err(Error::Corrupt("duplicate index"));
+        }
+        indexes.push(Index {
+            id,
+            name,
+            definition: index_definition,
+            state: if flags & FLAG_BUILDING != 0 {
+                IndexState::Building
+            } else {
+                IndexState::Ready
+            },
+            constraint: flags & FLAG_CONSTRAINT != 0,
+        });
+    }
+    input.finish()?;
+    Ok(indexes)
 }
 
 fn write_name(out: &mut Vec<u8>, name: &str) {
@@ -405,7 +557,7 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
     }
     let mut input = Input(bytes);
     let format = input.u8()?;
-    if format != 1 {
+    if format != 1 && format != 2 {
         return Err(Error::UnsupportedFormat(format.into()));
     }
     let id = TableId(input.id()?);
@@ -465,14 +617,36 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
         }
         columns.push(column);
     }
-    input.finish()?;
     let definition =
         TableDefinition::new(columns, primary).map_err(|_| Error::Corrupt("table definition"))?;
+    let mut indexes = Vec::new();
+    if format == 2 {
+        // Sections appear once each, in increasing tag order, and at least one is present.
+        let mut last = 0;
+        while !input.0.is_empty() {
+            let tag = input.u8()?;
+            let len = usize::from(input.u16()?);
+            let payload = input.take(len)?;
+            if tag <= last {
+                return Err(Error::Corrupt("descriptor section order"));
+            }
+            last = tag;
+            match tag {
+                SECTION_INDEXES => indexes = decode_indexes(payload, &definition)?,
+                _ => return Err(Error::UnsupportedFormat(u16::from(tag) << 8 | 2)),
+            }
+        }
+        if last == 0 {
+            return Err(Error::Corrupt("empty format 2 descriptor"));
+        }
+    }
+    input.finish()?;
     Ok(Table {
         id,
         schema,
         name,
         layout: RowLayout::with_versions(definition, versions),
+        indexes,
     })
 }
 

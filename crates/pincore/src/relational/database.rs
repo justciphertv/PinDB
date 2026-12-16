@@ -4,8 +4,12 @@
 use std::{ops::Bound, path::Path, sync::Arc};
 
 use super::catalog::{self, DescriptorCache, META, NAME_TAG, PUBLIC, SCHEMA_TAG};
-use super::{Error, PrimaryKey, Result, RowRef, SchemaId, Table, Value, ValueRef, key};
-use crate::database::{Database, ReadCursor, ReadTransaction, TransactionConfig, TransactionStats};
+use super::index::{self, Component, Components, Index, IndexDefinition, IndexId, IndexState};
+use super::key::NAMESPACE_LEN;
+use super::{Error, PrimaryKey, Result, RowRef, SchemaId, Table, TableId, Value, ValueRef, key};
+use crate::database::{
+    Database, DatabaseError, ReadCursor, ReadTransaction, TransactionConfig, TransactionStats,
+};
 use crate::wal_file::{WalCheckpoint, WalStart};
 
 /// A shared database with a persistent relational catalog.
@@ -174,6 +178,100 @@ impl RelationalDatabase {
     pub fn shutdown(self) -> Result<()> {
         Ok(self.storage.shutdown()?)
     }
+
+    /// Creates an index over an existing table in bounded autocommit steps.
+    ///
+    /// The first step publishes the index in the `Building` state: from then on every writer
+    /// maintains its entries, but queries ignore it. Each later step fills the entries of at
+    /// most `batch` rows and conflicts with any concurrent change to those rows, so it is
+    /// retried. The last step marks the index `Ready`. A step that fails for any other reason
+    /// (including `UniqueViolation`) removes the index before returning the error. If the
+    /// process stops mid-build, the index stays `Building` until
+    /// [`resume_index`](Self::resume_index) completes it or it is dropped.
+    pub fn create_index(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+        definition: IndexDefinition,
+    ) -> Result<IndexId> {
+        self.create_index_with(schema, table, name, definition, false)
+    }
+
+    pub(crate) fn create_index_with(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+        definition: IndexDefinition,
+        constraint: bool,
+    ) -> Result<IndexId> {
+        let mut tx = self.begin_write()?;
+        let (table_id, id) = tx.register_index(
+            schema,
+            table,
+            name,
+            definition,
+            constraint,
+            IndexState::Building,
+        )?;
+        tx.commit()?;
+        if let Err(error) = self.complete_index(table_id, id) {
+            let _ = self.abandon_index(table_id, id);
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    /// Completes an index left `Building` by an interrupted
+    /// [`create_index`](Self::create_index). Entries that already exist are kept.
+    pub fn resume_index(&self, schema: &str, name: &str) -> Result<IndexId> {
+        let (table, id) = self.begin_write()?.index_location(schema, name)?;
+        self.complete_index(table, id)?;
+        Ok(id)
+    }
+
+    fn complete_index(&self, table: TableId, id: IndexId) -> Result<()> {
+        const ATTEMPTS: usize = 64;
+        let batch = (self.config.max_write_keys / 2).clamp(1, 1024);
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let mut attempt = 0;
+            let next = loop {
+                let mut tx = self.begin_write()?;
+                let descriptor = catalog::table_by_id(tx.storage(), &self.cache, table)?;
+                let index = descriptor.index_by_id(id).ok_or(Error::NotFound)?.clone();
+                if index.state == IndexState::Ready {
+                    return Ok(());
+                }
+                let step = tx
+                    .backfill(&descriptor, &index, after.clone(), batch)
+                    .and_then(|(_, next)| Ok((next, tx.commit()?)));
+                match step {
+                    Ok((next, _)) => break next,
+                    Err(Error::Storage(DatabaseError::Conflict)) if attempt + 1 < ATTEMPTS => {
+                        attempt += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            match next {
+                Some(key) => after = Some(key),
+                None => break,
+            }
+        }
+        let mut tx = self.begin_write()?;
+        tx.finish_index(table, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn abandon_index(&self, table: TableId, id: IndexId) -> Result<()> {
+        let mut tx = self.begin_write()?;
+        tx.remove_index(table, id)?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// Commits the META record and the `public` schema name in one transaction.
@@ -339,6 +437,61 @@ impl ReadTable<'_> {
         self.with_row(values, |row| row.to_owned())
     }
 
+    /// Cross-checks every index of this table against its rows in this snapshot, with
+    /// memory bounded by one row and one entry at a time.
+    ///
+    /// Structural problems (an undecodable entry or row) are returned as `Corrupt`. Logical
+    /// table/index disagreements are counted in the report instead.
+    pub fn verify_indexes(&self) -> Result<IndexCheck> {
+        let definition = self.table.layout.definition();
+        let mut report = IndexCheck::default();
+        let mut rows = self.transaction.scan(
+            Bound::Included(&key::prefix(self.table.id)),
+            Bound::Excluded(&key::fence(self.table.id)),
+        )?;
+        while let Some((row_key, bytes)) = rows.next_entry()? {
+            report.rows += 1;
+            let row = self.table.layout.decode(row_key, bytes)?;
+            for index in &self.table.indexes {
+                let (key, value) =
+                    index::entry(index, definition, |c| row.get(c), &row_key[NAMESPACE_LEN..])?;
+                match self
+                    .transaction
+                    .with_value(&key, |stored| stored == value)?
+                {
+                    Some(true) => {}
+                    Some(false) => report.mismatched += 1,
+                    None if index.is_ready() => report.missing += 1,
+                    None => report.unbuilt += 1,
+                }
+            }
+        }
+        drop(rows);
+        let mut row_key = key::prefix(self.table.id).to_vec();
+        for index in &self.table.indexes {
+            let mut entries = self.transaction.scan(
+                Bound::Included(&index::prefix(index.id)),
+                Bound::Excluded(&index::fence(index.id)),
+            )?;
+            while let Some((key, value)) = entries.next_entry()? {
+                report.entries += 1;
+                let primary = index::primary(index, definition, key, value)?;
+                row_key.truncate(NAMESPACE_LEN);
+                row_key.extend_from_slice(primary);
+                let expected = self.transaction.with_value(&row_key, |bytes| {
+                    let row = self.table.layout.decode(&row_key, bytes)?;
+                    index::entry(index, definition, |c| row.get(c), primary)
+                })?;
+                match expected.transpose()? {
+                    Some((want, _)) if want == key => {}
+                    Some(_) => report.mismatched += 1,
+                    None => report.unexpected += 1,
+                }
+            }
+        }
+        Ok(report)
+    }
+
     /// Scans every row whose leading primary-key columns equal `values`.
     pub fn scan_prefix(&self, values: &[ValueRef<'_>]) -> Result<RowCursor<'_>> {
         self.scan(Bound::Included(values), Bound::Included(values))
@@ -350,6 +503,41 @@ impl ReadTable<'_> {
     /// bound matches every row whose leading columns equal those values: `Included` and
     /// `Excluded` apply to the whole group, not to one row. An empty tuple is unbounded.
     /// Tuples longer than the key, or values of the wrong type, are rejected.
+    /// Scans a ready index: entries whose leading columns equal `equal`, further restricted
+    /// on the next index column by `lower` and `upper`, in index order. Comparisons never
+    /// match NULL. Returns `None` when the bounds select nothing.
+    pub fn scan_index(
+        &self,
+        id: IndexId,
+        equal: &[ValueRef<'_>],
+        lower: Bound<ValueRef<'_>>,
+        upper: Bound<ValueRef<'_>>,
+    ) -> Result<Option<IndexCursor<'_>>> {
+        let position = self
+            .table
+            .indexes
+            .iter()
+            .position(|index| index.id == id)
+            .ok_or(Error::NotFound)?;
+        let index = &self.table.indexes[position];
+        if !index.is_ready() {
+            return Err(Error::InvalidDefinition("index is still being built"));
+        }
+        let definition = self.table.layout.definition();
+        let Some((lower, upper)) = index::bounds(index, definition, equal, lower, upper)? else {
+            return Ok(None);
+        };
+        let mut row_key = Vec::with_capacity(32);
+        row_key.extend(key::prefix(self.table.id));
+        Ok(Some(IndexCursor {
+            cursor: self.transaction.scan_owned(key::as_slice(&lower), upper)?,
+            table: &self.table,
+            index,
+            transaction: self.transaction,
+            row_key,
+        }))
+    }
+
     pub fn scan(
         &self,
         lower: key::KeyBound<'_>,
@@ -381,5 +569,117 @@ impl RowCursor<'_> {
             return Ok(None);
         };
         self.layout.decode(key, value).map(Some)
+    }
+}
+
+/// One index entry: its components and the primary key of its row.
+pub struct IndexEntry<'a> {
+    key: &'a [u8],
+    primary: &'a [u8],
+    index: &'a Index,
+    table: &'a Table,
+}
+
+impl<'a> IndexEntry<'a> {
+    /// The indexed values in index-column order.
+    pub fn components(&self) -> impl Iterator<Item = Result<Component<'a>>> + use<'a> {
+        let definition = self.table.layout.definition();
+        Components::new(self.index, definition, self.key)
+            .expect("namespace validated when the entry was read")
+    }
+
+    /// The primary-key values in key order.
+    pub fn primary_components(&self) -> impl Iterator<Item = Result<Component<'a>>> + use<'a> {
+        Components::primary(self.table.layout.definition(), self.primary)
+    }
+
+    /// The row key without its table namespace.
+    pub fn primary_suffix(&self) -> &'a [u8] {
+        self.primary
+    }
+}
+
+/// A snapshot-consistent cursor over one index.
+pub struct IndexCursor<'a> {
+    cursor: ReadCursor<'a>,
+    table: &'a Table,
+    index: &'a Index,
+    transaction: &'a ReadTransaction,
+    row_key: Vec<u8>,
+}
+
+impl IndexCursor<'_> {
+    pub fn index(&self) -> &Index {
+        self.index
+    }
+
+    /// The next entry, without reading its row.
+    pub fn next_entry(&mut self) -> Result<Option<IndexEntry<'_>>> {
+        let Some((key, value)) = self.cursor.next_entry()? else {
+            return Ok(None);
+        };
+        let definition = self.table.layout.definition();
+        let primary = index::primary(self.index, definition, key, value)?;
+        Ok(Some(IndexEntry {
+            key,
+            primary,
+            index: self.index,
+            table: self.table,
+        }))
+    }
+
+    /// Reads the next entry's row from the same snapshot and passes both to `visit`.
+    ///
+    /// An entry without a visible row means the index and table disagree, reported as
+    /// `Corrupt`.
+    pub fn next_row<T>(
+        &mut self,
+        visit: impl FnOnce(&IndexEntry<'_>, RowRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some((key, value)) = self.cursor.next_entry()? else {
+            return Ok(None);
+        };
+        let definition = self.table.layout.definition();
+        let primary = index::primary(self.index, definition, key, value)?;
+        let entry = IndexEntry {
+            key,
+            primary,
+            index: self.index,
+            table: self.table,
+        };
+        self.row_key.truncate(NAMESPACE_LEN);
+        self.row_key.extend_from_slice(primary);
+        let layout = &self.table.layout;
+        let row_key = &self.row_key;
+        self.transaction
+            .with_value(row_key, |bytes| {
+                visit(&entry, layout.decode(row_key, bytes)?)
+            })?
+            .ok_or(Error::Corrupt("index entry without a row"))?
+            .map(Some)
+    }
+}
+
+/// The result of [`ReadTable::verify_indexes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexCheck {
+    /// Rows visited.
+    pub rows: u64,
+    /// Index entries visited, across every index.
+    pub entries: u64,
+    /// Rows without their entry in a ready index.
+    pub missing: u64,
+    /// Rows without their entry in an index still being built (expected while building).
+    pub unbuilt: u64,
+    /// Entries whose stored value or key disagrees with their row.
+    pub mismatched: u64,
+    /// Entries whose row does not exist.
+    pub unexpected: u64,
+}
+
+impl IndexCheck {
+    /// Whether every ready index exactly matches the table.
+    pub fn is_consistent(&self) -> bool {
+        self.missing == 0 && self.mismatched == 0 && self.unexpected == 0
     }
 }

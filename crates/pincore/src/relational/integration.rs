@@ -917,14 +917,14 @@ fn unknown_table_descriptor_format_is_unsupported_on_open() {
     db.shutdown().unwrap();
     let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
     let mut tx = raw.begin_write().unwrap();
-    tx.put_reserved(&catalog::object_key(catalog::TABLE_TAG, id), &[2, 0])
+    tx.put_reserved(&catalog::object_key(catalog::TABLE_TAG, id), &[3, 0])
         .unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
     let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
     assert!(matches!(
         db.begin_read().unwrap().open_table("app", "items"),
-        Err(Error::UnsupportedFormat(2))
+        Err(Error::UnsupportedFormat(3))
     ));
 }
 

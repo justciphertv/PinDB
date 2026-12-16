@@ -89,26 +89,36 @@ fn encode_prefix<'a>(
         };
         let value = value?;
         definition.columns()[position].validate_value(value)?;
-        match value {
-            ValueRef::Boolean(n) => key.push(u8::from(n)),
-            ValueRef::Int8(n) => key.push(n.cast_unsigned() ^ 0x80),
-            ValueRef::Int16(n) => key.extend((n.cast_unsigned() ^ 0x8000).to_be_bytes()),
-            ValueRef::Int32(n) => key.extend((n.cast_unsigned() ^ 0x8000_0000).to_be_bytes()),
-            ValueRef::Int64(n) => key.extend(ordered_i64(n)),
-            ValueRef::UInt64(n) => key.extend(n.to_be_bytes()),
-            ValueRef::Text(s) => variable(&mut key, s.as_bytes())?,
-            ValueRef::Blob(bytes) => variable(&mut key, bytes)?,
-            _ => return Err(Error::TypeMismatch),
-        }
-        if key.len() > MAX_KEY_SIZE {
-            return Err(Error::KeyTooLarge);
-        }
+        encode_value(&mut key, value)?;
         count += 1;
     }
     if values.next().is_some() {
         return Err(Error::FieldCount);
     }
     Ok((key, count))
+}
+
+/// Appends the order-preserving, self-delimiting encoding of one non-null keyable value.
+///
+/// Fixed-width integers are big-endian with the sign bit flipped; booleans are one byte.
+/// Text and blobs escape each 0x00 byte as 0x00 0xFF and end with 0x00 0x00, so a shorter
+/// value sorts before every extension of it. Fails with `KeyTooLarge` past the key limit.
+pub(crate) fn encode_value(key: &mut Vec<u8>, value: ValueRef<'_>) -> Result<()> {
+    match value {
+        ValueRef::Boolean(n) => key.push(u8::from(n)),
+        ValueRef::Int8(n) => key.push(n.cast_unsigned() ^ 0x80),
+        ValueRef::Int16(n) => key.extend((n.cast_unsigned() ^ 0x8000).to_be_bytes()),
+        ValueRef::Int32(n) => key.extend((n.cast_unsigned() ^ 0x8000_0000).to_be_bytes()),
+        ValueRef::Int64(n) => key.extend(ordered_i64(n)),
+        ValueRef::UInt64(n) => key.extend(n.to_be_bytes()),
+        ValueRef::Text(s) => variable(key, s.as_bytes())?,
+        ValueRef::Blob(bytes) => variable(key, bytes)?,
+        _ => return Err(Error::TypeMismatch),
+    }
+    if key.len() > MAX_KEY_SIZE {
+        return Err(Error::KeyTooLarge);
+    }
+    Ok(())
 }
 
 fn variable(key: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {

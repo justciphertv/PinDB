@@ -9,17 +9,24 @@ use crate::database::DatabaseError;
 
 mod catalog;
 mod database;
+mod index;
 mod key;
 mod row;
 mod types;
 mod write;
 pub(crate) use catalog::{META, is_reserved_key};
 pub use catalog::{SchemaId, Table};
-pub use database::{ReadTable, RelationalDatabase, RelationalRead, RowCursor};
+pub use database::{
+    IndexCheck, IndexCursor, IndexEntry, ReadTable, RelationalDatabase, RelationalRead, RowCursor,
+};
+pub use index::{
+    Component, Components, Index, IndexDefinition, IndexId, IndexState, MAX_INDEX_COLUMNS,
+    MAX_INDEXES,
+};
 pub use key::{PrimaryKey, TableId};
 pub use row::{RowLayout, RowRef};
 pub use types::{Column, DataType, TableDefinition, Value, ValueRef};
-pub use write::{RelationalWrite, WriteTable};
+pub use write::{IndexPage, RelationalWrite, WriteTable};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -43,6 +50,8 @@ pub enum Error {
     UnsupportedFormat(u16),
     IdExhausted,
     LimitExceeded,
+    /// A unique index already holds the indexed values. Carries the index name.
+    UniqueViolation(String),
 }
 
 impl From<DatabaseError> for Error {
@@ -58,6 +67,9 @@ impl fmt::Display for Error {
             Self::InvalidName => f.write_str("invalid or reserved identifier"),
             Self::InvalidDefinition(reason) => write!(f, "invalid definition: {reason}"),
             Self::Corrupt(reason) => write!(f, "corrupt relational record: {reason}"),
+            Self::UniqueViolation(index) => {
+                write!(f, "unique index {index} already contains these values")
+            }
             Self::UnsupportedFormat(version) => {
                 write!(f, "unsupported relational format {version}")
             }
@@ -98,3 +110,6 @@ mod tests;
 
 #[cfg(test)]
 mod integration;
+
+#[cfg(test)]
+mod index_integration;
