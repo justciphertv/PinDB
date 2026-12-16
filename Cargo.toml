@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pincore", "crates/pindb-types", "crates/pinfuzz", "crates/pinprofile", "crates/pinsql"]
+members = ["crates/pincore", "crates/pindb-types", "crates/pinfuzz", "crates/pinpower", "crates/pinprofile", "crates/pinsql"]
 resolver = "3"
 
 [workspace.package]

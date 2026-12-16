@@ -1,0 +1,20 @@
+[package]
+name = "pinpower"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Durability qualification harness for PinDB: acknowledgment ledger, crash cycles and recovery verification"
+
+[features]
+# Builds the harness against the experimental Windows direct (write-through) recovery journal.
+windows-direct-journal = ["pincore/windows-direct-journal"]
+
+[dependencies]
+pincore = { path = "../pincore" }
+
+[lints]
+workspace = true
