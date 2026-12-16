@@ -420,3 +420,31 @@ the new layout was faster in every case. [Query memory](QUERY_MEMORY.md#result-l
 Verification on Windows: fmt and Clippy with warnings denied clean; 554 default, 555
 all-features and 555 direct-journal tests and 6 doctests passed. Linux (boxd VM): 552 tests in
 each configuration and 6 doctests passed; fmt and Clippy clean.
+
+## Phase 12H single-flush commit qualification
+
+No new commit protocol was built. A one-barrier commit cannot detect the loss of the newest
+acknowledged WAL batch, and a mirrored two-file commit that keeps every guarantee measured no
+faster than the existing opt-in `windows-direct-journal` build, which already issues one cache
+flush per commit (WAL flush, then a write-through journal slot). Qualifying that build against
+the default with identical settings:
+
+| Metric | Default | Direct journal |
+| --- | ---: | ---: |
+| NVMe `sqlbench` durable update, mean (p50) | 1.54 ms (1.45) | 0.90 ms (0.83) |
+| NVMe 1 / 8 / 32 writers, tx/s | 646 / 2,363 / 5,941 | 1,183 / 4,164 / 9,273 |
+| NVMe 8 writers with 80 µs coalescing, tx/s | 3,260 | 4,624 |
+| NVMe journal phase p50 (8 writers) | 669 µs | 68 µs |
+| USB HDD `sqlbench` durable update, mean (p50) | 69.3 ms (66.7) | 42.4 ms (41.5) |
+| USB HDD 32 writers, tx/s | 218 | 381 |
+
+The historical 1.53 ms NVMe baseline reproduced (1.538 ms). The USB HDD acknowledged
+write-through journal writes in 0.5 ms and paid for them at the next flush, so on that device
+the direct journal keeps acknowledged commits durable but delays lost-tail detection for the
+newest commit until the next flush; a new crash-matrix test models this. The default stays at
+two flushes and the direct journal stays opt-in. [Analysis and recommendation](research/UNIFIED_COMMIT_WAL.md#phase-12h-single-flush-qualification-2026-12-15) ·
+[Raw data](../benchmarks/raw/single-flush-commit/)
+
+Verification on Windows: fmt and Clippy with warnings denied clean; 555 default, 556
+all-features and 556 direct-journal tests and 6 doctests passed. Linux (boxd VM): 553 tests in
+each configuration and 6 doctests passed; fmt and Clippy clean.

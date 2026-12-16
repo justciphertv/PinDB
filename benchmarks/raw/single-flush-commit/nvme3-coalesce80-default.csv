@@ -1,0 +1,2 @@
+writers,ops,elapsed_s,tx_per_s,p50_us,p95_us,p99_us,max_us,groups,mean_group,wal_sync_p50_us,journal_p50_us,journal_p99_us,wal_bytes_per_tx,checkpoint_ms,reopen_ms
+8,4000,1.247,3207,2022.0,3738.1,4723.8,8919.5,680,5.88,752.4,661.7,1122.7,8255,1.99,43.21

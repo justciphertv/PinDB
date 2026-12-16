@@ -932,3 +932,65 @@ fn interrupted_relational_bootstrap_completes_at_every_wal_cut() {
     db.shutdown().unwrap();
     assert!(target.capture() == bootstrapped);
 }
+
+/// Phase 12H: models a journal write that completed into a volatile device cache and was lost,
+/// as the USB-bridged hard drive's write-through timings indicate can happen with the
+/// `windows-direct-journal` slot. The WAL flush that precedes the journal write is the commit's
+/// only cache flush in that mode.
+#[test]
+fn lost_journal_write_keeps_acknowledged_commit_but_narrows_tail_detection() {
+    let source = Files::new();
+    let restored = Files::new();
+    drop(source.create());
+    let mut writer = source.open(false).unwrap();
+    let commit = |writer: &mut WalTree, id: u64, key: &'static [u8]| {
+        writer
+            .write_group(&[WalWriteBatch {
+                transaction_id: id,
+                mutations: &[WalMutation::Insert { key, value: b"v" }],
+            }])
+            .unwrap();
+    };
+    commit(&mut writer, 201, b"a");
+    drop(writer);
+    let after_a = source.capture();
+    let mut writer = source.open(false).unwrap();
+    commit(&mut writer, 202, b"b");
+    drop(writer);
+    let after_b = source.capture();
+    let only_a = Model::from([(b"a".to_vec(), b"v".to_vec())]);
+    let both = Model::from([
+        (b"a".to_vec(), b"v".to_vec()),
+        (b"b".to_vec(), b"v".to_vec()),
+    ]);
+
+    // The WAL flush persisted B; its journal slot was lost. Recovery secures B (the
+    // ambiguous-commit path), so the acknowledged commit survives.
+    restored.restore(&Images {
+        journal: after_a.journal.clone(),
+        ..after_b.clone()
+    });
+    assert_repeatable(
+        &restored,
+        &both,
+        "journal write lost after WAL flush",
+        false,
+    );
+
+    // Today's guarantee: the journal names B and the device lost B's WAL bytes. Detected.
+    restored.restore(&Images {
+        wal: after_a.wal.clone(),
+        tree: after_a.tree.clone(),
+        ..after_b.clone()
+    });
+    assert!(
+        restored.open(true).is_err(),
+        "lost acknowledged tail must be detected"
+    );
+
+    // The limitation: if the device also dropped B's WAL bytes despite the flush, nothing
+    // durable names B any more. Recovery opens at A without an error: an undetected loss of
+    // the newest acknowledged commit, the same class as a single-barrier WAL.
+    restored.restore(&after_a);
+    assert_repeatable(&restored, &only_a, "WAL and journal both lost", true);
+}

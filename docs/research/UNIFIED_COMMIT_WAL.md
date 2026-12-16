@@ -109,3 +109,113 @@ flush for it. Phase 12 does not change the recommendation:
   is the device class most likely to acknowledge a flush it has not completed.
 
 No WAL or journal format change was made in Phase 12.
+
+## Phase 12H: single-flush qualification (2026-12-15)
+
+Phase 12H was asked to prototype a single-barrier commit behind an experimental flag, keep the
+two-barrier default, and stop if equivalent recovery guarantees could not be shown. Result: **no
+new commit protocol was built.** A true single-barrier design cannot keep lost-tail detection,
+and the one equivalent design found gains nothing over the existing opt-in direct journal,
+which already is a one-flush commit. Raw data: [single-flush-commit](../../benchmarks/raw/single-flush-commit/).
+
+### Why a one-barrier commit cannot be equivalent
+
+Lost-tail detection needs a durable artifact that names an acknowledged batch and survives the
+loss of that batch's WAL bytes. With one ordered persistence event per commit, the only durable
+write for the newest batch is the batch itself. If the device drops it, nothing names it, and
+recovery cannot tell "lost" from "never written" (designs A and B above). Writing the journal
+slot *concurrently* with the WAL does not help: a crash can leave the slot naming a batch whose
+WAL bytes never landed, which is indistinguishable from a device that lost them. Detection
+therefore needs two ordered persistence events on the acknowledgment path. This is the
+architectural limitation; the prototype stops here for designs A and B.
+
+### The equivalent design that was measured and rejected
+
+A mirrored commit writes the batch into the journal file too and persists both files in
+parallel: if either survives, recovery has the batch, and a slot naming a batch beyond the WAL
+also carries its bytes. That keeps every guarantee in the matrix. It was rejected on
+measurement before implementation. `pinprofile barrier` times the persistence sequences with
+plain files (16 KiB records, p50):
+
+| Sequence | NVMe | USB HDD |
+|---|---:|---:|
+| WAL flush only (one barrier, lower bound) | 0.63 ms | 33.5 ms |
+| WAL flush, then journal flush (default) | 1.21 ms | 66.7 ms |
+| WAL flush, then write-through journal slot (`windows-direct-journal`) | 0.67 ms | 41.4 ms |
+| WAL flush and journal flush in parallel | 1.13 ms | 50.0 ms |
+| Mirrored record, parallel write-through | 0.66 ms | 41.4 ms |
+
+Parallel flushes barely overlap on this NTFS host, and a write-through slot write already costs
+almost nothing beyond the WAL flush. The mirrored design would double WAL bytes for no latency
+gain over the existing direct journal, which keeps strict ordering.
+
+The same probe on the Linux boxd VM (ext4 on a virtual disk) behaved differently: two parallel
+`fsync`s cost the same as one (264 µs against 265 µs for the WAL alone), while the sequential
+pair cost 330 µs and an `O_DSYNC` journal slot did not help (330 µs). On that platform the
+mirrored design *would* reach single-barrier latency with every guarantee intact. A virtual
+disk cannot qualify barrier semantics, so this is a reason to re-measure the mirrored design on
+real Linux hardware, not a result.
+
+### The existing one-flush commit: `windows-direct-journal`
+
+With the feature enabled, a commit issues one cache flush (the WAL) and then one write-through
+write of a preallocated 8 KiB journal slot. Format, recovery and acknowledgment order are
+unchanged; databases are interchangeable between builds. `pinprofile commit` (durable 64-byte
+updates through the shared coordinator, one fresh database per writer count, median of three
+alternating rounds on NVMe, two on the USB HDD) and `sqlbench update_one` measured:
+
+| Metric | Default | Direct journal | Target |
+|---|---:|---:|---:|
+| NVMe `sqlbench` durable update, mean (p50) | 1.54 ms (1.45) | 0.90 ms (0.83) | ≤0.85 ms |
+| NVMe single writer, `commit` p50 / p99 | 1.40 / 3.16 ms | 0.78 / 1.34 ms | |
+| NVMe 8 writers, immediate drain | 2,363 tx/s | 4,164 tx/s | 7,500 tx/s |
+| NVMe 8 writers, 80 µs coalescing window | 3,260 tx/s | 4,624 tx/s | |
+| NVMe 16 / 32 writers | 4,722 / 5,941 tx/s | 7,176 / 9,273 tx/s | |
+| NVMe journal phase p50 / p99 (8 writers) | 669 / 1,971 µs | 68 / 144 µs | |
+| USB HDD `sqlbench` durable update, mean (p50) | 69.3 ms (66.7) | 42.4 ms (41.5) | ≤45 ms |
+| USB HDD 32 writers | 218 tx/s | 381 tx/s | |
+
+The historical baseline reproduced: 1.538 ms mean on NVMe against the reported 1.53 ms. The
+historical eight-writer figure of about 5,100 tx/s came from a direct-journal build with the
+80 µs window; this harness measured 4,624 tx/s in that configuration, so the stated 7,500 tx/s
+target was not reached at eight writers (it is exceeded at 16). Mean group size, WAL bytes per
+commit (about 8.2 KiB, one leaf image), checkpoint time (1.2–2.1 ms on NVMe) and reopen time
+(about 40 ms, dominated by file opening) did not differ between modes, because the on-disk work
+is identical; only the barrier type changes. CPU time was not separated from wall time.
+
+### Device finding: the USB HDD does not honor write-through
+
+On the USB HDD the direct journal slot write completed in 0.5 ms p50, far below one rotation,
+while the *next* commit's WAL flush grew from 33 to 41 ms. The bridge or drive acknowledges
+write-through into its volatile cache and persists it at the following flush. Consequences,
+modeled in `lost_journal_write_keeps_acknowledged_commit_but_narrows_tail_detection`
+(crash matrix):
+
+- An acknowledged commit is still durable: its WAL bytes were flushed first, and a lost slot
+  write sends recovery down the existing ambiguous-commit path, which secures the batch.
+- Lost-tail detection for the newest commit lags until the next flush. If the device also drops
+  that commit's flushed WAL bytes, recovery opens at the previous commit without an error,
+  the same guarantee class as a single-barrier WAL for that one commit.
+
+On NVMe the write-through cost (about 65 µs) is consistent with a forced write, but only
+physical power-loss testing can show whether this consumer drive honors it. Modeled crash
+images cut and substitute file bytes; they do not model a device that reorders or discards
+acknowledged writes, which is exactly the question here.
+
+### Recommendation
+
+- **Default stays two flushes.** Nothing in Phase 12H changes it.
+- **The direct journal remains opt-in and Windows-only**, documented as a one-flush commit whose
+  lost-tail detection depends on the device honoring write-through. It meets the NVMe p50 and
+  USB HDD latency targets. It should not be the default, and its USB HDD numbers should be read
+  together with the finding above.
+- **Designs A and B are rejected** as drop-in protocols; they remain possible only as a named
+  relaxed-durability level. **The mirrored design is rejected** on measurement. **Design C**
+  (pipelined journal) is unchanged as the multi-writer option that keeps every guarantee.
+- Before any promotion: physical power-loss qualification (acceptance criterion 4), the
+  mirrored design and an `O_DSYNC` journal measured on real Linux hardware (the boxd VM's
+  virtual disk cannot qualify a barrier), and CPU accounting per commit.
+
+Linux reference (boxd VM, default build, `pinprofile commit`, one round): 2,083 tx/s at one
+writer (459 µs p50), 6,711 at 8 and 15,795 at 32 writers; journal flush 73–88 µs p50. These are
+virtual-disk numbers and are not comparable with the Windows devices.

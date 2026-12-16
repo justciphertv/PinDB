@@ -104,3 +104,16 @@ growth copies, up to 1.5× peak memory); 8,192-value chunks (fastest on Windows,
 glibc, large results lose to the old layout when malloc trims freed chunks back to the OS; a
 bounded per-thread chunk reuse cache would avoid the refaults at the cost of retained memory and
 was not built. [Query memory](QUERY_MEMORY.md#result-layout-phase-12g)
+
+## Phase 12H single-flush commit
+
+| Change | Evidence |
+| --- | --- |
+| `pinprofile barrier` | Plain-file persistence sequences: one flush, sequential pair, write-through slot, parallel pair, mirrored record |
+| `pinprofile commit` | Durable updates at 1–32 writers with group size, WAL-sync and journal phases, WAL bytes per commit, checkpoint and reopen time |
+| Crash-matrix case for a lost journal write | Acknowledged commit survives; lost-tail detection for the newest commit lapses if the device also drops its flushed WAL bytes |
+
+Stopped: single-barrier designs A and B cannot keep lost-tail detection. Rejected on
+measurement: a mirrored two-file commit (parallel flushes do not overlap on NTFS; no gain over
+the direct journal). Kept: two-flush default; `windows-direct-journal` stays opt-in.
+[Unified commit WAL research](research/UNIFIED_COMMIT_WAL.md#phase-12h-single-flush-qualification-2026-12-15)
