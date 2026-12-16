@@ -364,6 +364,8 @@ impl Database {
             checked: BTreeSet::new(),
             ranges: Vec::new(),
             bytes: 0,
+            undo: Vec::new(),
+            savepoints: 0,
         })
     }
 
@@ -767,14 +769,33 @@ pub struct WriteTransaction {
     checked: BTreeSet<Vec<u8>>,
     ranges: Vec<CheckedRange>,
     bytes: usize,
+    /// Overlay changes made while a savepoint is open, oldest first; empty otherwise. Rolling
+    /// a savepoint back undoes the entries recorded after it opened, newest first.
+    undo: Vec<Undo>,
+    /// Open savepoints. Changes are recorded in `undo` only while this is non-zero.
+    savepoints: usize,
+}
+
+/// One recorded overlay change.
+enum Undo {
+    /// `writes[key]` was set; the value is the entry it replaced (`None`: the key was absent).
+    Write(Vec<u8>, Option<Option<Vec<u8>>>),
+    /// The key was added to `checked`.
+    Checked(Vec<u8>),
 }
 
 /// A half-open key range `[lower, upper)` validated at commit: the commit fails with
 /// `Conflict` if any key in it was committed after this transaction's snapshot.
 pub(crate) type CheckedRange = (Vec<u8>, Vec<u8>);
 
-/// A saved write overlay: writes, checked keys, checked ranges and the byte charge.
-type Overlay = (Writes, BTreeSet<Vec<u8>>, Vec<CheckedRange>, usize);
+/// Where a savepoint opened: the undo log length, the number of check ranges and the byte
+/// charge. Ranges and the log only grow while it is open, so these restore the overlay.
+#[derive(Clone, Copy)]
+struct Mark {
+    undo: usize,
+    ranges: usize,
+    bytes: usize,
+}
 
 impl WriteTransaction {
     pub fn transaction_id(&self) -> u64 {
@@ -849,7 +870,13 @@ impl WriteTransaction {
         if bytes > config.max_write_bytes {
             return Err(DatabaseError::WriteLimit);
         }
-        self.writes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        let key = key.to_vec();
+        if self.savepoints == 0 {
+            self.writes.insert(key, value.map(<[u8]>::to_vec));
+        } else {
+            let prior = self.writes.insert(key.clone(), value.map(<[u8]>::to_vec));
+            self.undo.push(Undo::Write(key, prior));
+        }
         self.bytes = bytes;
         Ok(())
     }
@@ -891,8 +918,20 @@ impl WriteTransaction {
         if bytes > config.max_write_bytes || count > config.max_write_keys {
             return Err(DatabaseError::WriteLimit);
         }
-        self.writes.extend(writes);
-        self.checked.extend(check);
+        if self.savepoints == 0 {
+            self.writes.extend(writes);
+            self.checked.extend(check);
+        } else {
+            for (key, value) in writes {
+                let prior = self.writes.insert(key.clone(), value);
+                self.undo.push(Undo::Write(key, prior));
+            }
+            if let Some(key) = check
+                && self.checked.insert(key.clone())
+            {
+                self.undo.push(Undo::Checked(key));
+            }
+        }
         self.bytes = bytes;
         Ok(())
     }
@@ -990,17 +1029,49 @@ impl WriteTransaction {
     }
 
     /// Opens a savepoint. Dropping it restores the bounded write overlay.
+    ///
+    /// Opening costs O(1): changes made while it is open are recorded in an undo log, so a
+    /// rollback costs O(changes since the savepoint), whatever the size of the overlay.
     pub fn savepoint(&mut self) -> WriteSavepoint<'_> {
-        let original = Some((
-            self.writes.clone(),
-            self.checked.clone(),
-            self.ranges.clone(),
-            self.bytes,
-        ));
+        let mark = Mark {
+            undo: self.undo.len(),
+            ranges: self.ranges.len(),
+            bytes: self.bytes,
+        };
+        self.savepoints += 1;
         WriteSavepoint {
             transaction: self,
-            original,
+            mark: Some(mark),
         }
+    }
+
+    /// Closes the innermost savepoint, keeping its changes. Its log entries stay while an outer
+    /// savepoint is open, so that one can still roll them back.
+    fn keep_savepoint(&mut self) {
+        self.savepoints -= 1;
+        if self.savepoints == 0 {
+            self.undo.clear();
+        }
+    }
+
+    /// Closes the innermost savepoint, undoing every change made since `mark`.
+    fn undo_savepoint(&mut self, mark: Mark) {
+        for entry in self.undo.drain(mark.undo..).rev() {
+            match entry {
+                Undo::Write(key, Some(prior)) => {
+                    self.writes.insert(key, prior);
+                }
+                Undo::Write(key, None) => {
+                    self.writes.remove(&key);
+                }
+                Undo::Checked(key) => {
+                    self.checked.remove(&key);
+                }
+            }
+        }
+        self.ranges.truncate(mark.ranges);
+        self.bytes = mark.bytes;
+        self.savepoints -= 1;
     }
 
     /// Keeps savepoint changes on success and rolls them back on error or unwind.
@@ -1051,7 +1122,8 @@ impl WriteTransaction {
 /// A single private rollback boundary borrowing its write transaction.
 pub struct WriteSavepoint<'a> {
     transaction: &'a mut WriteTransaction,
-    original: Option<Overlay>,
+    /// `None` once released.
+    mark: Option<Mark>,
 }
 
 impl WriteSavepoint<'_> {
@@ -1082,7 +1154,9 @@ impl WriteSavepoint<'_> {
 
     /// Retains the changes and returns control to the write transaction.
     pub fn release(mut self) {
-        self.original.take();
+        if self.mark.take().is_some() {
+            self.transaction.keep_savepoint();
+        }
     }
 
     pub fn rollback(self) {}
@@ -1090,11 +1164,8 @@ impl WriteSavepoint<'_> {
 
 impl Drop for WriteSavepoint<'_> {
     fn drop(&mut self) {
-        if let Some((writes, checked, ranges, bytes)) = self.original.take() {
-            self.transaction.writes = writes;
-            self.transaction.checked = checked;
-            self.transaction.ranges = ranges;
-            self.transaction.bytes = bytes;
+        if let Some(mark) = self.mark.take() {
+            self.transaction.undo_savepoint(mark);
         }
     }
 }

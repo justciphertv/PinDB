@@ -1161,3 +1161,121 @@ fn raw_writes_cannot_forge_a_row_key() {
     drop(read);
     db.shutdown().unwrap();
 }
+
+/// The whole private overlay, for comparing against the pre-undo-log copy semantics.
+type OverlayState = (Writes, BTreeSet<Vec<u8>>, Vec<CheckedRange>, usize);
+
+fn overlay_state(tx: &WriteTransaction) -> OverlayState {
+    (
+        tx.writes.clone(),
+        tx.checked.clone(),
+        tx.ranges.clone(),
+        tx.bytes,
+    )
+}
+
+/// Random overlay edits inside randomly nested savepoints. After every rollback the overlay must
+/// equal a copy taken when the savepoint opened (what savepoints did before the undo log), and
+/// after every release it must keep the inner changes.
+fn savepoint_walk(tx: &mut WriteTransaction, seed: &mut u64, depth: usize) {
+    fn next(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+    for _ in 0..24 {
+        let roll = next(seed);
+        let key = vec![b'k', (next(seed) % 24) as u8];
+        match roll % 10 {
+            0..=3 => tx.put(&key, &[(roll % 251) as u8; 3]).unwrap(),
+            4 => tx.delete(&key).unwrap(),
+            5 => {
+                let mut batch = Writes::new();
+                batch.insert(vec![b'k', (next(seed) % 24) as u8], Some(vec![1]));
+                batch.insert(vec![b'k', (next(seed) % 24) as u8], None);
+                let check = vec![b'c', (next(seed) % 8) as u8];
+                tx.apply(batch, Some(check)).unwrap();
+            }
+            6 => {
+                let lower = vec![b'r', (next(seed) % 8) as u8];
+                let mut upper = lower.clone();
+                upper.push(0xff);
+                tx.check_range(lower, upper).unwrap();
+            }
+            _ if depth < 4 => {
+                let before = overlay_state(tx);
+                let mut save = tx.savepoint();
+                savepoint_walk(save.transaction_mut(), seed, depth + 1);
+                let inside = overlay_state(save.transaction_mut());
+                if next(seed).is_multiple_of(2) {
+                    save.release();
+                    assert!(overlay_state(tx) == inside, "release keeps the changes");
+                } else {
+                    drop(save);
+                    assert!(overlay_state(tx) == before, "rollback restores the overlay");
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn nested_savepoints_restore_exactly_what_an_overlay_copy_would() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    for round in 0..200u64 {
+        let mut seed = round * 7 + 1;
+        let mut tx = db.begin_write().unwrap();
+        tx.put(b"k\x01", b"base").unwrap();
+        let before = overlay_state(&tx);
+        let mut save = tx.savepoint();
+        savepoint_walk(save.transaction_mut(), &mut seed, 1);
+        drop(save);
+        assert!(overlay_state(&tx) == before, "round {round}");
+        assert_eq!(tx.savepoints, 0);
+        assert!(tx.undo.is_empty());
+        // Released savepoints leave no log behind once the outermost one closes.
+        tx.with_savepoint(|save| save.put(b"k\x02", b"kept"))
+            .unwrap();
+        assert!(tx.undo.is_empty());
+        assert_eq!(tx.get(b"k\x02").unwrap().unwrap(), b"kept");
+        tx.cancel();
+    }
+}
+
+#[test]
+fn savepoint_cost_does_not_grow_with_the_overlay() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut tx = db.begin_write().unwrap();
+    for i in 0..3000u32 {
+        tx.put(&i.to_be_bytes(), b"value").unwrap();
+    }
+    // Opening and rolling back a savepoint touches only its own changes.
+    let save = tx.savepoint();
+    assert!(save.transaction.undo.is_empty());
+    drop(save);
+    let mut save = tx.savepoint();
+    save.put(&7u32.to_be_bytes(), b"other").unwrap();
+    assert_eq!(save.transaction.undo.len(), 1);
+    drop(save);
+    assert_eq!(tx.get(&7u32.to_be_bytes()).unwrap().unwrap(), b"value");
+    assert_eq!(tx.writes.len(), 3000);
+}
