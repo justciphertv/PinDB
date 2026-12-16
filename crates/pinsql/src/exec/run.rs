@@ -163,12 +163,13 @@ pub(crate) fn write(
         PlanNode::Project { .. } | PlanNode::Limit { .. } => {
             select(tx, root, columns, params, limits)
         }
-        PlanNode::Scan { .. } | PlanNode::Filter { .. } | PlanNode::Transaction(_) => {
-            Err(Error::new(
-                ErrorKind::Semantic,
-                "internal error: plan root is not a statement",
-            ))
-        }
+        PlanNode::Scan { .. }
+        | PlanNode::Filter { .. }
+        | PlanNode::Transaction(_)
+        | PlanNode::Explain(_) => Err(Error::new(
+            ErrorKind::Semantic,
+            "internal error: plan root is not a statement",
+        )),
     }
 }
 

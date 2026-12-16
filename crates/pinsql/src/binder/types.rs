@@ -436,9 +436,17 @@ pub enum BoundStatementKind {
     Delete(Box<BoundDelete>),
     Begin,
     Commit,
-    Rollback { savepoint: Option<String> },
-    Savepoint { name: String },
-    Release { name: String },
+    Rollback {
+        savepoint: Option<String>,
+    },
+    Savepoint {
+        name: String,
+    },
+    Release {
+        name: String,
+    },
+    /// `EXPLAIN` of a bound DML statement.
+    Explain(Box<BoundStatementKind>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

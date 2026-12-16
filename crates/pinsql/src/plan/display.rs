@@ -27,6 +27,10 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
     let pad = "  ".repeat(depth);
     let child = depth + 1;
     match node {
+        PlanNode::Explain(inner) => {
+            writeln!(f, "{pad}Explain")?;
+            write_node(f, inner, child)
+        }
         PlanNode::CreateTable(create) => {
             let columns: Vec<String> = create
                 .definition
@@ -187,6 +191,17 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
             TransactionControl::Release { name } => writeln!(f, "{pad}Release {name}"),
         },
     }
+}
+
+/// The rendering of one plan subtree, in the same format as [`LogicalPlan`]'s `Display`.
+pub(crate) fn render(node: &PlanNode) -> String {
+    struct Node<'a>(&'a PlanNode);
+    impl fmt::Display for Node<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write_node(f, self.0, 0)
+        }
+    }
+    Node(node).to_string()
 }
 
 /// The table a node's expressions are evaluated against: the nearest scan below it.

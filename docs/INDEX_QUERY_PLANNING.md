@@ -87,6 +87,35 @@ ordering semantics are designed.
 * Without `ORDER BY` (not in the dialect), rows come back in the order of the access path:
   index order for index paths. See SQL_DIALECT.md.
 
+## EXPLAIN
+
+`EXPLAIN` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE` returns one TEXT column, `plan`,
+with one row per line of the plan. Children are indented two spaces. Nothing is executed.
+
+```
+EXPLAIN SELECT id FROM accounts WHERE balance > 10 AND balance <= $1 AND id <> 2 LIMIT 5
+
+Limit count=5
+  Project [id]
+    Filter (id <> 2)
+      Scan public.accounts Index by_balance [] balance>10 balance<=$1
+```
+
+Scan lines name the path:
+
+| Text | Meaning |
+| --- | --- |
+| `FullScan` | every row, primary-key order |
+| `PointLookup [k: v]` | one row by full primary key |
+| `PrefixRange [k: v]` | rows with a primary-key prefix |
+| `Range lower>=[...] upper<[...]` | a primary-key range |
+| `UniqueIndex name [c: v]` | a unique index; one row when every column is listed |
+| `Index name [c: v] next>=x next<y` | equalities on the index prefix, then an optional range on the next column |
+
+A `Filter` line holds the residual predicates. A prepared `EXPLAIN` is replanned whenever the
+plan it shows could change, indexes included, and inside a transaction it shows the plan as
+that transaction sees the schema.
+
 ## Prepared statements
 
 A table's `SchemaStamp` includes an index section: id, uniqueness and columns of each ready

@@ -11,6 +11,7 @@
 
 mod access;
 mod display;
+pub(crate) use display::render;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +37,9 @@ pub struct LogicalPlan {
 /// A node of the plan tree. Rows flow from the leaves (scans) to the root.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlanNode {
+    /// `EXPLAIN`: the plan of the inner statement, returned as text rows. The inner statement
+    /// is never executed.
+    Explain(Box<PlanNode>),
     CreateTable(Box<BoundCreateTable>),
     DropTable(BoundDropTable),
     CreateIndex(Box<BoundCreateIndex>),
@@ -178,7 +182,16 @@ pub fn plan(bound: BoundStatement) -> LogicalPlan {
         parameters,
         dependencies,
     } = bound;
-    let root = match kind {
+    let root = plan_kind(kind);
+    LogicalPlan {
+        root,
+        parameters,
+        dependencies,
+    }
+}
+
+fn plan_kind(kind: BoundStatementKind) -> PlanNode {
+    match kind {
         BoundStatementKind::CreateTable(create) => PlanNode::CreateTable(create),
         BoundStatementKind::DropTable(drop) => PlanNode::DropTable(drop),
         BoundStatementKind::CreateIndex(create) => PlanNode::CreateIndex(create),
@@ -204,11 +217,7 @@ pub fn plan(bound: BoundStatement) -> LogicalPlan {
         BoundStatementKind::Release { name } => {
             PlanNode::Transaction(TransactionControl::Release { name })
         }
-    };
-    LogicalPlan {
-        root,
-        parameters,
-        dependencies,
+        BoundStatementKind::Explain(inner) => PlanNode::Explain(Box::new(plan_kind(*inner))),
     }
 }
 

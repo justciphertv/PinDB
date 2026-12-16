@@ -138,6 +138,9 @@ impl<'db> Session<'db> {
             stmt.check_parameters(params)?;
             return self.control(control);
         }
+        if matches!(stmt.plan().root, PlanNode::Explain(_)) {
+            return self.explain(stmt, params);
+        }
         let select = is_select(&stmt.plan().root);
         let limits = self.limits;
 
@@ -182,6 +185,38 @@ impl<'db> Session<'db> {
         )?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Runs an `EXPLAIN`: replans the inner statement against the snapshot it would run in (the
+    /// open transaction, or a fresh read snapshot) and returns its plan, one row per line. The
+    /// inner statement is not executed, and nothing is written. Parameter values are optional;
+    /// when given they are checked as for the statement itself.
+    fn explain(&mut self, stmt: &mut PreparedStatement, params: &[Value]) -> Result<QueryResult> {
+        if let Some(tx) = self.explicit.as_mut() {
+            stmt.validated_plan(&mut *tx)?;
+        } else {
+            let mut read = self.db.begin_read()?;
+            stmt.validated_plan(&mut read)?;
+        }
+        if !params.is_empty() {
+            stmt.check_parameters(params)?;
+        }
+        let PlanNode::Explain(inner) = &stmt.plan().root else {
+            return Err(Error::new(
+                ErrorKind::Semantic,
+                "internal error: not an EXPLAIN",
+            ));
+        };
+        let text = crate::plan::render(inner);
+        let mut rows = Rows::with_limits(1, &self.limits);
+        for line in text.lines() {
+            rows.try_push(std::iter::once(Value::Text(line.to_owned())))
+                .map_err(|_| Error::new(ErrorKind::LimitExceeded, "EXPLAIN output too large"))?;
+        }
+        Ok(QueryResult::Select {
+            columns: stmt.result_columns().to_vec(),
+            rows,
+        })
     }
 
     /// Visits a prepared SELECT in primary-key order without collecting its result.

@@ -57,6 +57,11 @@ pub enum Statement {
         name: Ident,
         span: Span,
     },
+    /// `EXPLAIN` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`.
+    Explain {
+        statement: Box<Statement>,
+        span: Span,
+    },
 }
 
 impl Statement {
@@ -74,7 +79,8 @@ impl Statement {
             | Self::Commit { span }
             | Self::Rollback { span, .. }
             | Self::Savepoint { span, .. }
-            | Self::Release { span, .. } => *span,
+            | Self::Release { span, .. }
+            | Self::Explain { span, .. } => *span,
         }
     }
 }

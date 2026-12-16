@@ -296,7 +296,20 @@ impl TableGuard {
 /// The guards for a bound statement. Schemas cannot be dropped in `pincore`, so schema existence
 /// never changes after a successful bind and needs no guard.
 fn guards_for(bound: &BoundStatement, catalog: &mut dyn Catalog) -> Result<Vec<TableGuard>> {
-    Ok(match &bound.kind {
+    guards_for_kind(&bound.kind, catalog)
+}
+
+fn guards_for_kind(
+    kind: &BoundStatementKind,
+    catalog: &mut dyn Catalog,
+) -> Result<Vec<TableGuard>> {
+    Ok(match kind {
+        // The plan shown depends on everything the inner statement's plan depends on, indexes
+        // included, so EXPLAIN guards the full table stamp even for INSERT.
+        BoundStatementKind::Explain(inner) => match inner.as_ref() {
+            BoundStatementKind::Insert(insert) => vec![TableGuard::present(&insert.table)],
+            other => guards_for_kind(other, catalog)?,
+        },
         BoundStatementKind::Insert(insert) => {
             vec![TableGuard::present_ignoring_indexes(&insert.table)]
         }
@@ -330,6 +343,11 @@ fn result_columns(root: &PlanNode) -> Vec<ResultColumn> {
             })
             .collect(),
         PlanNode::Limit { input, .. } => result_columns(input),
+        PlanNode::Explain(_) => vec![ResultColumn {
+            name: "plan".to_owned(),
+            ty: SqlType::Known(pincore::relational::DataType::Text),
+            nullable: false,
+        }],
         _ => Vec::new(),
     }
 }

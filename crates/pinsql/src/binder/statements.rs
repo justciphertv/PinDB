@@ -61,6 +61,9 @@ impl Binder<'_> {
             Statement::Release { name, .. } => BoundStatementKind::Release {
                 name: name.name.clone(),
             },
+            Statement::Explain { statement, .. } => {
+                BoundStatementKind::Explain(Box::new(self.statement(statement)?))
+            }
         })
     }
 

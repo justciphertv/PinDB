@@ -1637,3 +1637,32 @@ fn create_and_drop_index() {
     assert_syntax("CREATE UNIQUE TABLE t (a INT PRIMARY KEY)");
     assert_syntax("CREATE INDEX ON t (a)");
 }
+
+#[test]
+fn explain_wraps_dml_only() {
+    let parsed = parse("EXPLAIN SELECT a FROM t WHERE a = $1", &Limits::DEFAULT).unwrap();
+    assert_eq!(parsed.parameter_count, 1);
+    let Statement::Explain { statement, span } = &parsed.statement else {
+        panic!("{:?}", parsed.statement);
+    };
+    assert!(matches!(statement.as_ref(), Statement::Select(_)));
+    assert_eq!(span.start, 0);
+    for sql in [
+        "explain insert into t values (1)",
+        "EXPLAIN UPDATE t SET a = 1",
+        "EXPLAIN DELETE FROM t",
+    ] {
+        assert!(matches!(
+            parse(sql, &Limits::DEFAULT).unwrap().statement,
+            Statement::Explain { .. }
+        ));
+    }
+    for sql in [
+        "EXPLAIN COMMIT",
+        "EXPLAIN EXPLAIN SELECT a FROM t",
+        "EXPLAIN QUERY PLAN SELECT a FROM t",
+    ] {
+        let error = parse(sql, &Limits::DEFAULT).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{sql}");
+    }
+}

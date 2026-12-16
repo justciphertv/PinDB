@@ -128,10 +128,41 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `EXPLAIN statement`. The cursor is on `EXPLAIN`, a contextual word: it is only special at
+    /// the start of a statement. Only DML can be explained.
+    fn explain(&mut self) -> Result<Statement> {
+        let start = self.advance();
+        let token = self
+            .peek()
+            .ok_or_else(|| self.unexpected("a statement to explain"))?;
+        let explainable = matches!(
+            token.kind,
+            TokenKind::Keyword(
+                Keyword::Select | Keyword::Insert | Keyword::Update | Keyword::Delete
+            )
+        );
+        if !explainable {
+            let what = if self.is_word(token, "explain") || self.is_word(token, "analyze") {
+                "EXPLAIN ANALYZE and nested EXPLAIN".to_owned()
+            } else {
+                format!("EXPLAIN of {}", self.describe(token))
+            };
+            return Err(unsupported_at(token.span, what));
+        }
+        let statement = self.statement()?;
+        Ok(Statement::Explain {
+            statement: Box::new(statement),
+            span: self.span_from(start),
+        })
+    }
+
     fn statement(&mut self) -> Result<Statement> {
         let token = self.peek().ok_or_else(|| self.unexpected("a statement"))?;
         if self.is_word(token, "with") {
             return Err(unsupported_at(token.span, "WITH"));
+        }
+        if self.is_word(token, "explain") {
+            return self.explain();
         }
         let TokenKind::Keyword(keyword) = token.kind else {
             return Err(self.found_error(token, "a statement"));

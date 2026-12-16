@@ -12,7 +12,7 @@ use pincore::{
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
 };
-use pinsql::{Limits, QueryResult, Revalidation, Session, prepare};
+use pinsql::{ErrorKind, Limits, QueryResult, Revalidation, Session, prepare};
 
 struct Scratch(PathBuf);
 
@@ -678,4 +678,145 @@ fn update_outcome_does_not_depend_on_the_access_path() {
     }
     assert!(results[0].is_err(), "{results:?}");
     assert_eq!(results[0].as_ref().err(), results[1].as_ref().err());
+}
+
+// ---- EXPLAIN -------------------------------------------------------------------------------
+
+fn explain(s: &mut Session<'_>, sql: &str) -> Vec<String> {
+    let QueryResult::Select { columns, rows } = s.execute(sql, &[]).unwrap() else {
+        panic!("EXPLAIN returns rows");
+    };
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].name, "plan");
+    rows.into_vecs()
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::Text(line) => line.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn explain_shows_the_chosen_access_path() {
+    let scratch = Scratch::new("explain");
+    let db = database(&scratch);
+    accounts(&db);
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE UNIQUE INDEX by_email ON accounts (email)");
+    run(&mut s, "CREATE INDEX by_balance ON accounts (balance)");
+
+    assert_eq!(
+        explain(&mut s, "EXPLAIN SELECT id FROM accounts WHERE email = $1"),
+        [
+            "Project [id]",
+            "  Scan public.accounts UniqueIndex by_email [email: $1]"
+        ]
+    );
+    assert_eq!(
+        explain(
+            &mut s,
+            "EXPLAIN SELECT id FROM accounts WHERE balance > 10 AND balance <= $1 AND id <> 2 LIMIT 5"
+        ),
+        [
+            "Limit count=5",
+            "  Project [id]",
+            "    Filter (id <> 2)",
+            "      Scan public.accounts Index by_balance [] balance>10 balance<=$1"
+        ]
+    );
+    assert_eq!(
+        explain(&mut s, "EXPLAIN SELECT id FROM accounts WHERE id = 1"),
+        ["Project [id]", "  Scan public.accounts PointLookup [id: 1]"]
+    );
+    assert_eq!(
+        explain(&mut s, "EXPLAIN DELETE FROM accounts WHERE balance = 0"),
+        [
+            "Delete public.accounts",
+            "  Scan public.accounts Index by_balance [balance: 0]"
+        ]
+    );
+    let insert = explain(&mut s, "EXPLAIN INSERT INTO accounts VALUES (9, 'z@x', 0)");
+    assert_eq!(insert[0], "Insert public.accounts rows=1");
+
+    // Nothing was executed.
+    let QueryResult::Select { rows, .. } = run(&mut s, "SELECT id FROM accounts") else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 3);
+    run(&mut s, "EXPLAIN UPDATE accounts SET balance = 0");
+    let QueryResult::Select { rows, .. } = run(&mut s, "SELECT id FROM accounts WHERE balance = 0")
+    else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 0);
+}
+
+#[test]
+fn explain_follows_index_changes_and_the_transaction() {
+    let scratch = Scratch::new("explain-tx");
+    let db = database(&scratch);
+    accounts(&db);
+    let mut s = Session::new(&db);
+    let sql = "EXPLAIN SELECT id FROM accounts WHERE balance = 1";
+    let mut stmt = s.prepare(sql).unwrap();
+    let text = |s: &mut Session<'_>, stmt: &mut pinsql::PreparedStatement| {
+        let QueryResult::Select { rows, .. } = s.execute_prepared(stmt, &[]).unwrap() else {
+            panic!()
+        };
+        format!("{:?}", rows.into_vecs())
+    };
+    assert!(text(&mut s, &mut stmt).contains("FullScan"));
+    run(&mut s, "BEGIN");
+    run(&mut s, "CREATE INDEX by_balance ON accounts (balance)");
+    assert!(
+        text(&mut s, &mut stmt).contains("Index by_balance"),
+        "own DDL"
+    );
+    run(&mut s, "ROLLBACK");
+    assert!(text(&mut s, &mut stmt).contains("FullScan"), "rolled back");
+    run(&mut s, "CREATE INDEX by_balance ON accounts (balance)");
+    assert!(
+        text(&mut s, &mut stmt).contains("Index by_balance"),
+        "committed"
+    );
+    run(&mut s, "DROP INDEX by_balance");
+    assert!(text(&mut s, &mut stmt).contains("FullScan"), "dropped");
+}
+
+#[test]
+fn explain_rejects_what_it_cannot_explain() {
+    let scratch = Scratch::new("explain-reject");
+    let db = database(&scratch);
+    accounts(&db);
+    let mut s = Session::new(&db);
+    for sql in [
+        "EXPLAIN BEGIN",
+        "EXPLAIN CREATE TABLE z (a INT PRIMARY KEY)",
+        "EXPLAIN DROP INDEX x",
+        "EXPLAIN EXPLAIN SELECT id FROM accounts",
+        "EXPLAIN ANALYZE SELECT id FROM accounts",
+    ] {
+        let error = s.execute(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{sql}: {error}");
+    }
+    let error = s.execute("EXPLAIN", &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Syntax);
+    // Parameter values are optional, but checked when given.
+    run(&mut s, "EXPLAIN SELECT id FROM accounts WHERE id = $1");
+    s.execute(
+        "EXPLAIN SELECT id FROM accounts WHERE id = $1",
+        &[Value::Int64(1)],
+    )
+    .unwrap();
+    let error = s
+        .execute(
+            "EXPLAIN SELECT id FROM accounts WHERE id = $1",
+            &[Value::Text("x".into())],
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Parameter);
+    // `explain` is still an ordinary name.
+    run(&mut s, "CREATE TABLE explain (explain INT PRIMARY KEY)");
+    run(&mut s, "INSERT INTO explain VALUES (1)");
 }
