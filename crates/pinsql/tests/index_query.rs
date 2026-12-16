@@ -371,9 +371,15 @@ struct Pair<'a> {
     indexed: Session<'a>,
     queries: usize,
     index_paths: usize,
+    /// Narrow projections answered from index entries alone (EXPLAIN says `covering`).
+    covering: usize,
     applied: usize,
     failed: usize,
 }
+
+/// Projections narrow enough for some index to cover them (index columns plus `id`), so the
+/// differential also exercises index-only scans.
+const NARROW: &[&str] = &["id, a", "b, a, id", "c, b", "e", "c + 1, id", "a"];
 
 impl Pair<'_> {
     fn both(&mut self, sql: &str) {
@@ -421,6 +427,17 @@ impl Pair<'_> {
             n
         };
         assert_eq!(count(&mut self.plain), count(&mut self.indexed), "{sql}");
+
+        for columns in NARROW {
+            let sql = format!("SELECT {columns} FROM t WHERE {filter}");
+            let plan = self.indexed.prepare(&sql).unwrap().plan().to_string();
+            if plan.contains(" covering") {
+                self.covering += 1;
+            }
+            let a = sorted(self.plain.execute(&sql, &[]).unwrap());
+            let b = sorted(self.indexed.execute(&sql, &[]).unwrap());
+            assert_eq!(a, b, "{sql}\n{plan}");
+        }
     }
 
     fn compare_all(&mut self) -> usize {
@@ -489,6 +506,7 @@ fn index_backed_execution_matches_full_scans() {
             indexed: Session::new(&indexed),
             queries: 0,
             index_paths: 0,
+            covering: 0,
             applied: 0,
             failed: 0,
         };
@@ -536,8 +554,14 @@ fn index_backed_execution_matches_full_scans() {
         }
         let rows = pair.compare_all();
         eprintln!(
-            "rows {rows}, statements applied {}, failed {}, index paths {}/{}",
-            pair.applied, pair.failed, pair.index_paths, pair.queries
+            "rows {rows}, statements applied {}, failed {}, index paths {}/{}, covering {}",
+            pair.applied, pair.failed, pair.index_paths, pair.queries, pair.covering
+        );
+        assert!(
+            pair.covering * 6 > pair.queries,
+            "only {} covering scans in {} filters",
+            pair.covering,
+            pair.queries
         );
         assert!(rows >= 10, "only {rows} rows left");
         // 24 failures are the intended duplicate-key inserts.
@@ -586,6 +610,7 @@ fn index_backed_execution_matches_full_scans() {
         indexed: Session::new(&indexed),
         queries: 0,
         index_paths: 0,
+        covering: 0,
         applied: 0,
         failed: 0,
     };
@@ -710,7 +735,7 @@ fn explain_shows_the_chosen_access_path() {
         explain(&mut s, "EXPLAIN SELECT id FROM accounts WHERE email = $1"),
         [
             "Project [id]",
-            "  Scan public.accounts UniqueIndex by_email [email: $1]"
+            "  Scan public.accounts UniqueIndex by_email [email: $1] covering"
         ]
     );
     assert_eq!(
@@ -722,7 +747,7 @@ fn explain_shows_the_chosen_access_path() {
             "Limit count=5",
             "  Project [id]",
             "    Filter (id <> 2)",
-            "      Scan public.accounts Index by_balance [] balance>10 balance<=$1"
+            "      Scan public.accounts Index by_balance [] balance>10 balance<=$1 covering"
         ]
     );
     assert_eq!(
@@ -819,4 +844,134 @@ fn explain_rejects_what_it_cannot_explain() {
     // `explain` is still an ordinary name.
     run(&mut s, "CREATE TABLE explain (explain INT PRIMARY KEY)");
     run(&mut s, "INSERT INTO explain VALUES (1)");
+}
+
+#[test]
+fn covering_scans_read_only_index_and_key_columns() {
+    let scratch = Scratch::new("covering");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE m (g BIGINT, k TEXT, v TEXT, w BIGINT, PRIMARY KEY (g, k))",
+    );
+    run(&mut s, "CREATE INDEX by_v ON m (v)");
+    run(&mut s, "CREATE INDEX by_w_v ON m (w, v)");
+    // Covered: index columns and primary-key columns, in any order and in expressions.
+    for sql in [
+        "SELECT v FROM m WHERE v = 'x'",
+        "SELECT k, g, v FROM m WHERE v >= 'a'",
+        "SELECT v, w FROM m WHERE w = 1",
+        "SELECT g + 1 FROM m WHERE w = 1 AND v > 'b'",
+        "SELECT k FROM m WHERE w = 1 AND g > 2",
+    ] {
+        let plan = explain(&mut s, &format!("EXPLAIN {sql}")).join("\n");
+        assert!(plan.contains(" covering"), "{sql}\n{plan}");
+    }
+    // Not covered: a column outside the index (`w` for by_v), in the projection or a residual
+    // predicate; and never for UPDATE or DELETE, which need whole rows.
+    for sql in [
+        "SELECT w FROM m WHERE v = 'x'",
+        "SELECT v FROM m WHERE v = 'x' AND w > 0",
+        "UPDATE m SET w = 2 WHERE v = 'x'",
+        "DELETE FROM m WHERE v = 'x'",
+    ] {
+        let plan = explain(&mut s, &format!("EXPLAIN {sql}")).join("\n");
+        assert!(
+            plan.contains("Index") && !plan.contains("covering"),
+            "{sql}\n{plan}"
+        );
+    }
+
+    // TEXT with a NUL byte is escaped in index keys; those entries fall back to the row, so
+    // results still match the stored values exactly. NULL components come back as NULL.
+    let mut insert = s.prepare("INSERT INTO m VALUES ($1, $2, $3, $4)").unwrap();
+    let rows: Vec<[Value; 4]> = vec![
+        [
+            Value::Int64(1),
+            Value::Text("a\0b".into()),
+            Value::Text("x\0y".into()),
+            Value::Int64(1),
+        ],
+        [
+            Value::Int64(1),
+            Value::Text("plain".into()),
+            Value::Text("x".into()),
+            Value::Int64(1),
+        ],
+        [
+            Value::Int64(2),
+            Value::Text("n".into()),
+            Value::Null,
+            Value::Int64(1),
+        ],
+        [
+            Value::Int64(3),
+            Value::Text("\0".into()),
+            Value::Text("\0".into()),
+            Value::Null,
+        ],
+    ];
+    for row in &rows {
+        s.execute_prepared(&mut insert, row).unwrap();
+    }
+    let all = |s: &mut Session<'_>, sql: &str| sorted(s.execute(sql, &[]).unwrap());
+    let covered = all(&mut s, "SELECT g, k, v FROM m WHERE v >= ''");
+    assert_eq!(
+        covered,
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Text("a\0b".into()),
+                Value::Text("x\0y".into())
+            ],
+            vec![
+                Value::Int64(1),
+                Value::Text("plain".into()),
+                Value::Text("x".into())
+            ],
+            vec![
+                Value::Int64(3),
+                Value::Text("\0".into()),
+                Value::Text("\0".into())
+            ],
+        ]
+    );
+    let by_w = all(&mut s, "SELECT g, k, v FROM m WHERE w = 1");
+    assert_eq!(by_w.len(), 3);
+    assert!(by_w.contains(&vec![Value::Int64(2), Value::Text("n".into()), Value::Null]));
+
+    // Inside a transaction, covering reads see the transaction's own writes and deletes.
+    run(&mut s, "BEGIN");
+    run(&mut s, "INSERT INTO m VALUES (9, 'new', 'x', 5)");
+    run(&mut s, "DELETE FROM m WHERE g = 1 AND k = 'plain'");
+    let inside = all(&mut s, "SELECT g, k FROM m WHERE v = 'x'");
+    assert_eq!(
+        inside,
+        vec![vec![Value::Int64(9), Value::Text("new".into())]]
+    );
+    // A second session's snapshot does not see the uncommitted changes.
+    let mut other = Session::new(&db);
+    let outside = all(&mut other, "SELECT g, k FROM m WHERE v = 'x'");
+    assert_eq!(
+        outside,
+        vec![vec![Value::Int64(1), Value::Text("plain".into())]]
+    );
+    run(&mut s, "ROLLBACK");
+    assert_eq!(all(&mut s, "SELECT g, k FROM m WHERE v = 'x'"), outside);
+
+    // The borrowed visitor goes through the same covering path.
+    let mut stmt = s.prepare("SELECT k, v FROM m WHERE v >= $1").unwrap();
+    let mut seen = Vec::new();
+    s.visit_prepared_ref(
+        &mut stmt,
+        &[Value::Text(String::new())],
+        usize::MAX,
+        |_, row| {
+            seen.push(format!("{row:?}"));
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    assert_eq!(seen.len(), 3);
 }

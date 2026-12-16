@@ -647,6 +647,45 @@ impl IndexCursor<'_> {
         }))
     }
 
+    /// Index-only (covering) step: offers the next entry to `covered` without reading its row.
+    /// When `covered` returns `Ok(None)`, for example because a component it needs is
+    /// [`Component::Escaped`](super::Component::Escaped), the row is read from the same snapshot
+    /// and passed to `with_row` instead. `state` is shared by both callbacks.
+    ///
+    /// An entry without a visible row means the index and table disagree, reported as
+    /// `Corrupt`.
+    pub fn next_covered<S, T>(
+        &mut self,
+        state: &mut S,
+        covered: impl FnOnce(&mut S, &IndexEntry<'_>) -> Result<Option<T>>,
+        with_row: impl FnOnce(&mut S, &IndexEntry<'_>, RowRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some((key, value)) = self.cursor.next_entry()? else {
+            return Ok(None);
+        };
+        let definition = self.table.layout.definition();
+        let primary = index::primary(self.index, definition, key, value)?;
+        let entry = IndexEntry {
+            key,
+            primary,
+            index: self.index,
+            table: self.table,
+        };
+        if let Some(done) = covered(state, &entry)? {
+            return Ok(Some(done));
+        }
+        self.row_key.truncate(NAMESPACE_LEN);
+        self.row_key.extend_from_slice(primary);
+        let layout = &self.table.layout;
+        let row_key = &self.row_key;
+        self.transaction
+            .with_value(row_key, |bytes| {
+                with_row(state, &entry, layout.decode(row_key, bytes)?)
+            })?
+            .ok_or(Error::Corrupt("index entry without a row"))?
+            .map(Some)
+    }
+
     /// Reads the next entry's row from the same snapshot and passes both to `visit`.
     ///
     /// An entry without a visible row means the index and table disagree, reported as

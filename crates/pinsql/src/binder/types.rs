@@ -405,6 +405,24 @@ pub enum BoundExprKind {
     Widen(Box<BoundExpr>),
 }
 
+impl BoundExpr {
+    /// Calls `visit` with the position of every column the expression reads.
+    pub fn visit_columns(&self, visit: &mut impl FnMut(usize)) {
+        match &self.kind {
+            BoundExprKind::Literal(_) | BoundExprKind::Parameter(_) => {}
+            BoundExprKind::Column(position) => visit(*position),
+            BoundExprKind::Not(operand)
+            | BoundExprKind::Negate(operand)
+            | BoundExprKind::Widen(operand)
+            | BoundExprKind::IsNull { operand, .. } => operand.visit_columns(visit),
+            BoundExprKind::Binary { left, right, .. } => {
+                left.visit_columns(visit);
+                right.visit_columns(visit);
+            }
+        }
+    }
+}
+
 /// The inferred type of one parameter slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParameterSlot {

@@ -299,6 +299,7 @@ fn secondary(index: &BoundIndex, found: &[Option<Comparison>]) -> Option<Candida
         equal,
         lower: side(lower),
         upper: side(upper),
+        covering: false,
     };
     let rank = Rank {
         single_row: access.is_unique_lookup(),

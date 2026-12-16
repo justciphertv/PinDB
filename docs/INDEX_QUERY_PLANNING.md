@@ -87,6 +87,25 @@ ordering semantics are designed.
 * Without `ORDER BY` (not in the dialect), rows come back in the order of the access path:
   index order for index paths. See SQL_DIALECT.md.
 
+## Covering scans
+
+A `SELECT` through an index is *covering* when every column it projects or filters on is an
+index column or a primary-key column. A covering scan answers from the index entries alone and
+does not read the table row, which removes one row lookup per entry (and, when the table does
+not fit in the page cache, one page miss per entry).
+
+* The planner marks the access path covering after choosing it; covering never changes which
+  path is chosen. `EXPLAIN` appends ` covering` to the scan line.
+* Values are decoded from the entry's index components and primary-key suffix (or, for a unique
+  entry without NULLs, its stored primary key) and passed to the row pipeline borrowed, exactly
+  like row values.
+* TEXT and BLOB components containing a NUL byte are stored escaped in the index key. An entry
+  with an escaped component reads its row from the same snapshot instead, so results are
+  identical either way.
+* Write transactions get covering scans too: `WriteTable::index_range` pages already merge the
+  transaction's own writes.
+* `UPDATE` and `DELETE` never use covering scans, because they need the whole row.
+
 ## EXPLAIN
 
 `EXPLAIN` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE` returns one TEXT column, `plan`,
@@ -98,7 +117,7 @@ EXPLAIN SELECT id FROM accounts WHERE balance > 10 AND balance <= $1 AND id <> 2
 Limit count=5
   Project [id]
     Filter (id <> 2)
-      Scan public.accounts Index by_balance [] balance>10 balance<=$1
+      Scan public.accounts Index by_balance [] balance>10 balance<=$1 covering
 ```
 
 Scan lines name the path:
@@ -111,6 +130,7 @@ Scan lines name the path:
 | `Range lower>=[...] upper<[...]` | a primary-key range |
 | `UniqueIndex name [c: v]` | a unique index; one row when every column is listed |
 | `Index name [c: v] next>=x next<y` | equalities on the index prefix, then an optional range on the next column |
+| `... covering` | index path answered from index entries without reading rows |
 
 A `Filter` line holds the residual predicates. A prepared `EXPLAIN` is replanned whenever the
 plan it shows could change, indexes included, and inside a transaction it shows the plan as

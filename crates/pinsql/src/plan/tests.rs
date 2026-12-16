@@ -1104,6 +1104,7 @@ fn selected_by(rows: &[Vec<Value>], access: &AccessPath, params: &[Value]) -> Ve
             equal,
             lower,
             upper,
+            ..
         } => {
             // Equality and bounds never match NULL: neither a NULL argument nor a NULL column.
             let Some(equal) = key_values(equal, params) else {
@@ -1271,6 +1272,8 @@ fn access_text(c: &mut MemoryCatalog, sql: &str) -> String {
         .find(|line| line.trim_start().starts_with("Scan "))
         .unwrap_or_else(|| panic!("no scan in {plan:?}"))
         .trim()
+        // These tests check path choice; covering is tested in tests/index_query.rs.
+        .trim_end_matches(" covering")
         .to_owned()
 }
 

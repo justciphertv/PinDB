@@ -341,6 +341,7 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
             equal,
             lower,
             upper,
+            covering,
         } => {
             // A NULL in the equality prefix or in a bound matches no rows.
             let Some(equal) = key_values(equal, params)? else {
@@ -359,6 +360,7 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
                 refs.as_slice(),
                 value_bound(lower.as_ref()),
                 value_bound(upper.as_ref()),
+                *covering,
                 visit,
             )?;
         }

@@ -130,6 +130,10 @@ pub enum AccessPath {
         equal: Vec<BoundExpr>,
         lower: Option<IndexBound>,
         upper: Option<IndexBound>,
+        /// Set only for SELECT, when every column the statement reads (projection and residual
+        /// predicates) is an index column or a primary-key column. Values then come from the
+        /// index entry and the row is read only for entries the index cannot reproduce exactly.
+        covering: bool,
     },
     /// Every row of the table.
     FullScan,
@@ -146,6 +150,7 @@ impl AccessPath {
                 equal,
                 lower: None,
                 upper: None,
+                ..
             } => index.unique && equal.len() == index.columns.len(),
             _ => false,
         }
@@ -231,6 +236,7 @@ fn plan_select(select: BoundSelect) -> PlanNode {
         offset,
     } = select;
     let mut node = scan_with_filter(table, filter);
+    mark_covering(&mut node, &projection);
     node = PlanNode::Project {
         input: Box::new(node),
         columns: projection,
@@ -264,6 +270,37 @@ fn plan_delete(delete: BoundDelete) -> PlanNode {
         input: Box::new(scan_with_filter(table.clone(), filter)),
         table,
     }
+}
+
+/// Marks a SELECT's index path as covering when the index entry holds every column the
+/// statement reads: the projection and the residual predicates. Index entries store the index
+/// columns and the primary key, so those are the columns available without the row.
+fn mark_covering(node: &mut PlanNode, projection: &[BoundProjection]) {
+    let (scan, predicates) = match node {
+        PlanNode::Filter { input, predicates } => (input.as_mut(), predicates.as_slice()),
+        scan => (scan, &[][..]),
+    };
+    let PlanNode::Scan {
+        table,
+        access: AccessPath::Index {
+            index, covering, ..
+        },
+    } = scan
+    else {
+        return;
+    };
+    let available = |position: usize| {
+        index.columns.contains(&position) || table.primary_key.contains(&position)
+    };
+    let mut all = true;
+    for expr in projection
+        .iter()
+        .map(|column| &column.expr)
+        .chain(predicates)
+    {
+        expr.visit_columns(&mut |position| all &= available(position));
+    }
+    *covering = all;
 }
 
 /// The row source for a table with an optional WHERE clause.

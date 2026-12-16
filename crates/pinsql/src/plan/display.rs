@@ -230,6 +230,7 @@ fn access_path(access: &AccessPath, table: &BoundTableRef) -> String {
             equal,
             lower,
             upper,
+            covering,
         } => {
             let mut text = format!(
                 "{} {} {}",
@@ -252,6 +253,9 @@ fn access_path(access: &AccessPath, table: &BoundTableRef) -> String {
                     };
                     let _ = write!(text, " {next}{op}{}", expression(value, Some(table)));
                 }
+            }
+            if *covering {
+                text.push_str(" covering");
             }
             text
         }

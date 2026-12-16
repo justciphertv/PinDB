@@ -7,7 +7,7 @@
 use std::ops::{Bound, ControlFlow};
 
 use pincore::relational::{
-    IndexId, RelationalRead, RelationalWrite, RowRef, Table, Value, ValueRef,
+    Component, IndexEntry, IndexId, RelationalRead, RelationalWrite, RowRef, Table, Value, ValueRef,
 };
 
 use crate::binder::{BoundIndex, BoundTableRef};
@@ -39,6 +39,10 @@ pub(crate) trait Store {
 
     /// Visits the rows of a ready secondary index, in index order, until the consumer stops or
     /// runs out of rows. `equal`, `lower` and `upper` follow `pincore`'s `scan_index`.
+    ///
+    /// With `covering`, the consumer reads only index and primary-key columns, so a store may
+    /// pass [`ScanRow::Covered`] rows built from the index entries instead of reading each row.
+    #[allow(clippy::too_many_arguments)]
     fn visit_index(
         &mut self,
         table: &BoundTableRef,
@@ -46,6 +50,7 @@ pub(crate) trait Store {
         equal: &[ValueRef<'_>],
         lower: Bound<ValueRef<'_>>,
         upper: Bound<ValueRef<'_>>,
+        covering: bool,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()>;
 }
@@ -72,6 +77,13 @@ fn index_id(descriptor: &Table, index: &BoundIndex) -> Result<IndexId> {
 pub(super) enum ScanRow<'row> {
     Borrowed(RowRef<'row>),
     Owned(Vec<Value>),
+    /// The columns of a covering index entry. `slots[position]` is the index into `values` of
+    /// table column `position`, or `None` for a column the entry does not hold; the planner
+    /// only chooses a covering scan when the statement reads no such column.
+    Covered {
+        slots: &'row [Option<usize>],
+        values: &'row [ValueRef<'row>],
+    },
 }
 
 impl ScanRow<'_> {
@@ -79,6 +91,13 @@ impl ScanRow<'_> {
         match self {
             Self::Borrowed(row) => Ok(Some(row.get(position)?)),
             Self::Owned(values) => Ok(values.get(position).map(Value::as_ref)),
+            Self::Covered { slots, values } => match slots.get(position) {
+                Some(Some(slot)) => Ok(Some(values[*slot])),
+                _ => Err(Error::new(
+                    ErrorKind::Engine,
+                    format!("column {position} is not in the covering index"),
+                )),
+            },
         }
     }
 
@@ -86,8 +105,50 @@ impl ScanRow<'_> {
         match self {
             Self::Borrowed(row) => Ok(row.to_owned()?),
             Self::Owned(values) => Ok(values),
+            Self::Covered { .. } => Err(Error::new(
+                ErrorKind::Engine,
+                "a covering scan row has no whole row",
+            )),
         }
     }
+}
+
+/// Values of a covering index entry held without a heap allocation.
+const INLINE_COVERED: usize = 8;
+
+/// Where each table column sits in a covering entry: index columns first, then primary-key
+/// columns not already in the index. See [`ScanRow::Covered`].
+fn covered_slots(table: &BoundTableRef, index: &BoundIndex) -> Vec<Option<usize>> {
+    let mut slots = vec![None; table.columns.len()];
+    for (slot, &position) in index
+        .columns
+        .iter()
+        .chain(table.primary_key.iter())
+        .enumerate()
+    {
+        if let Some(entry) = slots.get_mut(position) {
+            entry.get_or_insert(slot);
+        }
+    }
+    slots
+}
+
+/// Decodes every component of `entry`: index columns, then primary-key columns. `None` when a
+/// component is escaped TEXT or BLOB, which only the row holds verbatim.
+fn entry_values<'e>(
+    entry: &IndexEntry<'e>,
+    width: usize,
+) -> pincore::relational::Result<Option<Tuple<ValueRef<'e>, INLINE_COVERED>>> {
+    let mut values = Tuple::filled(width, || ValueRef::Null);
+    let components = entry.components().chain(entry.primary_components());
+    for (slot, component) in values.as_mut_slice().iter_mut().zip(components) {
+        *slot = match component? {
+            Component::Null => ValueRef::Null,
+            Component::Value(value) => value,
+            Component::Escaped => return Ok(None),
+        };
+    }
+    Ok(Some(values))
 }
 
 pub(crate) fn refs(values: &[Value]) -> Vec<ValueRef<'_>> {
@@ -191,6 +252,7 @@ impl Store for RelationalRead {
         equal: &[ValueRef<'_>],
         lower: Bound<ValueRef<'_>>,
         upper: Bound<ValueRef<'_>>,
+        covering: bool,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
         let handle = self.open_table(&table.schema, &table.name)?;
@@ -198,8 +260,31 @@ impl Store for RelationalRead {
         let Some(mut cursor) = handle.scan_index(id, equal, lower, upper)? else {
             return Ok(());
         };
-        // The row is borrowed from the snapshot for the duration of the callback only.
-        while let Some(step) = cursor.next_row(|_, row| Ok(visit(ScanRow::Borrowed(row))))? {
+        if !covering {
+            // The row is borrowed from the snapshot for the duration of the callback only.
+            while let Some(step) = cursor.next_row(|_, row| Ok(visit(ScanRow::Borrowed(row))))? {
+                if step?.is_break() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        // Covering: values come from the entry. An entry with an escaped component falls back
+        // to its row, read from the same snapshot.
+        let slots = covered_slots(table, index);
+        let width = index.columns.len() + table.primary_key.len();
+        while let Some(step) = cursor.next_covered(
+            visit,
+            |visit, entry| {
+                Ok(entry_values(entry, width)?.map(|values| {
+                    visit(ScanRow::Covered {
+                        slots: &slots,
+                        values: values.as_slice(),
+                    })
+                }))
+            },
+            |visit, _, row| Ok(visit(ScanRow::Borrowed(row))),
+        )? {
             if step?.is_break() {
                 break;
             }
@@ -257,10 +342,13 @@ impl Store for RelationalWrite<'_> {
         equal: &[ValueRef<'_>],
         lower: Bound<ValueRef<'_>>,
         upper: Bound<ValueRef<'_>>,
+        covering: bool,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
         // Pages of merged rows, including this transaction's own changes. Each page resumes
-        // after the last index entry it returned.
+        // after the last index entry it returned. The pages hold whole rows, so `covering`
+        // changes nothing here.
+        let _ = covering;
         let page_limit = WRITE_PAGE.min(self.range_page_limit());
         let mut after: Option<Vec<u8>> = None;
         loop {
