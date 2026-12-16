@@ -1,0 +1,2 @@
+statements=5000 mismatches=0
+sqlite kinds: ddl=473, delete=379, error:constraint=187, error:no_table=806, insert=652, select=819, tx=1100, update=584

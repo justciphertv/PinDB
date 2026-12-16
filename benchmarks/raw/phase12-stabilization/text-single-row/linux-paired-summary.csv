@@ -1,0 +1,11 @@
+metric,build,n,median_base,median_build,mean_diff_%,ci95_low_%,ci95_high_%,build_slower_rounds
+counted_exec_ns,ae8674c,15,2671.3,2659.2,+0.71,-5.70,+7.11,7/15
+counted_exec_ns,cache,15,2671.3,2512.9,-3.39,-11.75,+4.96,5/15
+counted_allocs,ae8674c,15,9.6,9.6,+0.00,+0.00,+0.00,0/15
+counted_allocs,cache,15,9.6,9.6,+0.00,+0.00,+0.00,0/15
+uncounted_p50_ns,ae8674c,15,1641.0,1669.0,+5.51,-3.40,+14.42,7/15
+uncounted_p50_ns,cache,15,1641.0,1550.0,+0.01,-9.32,+9.33,7/15
+uncounted_p99_ns,ae8674c,15,2791.0,2739.0,+2.72,-6.87,+12.31,8/15
+uncounted_p99_ns,cache,15,2791.0,2710.0,-0.78,-9.88,+8.33,7/15
+uncounted_ops_per_s,ae8674c,15,553204.0,543878.0,-3.10,-10.02,+3.82,8/15
+uncounted_ops_per_s,cache,15,553204.0,578850.0,+1.91,-6.19,+10.00,7/15

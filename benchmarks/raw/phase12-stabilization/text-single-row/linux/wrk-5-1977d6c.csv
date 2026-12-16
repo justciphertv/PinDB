@@ -1,0 +1,2 @@
+table,rows,workers,ops,ops_per_s,rows_per_s,p50_ns,p95_ns,p99_ns,cpu_ns_per_op,minflt_per_op,peak_rss_kib,retained_max
+texts,1,1,949165,632777,632777,1410,2020,2380,1917,0.01,43512,0

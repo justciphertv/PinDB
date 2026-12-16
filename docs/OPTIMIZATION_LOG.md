@@ -117,3 +117,22 @@ Stopped: single-barrier designs A and B cannot keep lost-tail detection. Rejecte
 measurement: a mirrored two-file commit (parallel flushes do not overlap on NTFS; no gain over
 the direct journal). Kept: two-flush default; `windows-direct-journal` stays opt-in.
 [Unified commit WAL research](research/UNIFIED_COMMIT_WAL.md#phase-12h-single-flush-qualification-2026-12-15)
+
+## Phase 12 stabilization
+
+| Change | Evidence |
+| --- | --- |
+| Bounded result-chunk cache: up to four emptied 125 KiB chunks per thread, 512 KiB per thread and 16 MiB per process by allocation capacity, configurable and disableable through `Limits`, `trim_result_cache()` | Linux one-thread results of 10,000–100,000 rows that 12G made 16–54% slower than the original layout are now 5–24% faster than it; cache off restores 12G behavior within noise; point reads unchanged |
+| `pinprofile workers`: 1–64 concurrent sessions, p50/p95/p99, CPU, minor faults, peak RSS and retained cache bytes per cell; `results` reports retained cache bytes and RSS | Windows and Linux matrices, one million rows on Linux |
+| `Node::search` compares keys eight bytes at a time instead of calling `memcmp` per probe | Paired: point lookups −8% to −9%, range setup −8%, borrowed 32-row range −4.9% |
+| Range cursors take ownership of the encoded upper bound | One allocation fewer per range scan; about −50 ns on setup |
+| `tokenize` reserves about one token per three source bytes | Tokenize −33% (Windows) / −35% (Linux); parser allocations 12 → 10 |
+| `pinpower` durability harness: deterministic transactions, independent acknowledgment ledger (file or TCP), WAL/journal and page validation, repeated recovery, process-kill cycles | 8 buffered and 6 direct-journal kill cycles on Windows and 20 on Linux passed; detects an injected lost acknowledgment |
+
+Rejected or not pursued: binary search over reserved words (parse +12.7%); inline small-string
+identifiers and boxed binary-expression pairs in the public AST (about 2% of an unprepared
+read, about 120 call sites); a database-scoped or hybrid chunk pool (per-chunk synchronization
+without a measured need); holding the snapshot history lock across descent and cross-statement
+leaf hints (correctness cost under concurrent writers and page reuse). The 12% single-row TEXT
+difference reported after 12G was not reproducible in fifteen paired rounds on either platform.
+[Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Query memory](QUERY_MEMORY.md#result-chunk-cache-phase-12-stabilization)

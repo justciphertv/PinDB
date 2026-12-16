@@ -273,6 +273,89 @@ first-row latency) is in [query memory](QUERY_MEMORY.md#result-layout-phase-12g)
 [sql-contiguous-rows](../benchmarks/raw/sql-contiguous-rows/). The dialect has no aggregates or
 joins, so those rows of the Phase 12G benchmark plan could not be measured.
 
+## Phase 12 stabilization (2026-12-16)
+
+**Regression check.** `sqlbench` at `ff45346` against the stabilization build (result-chunk
+cache, owned range upper bound, pre-sized token vector), Windows NVMe, three alternating
+rounds, median ns/op. Nothing moved outside run-to-run noise; point reads did not regress.
+Raw data: [sqlbench-ab](../benchmarks/raw/phase12-stabilization/sqlbench-ab/).
+
+| Workload | Path | `ff45346` | Stabilization |
+|---|---|---:|---:|
+| point_read | sql_prepared | 1,594 | 1,619 (+1.5%) |
+| point_read | sql_unprepared | 5,393 | 5,340 (-1.0%) |
+| point_read | relational_typed | 1,266 | 1,302 (+2.9%) |
+| range_read (32 rows) | sql_prepared | 8,264 | 8,302 (+0.5%) |
+| range_read (32 rows) | sql_visit_ref | 5,169 | 5,039 (-2.5%) |
+| update_one | sql_prepared | 1,447,610 | 1,479,880 (+2.2%) |
+
+**Single-row TEXT query (Phase 12G follow-up).** One profiler run had shown the 12G build about
+12% slower on `SELECT * FROM texts WHERE id = ?`. Fifteen paired rounds per platform, with the
+build order reversed every other round, compared `1977d6c`, `ae8674c` (12G) and the
+stabilization build, both with the counting allocator (`pinprofile results`) and without it
+(`pinprofile workers`, one worker). Mean paired difference against `1977d6c`, with a 95%
+confidence interval:
+
+| Platform | Build | Counted call | Uncounted p50 | Uncounted ops/s | Allocations |
+|---|---|---:|---:|---:|---:|
+| Windows | 12G | +1.6% [-1.8, +4.9] | -0.2% [-3.6, +3.3] | +1.8% [-2.5, +6.0] | 9.6 = 9.6 |
+| Windows | stabilization | +1.7% [-2.4, +5.8] | -2.1% [-5.2, +1.1] | +3.5% [-1.4, +8.3] | 9.6 = 9.6 |
+| Linux VM | 12G | +0.7% [-5.7, +7.1] | +5.5% [-3.4, +14.4] | -3.1% [-10.0, +3.8] | 9.6 = 9.6 |
+| Linux VM | stabilization | -3.4% [-11.8, +5.0] | +0.0% [-9.3, +9.3] | +1.9% [-6.2, +10.0] | 9.6 = 9.6 |
+
+Every interval includes zero, the slower build wins about half of the rounds, and allocation
+counts are identical. The 12% figure was one unpaired run; the difference is within normal
+variability, and the point fast path's only 12G change (adopting the row vector as the result's
+first chunk) adds no work. Raw data:
+[text-single-row](../benchmarks/raw/phase12-stabilization/text-single-row/).
+
+**Range start-up (B+ tree).** New `pinprofile rows` stages split the fixed cost of a 32-row
+range (Windows NVMe, warm pool, ns/op): read snapshot 134; snapshot plus root-to-leaf descent and
+leaf search (`raw_get`) 678; `begin_read` plus `open_table` 533; typed point lookup 1,136; typed
+scan up to its first row 1,400 of the 5,698 ns borrowed 32-row visit (about 24%, as the earlier
+profile found). A Linux `perf` profile of `raw_get` put 26% in `Node::search` (binary search),
+7% in slot decoding, about 10% in unresolved libc code consistent with `memcmp`, 15% in node-cache and snapshot page resolution and
+7% in snapshot pin entry and exit. Two changes were kept:
+
+* `Node::search` compares keys eight bytes at a time as big-endian integers (the same order as
+  their bytes) instead of calling `memcmp` per probe. Paired, five rounds each, Windows:
+  raw point lookup −8.9% (641 → 591 ns), typed point lookup −8.1%, typed scan setup −8.0%,
+  borrowed 32-row visit −4.9%; every round improved. A test checks the comparison against byte
+  order on generated keys with long shared prefixes.
+* `ReadTable::scan` moves its encoded upper bound into the B+ tree cursor instead of copying it:
+  one allocation fewer per range (3 → 2), about −50 ns on scan setup, not measurable on the
+  32-row visit.
+
+Not changed: holding the snapshot's history lock across the descent (it would delay commit
+publication), caching a leaf hint across statements (a freed and reused page would need version
+checks in every snapshot), and node-cache locking, which is shared with point reads and already
+uncontended. Raw data: [range-start](../benchmarks/raw/phase12-stabilization/range-start/) ·
+[profiles](../benchmarks/raw/phase12-stabilization/linux-profiles/).
+
+**Unprepared frontend.** `pinsql::tokenize` now reserves about one token per three source bytes
+(capped at 1,024) instead of growing from four. `pinprofile frontend` on `SELECT id, name,
+balance FROM accounts WHERE id = 42`:
+
+| Stage | Before | After |
+|---|---:|---:|
+| tokenize, Windows | 695 ns, 3 allocations | 465 ns, 1 |
+| tokenize, Linux VM | 602 ns, 3 | 393 ns, 1 |
+| parse (tokenize + AST), Windows | 1,639 ns, 12 | 1,638 ns, 10 |
+| parse, Linux VM | 1,290 ns, 12 | 1,042 ns, 10 |
+
+(The harness's own SQL string adds one allocation to every row above; it is excluded here.)
+The remaining ten parser allocations are the token vector, the select-list vector, five
+identifier `String`s and two `Box<Expr>` for the comparison. Removing the identifier and box
+allocations would need inline small-string storage and a different binary-expression shape in
+the public AST (`Ident::name`, `Expr::Binary`), about 120 call sites, for an estimated 100–150 ns
+(about 2% of an unprepared point read). That was judged marginal and not done; the 5–8
+allocation target was therefore not reached.
+
+A `perf` profile of `parse` showed 13% in `Keyword::from_ident`, which matches the upper-cased
+word against the reserved words with one `match`. A binary search over a sorted keyword table
+made `parse` 12.7% slower (paired, five rounds), so the existing `match` stays. It was
+reverted.
+
 ## What these numbers do not show
 
 - **Device.** The update rows measure a durable commit on a USB hard drive. They say nothing about

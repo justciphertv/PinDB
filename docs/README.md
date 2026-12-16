@@ -99,6 +99,7 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 
 ### Latest updates
 
+- **Phase 12 complete.** Prepared point reads went from 3.26 to **1.62 µs** (SQLite 3.95 µs) and prepared 32-row ranges from 19.7 to **8.30 µs** on Windows NVMe. A bounded result-chunk cache recovered the Phase 12G Linux large-result regression, and a `pinpower` harness prepares physical power-loss qualification, which has not been run yet. [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Physical durability testing](PHYSICAL_DURABILITY_TESTING.md)
 - **One-flush commits qualified (Phase 12H).** The opt-in Windows direct journal cut NVMe durable updates from **1.54 to 0.90 ms** and raised 32-writer throughput from 5,941 to **9,273 tx/s**, without a format change. The USB hard drive was found to acknowledge write-through writes before persisting them, which narrows lost-tail detection in that mode. The two-flush default is unchanged. [Analysis](research/UNIFIED_COMMIT_WAL.md#phase-12h-single-flush-qualification-2026-12-15)
 - **Contiguous SQL results (Phase 12G).** Materialized `SELECT` rows are now packed into contiguous chunks instead of one vector per row. Prepared 32-row ranges fell from **10.60 to 9.04 µs** on Windows NVMe and from 8.38 to 7.97 µs on Linux; a 1,024-row result makes **17 allocations instead of 1,040**. On Linux with default glibc settings, results of roughly 10,000 rows or more on some table shapes are slower; see [query memory](QUERY_MEMORY.md#result-layout-phase-12g).
 - **Faster small-table lookups.** Tables with a single INT64 primary key now encode borrowed lookup keys in a stack buffer. Typed lookups at 16,384 rows rose **15.9%**, from 1.94 million/s to **2.25 million/s**. The one-million-row change (+2.1%) was within run-to-run noise.
@@ -199,6 +200,8 @@ After the Phase 10 audit, the default Windows suite passed **228 tests**: 204 co
 
 Phase 11 passed **532 default tests** and **533 all-features tests**. Five SQL stages were fuzzed for ten minutes, and 15,000 generated statements matched SQLite within the shared subset. [Phase 11 report](PHASE11_REPORT.md) · [Fuzzing](FUZZING.md)
 
+Phase 12 passed **562 default**, **563 all-features** and **563 direct-journal** tests and six doctests on Windows, and **560** tests in each configuration on a Linux VM. Fifteen fuzz targets ran on Linux with no findings, 15,000 generated statements matched SQLite, and `pinpower` process-kill cycles recovered every acknowledged commit (Windows 14 cycles, Linux 20). [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md#10-verification)
+
 The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 10 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
 
 ## Development status
@@ -223,6 +226,7 @@ PinDB is in active development. The storage and native relational APIs are avail
 | [Storage efficiency analysis](STORAGE_EFFICIENCY_ANALYSIS.md) | Page occupancy, logical footprint, write amplification, and page-size experiments. |
 | [Buffer pool architecture](BUFFER_POOL_ARCHITECTURE.md) · [Hybrid WAL architecture](WAL_ARCHITECTURE.md) | Cache accounting, page loading, compact replay records, and compatibility. |
 | [Optimization history](OPTIMIZATION_LOG.md) · [Architecture decisions](adr) | Implementation changes, trade-offs, and verification. |
+| [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Physical durability testing](PHYSICAL_DURABILITY_TESTING.md) | Phase 12 results, Phase 13 readiness, and the power-loss qualification procedure. |
 | [Development roadmap](pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
 | [Security disclosure](#security) | How to report a suspected vulnerability privately. |
 
@@ -237,7 +241,7 @@ PinDB is in active development. The storage and native relational APIs are avail
 | Transaction isolation | **Implemented for key-value, relational and SQL transactions.** Qualify snapshot isolation under sustained histories. |
 | Relational foundation | **Implemented and audited.** Native tables, typed data, and snapshot-visible schema changes. The [Phase 10 audit](PHASE10_AUDIT.md) found no critical issue; composite-key prefix scans, the raw-API catalog guard and recovery of an interrupted `create` (`open_completing_bootstrap`) are now in place. |
 | SQL execution and query optimization | **Implemented for the Phase 11 subset.** The current planner uses primary-key rules. Broader SQL operators and query optimization are future work. |
-| Production qualification | **Unverified.** Physical power-loss testing and Linux and macOS runtime suites remain open. Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
+| Production qualification | **Unverified.** Physical power-loss testing (procedure and `pinpower` harness ready, not yet run) and a macOS runtime suite remain open; the Linux suite runs on a VM. Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
 | Developer ecosystem | **Planned.** Stabilize the native API and develop tooling and language bindings. |
 
 ## Security

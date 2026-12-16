@@ -448,3 +448,23 @@ two flushes and the direct journal stays opt-in. [Analysis and recommendation](r
 Verification on Windows: fmt and Clippy with warnings denied clean; 555 default, 556
 all-features and 556 direct-journal tests and 6 doctests passed. Linux (boxd VM): 553 tests in
 each configuration and 6 doctests passed; fmt and Clippy clean.
+
+## Phase 12 stabilization
+
+A bounded per-thread result-chunk cache (512 KiB per thread, 16 MiB per process, configurable
+in `Limits`) recovers the Phase 12G Linux regression: single-threaded results of 10,000–100,000
+rows that 12G made 16–54% slower than the original layout are now 5–24% faster than it, and
+turning the cache off restores 12G behavior. Chunked key comparison in `Node::search` made point
+lookups 8–9% and range setup 8% faster; the token vector is pre-sized (tokenize −33%). The
+single-row TEXT difference reported after 12G did not reproduce in fifteen paired rounds per
+platform. `sqlbench` against `ff45346` showed no change outside noise (prepared point read
+1,594 → 1,619 ns). On glibc the cache keeps resident memory near the largest result's footprint
+after large queries, as the pre-12G layout did. A new `pinpower` harness prepares physical
+power-loss qualification; only process-kill cycles have run (Windows 14, Linux 20, all PASS).
+[Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Raw data](../benchmarks/raw/phase12-stabilization/)
+
+Verification on Windows: fmt and Clippy with warnings denied clean; 562 default, 563
+all-features and 563 direct-journal tests and 6 doctests passed; 15,000 SQLite differential
+statements matched. Linux (boxd VM): 560 tests in each configuration and 6 doctests passed; fmt
+and Clippy clean; 15 fuzz targets ran with no findings.
+
