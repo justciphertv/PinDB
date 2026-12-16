@@ -1,0 +1,9 @@
+stage,ns_per_op,p50_ns,allocs_per_op,alloc_bytes_per_op
+format,96.9,60,1.0,100
+tokenize,602.4,530,4.0,772
+parse,1289.6,1170,13.0,2059
+begin_read,1338.5,1250,13.0,2059
+bind,2519.2,2250,25.0,2820
+prepare,3003.7,2740,37.0,3656
+execute,5223.5,4440,44.0,3930
+prepared,1521.4,1410,7.0,274

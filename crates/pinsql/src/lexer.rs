@@ -66,7 +66,16 @@ pub enum TokenKind {
 ///
 /// Returns the first error encountered. Use [`Lexer`] to keep the tokens before an error.
 pub fn tokenize(source: &str, limits: &Limits) -> Result<Vec<Token>> {
-    Lexer::new(source, limits)?.collect()
+    let lexer = Lexer::new(source, limits)?;
+    // About one token per three source bytes holds typical statements in one allocation
+    // (collecting from a fallible iterator would start at four and grow). The cap keeps a large
+    // source from reserving far ahead of its actual token count.
+    let estimate = (source.len() / 3 + 1).min(limits.max_tokens).min(1_024);
+    let mut tokens = Vec::with_capacity(estimate);
+    for token in lexer {
+        tokens.push(token?);
+    }
+    Ok(tokens)
 }
 
 /// Like [`tokenize`], but validates UTF-8 first. An invalid byte gives [`ErrorKind::InvalidUtf8`]
