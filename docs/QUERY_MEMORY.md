@@ -97,19 +97,108 @@ slower for wide 10,000–100,000-row results, with up to 1.5× peak memory. 8,19
 (256 KiB) were fastest on Windows but cross glibc's 128 KiB mmap threshold: equal-size chunks
 are then mapped and unmapped for every result. 4,000 values stay below it.
 
-**glibc caveat.** On Linux with default malloc settings, results of roughly 10,000 rows or more
-can be slower than the old layout (blobs 10,000 rows +36%, wide 10,000 +35%, nullable 100,000
-+12% in the final run). When such a result is dropped, glibc coalesces the freed chunks at the
-top of the heap and returns them to the OS; the next query faults the pages back in. Small
-per-row blocks stayed in glibc's caches and avoided this. With `MALLOC_TRIM_THRESHOLD_` and
-`MALLOC_MMAP_THRESHOLD_` raised, the chunked layout was faster than the old one in every
-measured case (-9% to -28%). Applications that repeatedly materialize large results on glibc can
-set those tunables (or `GLIBC_TUNABLES=glibc.malloc.trim_threshold=…`), use another global
-allocator, or stream with `visit_prepared_ref`. The Windows heap did not show the effect.
+**glibc caveat (Phase 12G), now mitigated.** On Linux with default malloc settings, results of
+roughly 10,000 rows or more were slower than the old layout (blobs 10,000 rows +36%, wide 10,000
++35%, nullable 100,000 +12% in the 12G run). When such a result is dropped, glibc coalesces the
+freed chunks at the top of the heap and returns them to the OS; the next query faults the pages
+back in. The result-chunk cache below removes that regression on the measured workloads.
+
+## Result-chunk cache (Phase 12 stabilization)
+
+When a materialized result is dropped, its full chunks (exactly 4,000 slots, 125 KiB) are
+emptied and up to four of them stay on the dropping thread for the next result to reuse. Every
+`Value` in a chunk, with its TEXT or BLOB payload, is dropped before the chunk is kept, so a
+cached chunk holds no values, page guards, snapshots or database handles. Small results never
+touch the cache: their first chunk starts at four rows and only full chunks are cached.
+
+| Bound | Default | Setting |
+|---|---:|---|
+| Chunks per thread | 4 | [`MAX_THREAD_CHUNKS`], fixed |
+| Bytes per thread (allocation capacity) | 512 KiB | `Limits::result_cache_thread_bytes` |
+| Bytes per process (allocation capacity) | 16 MiB | `Limits::result_cache_process_bytes` |
+
+Either limit at zero (or below one chunk) disables the cache for results built by that session;
+those results never touch thread-local state. The bounds count allocation capacity, not
+logical result size. The process total is one atomic counter, updated once per cached or reused
+chunk, never per row. `pinsql::exec::trim_result_cache()` frees the calling thread's chunks at
+once and makes every other thread free its chunks on its next cache access;
+`result_cache_retained_bytes()` reports the process total. A thread's chunks are freed when the
+thread exits. `Limits::max_result_bytes` is unchanged: a reused chunk has exactly the capacity a
+new one would have.
+
+Thread-local storage was chosen over a database-scoped pool. A pool needs a lock or a lock-free
+queue on every chunk handoff and a reference from each result back to its database, so that
+results can be dropped after the session; a thread-local cache needs neither, and the atomic
+counter provides the process-wide bound. A hybrid (thread-local first, shared overflow) would
+retain more memory to help only threads that drop large results without building one. The
+evidence below did not show a case that needed it.
+
+Measured against `1977d6c` (one `Vec` per row), `ae8674c` (12G chunks, no cache), and the
+cache build with the cache on and off. Raw data and scripts:
+[phase12-stabilization](../benchmarks/raw/phase12-stabilization/).
+
+**Linux, one thread** (boxd VM, glibc, `pinprofile results`, call plus iteration plus drop,
+median of three alternating rounds, ns/op):
+
+| Result | Original | 12G | 12G + cache | Cache off |
+|---|---:|---:|---:|---:|
+| blobs, 10,000 rows | 2.40 M | 3.71 M (+54%) | 2.28 M (-5%) | 2.42 M |
+| wide, 10,000 rows | 4.94 M | 6.98 M (+41%) | 4.70 M (-5%) | 7.06 M |
+| narrow, 100,000 rows | 11.7 M | 13.6 M (+16%) | 10.7 M (-8%) | 13.3 M |
+| nullable, 100,000 rows | 16.1 M | 19.1 M (+19%) | 13.5 M (-16%) | 16.7 M |
+| blobs, 100,000 rows | 33.7 M | 39.7 M (+18%) | 25.7 M (-24%) | 40.3 M |
+| wide, 100,000 rows | 78.5 M | 71.8 M (-9%) | 48.7 M (-38%) | 71.6 M |
+
+Percentages compare with the original layout. Turning the cache off restores the 12G behavior
+within run-to-run noise (blobs 10,000 rows is the noisiest cell). Results of 1–1,024 rows do not
+use the cache and moved within noise (±10% on cells of 2–200 µs).
+
+**Linux, 1–64 workers** (`pinprofile workers`, each worker on its own session, 1 s per cell,
+two rounds). Worker threads use glibc's per-thread arenas, which did not show the 12G
+regression: the 12G layout was already 2–200% faster than the original at every result size
+from 10,000 rows up, because one allocation per row contends on the allocator. The cache added
+up to +61% on wide 100,000-row results (1–8 workers), +19–29% on blobs 10,000 rows (4–16
+workers) and +28–39% on texts 100,000 rows (16–32 workers). Some cells were lower than 12G
+(nullable 100,000 rows at 16–64 workers, −11% to −27%), but the same binary with the cache off
+was lower by a similar amount (−17% to −22%), so those differences are not caused by the cache.
+On this 4-vCPU VM the cache-off-versus-12G spread across all cells is about ±20%, which bounds
+what the multi-worker runs can resolve. With one million rows (narrow and nullable, 1–8
+workers), the cache was −10% to +25% against 12G and +8% to +250% against the original.
+
+**Windows NVMe.** The Windows heap did not show the 12G regression. The cache was neutral to
+positive on one thread (blobs 10,000 rows −19%, wide 10,000 rows −10% against 12G; other cells
+within noise). With 1–64 workers (one round, results of 1,024 rows or more) the 12G layout
+ranged from −14% to +247% against the original (mostly +25% to +247%); the cache moved cells by
+−19% to +71% against 12G and the same binary with the cache off by −22% to +69%, so this run
+cannot separate the cache from noise there.
+
+**Point reads.** Unchanged: single-row results bypass the cache. See the paired single-row
+analysis and the `sqlbench` check in [SQL benchmarks](SQL_BENCHMARKS.md#phase-12-stabilization-2026-12-16).
+
+**Retained memory.** The cache itself holds at most 512 KiB per thread and 16 MiB per process
+(measured maximum: 16,768,000 bytes with 64 workers, under the 16,777,216-byte bound). Peak
+resident memory with the cache was at or below the 12G build's, or within 3% of it, in every
+multi-worker cell but one (wide 100,000 rows, 8 workers: +12%). One effect is not visible in those numbers: on glibc, the speedup comes from a cached
+chunk near the top of the heap keeping glibc from returning the freed memory below it to the
+OS. Resident memory after large queries on one thread therefore stays near the largest
+result's footprint, as it did before 12G, instead of dropping:
+
+| After repeated queries (Linux, one thread) | Original | 12G + cache | Cache off |
+|---|---:|---:|---:|
+| narrow, 100,000 rows | 58.3 MB | 54.3 MB | 48.2 MB |
+| wide, 100,000 rows | 117.9 MB | 114.9 MB | 65.3 MB |
+| blobs, 100,000 rows | 158.6 MB | 154.9 MB | 154.9 MB |
+
+That memory is bounded by the largest result the thread built (itself bounded by
+`max_result_bytes`) and is reused by the next result, but it is held by the allocator, not by
+the cache, so the cache's byte limits do not count it. Applications that need resident memory
+to fall after large queries can set the cache limits to zero, call `trim_result_cache()` after
+the work, or stream with `visit_prepared_ref`.
 
 The dialect has no ORDER BY, GROUP BY, DISTINCT or JOIN, so there is no blocking operator
 state to account for. Adding any of them requires charging its retained rows here.
 
 [`Rows`]: ../crates/pinsql/src/exec/rows.rs
+[`MAX_THREAD_CHUNKS`]: ../crates/pinsql/src/exec/chunk_cache.rs
 
 [SQL execution](SQL_EXECUTION.md)

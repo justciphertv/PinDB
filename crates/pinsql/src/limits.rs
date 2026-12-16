@@ -23,6 +23,15 @@ pub struct Limits {
     /// Each row is charged its vector header, one `Value` slot per column and its TEXT and BLOB
     /// bytes. Row visits use their own per-row budget instead.
     pub max_result_bytes: usize,
+    /// Bytes of empty result chunks one thread may keep for reuse after a materialized `SELECT`
+    /// result is dropped, counted by allocation capacity. At most
+    /// [`MAX_THREAD_CHUNKS`](crate::exec::MAX_THREAD_CHUNKS) chunks of 125 KiB are kept whatever
+    /// this allows. Zero disables the cache for results of this session. Cached chunks hold no
+    /// values; see `docs/QUERY_MEMORY.md`.
+    pub result_cache_thread_bytes: usize,
+    /// Bytes of cached result chunks all threads together may keep. Zero disables the cache for
+    /// results of this session.
+    pub result_cache_process_bytes: usize,
 }
 
 impl Limits {
@@ -34,6 +43,8 @@ impl Limits {
         max_list_items: 4_096,
         max_insert_rows: 4_096,
         max_result_bytes: 256 << 20,
+        result_cache_thread_bytes: 512 << 10,
+        result_cache_process_bytes: 16 << 20,
     };
 }
 

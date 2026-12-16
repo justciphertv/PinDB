@@ -19,20 +19,22 @@ use crate::exec::stream;
 use crate::exec::{QueryResult, Rows};
 use crate::plan::{AccessPath, KeyBound, PlanNode};
 use crate::prepared::ResultColumn;
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, ErrorKind, Limits, Result};
 
 const EMPTY: &[Value] = &[];
 
 /// Runs a `SELECT` plan (a `Project`, optionally under a `Limit`) against a store and collects
-/// its rows. The collected rows are charged against `budget` bytes.
+/// its rows. The collected rows are charged against `limits.max_result_bytes`; their chunks follow
+/// the result-chunk cache bounds of `limits`.
 pub(crate) fn select<S: Store + ?Sized>(
     store: &mut S,
     root: &PlanNode,
     columns: &[ResultColumn],
     params: &[Value],
-    budget: usize,
+    limits: &Limits,
 ) -> Result<QueryResult> {
-    let mut rows = Rows::new(columns.len());
+    let budget = limits.max_result_bytes;
+    let mut rows = Rows::with_limits(columns.len(), limits);
     let mut remaining = budget;
     stream::visit_plan(store, root, params, budget, &mut |row| {
         charge_values(&mut remaining, row.len(), row.iter().copied())?;
@@ -83,8 +85,9 @@ pub(crate) fn write(
     root: &PlanNode,
     columns: &[ResultColumn],
     params: &[Value],
-    budget: usize,
+    limits: &Limits,
 ) -> Result<QueryResult> {
+    let budget = limits.max_result_bytes;
     match root {
         PlanNode::CreateTable(create) => {
             if !create.already_exists {
@@ -120,7 +123,7 @@ pub(crate) fn write(
             Ok(QueryResult::Affected(dml::delete(tx, table, targets)?))
         }
         PlanNode::Project { .. } | PlanNode::Limit { .. } => {
-            select(tx, root, columns, params, budget)
+            select(tx, root, columns, params, limits)
         }
         PlanNode::Scan { .. } | PlanNode::Filter { .. } | PlanNode::Transaction(_) => {
             Err(Error::new(

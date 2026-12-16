@@ -4,17 +4,19 @@
 //! Profiling harness for PinDB. Not a benchmark of record: the counting allocator adds a few
 //! nanoseconds per allocation, so compare its numbers with each other, not with `sqlbench`.
 //!
-//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier` or `pinprofile commit`. The work directory must come from `PINBENCH_WORK_DIR`; each run
+//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile commit` or `pinprofile workers`. The work directory must come from `PINBENCH_WORK_DIR`; each run
 //! creates and removes its own subdirectory there.
 
 mod alloc;
 mod barrier;
+mod cache_cfg;
 mod commit;
 mod fixture;
 mod frontend;
 mod memory;
 mod results;
 mod rows;
+mod workers;
 
 use std::{
     env, fs,
@@ -45,7 +47,8 @@ fn main() -> BenchResult<()> {
         "results" => results::run(&scratch),
         "barrier" => barrier::run(&scratch),
         "commit" => commit::run(&scratch),
-        _ => Err("usage: pinprofile rows|memory|frontend|results|barrier|commit".into()),
+        "workers" => workers::run(&scratch),
+        _ => Err("usage: pinprofile rows|memory|frontend|results|barrier|commit|workers".into()),
     };
     let _ = fs::remove_dir_all(&scratch);
     outcome

@@ -15,6 +15,7 @@
 //!   partial effects.
 //! * Isolation is snapshot isolation. Nothing here provides serializability.
 
+mod chunk_cache;
 mod dml;
 mod eval;
 mod point;
@@ -29,6 +30,7 @@ use std::ops::ControlFlow;
 
 use pincore::relational::{RelationalDatabase, RelationalWrite, Value, ValueRef};
 
+pub use chunk_cache::{MAX_THREAD_CHUNKS, result_cache_retained_bytes, trim_result_cache};
 pub use rows::{IntoIter as RowsIntoIter, Iter as RowsIter, Rows};
 
 use crate::ast::Statement;
@@ -112,7 +114,7 @@ impl<'db> Session<'db> {
                 &statement.plan().root,
                 statement.result_columns(),
                 params,
-                self.limits.max_result_bytes,
+                &self.limits,
             );
         }
         let mut stmt = if let Some(tx) = self.explicit.as_mut() {
@@ -137,7 +139,7 @@ impl<'db> Session<'db> {
             return self.control(control);
         }
         let select = is_select(&stmt.plan().root);
-        let budget = self.limits.max_result_bytes;
+        let limits = self.limits;
 
         if let Some(tx) = self.explicit.as_mut() {
             stmt.validated_plan(&mut *tx)?;
@@ -145,9 +147,11 @@ impl<'db> Session<'db> {
             let root = &stmt.plan().root;
             let columns = stmt.result_columns();
             return if select {
-                run::select(&mut *tx, root, columns, params, budget)
+                run::select(&mut *tx, root, columns, params, &limits)
             } else {
-                in_savepoint(tx, |inner| run::write(inner, root, columns, params, budget))
+                in_savepoint(tx, |inner| {
+                    run::write(inner, root, columns, params, &limits)
+                })
             };
         }
 
@@ -163,7 +167,7 @@ impl<'db> Session<'db> {
                 &stmt.plan().root,
                 stmt.result_columns(),
                 params,
-                budget,
+                &limits,
             );
         }
         let mut tx = self.db.begin_write()?;
@@ -174,7 +178,7 @@ impl<'db> Session<'db> {
             &stmt.plan().root,
             stmt.result_columns(),
             params,
-            budget,
+            &limits,
         )?;
         tx.commit()?;
         Ok(result)

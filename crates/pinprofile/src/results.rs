@@ -25,7 +25,9 @@
 //! mark of one more operation above its starting size. The source compiles against both the
 //! nested (`Vec<Vec<Value>>`) and contiguous (`Rows`) result layouts so one file measures both.
 //! Output is CSV on stdout. `PINPROFILE_TABLES` (comma list) and `PINPROFILE_SIZES` restrict the
-//! matrix.
+//! matrix; `PINPROFILE_CACHE=off` disables the result-chunk cache. `retained_bytes` is the
+//! process-wide cache total after the row and `rss_kib` the
+//! process resident set after it (Linux only).
 
 use std::{
     env,
@@ -38,6 +40,8 @@ use std::{
 use pincore::relational::{Column, DataType, RelationalDatabase, TableDefinition, Value, ValueRef};
 use pinsql::{QueryResult, Session};
 
+use crate::cache_cfg;
+
 use crate::alloc;
 use crate::fixture::{BenchResult, config, files};
 
@@ -46,7 +50,7 @@ const SIZES: [u64; 6] = [1, 32, 128, 1_024, 10_000, 100_000];
 const TABLES: [&str; 5] = ["narrow", "wide", "texts", "blobs", "nullable"];
 const ROW_BYTES: usize = 64 << 10;
 
-fn definition(table: &str) -> BenchResult<TableDefinition> {
+pub(crate) fn definition(table: &str) -> BenchResult<TableDefinition> {
     let id = Column::new("id", DataType::Int64);
     let columns = match table {
         "narrow" => vec![id, Column::new("v", DataType::Int64)],
@@ -70,7 +74,7 @@ fn definition(table: &str) -> BenchResult<TableDefinition> {
 }
 
 /// Owned values of row `id` of `table`.
-fn row_of(table: &str, id: u64) -> Vec<Value> {
+pub(crate) fn row_of(table: &str, id: u64) -> Vec<Value> {
     let key = Value::Int64(id as i64);
     let n = id as i64;
     match table {
@@ -100,9 +104,15 @@ fn row_of(table: &str, id: u64) -> Vec<Value> {
     }
 }
 
-fn build(scratch: &Path, tables: &[&str]) -> BenchResult<RelationalDatabase> {
+pub(crate) fn build(
+    scratch: &Path,
+    tables: &[&str],
+    total: u64,
+) -> BenchResult<RelationalDatabase> {
     let (tree, wal, start) = files(scratch, "results")?;
-    let db = RelationalDatabase::create(tree, wal, 120_000, start, config(128))?;
+    // Pages: room for the largest table shape (wide, about 30 rows per page) plus headroom.
+    let pages = usize::try_from((total * tables.len() as u64 / 8).max(120_000))?;
+    let db = RelationalDatabase::create(tree, wal, pages, start, config(128))?;
     let mut ddl = db.begin_write()?;
     for table in tables {
         ddl.create_table("public", table, definition(table)?)?;
@@ -110,8 +120,8 @@ fn build(scratch: &Path, tables: &[&str]) -> BenchResult<RelationalDatabase> {
     ddl.commit()?;
     for table in tables {
         let mut id = 0;
-        while id < ROWS {
-            let end = (id + 1_000).min(ROWS);
+        while id < total {
+            let end = (id + 1_000).min(total);
             let owned: Vec<Vec<Value>> = (id..end).map(|row| row_of(table, row)).collect();
             let refs: Vec<Vec<ValueRef<'_>>> = owned
                 .iter()
@@ -129,7 +139,7 @@ fn build(scratch: &Path, tables: &[&str]) -> BenchResult<RelationalDatabase> {
 }
 
 /// Touches every value so iteration cannot be optimized out.
-fn touch(value: &Value) -> u64 {
+pub(crate) fn touch(value: &Value) -> u64 {
     match value {
         Value::Int64(v) => *v as u64,
         Value::Text(s) => s.len() as u64,
@@ -149,19 +159,35 @@ fn touch_ref(value: ValueRef<'_>) -> u64 {
     }
 }
 
-struct Lcg(u64);
+pub(crate) struct Lcg(pub(crate) u64);
 
 impl Lcg {
     fn start(&mut self, size: u64) -> u64 {
+        self.start_in(ROWS, size)
+    }
+
+    pub(crate) fn start_in(&mut self, total: u64, size: u64) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        (self.0 >> 17) % (ROWS - size + 1)
+        (self.0 >> 17) % (total - size + 1)
     }
 }
 
-fn list<'a>(name: &str, all: &'a [&'a str]) -> Vec<&'a str> {
+/// Resident set size in KiB after the row's operations (Linux `/proc`; empty elsewhere).
+fn rss_kib() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1).map(str::to_owned))
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn list<'a>(name: &str, all: &'a [&'a str]) -> Vec<&'a str> {
     match env::var(name) {
         Ok(only) => all
             .iter()
@@ -178,10 +204,10 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
         Ok(only) => only.split(',').map(str::parse).collect::<Result<_, _>>()?,
         Err(_) => SIZES.to_vec(),
     };
-    let db = build(scratch, &tables)?;
-    let mut session = Session::new(&db);
+    let db = build(scratch, &tables, ROWS)?;
+    let mut session = cache_cfg::session(&db);
     println!(
-        "table,path,rows,ops,exec_ns,iter_ns,drop_ns,first_row_ns,rows_per_s,allocs,alloc_bytes,peak_bytes"
+        "table,path,rows,ops,exec_ns,iter_ns,drop_ns,first_row_ns,rows_per_s,allocs,alloc_bytes,peak_bytes,retained_bytes,rss_kib"
     );
     for table in &tables {
         for &size in &sizes {
@@ -252,12 +278,14 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
             let exec = per(timing[0]);
             let total = exec + per(timing[1]) + per(timing[2]);
             println!(
-                "{table},owned,{size},{ops},{exec:.1},{:.1},{:.1},{exec:.1},{:.0},{:.2},{:.1},{peak}",
+                "{table},owned,{size},{ops},{exec:.1},{:.1},{:.1},{exec:.1},{:.0},{:.2},{:.1},{peak},{},{}",
                 per(timing[1]),
                 per(timing[2]),
                 size as f64 * 1e9 / total,
                 (c1 - c0) as f64 / ops as f64,
                 (b1 - b0) as f64 / ops as f64,
+                cache_cfg::retained(),
+                rss_kib(),
             );
 
             // stream
@@ -305,11 +333,13 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
             let peak = alloc::peak().saturating_sub(base);
             let exec = per(whole);
             println!(
-                "{table},stream,{size},{ops},{exec:.1},0,0,{:.1},{:.0},{:.2},{:.1},{peak}",
+                "{table},stream,{size},{ops},{exec:.1},0,0,{:.1},{:.0},{:.2},{:.1},{peak},{},{}",
                 per(first),
                 size as f64 * 1e9 / exec,
                 (c1 - c0) as f64 / ops as f64,
                 (b1 - b0) as f64 / ops as f64,
+                cache_cfg::retained(),
+                rss_kib(),
             );
         }
     }

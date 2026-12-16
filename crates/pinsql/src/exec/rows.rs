@@ -19,9 +19,14 @@ use std::slice::ChunksExact;
 
 use pincore::relational::Value;
 
+use super::chunk_cache::{self, CachePolicy};
+use crate::Limits;
+
 /// Target value slots per chunk. 4,000 slots (125 KiB) keep a full chunk below glibc's default
 /// 128 KiB mmap threshold: equal-size chunks above it are mapped and unmapped on every result,
-/// which measured slower on Linux in Phase 12G. See `docs/QUERY_MEMORY.md`.
+/// which measured slower on Linux in Phase 12G. See `docs/QUERY_MEMORY.md`. Full chunks of rows
+/// narrower than this are allocated with exactly this capacity so the result-chunk cache can
+/// reuse them for any width.
 pub(crate) const CHUNK_VALUES: usize = 4000;
 
 /// The rows of a `SELECT` result, in primary-key order.
@@ -36,7 +41,14 @@ pub struct Rows {
     chunk_rows: usize,
     /// Every chunk but the last holds exactly `chunk_rows * width` values.
     chunks: Vec<Vec<Value>>,
+    /// Where full chunks come from and go to; see `chunk_cache`.
+    cache: CachePolicy,
 }
+
+const DEFAULT_CACHE: CachePolicy = CachePolicy::new(
+    Limits::DEFAULT.result_cache_thread_bytes,
+    Limits::DEFAULT.result_cache_process_bytes,
+);
 
 const fn rows_per_chunk(width: usize) -> usize {
     if width == 0 || width >= CHUNK_VALUES {
@@ -47,13 +59,30 @@ const fn rows_per_chunk(width: usize) -> usize {
 }
 
 impl Rows {
-    /// An empty result whose rows will have `width` values.
+    /// An empty result whose rows will have `width` values. Its chunks use the result-chunk
+    /// cache bounds of [`Limits::DEFAULT`].
     pub const fn new(width: usize) -> Self {
+        Self::with_cache(width, DEFAULT_CACHE)
+    }
+
+    /// An empty result whose full chunks follow the cache bounds of `limits`.
+    pub(crate) const fn with_limits(width: usize, limits: &Limits) -> Self {
+        Self::with_cache(
+            width,
+            CachePolicy::new(
+                limits.result_cache_thread_bytes,
+                limits.result_cache_process_bytes,
+            ),
+        )
+    }
+
+    pub(crate) const fn with_cache(width: usize, cache: CachePolicy) -> Self {
         Self {
             width,
             len: 0,
             chunk_rows: rows_per_chunk(width),
             chunks: Vec::new(),
+            cache,
         }
     }
 
@@ -69,7 +98,7 @@ impl Rows {
 
     /// A one-row result that adopts `row` as its first chunk: no second allocation.
     pub(crate) fn single(row: Vec<Value>) -> Self {
-        let mut out = Self::new(row.len());
+        let mut out = Self::with_cache(row.len(), CachePolicy::DISABLED);
         out.len = 1;
         if !row.is_empty() {
             out.chunks = vec![row];
@@ -94,27 +123,33 @@ impl Rows {
                 Some(chunk) if chunk.len() < full => chunk,
                 _ => {
                     // The first chunk starts at four rows; later chunks are allocated full.
-                    let capacity = if self.chunks.is_empty() {
-                        full.min(self.width.saturating_mul(4))
+                    let first = self.width.saturating_mul(4);
+                    let chunk = if self.chunks.is_empty() && first < full {
+                        let mut chunk = Vec::new();
+                        chunk.try_reserve_exact(first).map_err(|_| RowsFull)?;
+                        chunk
                     } else {
-                        full
+                        full_chunk(self.cache, full)?
                     };
-                    let mut chunk = Vec::new();
-                    chunk.try_reserve_exact(capacity).map_err(|_| RowsFull)?;
                     self.chunks.try_reserve(1).map_err(|_| RowsFull)?;
                     self.chunks.push(chunk);
                     self.chunks.last_mut().ok_or(RowsFull)?
                 }
             };
             if chunk.capacity() - chunk.len() < self.width {
-                // Only the first chunk grows: double it, up to a full chunk.
-                let target = chunk
-                    .capacity()
-                    .saturating_mul(2)
-                    .clamp(chunk.len() + self.width, full);
-                chunk
-                    .try_reserve_exact(target - chunk.len())
-                    .map_err(|_| RowsFull)?;
+                // Only the first chunk grows: double it until a full chunk is needed, then move
+                // its values into a full chunk (from the cache when one is available).
+                let target = chunk.capacity().saturating_mul(2);
+                if target >= full {
+                    let mut grown = full_chunk(self.cache, full)?;
+                    grown.append(chunk);
+                    *chunk = grown;
+                } else {
+                    let target = target.max(chunk.len() + self.width);
+                    chunk
+                        .try_reserve_exact(target - chunk.len())
+                        .map_err(|_| RowsFull)?;
+                }
             }
             chunk.extend(row);
         }
@@ -176,6 +211,30 @@ impl Rows {
     }
 }
 
+/// An empty chunk able to hold `full` values. Chunks of rows narrower than [`CHUNK_VALUES`] get
+/// exactly `CHUNK_VALUES` slots, reused from the thread's cache when it has one.
+fn full_chunk(cache: CachePolicy, full: usize) -> Result<Vec<Value>, RowsFull> {
+    if full <= CHUNK_VALUES
+        && let Some(chunk) = chunk_cache::acquire(cache)
+    {
+        return Ok(chunk);
+    }
+    let capacity = if full <= CHUNK_VALUES {
+        CHUNK_VALUES
+    } else {
+        full
+    };
+    let mut chunk = Vec::new();
+    chunk.try_reserve_exact(capacity).map_err(|_| RowsFull)?;
+    Ok(chunk)
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        chunk_cache::release(self.cache, &mut self.chunks);
+    }
+}
+
 impl PartialEq for Rows {
     fn eq(&self, other: &Self) -> bool {
         self.width == other.width && self.len == other.len && self.iter().eq(other.iter())
@@ -228,10 +287,10 @@ impl IntoIterator for Rows {
     type Item = Vec<Value>;
     type IntoIter = IntoIter;
 
-    fn into_iter(self) -> IntoIter {
+    fn into_iter(mut self) -> IntoIter {
         IntoIter {
             current: Vec::new().into_iter(),
-            chunks: self.chunks.into_iter(),
+            chunks: std::mem::take(&mut self.chunks).into_iter(),
             width: self.width,
             remaining: self.len,
         }
@@ -337,10 +396,11 @@ mod tests {
             assert_eq!(rows.len(), count);
             assert_eq!(rows.chunks.len(), 4, "width {width}");
             let full = rows_per_chunk(width) * width;
+            let capacity = full.max(CHUNK_VALUES);
             assert!(
                 rows.chunks[..3]
                     .iter()
-                    .all(|c| c.len() == full && c.capacity() == full)
+                    .all(|c| c.len() == full && c.capacity() == capacity)
             );
             for (r, row) in rows.iter().enumerate() {
                 assert_eq!(row.len(), width);
@@ -380,5 +440,70 @@ mod tests {
         assert!(rows.is_empty());
         assert_eq!(rows, Rows::new(2));
         assert!(Rows::from_rows(2, vec![vec![int(1)]]).is_none());
+    }
+
+    fn on_fresh_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| scope.spawn(f).join().unwrap())
+    }
+
+    fn full_rows(cache: CachePolicy, chunks: usize) -> Rows {
+        let mut rows = Rows::with_cache(2, cache);
+        for i in 0..(CHUNK_VALUES / 2) * chunks {
+            rows.try_push([int(i as i64), Value::Text(format!("v{i}"))].into_iter())
+                .unwrap();
+        }
+        rows
+    }
+
+    const ON: CachePolicy = CachePolicy::new(512 << 10, 1 << 30);
+
+    // `trim_result_cache` is process-wide, so it is tested in `tests/result_cache.rs`, where no
+    // other test runs concurrently; calling it here could empty another test's cache mid-check.
+
+    #[test]
+    fn dropped_results_leave_at_most_four_empty_chunks() {
+        on_fresh_thread(|| {
+            drop(full_rows(ON, 6));
+            assert_eq!(chunk_cache::local_chunks(), chunk_cache::MAX_THREAD_CHUNKS);
+            // Reused chunks are empty, full-capacity and give the same rows.
+            let chunk = chunk_cache::acquire(ON).unwrap();
+            assert!(chunk.is_empty());
+            assert_eq!(chunk.capacity(), CHUNK_VALUES);
+            drop(chunk);
+            let reused = full_rows(ON, 3);
+            assert_eq!(chunk_cache::local_chunks(), 0);
+            assert_eq!(reused, full_rows(CachePolicy::DISABLED, 3));
+        });
+    }
+
+    #[test]
+    fn cache_limits_and_disabling_hold() {
+        on_fresh_thread(|| {
+            drop(full_rows(CachePolicy::DISABLED, 6));
+            assert_eq!(chunk_cache::local_chunks(), 0);
+            drop(full_rows(
+                CachePolicy::new(chunk_cache::CHUNK_BYTES * 2, 1 << 30),
+                6,
+            ));
+            assert_eq!(chunk_cache::local_chunks(), 2);
+            // Below one chunk of either limit the cache is off.
+            assert!(!CachePolicy::new(chunk_cache::CHUNK_BYTES - 1, 1 << 30).enabled());
+            assert!(!CachePolicy::new(1 << 30, chunk_cache::CHUNK_BYTES - 1).enabled());
+        });
+    }
+
+    #[test]
+    fn small_results_and_moved_chunks_bypass_the_cache() {
+        on_fresh_thread(|| {
+            // A first chunk that never reached full size is not cacheable.
+            drop(full_rows(ON, 0));
+            let mut small = Rows::with_cache(2, ON);
+            small.try_push([int(1), Value::Null].into_iter()).unwrap();
+            drop(small);
+            assert_eq!(chunk_cache::local_chunks(), 0);
+            // into_vecs moves the chunks out; nothing is returned to the cache.
+            assert_eq!(full_rows(ON, 2).into_vecs().len(), CHUNK_VALUES);
+            assert_eq!(chunk_cache::local_chunks(), 0);
+        });
     }
 }
