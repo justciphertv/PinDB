@@ -18,6 +18,9 @@
 //! * `sql_prepared`: prepared statement through `Session::execute_prepared` (owned result).
 //! * `sql_unprepared`: `Session::execute` with the SQL text built per operation.
 //!
+//! `PINPROFILE_STAGE=<name>` runs one stage only (for sampling profilers) and
+//! `PINPROFILE_TRIALS=<n>` sets the trial count.
+//!
 //! Output is CSV on stdout: `stage,ns_per_op,p50_ns,allocs_per_op,alloc_bytes_per_op`, median
 //! over trials. A counting global allocator measures allocations; it adds a few nanoseconds per
 //! allocation, so compare stages with each other, not with `sqlbench` numbers. The work
@@ -353,6 +356,12 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
         ),
     ];
 
+    if let Ok(only) = std::env::var("PINPROFILE_STAGE") {
+        stages.retain(|(name, _)| *name == only);
+        if stages.is_empty() {
+            return Err(format!("unknown PINPROFILE_STAGE {only:?}").into());
+        }
+    }
     let mut samples: Vec<Vec<Sample>> = stages.iter().map(|_| Vec::new()).collect();
     let trials = match std::env::var("PINPROFILE_TRIALS") {
         Ok(value) => value.parse()?,
@@ -371,6 +380,19 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
         }
     }
     println!("# rowprofile rows={ROWS} span={SPAN} ops={OPS} trials={trials}");
+    let pool = db.stats()?.buffer_pool;
+    println!(
+        "# relational buffer pool: capacity={} resident={} hits={} misses={} collisions={} \
+         evictions={} leaf_loads={} internal_loads={}",
+        pool.capacity_pages,
+        pool.reads.resident_pages,
+        pool.reads.hits,
+        pool.reads.misses,
+        pool.collisions,
+        pool.evictions,
+        pool.leaf_loads,
+        pool.internal_loads,
+    );
     println!("stage,ns_per_op,p50_ns,allocs_per_op,alloc_bytes_per_op");
     for ((name, _), runs) in stages.iter().zip(&samples) {
         let mean = median(&mut runs.iter().map(|s| s.mean).collect::<Vec<_>>());

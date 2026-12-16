@@ -20,6 +20,16 @@ pub struct SlottedPage {
     bytes: Vec<u8>,
 }
 
+/// Whether every byte is zero. A branch-free OR over 16-byte chunks: page free space is
+/// usually several kilobytes, and an early-exit byte loop cannot be vectorized.
+fn all_zero(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    let wide = chunks
+        .iter()
+        .fold(0u128, |acc, chunk| acc | u128::from_ne_bytes(*chunk));
+    wide == 0 && tail.iter().fold(0u8, |acc, &byte| acc | byte) == 0
+}
+
 impl SlottedPage {
     /// Creates an empty area of exactly `area_size` bytes.
     pub fn new(area_size: usize) -> Result<Self> {
@@ -76,9 +86,9 @@ impl SlottedPage {
             covered_to = offset + length;
         }
         unused.push((covered_to, bytes.len()));
-        if unused
+        if !unused
             .into_iter()
-            .any(|(start, end)| bytes[start..end].iter().any(|&byte| byte != 0))
+            .all(|(start, end)| all_zero(&bytes[start..end]))
         {
             return Err(Error::Corruption("nonzero slotted free space"));
         }
