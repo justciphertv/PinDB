@@ -15,7 +15,24 @@
 //!    bound (`<`, `<=`) are consumed. With no bound at all, the path is a `PrefixRange` when
 //!    some prefix matched, else a `FullScan`. With a bound, the path is a `Range` whose tuples
 //!    are the matched prefix followed by the bound value.
-//! 5. Every conjunct not consumed stays in the residual filter, in its original order.
+//! 5. Every ready secondary index is tried the same way over its own columns: equalities on
+//!    its leading columns in index order, then the first lower and upper bound on the next
+//!    column (only when the equalities do not already cover every index column). An index
+//!    with neither is not a candidate.
+//! 6. The candidate that constrains the most is chosen, compared in this order, first
+//!    difference wins:
+//!    * reads at most one row (a full primary key, or every column of a unique index fixed by
+//!      equality);
+//!    * more equality columns;
+//!    * has a range bound;
+//!    * is the primary key (no second lookup per row);
+//!    * is a unique index;
+//!    * has fewer columns;
+//!    * has the lower index id (oldest index), so the choice never depends on catalog order.
+//!
+//!    This is a fixed preference, not a cost model: it reads no statistics.
+//! 7. Every conjunct not consumed by the chosen path stays in the residual filter, in its
+//!    original order.
 //!
 //! A consumed conjunct is exactly what its access path enforces, so the residual never needs
 //! it again. That is why `=` and range conjuncts are consumed only when their type matches the
@@ -23,10 +40,10 @@
 //! that equal to SQL comparison.
 
 use crate::ast::BinaryOp;
-use crate::binder::{BoundExpr, BoundExprKind, BoundTableRef, SqlType};
+use crate::binder::{BoundExpr, BoundExprKind, BoundIndex, BoundTableRef, SqlType};
 use pincore::relational::Value;
 
-use super::{AccessPath, KeyBound};
+use super::{AccessPath, IndexBound, KeyBound};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Cmp {
@@ -123,6 +140,25 @@ fn find(found: &[Option<Comparison>], used: &[bool], column: usize, ops: &[Cmp])
     })
 }
 
+/// A candidate access path, the conjuncts it consumes, and its rank (rule 6).
+struct Candidate {
+    access: AccessPath,
+    used: Vec<bool>,
+    rank: Rank,
+}
+
+/// Rule 6, as a tuple compared lexicographically: greater is preferred.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Rank {
+    single_row: bool,
+    equalities: usize,
+    ranged: bool,
+    primary: bool,
+    unique: bool,
+    fewer_columns: std::cmp::Reverse<usize>,
+    older: std::cmp::Reverse<u64>,
+}
+
 /// Chooses the access path for a table and its optional WHERE clause. Returns the path and the
 /// residual predicates that must still be applied to the rows it produces.
 pub(super) fn choose(
@@ -137,72 +173,143 @@ pub(super) fn choose(
         .iter()
         .map(|conjunct| comparison(conjunct, table))
         .collect();
-    let mut used = vec![false; conjuncts.len()];
-    let key = &*table.primary_key;
 
-    // Equalities on the leading key columns, in key order.
-    let mut prefix: Vec<BoundExpr> = Vec::new();
-    if !key.is_empty() {
-        for &column in key {
-            let Some(index) = find(&found, &used, column, &[Cmp::Eq]) else {
-                break;
-            };
-            used[index] = true;
-            prefix.push(value_of(&found, index));
+    let mut best = primary(table, &found);
+    for index in table.indexes.iter() {
+        if let Some(candidate) = secondary(index, &found)
+            && best.as_ref().is_none_or(|best| candidate.rank > best.rank)
+        {
+            best = Some(candidate);
         }
     }
-
-    let access = if key.is_empty() {
-        AccessPath::FullScan
-    } else if prefix.len() == key.len() {
-        AccessPath::PointLookup { key: prefix }
-    } else {
-        let next = key[prefix.len()];
-        let lower = find(&found, &used, next, &[Cmp::Gt, Cmp::GtEq]);
-        let upper = find(&found, &used, next, &[Cmp::Lt, Cmp::LtEq]);
-        if lower.is_none() && upper.is_none() {
-            if prefix.is_empty() {
-                AccessPath::FullScan
-            } else {
-                AccessPath::PrefixRange { prefix }
-            }
-        } else {
-            let lower = match lower {
-                Some(index) => {
-                    used[index] = true;
-                    Some(KeyBound {
-                        values: with_tail(&prefix, value_of(&found, index)),
-                        inclusive: is_inclusive(&found, index),
-                    })
-                }
-                None => (!prefix.is_empty()).then(|| KeyBound {
-                    values: prefix.clone(),
-                    inclusive: true,
-                }),
-            };
-            let upper = match upper {
-                Some(index) => {
-                    used[index] = true;
-                    Some(KeyBound {
-                        values: with_tail(&prefix, value_of(&found, index)),
-                        inclusive: is_inclusive(&found, index),
-                    })
-                }
-                None => (!prefix.is_empty()).then(|| KeyBound {
-                    values: prefix.clone(),
-                    inclusive: true,
-                }),
-            };
-            AccessPath::Range { lower, upper }
-        }
+    let (access, used) = match best {
+        Some(candidate) => (candidate.access, candidate.used),
+        None => (AccessPath::FullScan, vec![false; conjuncts.len()]),
     };
-
     let residual = conjuncts
         .into_iter()
         .zip(used)
         .filter_map(|(conjunct, used)| (!used).then_some(conjunct))
         .collect();
     (access, residual)
+}
+
+/// Equalities on `columns` in order, while they match (rules 3 and 5).
+fn equalities(
+    found: &[Option<Comparison>],
+    used: &mut [bool],
+    columns: &[usize],
+) -> Vec<BoundExpr> {
+    let mut prefix = Vec::new();
+    for &column in columns {
+        let Some(index) = find(found, used, column, &[Cmp::Eq]) else {
+            break;
+        };
+        used[index] = true;
+        prefix.push(value_of(found, index));
+    }
+    prefix
+}
+
+/// The first unused lower and upper bound on `column`, marked used.
+fn bounds(
+    found: &[Option<Comparison>],
+    used: &mut [bool],
+    column: usize,
+) -> (Option<usize>, Option<usize>) {
+    let lower = find(found, used, column, &[Cmp::Gt, Cmp::GtEq]);
+    let upper = find(found, used, column, &[Cmp::Lt, Cmp::LtEq]);
+    for index in lower.iter().chain(&upper) {
+        used[*index] = true;
+    }
+    (lower, upper)
+}
+
+/// The primary-key candidate (rules 3 and 4), or `None` when it constrains nothing.
+fn primary(table: &BoundTableRef, found: &[Option<Comparison>]) -> Option<Candidate> {
+    let key = &*table.primary_key;
+    if key.is_empty() {
+        return None;
+    }
+    let mut used = vec![false; found.len()];
+    let prefix = equalities(found, &mut used, key);
+    let equalities = prefix.len();
+    let (access, ranged) = if prefix.len() == key.len() {
+        (AccessPath::PointLookup { key: prefix }, false)
+    } else {
+        let (lower, upper) = bounds(found, &mut used, key[prefix.len()]);
+        if lower.is_none() && upper.is_none() {
+            if prefix.is_empty() {
+                return None;
+            }
+            (AccessPath::PrefixRange { prefix }, false)
+        } else {
+            let side = |bound: Option<usize>| match bound {
+                Some(index) => Some(KeyBound {
+                    values: with_tail(&prefix, value_of(found, index)),
+                    inclusive: is_inclusive(found, index),
+                }),
+                None => (!prefix.is_empty()).then(|| KeyBound {
+                    values: prefix.clone(),
+                    inclusive: true,
+                }),
+            };
+            let access = AccessPath::Range {
+                lower: side(lower),
+                upper: side(upper),
+            };
+            (access, true)
+        }
+    };
+    let rank = Rank {
+        single_row: access.is_unique_lookup(),
+        equalities,
+        ranged,
+        primary: true,
+        unique: true,
+        fewer_columns: std::cmp::Reverse(key.len()),
+        older: std::cmp::Reverse(0),
+    };
+    Some(Candidate { access, used, rank })
+}
+
+/// The candidate for one secondary index (rule 5), or `None` when it constrains nothing.
+fn secondary(index: &BoundIndex, found: &[Option<Comparison>]) -> Option<Candidate> {
+    let columns = &*index.columns;
+    let mut used = vec![false; found.len()];
+    let equal = equalities(found, &mut used, columns);
+    let (lower, upper) = if equal.len() < columns.len() {
+        bounds(found, &mut used, columns[equal.len()])
+    } else {
+        (None, None)
+    };
+    if equal.is_empty() && lower.is_none() && upper.is_none() {
+        return None;
+    }
+    let side = |bound: Option<usize>| {
+        bound.map(|position| IndexBound {
+            value: value_of(found, position),
+            inclusive: is_inclusive(found, position),
+        })
+    };
+    let ranged = lower.is_some() || upper.is_some();
+    let equalities = equal.len();
+    let access = AccessPath::Index {
+        index: index.clone(),
+        equal,
+        lower: side(lower),
+        upper: side(upper),
+    };
+    let rank = Rank {
+        single_row: access.is_unique_lookup(),
+        equalities,
+        ranged,
+        primary: false,
+        unique: index.unique,
+        fewer_columns: std::cmp::Reverse(columns.len()),
+        older: std::cmp::Reverse(index.id.get()),
+    };
+    Some(Candidate { access, used, rank })
 }
 
 fn value_of(found: &[Option<Comparison>], index: usize) -> BoundExpr {

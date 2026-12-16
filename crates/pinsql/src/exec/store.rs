@@ -6,10 +6,12 @@
 
 use std::ops::{Bound, ControlFlow};
 
-use pincore::relational::{RelationalRead, RelationalWrite, RowRef, Value, ValueRef};
+use pincore::relational::{
+    IndexId, RelationalRead, RelationalWrite, RowRef, Table, Value, ValueRef,
+};
 
-use crate::Result;
-use crate::binder::BoundTableRef;
+use crate::binder::{BoundIndex, BoundTableRef};
+use crate::{Error, ErrorKind, Result};
 
 /// Rows fetched per call when a write transaction scans. `pincore` refuses a `range` limit above
 /// the transaction's key budget, which is 4096 by default, so the scan pages. Each page resumes
@@ -34,6 +36,37 @@ pub(crate) trait Store {
         upper: Bound<&[ValueRef<'_>]>,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()>;
+
+    /// Visits the rows of a ready secondary index, in index order, until the consumer stops or
+    /// runs out of rows. `equal`, `lower` and `upper` follow `pincore`'s `scan_index`.
+    fn visit_index(
+        &mut self,
+        table: &BoundTableRef,
+        index: &BoundIndex,
+        equal: &[ValueRef<'_>],
+        lower: Bound<ValueRef<'_>>,
+        upper: Bound<ValueRef<'_>>,
+        visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()>;
+}
+
+/// The storage id of a bound index in the snapshot's descriptor. The plan was validated against
+/// this snapshot, so the index is there and ready; anything else means the plan is stale.
+fn index_id(descriptor: &Table, index: &BoundIndex) -> Result<IndexId> {
+    descriptor
+        .indexes()
+        .iter()
+        .find(|candidate| candidate.id().get() == index.id.get() && candidate.is_ready())
+        .map(pincore::relational::Index::id)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::SchemaChanged,
+                format!(
+                    "index `{}` changed; prepare the statement again",
+                    index.name
+                ),
+            )
+        })
 }
 
 pub(super) enum ScanRow<'row> {
@@ -150,6 +183,29 @@ impl Store for RelationalRead {
         }
         Ok(())
     }
+
+    fn visit_index(
+        &mut self,
+        table: &BoundTableRef,
+        index: &BoundIndex,
+        equal: &[ValueRef<'_>],
+        lower: Bound<ValueRef<'_>>,
+        upper: Bound<ValueRef<'_>>,
+        visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let handle = self.open_table(&table.schema, &table.name)?;
+        let id = index_id(handle.definition(), index)?;
+        let Some(mut cursor) = handle.scan_index(id, equal, lower, upper)? else {
+            return Ok(());
+        };
+        // The row is borrowed from the snapshot for the duration of the callback only.
+        while let Some(step) = cursor.next_row(|_, row| Ok(visit(ScanRow::Borrowed(row))))? {
+            if step?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Store for RelationalWrite<'_> {
@@ -190,6 +246,37 @@ impl Store for RelationalWrite<'_> {
             }
             if !full {
                 return Ok(());
+            }
+        }
+    }
+
+    fn visit_index(
+        &mut self,
+        table: &BoundTableRef,
+        index: &BoundIndex,
+        equal: &[ValueRef<'_>],
+        lower: Bound<ValueRef<'_>>,
+        upper: Bound<ValueRef<'_>>,
+        visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        // Pages of merged rows, including this transaction's own changes. Each page resumes
+        // after the last index entry it returned.
+        let page_limit = WRITE_PAGE.min(self.range_page_limit());
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let (rows, next) = {
+                let handle = self.open_table(&table.schema, &table.name)?;
+                let id = index_id(handle.definition(), index)?;
+                handle.index_range(id, equal, lower, upper, after.as_deref(), page_limit)?
+            };
+            for row in rows {
+                if visit(ScanRow::Owned(row))?.is_break() {
+                    return Ok(());
+                }
+            }
+            match next {
+                Some(key) => after = Some(key),
+                None => return Ok(()),
             }
         }
     }

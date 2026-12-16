@@ -430,6 +430,8 @@ fn access_kind(root: &PlanNode) -> &'static str {
             AccessPath::PrefixRange { .. } => "prefix",
             AccessPath::Range { .. } => "range",
             AccessPath::FullScan => "full",
+            AccessPath::Index { .. } => "index",
+            _ => "other",
         },
         _ => "none",
     }

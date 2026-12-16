@@ -17,7 +17,7 @@ use crate::exec::eval::{eval, passes, payload_size};
 use crate::exec::store::{ScanRow, Store, Tuple};
 use crate::exec::stream;
 use crate::exec::{QueryResult, Rows};
-use crate::plan::{AccessPath, KeyBound, PlanNode};
+use crate::plan::{AccessPath, IndexBound, KeyBound, PlanNode};
 use crate::prepared::ResultColumn;
 use crate::{Error, ErrorKind, Limits, Result};
 
@@ -146,7 +146,8 @@ pub(crate) fn write(
             table,
             assignments,
         } => {
-            let targets = rows_of(tx, input, params, &mut { budget })?;
+            let mut targets = rows_of(tx, input, params, &mut { budget })?;
+            in_key_order(input, table, &mut targets);
             Ok(QueryResult::Affected(dml::update(
                 tx,
                 table,
@@ -168,6 +169,53 @@ pub(crate) fn write(
                 "internal error: plan root is not a statement",
             ))
         }
+    }
+}
+
+/// Puts UPDATE targets read through a secondary index back into primary-key order.
+///
+/// Rows are written one at a time and each write is checked at once (duplicate primary keys,
+/// UNIQUE indexes), so whether a statement such as `SET id = id + 1` succeeds can depend on the
+/// order rows are written. Writing in primary-key order whatever the access path keeps the
+/// planner's choice of index from changing a statement's outcome. Primary-key paths already
+/// produce this order, so only index paths are sorted.
+fn in_key_order(input: &PlanNode, table: &BoundTableRef, targets: &mut [Vec<Value>]) {
+    let mut node = input;
+    while let PlanNode::Filter { input, .. } = node {
+        node = input;
+    }
+    if !matches!(
+        node,
+        PlanNode::Scan {
+            access: AccessPath::Index { .. },
+            ..
+        }
+    ) {
+        return;
+    }
+    targets.sort_by(|a, b| {
+        table
+            .primary_key
+            .iter()
+            .map(|&position| key_cmp(&a[position], &b[position]))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+/// The order of two primary-key values of one column, which is the order of their storage key
+/// encoding. Key columns are never NULL and never floating point.
+fn key_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
+        (Value::Int8(x), Value::Int8(y)) => x.cmp(y),
+        (Value::Int16(x), Value::Int16(y)) => x.cmp(y),
+        (Value::Int32(x), Value::Int32(y)) => x.cmp(y),
+        (Value::Int64(x), Value::Int64(y)) => x.cmp(y),
+        (Value::UInt64(x), Value::UInt64(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
+        _ => std::cmp::Ordering::Equal,
     }
 }
 
@@ -287,11 +335,58 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
                 )?;
             }
         }
+        AccessPath::Index {
+            index,
+            equal,
+            lower,
+            upper,
+        } => {
+            // A NULL in the equality prefix or in a bound matches no rows.
+            let Some(equal) = key_values(equal, params)? else {
+                return Ok(());
+            };
+            let (Some(lower), Some(upper)) = (
+                index_bound(lower.as_ref(), params)?,
+                index_bound(upper.as_ref(), params)?,
+            ) else {
+                return Ok(());
+            };
+            let refs = equal.refs();
+            store.visit_index(
+                table,
+                index,
+                refs.as_slice(),
+                value_bound(lower.as_ref()),
+                value_bound(upper.as_ref()),
+                visit,
+            )?;
+        }
         AccessPath::FullScan => {
             store.visit_range(table, Bound::Included(&[]), Bound::Included(&[]), visit)?;
         }
     }
     Ok(())
+}
+
+/// Evaluates one end of an index range. `Ok(None)` means the value is NULL; an absent end is
+/// `Unbounded`.
+fn index_bound(bound: Option<&IndexBound>, params: &[Value]) -> Result<Option<Bound<Value>>> {
+    let Some(bound) = bound else {
+        return Ok(Some(Bound::Unbounded));
+    };
+    let value = eval(&bound.value, EMPTY, params)?;
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    Ok(Some(if bound.inclusive {
+        Bound::Included(value)
+    } else {
+        Bound::Excluded(value)
+    }))
+}
+
+fn value_bound(bound: Bound<&Value>) -> Bound<ValueRef<'_>> {
+    bound.map(Value::as_ref)
 }
 
 /// Evaluates a key tuple. `None` when any component is NULL: a comparison with NULL matches no

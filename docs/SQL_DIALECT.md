@@ -122,13 +122,18 @@ PinSQL is not SQLite-compatible. These are deliberate:
 - **Savepoints are not executable.** SQLite supports them.
 - **Snapshot isolation, not serializable.** Write skew is possible. Conflicting commits fail at
   `COMMIT` with `ErrorKind::Engine`, and the transaction is gone. SQLite's default is serializable.
-- **Row order is primary-key order.** There is no `ORDER BY`. SQLite usually returns table scans in
-  rowid order, but the order is not guaranteed without `ORDER BY`. Here every scan is in
-  primary-key order.
+- **Row order follows the access path.** There is no `ORDER BY`. A scan by primary key, or a
+  full scan, returns rows in primary-key order. A scan through a secondary index returns them in
+  index order (rows with equal index values in primary-key order). Which path is used is decided
+  by the fixed rules in INDEX_QUERY_PLANNING.md, so `CREATE INDEX` or `DROP INDEX` can change the
+  order, and the rows a `LIMIT` keeps, of a statement that does not pin its order. SQLite also
+  gives no order guarantee without `ORDER BY`.
 - **Both operands of `AND` and `OR` are always evaluated.** An error in the right operand is raised
   even when the left operand decides the result. Within `WHERE`, conjuncts are evaluated in order,
   and a row rejected by an earlier conjunct is not evaluated by later ones.
-- **`UPDATE` is row-at-a-time in primary-key order.** The target rows are collected before any write
+- **`UPDATE` is row-at-a-time in primary-key order, whatever the access path.** Targets read
+  through a secondary index are put back into primary-key order before the first write, so an
+  index never changes whether an `UPDATE` succeeds. The target rows are collected before any write
   (so no row is updated twice), and a row may move only onto a key that is free at the moment it
   moves. Moving a row onto a key that a later target row still occupies fails with `DuplicateKey`.
   A set-based engine could accept that statement.

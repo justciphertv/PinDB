@@ -13,9 +13,9 @@ use std::fmt::{self, Write};
 
 use pincore::relational::{DataType, Value};
 
-use super::{AccessPath, KeyBound, LogicalPlan, PlanNode, TransactionControl};
+use super::{AccessPath, IndexBound, KeyBound, LogicalPlan, PlanNode, TransactionControl};
 use crate::ast::BinaryOp;
-use crate::binder::{BoundExpr, BoundExprKind, BoundTableRef, SqlType};
+use crate::binder::{BoundExpr, BoundExprKind, BoundIndex, BoundTableRef, SqlType};
 
 impl fmt::Display for LogicalPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -210,7 +210,53 @@ fn access_path(access: &AccessPath, table: &BoundTableRef) -> String {
             bound("lower", lower.as_ref(), false, table),
             bound("upper", upper.as_ref(), true, table)
         ),
+        AccessPath::Index {
+            index,
+            equal,
+            lower,
+            upper,
+        } => {
+            let mut text = format!(
+                "{} {} {}",
+                if index.unique { "UniqueIndex" } else { "Index" },
+                index.name,
+                index_tuple(equal, index, table)
+            );
+            let next = index
+                .columns
+                .get(equal.len())
+                .and_then(|&position| table.columns.get(position))
+                .map_or("?", |column| column.name.as_str());
+            for (bound, upper) in [(lower, false), (upper, true)] {
+                if let Some(IndexBound { value, inclusive }) = bound {
+                    let op = match (upper, inclusive) {
+                        (false, true) => ">=",
+                        (false, false) => ">",
+                        (true, true) => "<=",
+                        (true, false) => "<",
+                    };
+                    let _ = write!(text, " {next}{op}{}", expression(value, Some(table)));
+                }
+            }
+            text
+        }
     }
+}
+
+/// `[name: value, ...]`, naming each value by the index column it binds.
+pub(super) fn index_tuple(
+    values: &[BoundExpr],
+    index: &BoundIndex,
+    table: &BoundTableRef,
+) -> String {
+    let parts: Vec<String> = index
+        .columns
+        .iter()
+        .filter_map(|&position| table.columns.get(position))
+        .zip(values)
+        .map(|(column, value)| format!("{}: {}", column.name, expression(value, Some(table))))
+        .collect();
+    format!("[{}]", parts.join(", "))
 }
 
 /// `lower>=[...]`, `lower>[...]`, `upper<=[...]`, `upper<[...]`, or `lower=unbounded`.

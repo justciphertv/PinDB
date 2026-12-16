@@ -16,8 +16,8 @@ mod tests;
 
 use crate::binder::{
     BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
-    BoundDropTable, BoundExpr, BoundProjection, BoundSelect, BoundStatement, BoundStatementKind,
-    BoundTableRef, BoundUpdate, ParameterSlot, SchemaStamp,
+    BoundDropTable, BoundExpr, BoundIndex, BoundProjection, BoundSelect, BoundStatement,
+    BoundStatementKind, BoundTableRef, BoundUpdate, ParameterSlot, SchemaStamp,
 };
 
 /// A planned statement.
@@ -100,7 +100,10 @@ pub enum TransactionControl {
 ///
 /// A key expression that evaluates to NULL matches no rows, because a comparison with NULL is
 /// unknown. Executors must treat it that way rather than passing NULL to storage.
+///
+/// New access paths may be added, so code outside this crate must keep a wildcard arm.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum AccessPath {
     /// Every primary-key column is fixed by an equality. Reads at most one row.
     PointLookup { key: Vec<BoundExpr> },
@@ -113,8 +116,43 @@ pub enum AccessPath {
         lower: Option<KeyBound>,
         upper: Option<KeyBound>,
     },
+    /// Entries of a ready secondary index whose leading columns equal `equal`, further
+    /// restricted on the next index column by `lower` and `upper`, in index order. Each entry's
+    /// row is read from the same snapshot. `equal` covers every index column, or a leading
+    /// prefix; a bound is only present when `equal` is a strict prefix. Comparisons never match
+    /// NULL, exactly as in SQL, so the conjuncts the path consumed need no residual check.
+    Index {
+        index: BoundIndex,
+        equal: Vec<BoundExpr>,
+        lower: Option<IndexBound>,
+        upper: Option<IndexBound>,
+    },
     /// Every row of the table.
     FullScan,
+}
+
+impl AccessPath {
+    /// Whether the path reads at most one row: a full primary key, or every column of a unique
+    /// index, fixed by equality.
+    pub fn is_unique_lookup(&self) -> bool {
+        match self {
+            Self::PointLookup { .. } => true,
+            Self::Index {
+                index,
+                equal,
+                lower: None,
+                upper: None,
+            } => index.unique && equal.len() == index.columns.len(),
+            _ => false,
+        }
+    }
+}
+
+/// One end of an [`AccessPath::Index`] range, on the index column after the equality prefix.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexBound {
+    pub value: BoundExpr,
+    pub inclusive: bool,
 }
 
 /// One end of a [`AccessPath::Range`]. The tuple is a leading prefix of the primary key, so it

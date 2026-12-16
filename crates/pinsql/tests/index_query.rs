@@ -266,3 +266,416 @@ fn concurrent_index_ddl_replans_a_prepared_statement_between_executions() {
         expect
     );
 }
+
+// ---- Index-backed execution versus full scans ----------------------------------------------
+
+/// A small deterministic generator (SplitMix64).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+const TABLE: &str =
+    "CREATE TABLE t (id BIGINT PRIMARY KEY, a INT, b TEXT, c BIGINT NOT NULL, e BIGINT)";
+const INDEXES: &[&str] = &[
+    "CREATE INDEX by_a ON t (a)",
+    "CREATE INDEX by_a_b ON t (a, b)",
+    "CREATE UNIQUE INDEX by_e ON t (e)",
+    "CREATE INDEX by_c ON t (c)",
+    "CREATE INDEX by_b_c ON t (b, c)",
+];
+const TEXTS: &[&str] = &["''", "'x'", "'xy'", "'y'", "'z'"];
+
+fn a_value(rng: &mut Rng) -> String {
+    match rng.below(7) {
+        0 => "NULL".to_owned(),
+        n => (n - 1).to_string(),
+    }
+}
+
+fn b_value(rng: &mut Rng) -> String {
+    match rng.below(6) {
+        0 => "NULL".to_owned(),
+        n => TEXTS[(n - 1) as usize].to_owned(),
+    }
+}
+
+/// One comparison on a random column, with a literal (sometimes NULL) of its type.
+fn comparison(rng: &mut Rng) -> String {
+    let op = ["=", "=", "<", "<=", ">", ">="][rng.below(6) as usize];
+    let (column, value) = match rng.below(5) {
+        0 => ("id", rng.below(60).to_string()),
+        1 => ("a", a_value(rng)),
+        2 => ("b", b_value(rng)),
+        3 => ("c", rng.below(12).to_string()),
+        _ => (
+            "e",
+            match rng.below(4) {
+                0 => "NULL".to_owned(),
+                _ => (rng.below(60) * 1_000_000 + rng.below(3)).to_string(),
+            },
+        ),
+    };
+    if rng.below(4) == 0 {
+        format!("{value} {} {column}", flip(op))
+    } else {
+        format!("{column} {op} {value}")
+    }
+}
+
+fn flip(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        other => other,
+    }
+}
+
+/// A WHERE clause: a conjunction of comparisons, sometimes with a residual-only term.
+fn predicate(rng: &mut Rng) -> String {
+    let mut terms: Vec<String> = (0..=rng.below(3)).map(|_| comparison(rng)).collect();
+    match rng.below(6) {
+        0 => terms.push("a IS NULL".to_owned()),
+        1 => terms.push(format!("({} OR {})", comparison(rng), comparison(rng))),
+        2 => terms.push("b IS NOT NULL".to_owned()),
+        _ => {}
+    }
+    terms.join(" AND ")
+}
+
+fn sorted(result: QueryResult) -> Vec<Vec<Value>> {
+    let QueryResult::Select { rows, .. } = result else {
+        panic!("not a select: {result:?}");
+    };
+    let mut rows = rows.into_vecs();
+    rows.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
+    rows
+}
+
+/// Two databases with the same rows, one with indexes. Every statement runs on both.
+struct Pair<'a> {
+    plain: Session<'a>,
+    indexed: Session<'a>,
+    queries: usize,
+    index_paths: usize,
+    applied: usize,
+    failed: usize,
+}
+
+impl Pair<'_> {
+    fn both(&mut self, sql: &str) {
+        let a = self.plain.execute(sql, &[]);
+        let b = self.indexed.execute(sql, &[]);
+        match (a, b) {
+            (Ok(a), Ok(b)) => {
+                self.applied += 1;
+                assert_eq!(
+                    matches!(a, QueryResult::Select { .. }),
+                    matches!(b, QueryResult::Select { .. })
+                );
+            }
+            (Err(a), Err(b)) => {
+                self.failed += 1;
+                if std::env::var_os("PINSQL_SHOW_FAILURES").is_some() {
+                    eprintln!("{sql}: {a}");
+                }
+                assert_eq!(a.kind(), b.kind(), "{sql}: {a} / {b}");
+            }
+            (a, b) => panic!("{sql}: plain {a:?}, indexed {b:?}"),
+        }
+    }
+
+    fn compare(&mut self, filter: &str) {
+        let sql = format!("SELECT id, a, b, c, e FROM t WHERE {filter}");
+        let plan = self.indexed.prepare(&sql).unwrap().plan().to_string();
+        self.queries += 1;
+        if plan.contains("Index ") {
+            self.index_paths += 1;
+        }
+        let a = sorted(self.plain.execute(&sql, &[]).unwrap());
+        let b = sorted(self.indexed.execute(&sql, &[]).unwrap());
+        assert_eq!(a, b, "{sql}\n{plan}");
+        // The same through a prepared statement with parameters and the borrowed visitor.
+        let count = |session: &mut Session<'_>| {
+            let mut stmt = session.prepare(&sql).unwrap();
+            let mut n = 0_usize;
+            session
+                .visit_prepared_ref(&mut stmt, &[], usize::MAX, |_, _| {
+                    n += 1;
+                    std::ops::ControlFlow::Continue(())
+                })
+                .unwrap();
+            n
+        };
+        assert_eq!(count(&mut self.plain), count(&mut self.indexed), "{sql}");
+    }
+
+    fn compare_all(&mut self) -> usize {
+        let sql = "SELECT id, a, b, c, e FROM t";
+        let a = sorted(self.plain.execute(sql, &[]).unwrap());
+        let b = sorted(self.indexed.execute(sql, &[]).unwrap());
+        assert_eq!(a, b);
+        a.len()
+    }
+}
+
+fn mutation(rng: &mut Rng, next_id: &mut u64, generation: &mut u64) -> String {
+    *generation += 1;
+    match rng.below(5) {
+        0 | 1 => {
+            let rows: Vec<String> = (0..=rng.below(4))
+                .map(|_| {
+                    let id = *next_id;
+                    *next_id += 1;
+                    let e = if rng.below(3) == 0 {
+                        "NULL".to_owned()
+                    } else {
+                        (id * 1_000_000 + *generation % 3).to_string()
+                    };
+                    format!(
+                        "({id}, {}, {}, {}, {e})",
+                        a_value(rng),
+                        b_value(rng),
+                        rng.below(12)
+                    )
+                })
+                .collect();
+            format!("INSERT INTO t VALUES {}", rows.join(", "))
+        }
+        2 => format!(
+            "UPDATE t SET a = {}, c = c + 1 WHERE {}",
+            a_value(rng),
+            predicate(rng)
+        ),
+        3 => format!(
+            "UPDATE t SET e = id * 1000000 + {}, b = {} WHERE {}",
+            *generation % 1_000,
+            b_value(rng),
+            predicate(rng)
+        ),
+        _ => format!("DELETE FROM t WHERE {}", predicate(rng)),
+    }
+}
+
+#[test]
+fn index_backed_execution_matches_full_scans() {
+    let (sa, sb) = (Scratch::new("diff-plain"), Scratch::new("diff-indexed"));
+    let (plain, indexed) = (database(&sa), database(&sb));
+    let mut setup = (Session::new(&plain), Session::new(&indexed));
+    run(&mut setup.0, TABLE);
+    run(&mut setup.1, TABLE);
+    for sql in INDEXES {
+        run(&mut setup.1, sql);
+    }
+    drop(setup);
+    let mut rng = Rng(0x1DE5_EED5);
+    let (mut next_id, mut generation) = (0_u64, 0_u64);
+    {
+        let mut pair = Pair {
+            plain: Session::new(&plain),
+            indexed: Session::new(&indexed),
+            queries: 0,
+            index_paths: 0,
+            applied: 0,
+            failed: 0,
+        };
+        pair.both("BEGIN");
+        for _ in 0..12 {
+            let sql = mutation(&mut rng, &mut next_id, &mut generation).replace("UPDATE", "INSERT");
+            if sql.starts_with("INSERT INTO") {
+                pair.both(&sql);
+            }
+        }
+        pair.both("COMMIT");
+
+        for round in 0..24 {
+            // Committed state, read through autocommit snapshots.
+            for _ in 0..6 {
+                pair.compare(&predicate(&mut rng));
+            }
+            // An explicit transaction: its own writes are visible to its index reads, and a
+            // savepoint rollback restores both rows and index entries.
+            pair.both("BEGIN");
+            for _ in 0..4 {
+                pair.both(&mutation(&mut rng, &mut next_id, &mut generation));
+                pair.compare(&predicate(&mut rng));
+            }
+            // A statement that fails inside BEGIN is undone by its own statement savepoint,
+            // index entries included: new rows, then a duplicate primary key at the end.
+            // (SQL SAVEPOINT / ROLLBACK TO are not executable; see docs/SQL_DIALECT.md.)
+            let fresh = next_id;
+            next_id += 2;
+            let failed = pair.failed;
+            pair.both(&format!(
+                "INSERT INTO t VALUES ({fresh}, 1, 'x', 1, {}), ({}, 2, 'y', 2, NULL), ({fresh}, 0, '', 0, NULL)",
+                fresh * 1_000_000 + 7,
+                fresh + 1
+            ));
+            assert_eq!(pair.failed, failed + 1, "the duplicate key must fail");
+            pair.compare(&format!("id >= {fresh}"));
+            pair.compare("a = 1 AND b = 'x'");
+            pair.compare(&predicate(&mut rng));
+            pair.compare_all();
+            pair.both(if round % 4 == 3 { "ROLLBACK" } else { "COMMIT" });
+            if round % 8 == 5 {
+                indexed.checkpoint().unwrap();
+            }
+        }
+        let rows = pair.compare_all();
+        eprintln!(
+            "rows {rows}, statements applied {}, failed {}, index paths {}/{}",
+            pair.applied, pair.failed, pair.index_paths, pair.queries
+        );
+        assert!(rows >= 10, "only {rows} rows left");
+        // 24 failures are the intended duplicate-key inserts.
+        assert!(
+            pair.failed < 24 + pair.applied / 10,
+            "too many statements failed"
+        );
+        assert!(
+            pair.index_paths * 3 > pair.queries,
+            "only {} of {} queries used an index",
+            pair.index_paths,
+            pair.queries
+        );
+    }
+
+    // Index entries survive a restart, and still agree with the table.
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [9; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    indexed.shutdown().unwrap();
+    let indexed = RelationalDatabase::open(
+        sb.0.join("tree.pin"),
+        sb.0.join("pages.pin"),
+        512,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let check = indexed
+        .begin_read()
+        .unwrap()
+        .open_table("public", "t")
+        .unwrap()
+        .verify_indexes()
+        .unwrap();
+    assert!(check.is_consistent(), "{check:?}");
+    let mut pair = Pair {
+        plain: Session::new(&plain),
+        indexed: Session::new(&indexed),
+        queries: 0,
+        index_paths: 0,
+        applied: 0,
+        failed: 0,
+    };
+    for _ in 0..40 {
+        pair.compare(&predicate(&mut rng));
+    }
+    pair.compare_all();
+}
+
+#[test]
+fn index_reads_see_their_snapshot() {
+    let scratch = Scratch::new("snapshot");
+    let db = database(&scratch);
+    accounts(&db);
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE INDEX by_balance ON accounts (balance)");
+    let sql = "SELECT id FROM accounts WHERE balance >= 20";
+    let mut stmt = s.prepare(sql).unwrap();
+    assert!(stmt.plan().to_string().contains("Index by_balance"));
+    let old = db.begin_read().unwrap();
+    run(&mut s, "UPDATE accounts SET balance = 5 WHERE id = 3");
+    run(&mut s, "INSERT INTO accounts VALUES (4, 'd@x', 40)");
+    let ids = |result: QueryResult| {
+        sorted(result)
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut old_session_catalog = old;
+    stmt.revalidate(&mut old_session_catalog).unwrap();
+    let mut before = Vec::new();
+    {
+        let table = old_session_catalog
+            .open_table("public", "accounts")
+            .unwrap();
+        let id = table.definition().indexes()[0].id();
+        let mut cursor = table
+            .scan_index(
+                id,
+                &[],
+                std::ops::Bound::Included(pincore::relational::ValueRef::Int64(20)),
+                std::ops::Bound::Unbounded,
+            )
+            .unwrap()
+            .unwrap();
+        while let Some(id) = cursor
+            .next_row(|_, row| Ok(row.get(0)?.to_owned()))
+            .unwrap()
+        {
+            before.push(id);
+        }
+    }
+    assert_eq!(
+        before,
+        vec![Value::Int64(2), Value::Int64(3)],
+        "old snapshot, index order"
+    );
+    assert_eq!(
+        ids(s.execute_prepared(&mut stmt, &[]).unwrap()),
+        vec![Value::Int64(2), Value::Int64(4)]
+    );
+}
+
+#[test]
+fn update_outcome_does_not_depend_on_the_access_path() {
+    // Shifting every primary key up by one fails in primary-key order (row 1 moves onto row 2).
+    // The statement must fail the same way whether it reads through an index or not.
+    let (sa, sb) = (Scratch::new("order-plain"), Scratch::new("order-indexed"));
+    let (plain, indexed) = (database(&sa), database(&sb));
+    let mut results = Vec::new();
+    for (db, index) in [(&plain, false), (&indexed, true)] {
+        let mut s = Session::new(db);
+        run(
+            &mut s,
+            "CREATE TABLE k (id BIGINT PRIMARY KEY, g INT NOT NULL, r INT NOT NULL)",
+        );
+        run(
+            &mut s,
+            "INSERT INTO k VALUES (1, 0, 3), (2, 0, 2), (3, 0, 1), (10, 1, 0)",
+        );
+        if index {
+            run(&mut s, "CREATE INDEX by_g_r ON k (g, r)");
+        }
+        let sql = "UPDATE k SET id = id + 1 WHERE g = 0";
+        let plan = s.prepare(sql).unwrap().plan().to_string();
+        assert_eq!(plan.contains("Index by_g_r"), index, "{plan}");
+        results.push(s.execute(sql, &[]).map_err(|error| error.kind()));
+        let rows = sorted(run(&mut s, "SELECT id FROM k"));
+        assert_eq!(rows.len(), 4);
+    }
+    assert!(results[0].is_err(), "{results:?}");
+    assert_eq!(results[0].as_ref().err(), results[1].as_ref().err());
+}

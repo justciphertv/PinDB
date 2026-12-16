@@ -1099,11 +1099,77 @@ fn selected_by(rows: &[Vec<Value>], access: &AccessPath, params: &[Value]) -> Ve
                 })
                 .collect()
         }
+        AccessPath::Index {
+            index,
+            equal,
+            lower,
+            upper,
+        } => {
+            // Equality and bounds never match NULL: neither a NULL argument nor a NULL column.
+            let Some(equal) = key_values(equal, params) else {
+                return Vec::new();
+            };
+            let resolve = |bound: &Option<IndexBound>| match bound {
+                None => Some(None),
+                Some(bound) => key_values(std::slice::from_ref(&bound.value), params)
+                    .map(|values| Some((values, bound.inclusive))),
+            };
+            let (Some(lower), Some(upper)) = (resolve(lower), resolve(upper)) else {
+                return Vec::new();
+            };
+            let ranged = lower.is_some() || upper.is_some();
+            (0..rows.len())
+                .filter(|&i| {
+                    let row = &rows[i];
+                    let prefix_matches =
+                        index.columns.iter().zip(&equal).all(|(&column, value)| {
+                            !matches!(row[column], Value::Null)
+                                && compare(&row[column], value) == Ordering::Equal
+                        });
+                    if !prefix_matches {
+                        return false;
+                    }
+                    if !ranged {
+                        return true;
+                    }
+                    let next = &row[index.columns[equal.len()]];
+                    !matches!(next, Value::Null)
+                        && lower
+                            .as_ref()
+                            .is_none_or(|bound| within(std::slice::from_ref(next), bound, true))
+                        && upper
+                            .as_ref()
+                            .is_none_or(|bound| within(std::slice::from_ref(next), bound, false))
+                })
+                .collect()
+        }
     }
 }
 
 #[test]
 fn access_path_plus_residual_selects_the_same_rows_as_the_predicate() {
+    let seen = access_path_property(&[], 0x9E37_79B9_7F4A_7C15);
+    assert_eq!(seen[4], 0, "no index paths without indexes");
+}
+
+#[test]
+fn index_access_path_plus_residual_selects_the_same_rows_as_the_predicate() {
+    // `n` is nullable, so the NULL rules of index entries are exercised.
+    let indexes: &[(&str, &[usize], bool)] = &[
+        ("by_c", &[2], false),
+        ("by_b_a", &[1, 0], false),
+        ("by_n", &[3], false),
+        ("by_c_b_a", &[2, 1, 0], true),
+    ];
+    let seen = access_path_property(indexes, 0x0DDB_A11C_AFE5_EED5);
+    assert!(seen[4] > 0, "index paths seen: {seen:?}");
+}
+
+/// Plans generated WHERE clauses over the property table, with `indexes` on it, and checks
+/// that the rows the access path selects, filtered by the residual, are exactly the rows the
+/// whole predicate selects. Returns how often each access path kind was chosen: point, prefix,
+/// range, full scan, index.
+fn access_path_property(indexes: &[(&str, &[usize], bool)], seed: u64) -> [usize; 5] {
     const CASES: usize = 4_000;
     let mut c = MemoryCatalog::new();
     create(
@@ -1111,12 +1177,16 @@ fn access_path_plus_residual_selects_the_same_rows_as_the_predicate() {
         "CREATE TABLE p (a BIGINT NOT NULL, b TEXT NOT NULL, c INT NOT NULL, n BIGINT, \
          f BOOLEAN, PRIMARY KEY (a, b, c))",
     );
+    for (name, columns, unique) in indexes {
+        c.create_index("public", "p", name, columns, *unique)
+            .unwrap();
+    }
     let rows = property_rows();
     let mut generator = Generator {
-        rng: Rng(0x9E37_79B9_7F4A_7C15),
+        rng: Rng(seed),
         params: Vec::new(),
     };
-    let mut seen = [0_usize; 4];
+    let mut seen = [0_usize; 5];
     let mut residual_cases = 0_usize;
 
     for _ in 0..CASES {
@@ -1145,6 +1215,7 @@ fn access_path_plus_residual_selects_the_same_rows_as_the_predicate() {
             AccessPath::PrefixRange { .. } => seen[1] += 1,
             AccessPath::Range { .. } => seen[2] += 1,
             AccessPath::FullScan => seen[3] += 1,
+            AccessPath::Index { .. } => seen[4] += 1,
         }
         if !residual.is_empty() {
             residual_cases += 1;
@@ -1168,8 +1239,172 @@ fn access_path_plus_residual_selects_the_same_rows_as_the_predicate() {
     }
 
     assert!(
-        seen.iter().all(|&count| count > 0),
+        seen[..4].iter().all(|&count| count > 0),
         "access paths seen: {seen:?}"
     );
     assert!(residual_cases > 0);
+    seen
+}
+
+// ---- Secondary indexes ---------------------------------------------------------------------
+
+/// `users` and `events` with secondary indexes:
+/// * `users`: `by_name (name)` unique, `by_age (age)`, `by_age_name (age, name)`.
+/// * `events`: `by_payload (payload)`.
+fn indexed() -> MemoryCatalog {
+    let mut c = catalog();
+    c.create_index("public", "users", "by_name", &[1], true)
+        .unwrap();
+    c.create_index("public", "users", "by_age", &[2], false)
+        .unwrap();
+    c.create_index("public", "users", "by_age_name", &[2, 1], false)
+        .unwrap();
+    c.create_index("public", "events", "by_payload", &[3], false)
+        .unwrap();
+    c
+}
+
+fn access_text(c: &mut MemoryCatalog, sql: &str) -> String {
+    let plan = plan_of(c, sql);
+    tree(c, sql)
+        .lines()
+        .find(|line| line.trim_start().starts_with("Scan "))
+        .unwrap_or_else(|| panic!("no scan in {plan:?}"))
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn unique_index_equality_is_a_single_row_lookup() {
+    let mut c = indexed();
+    let plan = plan_of(&mut c, "SELECT id FROM users WHERE name = $1");
+    let (access, residual) = scan_of(&plan);
+    assert!(access.is_unique_lookup());
+    assert!(residual.is_empty());
+    assert_eq!(
+        access_text(&mut c, "SELECT id FROM users WHERE name = $1"),
+        "Scan public.users UniqueIndex by_name [name: $1]"
+    );
+}
+
+#[test]
+fn longest_equality_prefix_wins_and_the_rest_is_residual() {
+    let mut c = indexed();
+    assert_eq!(
+        access_text(&mut c, "SELECT id FROM users WHERE age = 3"),
+        "Scan public.users Index by_age [age: 3]",
+        "the narrower of two equally good indexes"
+    );
+    assert_eq!(
+        access_text(&mut c, "SELECT id FROM users WHERE age = 3 AND name > 'm'"),
+        "Scan public.users Index by_age_name [age: 3] name>'m'"
+    );
+    // A unique equality beats a composite prefix plus range.
+    assert_eq!(
+        access_text(&mut c, "SELECT id FROM users WHERE age = 3 AND name = 'x'"),
+        "Scan public.users UniqueIndex by_name [name: 'x']"
+    );
+    let plan = plan_of(
+        &mut c,
+        "SELECT id FROM users WHERE age = 3 AND name = 'x' AND active",
+    );
+    let (_, residual) = scan_of(&plan);
+    assert_eq!(residual.len(), 2, "age = 3 and active stay as residual");
+}
+
+#[test]
+fn index_ranges_take_one_lower_and_one_upper_bound() {
+    let mut c = indexed();
+    assert_eq!(
+        access_text(
+            &mut c,
+            "SELECT id FROM users WHERE age >= $1 AND age < $2 AND age > 0"
+        ),
+        "Scan public.users Index by_age [] age>=$1 age<$2"
+    );
+    let plan = plan_of(
+        &mut c,
+        "SELECT id FROM users WHERE age >= $1 AND age < $2 AND age > 0",
+    );
+    assert_eq!(scan_of(&plan).1.len(), 1);
+}
+
+#[test]
+fn primary_key_paths_beat_equal_index_paths() {
+    let mut c = indexed();
+    assert_eq!(
+        access_text(&mut c, "SELECT id FROM users WHERE id = 1 AND name = 'x'"),
+        "Scan public.users PointLookup [id: 1]"
+    );
+    assert_eq!(
+        access_text(&mut c, "SELECT id FROM users WHERE id > 1 AND age > 3"),
+        "Scan public.users Range lower>[id: 1] upper=unbounded"
+    );
+    // An index equality beats a primary-key range.
+    assert_eq!(
+        access_text(&mut c, "SELECT id FROM users WHERE id > 1 AND age = 3"),
+        "Scan public.users Index by_age [age: 3]"
+    );
+    assert_eq!(
+        access_text(
+            &mut c,
+            "SELECT seq FROM events WHERE tenant = 1 AND payload = 'p'"
+        ),
+        "Scan public.events PrefixRange [tenant: 1]"
+    );
+}
+
+#[test]
+fn unusable_predicates_fall_back_to_a_full_scan() {
+    let mut c = indexed();
+    for sql in [
+        "SELECT id FROM users WHERE age IS NULL",
+        "SELECT id FROM users WHERE age <> 3",
+        "SELECT id FROM users WHERE age = 3 OR age = 4",
+        "SELECT id FROM users WHERE age + 1 = 3",
+        "SELECT id FROM users WHERE age = NULL",
+        "SELECT id FROM users WHERE name = name",
+    ] {
+        assert_eq!(
+            access_text(&mut c, sql),
+            "Scan public.users FullScan",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn update_and_delete_read_through_indexes() {
+    let mut c = indexed();
+    assert_eq!(
+        access_text(&mut c, "UPDATE users SET age = age + 1 WHERE age = 3"),
+        "Scan public.users Index by_age [age: 3]"
+    );
+    assert_eq!(
+        access_text(&mut c, "DELETE FROM users WHERE name = 'x'"),
+        "Scan public.users UniqueIndex by_name [name: 'x']"
+    );
+}
+
+#[test]
+fn index_choice_does_not_depend_on_creation_order() {
+    let mut a = catalog();
+    a.create_index("public", "users", "first", &[2], false)
+        .unwrap();
+    a.create_index("public", "users", "second", &[2], false)
+        .unwrap();
+    assert_eq!(
+        access_text(&mut a, "SELECT id FROM users WHERE age = 1"),
+        "Scan public.users Index first [age: 1]",
+        "ties go to the oldest index"
+    );
+    let mut b = catalog();
+    b.create_index("public", "users", "wide", &[2, 1], false)
+        .unwrap();
+    b.create_index("public", "users", "narrow", &[2], false)
+        .unwrap();
+    assert_eq!(
+        access_text(&mut b, "SELECT id FROM users WHERE age = 1"),
+        "Scan public.users Index narrow [age: 1]"
+    );
 }

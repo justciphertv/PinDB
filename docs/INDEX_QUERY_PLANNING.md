@@ -1,0 +1,119 @@
+# Index Query Planning
+
+How PinSQL chooses between the primary key, secondary indexes and a full scan, how index-backed
+plans execute, and how prepared statements stay correct when indexes change. Storage-level index
+design is in INDEX_ARCHITECTURE.md and INDEX_KEY_ENCODING.md; DDL in SQL_DIALECT.md.
+
+The planner is a fixed rule set, not a cost model. It reads no statistics and never looks at
+data. The cost-based optimizer is Phase 14 work.
+
+## Access paths
+
+`plan::AccessPath` (marked `#[non_exhaustive]`):
+
+| Path | Chosen when | Reads |
+| --- | --- | --- |
+| `PointLookup` | Equality on every primary-key column | At most one row |
+| `PrefixRange` | Equality on a leading primary-key prefix | Rows with that prefix |
+| `Range` | Optional primary-key prefix plus a bound on the next key column | Rows between the bounds |
+| `Index` | Equality on a leading prefix of a ready secondary index, plus an optional bound on its next column | Index entries in index order, each followed by its row |
+| `FullScan` | Nothing above applies | Every row |
+
+An `Index` path whose equalities cover every column of a unique index reads at most one row
+(`AccessPath::is_unique_lookup`); EXPLAIN calls it a unique index lookup.
+
+## Selection rules
+
+1. The `WHERE` clause is split into its top-level `AND` conjuncts.
+2. A conjunct is usable when it is `column op value` (either operand order), `op` is `=`, `<`,
+   `<=`, `>` or `>=`, and the value is a non-NULL literal or a parameter of exactly the column's
+   type. `<>`, `OR`, `NOT`, `IS [NOT] NULL`, arithmetic, column-to-column comparisons and
+   comparisons with NULL are never usable; they stay in the residual filter.
+3. The primary key and every ready secondary index each form a candidate: equalities on their
+   leading columns in order, then the first lower and first upper bound on the next column. A
+   candidate that consumes nothing is dropped.
+4. The best candidate wins. Candidates are compared on these properties in order, and the
+   first difference decides:
+   1. reads at most one row;
+   2. more equality columns;
+   3. has a range bound;
+   4. is the primary key (it needs no second lookup per row);
+   5. is unique;
+   6. has fewer columns;
+   7. has the lower index id (the older index).
+5. Every conjunct the chosen path did not consume stays in a residual `Filter`, in its original
+   order.
+
+The last tie-break makes the choice independent of catalog order. Examples, with
+`by_name (name)` unique, `by_age (age)` and `by_age_name (age, name)`:
+
+| `WHERE` | Path |
+| --- | --- |
+| `id = 1 AND name = 'x'` | `PointLookup` (single row, primary key wins the tie) |
+| `name = $1` | unique `by_name` lookup |
+| `age = 3` | `by_age` (fewer columns than `by_age_name`) |
+| `age = 3 AND name > 'm'` | `by_age_name`, equality on `age`, range on `name` |
+| `age = 3 AND name = 'x'` | `by_name` (single row beats two equalities) |
+| `id > 1 AND age = 3` | `by_age` (an equality beats a range) |
+| `age >= $1 AND age < $2` | `by_age` range |
+| `age IS NULL`, `age <> 3`, `age = 1 OR age = 2` | `FullScan` |
+
+`BETWEEN` is not part of the dialect. `col >= a AND col <= b` is the equivalent range.
+
+### Why consumed conjuncts need no residual check
+
+An index entry's components use the primary key's order-preserving encoding, and a conjunct is
+only consumed when its value has the column's exact type, so storage key order is SQL order. An
+equality or bound never matches NULL in storage, exactly as in SQL. Index entries are kept in
+the same transaction as their rows, so every visible row has exactly one entry under its
+current values.
+
+REAL and DOUBLE columns cannot be indexed, and DESC index columns are rejected, until their
+ordering semantics are designed.
+
+## Execution
+
+* Read snapshots use `ReadTable::scan_index`. Each entry's row is read from the same snapshot
+  and passed to the row pipeline borrowed, so filters, projection, `OFFSET`/`LIMIT`, streaming
+  visits and the borrowed visitor work unchanged, and a `LIMIT` stops the index scan early.
+* Write transactions use `WriteTable::index_range`, which merges the transaction's own writes,
+  in pages of at most 512 entries (or the transaction key limit); each page resumes after the
+  last entry key. A transaction reads its own inserts, updates and deletes through the index.
+* An entry without a visible row is reported as `Corrupt`; it would mean the index and table
+  disagree.
+* `UPDATE` targets read through an index are sorted back into primary-key order before the
+  first write, so the choice of index never changes whether an `UPDATE` succeeds (writes are
+  row-at-a-time and checked immediately). `DELETE` needs no reordering.
+* Without `ORDER BY` (not in the dialect), rows come back in the order of the access path:
+  index order for index paths. See SQL_DIALECT.md.
+
+## Prepared statements
+
+A table's `SchemaStamp` includes an index section: id, uniqueness and columns of each ready
+index, in id order. Index ids are never reused.
+
+* `SELECT`, `UPDATE` and `DELETE` guard the whole stamp. `CREATE [UNIQUE] INDEX`, `DROP INDEX`,
+  an index build finishing, or dropping and recreating an index under the same name all change
+  it. The statement is then replanned automatically (`Revalidation::Rebound`). Index DDL cannot
+  change parameters or result columns, so it never makes a statement fail.
+* `INSERT` and `CREATE INDEX` ignore the index section: storage maintains every index on every
+  write, and `CREATE INDEX` rechecks existence when it runs.
+* Index changes on other tables invalidate nothing.
+* Revalidation is always against the executing snapshot. An older snapshot replans to the
+  indexes it can see; DDL inside a transaction is seen by that transaction only, and rollback
+  restores the committed stamp.
+* At execution the index is looked up by id in the snapshot's descriptor. If it is missing or
+  not ready (which validation rules out), the statement fails with `SchemaChanged` and never
+  reads a different index.
+
+## Tests
+
+* `crates/pinsql/src/plan/tests.rs`: the rules above, and a 4,000-case model property test over
+  a table with a nullable indexed column and composite indexes. It checks that rows selected by
+  the path, then filtered by the residual, are exactly the rows the whole predicate selects.
+* `crates/pinsql/tests/index_query.rs`: invalidation by every index change, historical
+  snapshots, DDL inside transactions and rollback, concurrent DDL between executions; a
+  differential test running one random workload on two databases, one indexed, comparing
+  every query in autocommit and inside open transactions, after failed statements are rolled
+  back by their statement savepoint, after checkpoints and after a restart; snapshot visibility
+  of index reads; UPDATE outcome independence from the access path.
