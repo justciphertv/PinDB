@@ -246,6 +246,33 @@ CSVs. One base update round measured 6.1 ms and is an outlier; the commit path d
 
 Raw data: [sql-borrowed-rows](../benchmarks/raw/sql-borrowed-rows/).
 
+## Phase 12G: contiguous result rows (2026-12-15)
+
+`QueryResult::Select` now stores rows in contiguous chunks ([query memory](QUERY_MEMORY.md#result-layout-phase-12g))
+instead of one `Vec` per row. Same harness, `1977d6c` against the Phase 12G build, three
+alternating rounds, median of rounds (each a median of five trials, ns/op, 100,000 rows).
+Windows used the NVMe drive; Linux is the boxd VM (4 vCPU EPYC, glibc).
+
+| Workload | Path | Windows before | Windows 12G | Linux before | Linux 12G |
+|---|---|---:|---:|---:|---:|
+| point_read | sql_prepared | 1,706 | 1,697 | 1,351 | 1,402 |
+| point_read | sql_unprepared | 6,024 | 6,077 | 4,647 | 4,515 |
+| range_read (32 rows) | sql_prepared | 10,602 | 9,043 (-15%) | 8,381 | 7,968 (-5%) |
+| range_read (32 rows) | sql_unprepared | 15,507 | 13,900 (-10%) | 11,801 | 11,118 (-6%) |
+| range_read (32 rows) | sql_visit | 8,208 | 7,679 | 7,176 | 6,568 |
+| range_read (32 rows) | sql_visit_ref | 5,640 | 5,560 | 5,741 | 5,826 |
+
+Point reads and the streaming paths do not use `Rows` and stayed within noise. Against the 12A
+SQLite figure (8,643 ns), the owned prepared range moved from 1.16x behind to about 1.05x behind
+on Windows; an earlier round of the same comparison with 8,192-value chunks measured 8,599 ns.
+Phase 12 targets: prepared point read ≤2.75 µs (1.70 µs), prepared 32-row range ≤12 µs
+(9.04 µs), streamed 32-row range ≤10 µs (5.56 µs borrowed, 7.68 µs owned rows).
+
+The broader matrix (five table shapes, 1 to 100,000 rows, allocations, peak heap, drop time,
+first-row latency) is in [query memory](QUERY_MEMORY.md#result-layout-phase-12g) and
+[sql-contiguous-rows](../benchmarks/raw/sql-contiguous-rows/). The dialect has no aggregates or
+joins, so those rows of the Phase 12G benchmark plan could not be measured.
+
 ## What these numbers do not show
 
 - **Device.** The update rows measure a durable commit on a USB hard drive. They say nothing about

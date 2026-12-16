@@ -18,6 +18,7 @@
 mod dml;
 mod eval;
 mod point;
+mod rows;
 mod run;
 mod store;
 mod stream;
@@ -28,6 +29,8 @@ use std::ops::ControlFlow;
 
 use pincore::relational::{RelationalDatabase, RelationalWrite, Value, ValueRef};
 
+pub use rows::{IntoIter as RowsIntoIter, Iter as RowsIter, Rows};
+
 use crate::ast::Statement;
 use crate::plan::{PlanNode, TransactionControl};
 use crate::prepared::{PreparedStatement, ResultColumn, prepare_parsed};
@@ -37,10 +40,11 @@ use crate::{Error, ErrorKind, Limits, Result, parse};
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum QueryResult {
-    /// A `SELECT`: its output columns and its rows, in primary-key order.
+    /// A `SELECT`: its output columns and its rows, in primary-key order. The rows are stored
+    /// contiguously; see [`Rows`].
     Select {
         columns: Vec<ResultColumn>,
-        rows: Vec<Vec<Value>>,
+        rows: Rows,
     },
     /// An `INSERT`, `UPDATE` or `DELETE`: the number of rows written, removed or matched.
     /// `UPDATE` counts every row its predicate selected, including rows whose values did not

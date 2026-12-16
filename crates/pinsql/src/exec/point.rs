@@ -4,7 +4,7 @@
 use pincore::relational::{Error as StorageError, RelationalRead, Value};
 
 use crate::binder::{BoundExprKind, SqlType};
-use crate::exec::{QueryResult, eval};
+use crate::exec::{QueryResult, Rows, eval};
 use crate::plan::{AccessPath, PlanNode};
 use crate::{PreparedStatement, Result};
 
@@ -79,8 +79,10 @@ pub(super) fn select(
                 .collect::<pincore::relational::Result<Vec<_>>>()
         })?
     };
+    // The row's own vector becomes the result's value run: no second allocation.
+    let rows = row.map_or_else(|| Rows::new(columns.len()), Rows::single);
     Ok(Some(QueryResult::Select {
         columns: statement.result_columns().to_vec(),
-        rows: row.into_iter().collect(),
+        rows,
     }))
 }

@@ -401,3 +401,22 @@ warm, single-threaded trials. The table reports medians of trial means.
 Durable single-row updates averaged about 73–74 ms across paths on the D: USB HDD. These
 results apply to that device and workload. The SQLite differential run measures correctness
 within a shared subset. [SQL benchmark methods](SQL_BENCHMARKS.md) · [Raw results](../benchmarks/raw/sql-phase-11)
+
+## Phase 12G contiguous query results
+
+`QueryResult::Select` rows moved from one `Vec` per row to contiguous 4,000-value chunks
+(`pinsql::Rows`). Against `1977d6c`, `sqlbench` prepared 32-row ranges fell from 10.60 to
+9.04 µs on Windows NVMe (-15%) and from 8.38 to 7.97 µs on the Linux VM (-5%); prepared point
+reads stayed at 1.70 µs and 1.35–1.40 µs. In the five-shape `pinprofile results` matrix, owned
+results of 32 rows or more were 7–45% faster on Windows except 16-column results at 10,000 and
+100,000 rows (neutral within noise), allocations fell up to 99.9% (100,000 narrow rows:
+100,023 → 71), and 100,000-row peak heap fell 6–33%. On Linux with default glibc malloc,
+results of about 10,000 rows or more on blob, nullable and wide tables were 12–36% slower
+because freed chunks are returned to the OS and faulted back in; with glibc trimming disabled
+the new layout was faster in every case. [Query memory](QUERY_MEMORY.md#result-layout-phase-12g) ·
+[SQL benchmarks](SQL_BENCHMARKS.md#phase-12g-contiguous-result-rows-2026-12-15) ·
+[Raw data](../benchmarks/raw/sql-contiguous-rows/)
+
+Verification on Windows: fmt and Clippy with warnings denied clean; 554 default, 555
+all-features and 555 direct-journal tests and 6 doctests passed. Linux (boxd VM): 552 tests in
+each configuration and 6 doctests passed; fmt and Clippy clean.

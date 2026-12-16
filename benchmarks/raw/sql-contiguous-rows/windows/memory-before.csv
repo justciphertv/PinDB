@@ -1,0 +1,5 @@
+path,rows,peak_bytes,retained_bytes,allocs,alloc_bytes
+owned,100000,14045837,0,200023,17191526
+visit,100000,150,0,100004,1300185
+visit_ref,100000,57,0,3,57
+visit_limit,10,57,0,3,57

@@ -30,8 +30,8 @@ type Stage<'a> = (&'static str, Box<dyn FnMut(u64) -> BenchResult<()> + 'a>);
 
 fn check(id: u64, result: QueryResult) -> BenchResult<()> {
     match result {
-        QueryResult::Select { rows, .. } => match rows.as_slice() {
-            [row] => match row.as_slice() {
+        QueryResult::Select { rows, .. } => match (rows.len(), rows.first()) {
+            (1, Some(row)) => match row {
                 [Value::Int64(got), Value::Text(name), Value::Int64(balance)]
                     if *got == i64::try_from(id)?
                         && name_matches(id, name.as_bytes())

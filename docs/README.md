@@ -99,6 +99,7 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 
 ### Latest updates
 
+- **Contiguous SQL results (Phase 12G).** Materialized `SELECT` rows are now packed into contiguous chunks instead of one vector per row. Prepared 32-row ranges fell from **10.60 to 9.04 µs** on Windows NVMe and from 8.38 to 7.97 µs on Linux; a 1,024-row result makes **17 allocations instead of 1,040**. On Linux with default glibc settings, results of roughly 10,000 rows or more on some table shapes are slower; see [query memory](QUERY_MEMORY.md#result-layout-phase-12g).
 - **Faster small-table lookups.** Tables with a single INT64 primary key now encode borrowed lookup keys in a stack buffer. Typed lookups at 16,384 rows rose **15.9%**, from 1.94 million/s to **2.25 million/s**. The one-million-row change (+2.1%) was within run-to-run noise.
 - **Projection costs little.** On one shared snapshot, decoded owner projections matched raw point reads: **791,249/s** versus **789,437/s** at one million rows with a 128 MiB pool. Shrinking the pool to 16 MiB cut throughput 8.7× through cache misses, so cache residency rather than row decoding limits large-table reads.
 - **Cache policy comparison.** The new `--relational-cache-compare` mode alternates the direct-mapped and four-way caches within each trial. Four-way was **3–11% faster** when the working set overflowed the pool, but **14.7% slower** on the 64 MiB mixed replay with 37.5% more misses. Direct mapping remains the default.

@@ -74,7 +74,7 @@ fn fail(session: &mut Session<'_>, sql: &str) -> pinsql::Error {
 
 fn rows(result: QueryResult) -> Vec<Vec<Value>> {
     match result {
-        QueryResult::Select { rows, .. } => rows,
+        QueryResult::Select { rows, .. } => rows.into_vecs(),
         other => panic!("expected rows, got {other:?}"),
     }
 }

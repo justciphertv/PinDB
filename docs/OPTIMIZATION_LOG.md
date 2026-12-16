@@ -90,3 +90,17 @@ Paired snapshot reads found that pool capacity dominated decoded projection on t
 
 Prepared and unprepared timings include parameter checks and schema validation. Each timing
 measures an end-to-end call. [SQL benchmark methods](SQL_BENCHMARKS.md)
+
+## Phase 12G contiguous query results
+
+| Change | Evidence |
+| --- | --- |
+| `QueryResult::Select` stores rows in contiguous 4,000-value chunks (`pinsql::Rows`); the point fast path adopts its row vector as the first chunk | Prepared 32-row range -15% Windows, -5% Linux; 1,024-row narrow result 168 → 102 µs, 1,040 → 17 allocations, drop 24 → 1.3 µs |
+| `pinprofile results` | Five table shapes, 1–100,000 rows, owned and streamed paths, allocations, peak heap, drop and first-row time; compiles against both layouts |
+
+Rejected: one growing vector per result (15–50% slower for wide 10,000–100,000-row results from
+growth copies, up to 1.5× peak memory); 8,192-value chunks (fastest on Windows, but above glibc's
+128 KiB mmap threshold, so each chunk was mapped and unmapped per result on Linux). Open: on
+glibc, large results lose to the old layout when malloc trims freed chunks back to the OS; a
+bounded per-thread chunk reuse cache would avoid the refaults at the cost of retained memory and
+was not built. [Query memory](QUERY_MEMORY.md#result-layout-phase-12g)

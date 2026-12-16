@@ -12,11 +12,11 @@ use std::ops::{Bound, ControlFlow};
 use pincore::relational::{RelationalWrite, Value, ValueRef};
 
 use crate::binder::{BoundExpr, BoundTableRef};
-use crate::exec::QueryResult;
 use crate::exec::dml;
 use crate::exec::eval::{eval, passes, payload_size};
 use crate::exec::store::{ScanRow, Store, Tuple};
 use crate::exec::stream;
+use crate::exec::{QueryResult, Rows};
 use crate::plan::{AccessPath, KeyBound, PlanNode};
 use crate::prepared::ResultColumn;
 use crate::{Error, ErrorKind, Result};
@@ -32,12 +32,12 @@ pub(crate) fn select<S: Store + ?Sized>(
     params: &[Value],
     budget: usize,
 ) -> Result<QueryResult> {
-    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut rows = Rows::new(columns.len());
     let mut remaining = budget;
     stream::visit_plan(store, root, params, budget, &mut |row| {
         charge_values(&mut remaining, row.len(), row.iter().copied())?;
-        rows.try_reserve(1).map_err(|_| result_limit())?;
-        rows.push(row.iter().copied().map(ValueRef::to_owned).collect());
+        rows.try_push(row.iter().copied().map(ValueRef::to_owned))
+            .map_err(|_| result_limit())?;
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(QueryResult::Select {

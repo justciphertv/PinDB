@@ -1,0 +1,23 @@
+# sqlbench (PinSQL Phase 11.9)
+# commit=unknown
+# os=linux arch=x86_64
+# work_dir=/home/boxd/bench drive=unknown
+# device=boxd
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=50
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,596.5,570,930
+range_read,raw_autocommit,100000,10000,1471.5,1400,2180
+point_read,raw_read_txn,100000,10000,523.3,500,870
+range_read,raw_read_txn,100000,10000,1452.2,1360,2181
+update_one,raw_autocommit,100000,50,569214.6,529954,907798
+point_read,relational_typed,100000,10000,1202.1,1139,1891
+range_read,relational_typed,100000,10000,6768.8,6430,10260
+update_one,relational_typed,100000,50,530014.5,492825,787797
+point_read,sql_unprepared,100000,10000,4380.6,4130,8779
+range_read,sql_unprepared,100000,10000,11800.6,11120,21150
+update_one,sql_unprepared,100000,50,533863.9,511634,781507
+point_read,sql_prepared,100000,10000,1351.3,1300,1990
+range_read,sql_prepared,100000,10000,9994.2,10320,17560
+range_read,sql_visit,100000,10000,7186.9,6480,12249
+range_read,sql_visit_ref,100000,10000,5741.4,5360,9031
+update_one,sql_prepared,100000,50,566878.7,540984,854947
