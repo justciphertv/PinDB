@@ -386,7 +386,20 @@ impl BTree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> PagerResult<P, Cursor<'pager, P>> {
-        let empty = match (lower, upper) {
+        self.scan_resolved_owned(pager, cache, resolve, lower, upper.map(<[u8]>::to_vec))
+    }
+
+    /// [`scan_resolved`](Self::scan_resolved) taking ownership of an already encoded upper
+    /// bound, so the cursor does not copy it.
+    pub(crate) fn scan_resolved_owned<'pager, P: TreePager>(
+        self,
+        pager: &'pager P,
+        cache: Option<&'pager NodeCache>,
+        resolve: Option<NodeResolver<P>>,
+        lower: Bound<&[u8]>,
+        upper: Bound<Vec<u8>>,
+    ) -> PagerResult<P, Cursor<'pager, P>> {
+        let empty = match (lower, upper.as_ref().map(Vec::as_slice)) {
             (Bound::Included(low), Bound::Included(high)) => low > high,
             (
                 Bound::Included(low) | Bound::Excluded(low),
@@ -412,7 +425,7 @@ impl BTree {
             next_leaf: leaf.link,
             leaf,
             slot,
-            upper: upper.map(<[u8]>::to_vec),
+            upper,
             leaves_left: pager.allocated_pages(),
             finished: empty,
         })
@@ -1151,7 +1164,7 @@ impl Node {
         while low < high {
             let middle = low + (high - low) / 2;
             let record = self.area.get(middle).unwrap_or_default();
-            match record_key(record).cmp(key) {
+            match compare_keys(record_key(record), key) {
                 Ordering::Less => low = middle + 1,
                 Ordering::Greater => high = middle,
                 Ordering::Equal => return Ok(middle),
@@ -1455,6 +1468,24 @@ fn split_record(record: &[u8]) -> Result<(&[u8], &[u8])> {
         return Err(Error::Corruption("invalid key length"));
     }
     Ok(rest.split_at(length))
+}
+
+/// Byte-order comparison of two keys, eight bytes at a time as big-endian integers (which order
+/// exactly like their bytes), then the tail. Same result as `a.cmp(b)`; avoids a `memcmp` call
+/// per binary-search probe for the short keys nodes hold.
+#[inline]
+fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut a_rest, mut b_rest) = (a, b);
+    while let (Some((x, a_tail)), Some((y, b_tail))) = (
+        a_rest.split_first_chunk::<8>(),
+        b_rest.split_first_chunk::<8>(),
+    ) {
+        match u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y)) {
+            Ordering::Equal => (a_rest, b_rest) = (a_tail, b_tail),
+            unequal => return unequal,
+        }
+    }
+    a_rest.cmp(b_rest)
 }
 
 fn record_key(record: &[u8]) -> &[u8] {
@@ -1966,6 +1997,36 @@ mod tests {
         assert!(keys(Excluded(k10), Included(k10)).is_empty());
         assert_eq!(keys(Included(k10), Included(k10)), expected(&[10]));
         assert!(keys(Included(k999), Unbounded).is_empty());
+    }
+
+    #[test]
+    fn chunked_key_comparison_matches_byte_order() {
+        let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for length in 0..40 {
+            for _ in 0..6 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                // Few distinct byte values, so long shared prefixes are common.
+                keys.push(
+                    (0..length)
+                        .map(|i| ((state >> (i % 60)) & 3) as u8 * 85)
+                        .collect(),
+                );
+            }
+        }
+        keys.push(vec![0xff; 17]);
+        keys.push(vec![0; 17]);
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(
+                    compare_keys(a, b),
+                    a.as_slice().cmp(b.as_slice()),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
     }
 
     #[test]

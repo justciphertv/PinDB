@@ -9,6 +9,9 @@
 //! * `raw_scan`: pincore `Database` cursor over the raw fixture, checks key and balance.
 //! * `typed_open`: `begin_read` + `open_table`, no scan.
 //! * `typed_scan_setup`: + key-bound encoding and cursor creation, no rows read.
+//! * `raw_begin`, `raw_seek`, `raw_get`: raw snapshot only; + cursor to the first entry; a raw
+//!   point lookup instead. `typed_point` and `typed_scan_first` are the typed point lookup and
+//!   the typed scan up to its first row. Together they split range start-up cost.
 //! * `typed_decode`: + `next_row` for every row (row framing validation), no column access.
 //! * `typed_borrowed`: + `RowRef::get` for every column (borrowed values, no allocation).
 //! * `typed_owned`: + `RowRef::to_owned` (one `Vec` and one `String` per row).
@@ -195,6 +198,61 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
                 let table = tx.open_table("public", "accounts")?;
                 let (low, high) = bounds(start)?;
                 black_box(table.scan(Bound::Included(&low), Bound::Excluded(&high))?);
+                Ok(())
+            }),
+        ),
+        (
+            "raw_begin",
+            Box::new(|_| {
+                black_box(raw.begin_read()?);
+                Ok(())
+            }),
+        ),
+        (
+            "raw_seek",
+            Box::new(|start| {
+                let tx = raw.begin_read()?;
+                let mut cursor = tx.scan(
+                    Bound::Included(&start.to_be_bytes()),
+                    Bound::Excluded(&(start + SPAN).to_be_bytes()),
+                )?;
+                black_box(cursor.next_entry()?.is_some());
+                Ok(())
+            }),
+        ),
+        (
+            "raw_get",
+            Box::new(|start| {
+                let tx = raw.begin_read()?;
+                if tx.with_value(&start.to_be_bytes(), |v| v.len())?.is_none() {
+                    return Err("raw get missed".into());
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "typed_point",
+            Box::new(|start| {
+                let tx = db.begin_read()?;
+                let table = tx.open_table("public", "accounts")?;
+                let (low, _) = bounds(start)?;
+                if table
+                    .with_row(&low, |row| Ok(black_box(row.get(0).is_ok())))?
+                    .is_none()
+                {
+                    return Err("typed point missed".into());
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "typed_scan_first",
+            Box::new(|start| {
+                let tx = db.begin_read()?;
+                let table = tx.open_table("public", "accounts")?;
+                let (low, high) = bounds(start)?;
+                let mut cursor = table.scan(Bound::Included(&low), Bound::Excluded(&high))?;
+                black_box(cursor.next_row()?.is_some());
                 Ok(())
             }),
         ),

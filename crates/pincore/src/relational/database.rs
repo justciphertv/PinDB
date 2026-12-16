@@ -363,9 +363,7 @@ impl ReadTable<'_> {
             upper,
         )?;
         Ok(RowCursor {
-            cursor: self
-                .transaction
-                .scan(key::as_slice(&lower), key::as_slice(&upper))?,
+            cursor: self.transaction.scan_owned(key::as_slice(&lower), upper)?,
             layout: &self.table.layout,
         })
     }

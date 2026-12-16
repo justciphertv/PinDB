@@ -1,0 +1,19 @@
+# rowprofile rows=100000 span=32 ops=10000 trials=5
+# relational buffer pool: capacity=2017 resident=679 hits=3815650 misses=947 collisions=0 evictions=0 leaf_loads=771 internal_loads=74
+stage,ns_per_op,p50_ns,allocs_per_op,alloc_bytes_per_op
+raw_scan,1668.2,1500,1.0,8
+typed_open,531.4,500,0.0,0
+typed_scan_setup,1324.6,1200,2.0,48
+raw_begin,137.6,100,0.0,0
+raw_seek,823.6,700,1.0,8
+raw_get,690.2,600,0.0,0
+typed_point,1151.7,1100,0.0,0
+typed_scan_first,1437.7,1300,2.0,48
+typed_decode,3181.3,2900,2.0,48
+typed_borrowed,4299.8,4200,2.0,48
+typed_owned,10227.1,9800,66.0,4560
+sql_visit,8829.8,8600,35.0,592
+sql_visit_empty,1700.5,1600,2.0,48
+sql_visit_borrowed,6046.2,5800,2.0,48
+sql_prepared,9926.0,9300,43.0,6429
+sql_unprepared,15961.2,14900,90.0,10846

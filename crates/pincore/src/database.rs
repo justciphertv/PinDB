@@ -613,6 +613,22 @@ impl ReadTransaction {
             upper,
         )?))
     }
+
+    /// [`scan`](Self::scan) taking ownership of an encoded upper bound; the cursor keeps it
+    /// instead of copying it.
+    pub(crate) fn scan_owned(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<Vec<u8>>,
+    ) -> Result<ReadCursor<'_>, DatabaseError> {
+        Ok(ReadCursor(self.pager.read.btree.scan_resolved_owned(
+            &self.pager,
+            None,
+            Some(SnapshotPager::resolve),
+            lower,
+            upper,
+        )?))
+    }
 }
 
 pub struct ReadCursor<'a>(Cursor<'a, SnapshotPager>);
