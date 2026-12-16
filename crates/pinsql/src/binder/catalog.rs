@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pincore::relational::{Column, RelationalRead, RelationalWrite, TableDefinition};
 
-use super::types::{BoundTableRef, ObjectId, SchemaStamp};
+use super::types::{BoundIndex, BoundTableRef, ObjectId, SchemaStamp};
 use crate::{Error, ErrorKind, Result};
 
 /// The name lookups the binder needs. Lookups take `&mut self` because `pincore`'s write
@@ -40,7 +40,11 @@ pub trait Catalog {
         expected: Option<&SchemaStamp>,
     ) -> Result<bool> {
         let actual = self.table(schema, name)?;
-        Ok(actual.as_ref().map(|table| &table.stamp) == expected)
+        Ok(match (actual, expected) {
+            (Some(table), Some(expected)) => expected.accepts(&table.stamp),
+            (None, None) => true,
+            _ => false,
+        })
     }
 }
 
@@ -148,6 +152,8 @@ impl Catalog for RelationalWrite<'_> {
 pub struct MemoryCatalog {
     schemas: BTreeSet<String>,
     tables: BTreeMap<(String, String), (ObjectId, TableDefinition)>,
+    /// Ready secondary indexes per table, in creation order.
+    indexes: BTreeMap<(String, String), Vec<BoundIndex>>,
     next_id: u64,
 }
 
@@ -163,6 +169,7 @@ impl MemoryCatalog {
         Self {
             schemas: BTreeSet::from([super::DEFAULT_SCHEMA.to_owned()]),
             tables: BTreeMap::new(),
+            indexes: BTreeMap::new(),
             // Storage starts at 2 because identifier 1 is the `public` schema.
             next_id: 2,
         }
@@ -204,12 +211,58 @@ impl MemoryCatalog {
         Ok(id)
     }
 
-    /// Drops a table. Its identifier is never reused, so a recreated table has a new stamp.
+    /// Drops a table and its indexes. Its identifier is never reused, so a recreated table has
+    /// a new stamp.
     pub fn drop_table(&mut self, schema: &str, name: &str) -> Result<()> {
+        let key = (schema.to_owned(), name.to_owned());
+        self.indexes.remove(&key);
         self.tables
-            .remove(&(schema.to_owned(), name.to_owned()))
+            .remove(&key)
             .map(|_| ())
             .ok_or_else(|| missing(schema, name))
+    }
+
+    /// Adds a ready index on `columns` (table positions, in index order) and returns its new
+    /// identifier. Like storage, identifiers come from the table sequence and are never reused.
+    /// Validation is minimal: this catalog exists to test binding and planning.
+    pub fn create_index(
+        &mut self,
+        schema: &str,
+        table: &str,
+        name: &str,
+        columns: &[usize],
+        unique: bool,
+    ) -> Result<ObjectId> {
+        let key = (schema.to_owned(), table.to_owned());
+        if !self.tables.contains_key(&key) {
+            return Err(missing(schema, table));
+        }
+        let id = ObjectId::new(self.next_id);
+        self.next_id += 1;
+        self.indexes.entry(key).or_default().push(BoundIndex {
+            id,
+            name: name.to_owned(),
+            columns: columns.into(),
+            unique,
+        });
+        Ok(id)
+    }
+
+    /// Removes index `name` of `schema.table`.
+    pub fn drop_index(&mut self, schema: &str, table: &str, name: &str) -> Result<()> {
+        let indexes = self
+            .indexes
+            .get_mut(&(schema.to_owned(), table.to_owned()))
+            .ok_or_else(|| missing(schema, table))?;
+        let before = indexes.len();
+        indexes.retain(|index| index.name != name);
+        if indexes.len() == before {
+            return Err(Error::new(
+                ErrorKind::UnknownTable,
+                format!("index `{name}` does not exist"),
+            ));
+        }
+        Ok(())
     }
 
     pub fn rename_table(&mut self, schema: &str, name: &str, new_name: &str) -> Result<()> {
@@ -256,9 +309,10 @@ impl Catalog for MemoryCatalog {
     }
 
     fn table(&mut self, schema: &str, name: &str) -> Result<Option<BoundTableRef>> {
-        Ok(self
-            .tables
-            .get(&(schema.to_owned(), name.to_owned()))
-            .map(|(id, definition)| BoundTableRef::new(schema, name, *id, definition)))
+        let key = (schema.to_owned(), name.to_owned());
+        Ok(self.tables.get(&key).map(|(id, definition)| {
+            let indexes = self.indexes.get(&key).cloned().unwrap_or_default();
+            BoundTableRef::new(schema, name, *id, definition).with_indexes(indexes)
+        }))
     }
 }

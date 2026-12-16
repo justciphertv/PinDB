@@ -254,12 +254,23 @@ struct TableGuard {
 }
 
 impl TableGuard {
+    /// The table must still be the same object with the same definition and the same ready
+    /// indexes: the plan may read through one of them.
     fn present(table: &BoundTableRef) -> Self {
         Self {
             schema: table.schema.clone(),
             name: table.name.clone(),
             stamp: Some(table.stamp.clone()),
             require_same_object: true,
+        }
+    }
+
+    /// Like [`present`](Self::present), but any set of indexes is accepted. For statements
+    /// whose plan never reads an index; `pincore` maintains entries on every write.
+    fn present_ignoring_indexes(table: &BoundTableRef) -> Self {
+        Self {
+            stamp: Some(table.stamp.clone().ignoring_indexes()),
+            ..Self::present(table)
         }
     }
 
@@ -286,7 +297,9 @@ impl TableGuard {
 /// never changes after a successful bind and needs no guard.
 fn guards_for(bound: &BoundStatement, catalog: &mut dyn Catalog) -> Result<Vec<TableGuard>> {
     Ok(match &bound.kind {
-        BoundStatementKind::Insert(insert) => vec![TableGuard::present(&insert.table)],
+        BoundStatementKind::Insert(insert) => {
+            vec![TableGuard::present_ignoring_indexes(&insert.table)]
+        }
         BoundStatementKind::Select(select) => vec![TableGuard::present(&select.table)],
         BoundStatementKind::Update(update) => vec![TableGuard::present(&update.table)],
         BoundStatementKind::Delete(delete) => vec![TableGuard::present(&delete.table)],
@@ -296,7 +309,10 @@ fn guards_for(bound: &BoundStatement, catalog: &mut dyn Catalog) -> Result<Vec<T
         BoundStatementKind::DropTable(drop) => {
             vec![TableGuard::lookup(catalog, &drop.schema, &drop.name)?]
         }
-        BoundStatementKind::CreateIndex(create) => vec![TableGuard::present(&create.table)],
+        // Index existence is checked again at execution, so the table's indexes do not matter.
+        BoundStatementKind::CreateIndex(create) => {
+            vec![TableGuard::present_ignoring_indexes(&create.table)]
+        }
         _ => Vec::new(),
     })
 }

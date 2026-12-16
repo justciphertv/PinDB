@@ -98,9 +98,15 @@ The binder does not record this; `prepared/params.rs` derives it from the plan. 
 For each table a statement binds against, the prepared statement keeps a guard: the schema and name,
 and the table's `SchemaStamp` at bind time. The stamp is an exact encoding of the table's `ObjectId`
 (the storage `TableId`), name, every column (name, type, nullability, default) and the primary key.
-Equal stamps mean equal table versions.
+It also has an index section: the id, uniqueness and columns of every ready secondary index, in id
+order. Equal stamps mean equal table versions with equal usable indexes.
 
-- `SELECT`, `INSERT`, `UPDATE` and `DELETE` guard the table they name.
+- `SELECT`, `UPDATE` and `DELETE` guard the table they name, including its index section, because
+  their plan may read through an index.
+- `INSERT` and `CREATE INDEX` guard the table without its index section
+  (`SchemaStamp::ignoring_indexes`). `pincore` maintains every index on each write whatever the
+  plan, and `CREATE INDEX` checks index existence again when it executes, so index DDL does not
+  invalidate them.
 - `CREATE TABLE` and `DROP TABLE` guard their target name with the stamp if the table existed, or
   with "absent" if it did not. The binder does not record this existence dependency itself; see
   "Binder observations".
@@ -141,6 +147,12 @@ catalog it runs on. A forced rebind that fails stays pending: the next call rebi
   The same rule protects prepared INSERT, UPDATE and DELETE.
 - `RENAME` removes the old name: `UnknownTable`. Renaming back restores the identical stamp, so the
   guard matches again and the result is `Unchanged`.
+- `CREATE INDEX`, `CREATE UNIQUE INDEX`, `DROP INDEX`, or an index build finishing on the table:
+  the index section changes and the statement is replanned automatically (`Rebound`). Its
+  parameters and result columns cannot change, so index DDL never makes a statement fail. Index
+  ids are never reused, so dropping an index and creating another with the same name and columns
+  is also a change: a plan can never run against a dropped or replaced index. Indexes still being
+  built are not part of the section, because queries do not use them.
 
 ### Reusing a validated table descriptor
 
@@ -182,6 +194,8 @@ These rules are tested against a real `RelationalDatabase` in `crates/pinsql/tes
 A stored plan is kept as long as its guards match the snapshot. The following change a guard:
 
 - `ADD COLUMN` to a table the statement uses (the stamp's fingerprint changes).
+- Index DDL on a table a `SELECT`, `UPDATE` or `DELETE` uses (the index section changes). This
+  replans; it is never an error. Index changes on other tables invalidate nothing.
 - `DROP TABLE` (the name resolves to nothing, or to a table with a new `ObjectId`).
 - `RENAME` of a used table (the old name resolves to nothing).
 - `CREATE TABLE` of a name the statement created when it was absent, or `DROP TABLE` of a name it

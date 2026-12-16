@@ -41,16 +41,25 @@ impl From<TableId> for ObjectId {
 /// allocates a new `table_id`). Prepared statements compare stamps to decide whether to rebind.
 /// The fingerprint is an exact canonical encoding of the table name, every column (name, type,
 /// nullability, default) and the primary-key positions, so equal stamps mean equal definitions.
+///
+/// The index section is a separate canonical encoding of the table's ready secondary indexes
+/// (id, uniqueness, columns, in id order). Index ids are never reused, so creating, dropping,
+/// finishing or dropping and recreating an index under the same name always changes it. A
+/// statement whose plan cannot depend on indexes (`INSERT`) carries a stamp without the
+/// section ([`SchemaStamp::ignoring_indexes`]), so index DDL does not invalidate it.
 #[derive(Clone, Debug)]
 pub struct SchemaStamp {
     table_id: ObjectId,
     fingerprint: Arc<[u8]>,
+    indexes: Option<Arc<[u8]>>,
     descriptor: Option<Arc<Table>>,
 }
 
 impl PartialEq for SchemaStamp {
     fn eq(&self, other: &Self) -> bool {
-        self.table_id == other.table_id && self.fingerprint == other.fingerprint
+        self.table_id == other.table_id
+            && self.fingerprint == other.fingerprint
+            && self.indexes == other.indexes
     }
 }
 
@@ -63,6 +72,26 @@ impl SchemaStamp {
 
     pub fn fingerprint(&self) -> &[u8] {
         &self.fingerprint
+    }
+
+    /// The canonical encoding of the ready indexes, or `None` for a stamp that ignores them.
+    pub fn index_fingerprint(&self) -> Option<&[u8]> {
+        self.indexes.as_deref()
+    }
+
+    /// This stamp without its index section: it accepts any set of indexes.
+    #[must_use]
+    pub fn ignoring_indexes(mut self) -> Self {
+        self.indexes = None;
+        self
+    }
+
+    /// Whether a guard holding this stamp accepts a table whose current stamp is `actual`.
+    /// The index section is compared only when this stamp has one.
+    pub(crate) fn accepts(&self, actual: &SchemaStamp) -> bool {
+        self.table_id == actual.table_id
+            && self.fingerprint == actual.fingerprint
+            && (self.indexes.is_none() || self.indexes == actual.indexes)
     }
 
     pub(crate) fn shares_descriptor(&self, table: &Table) -> bool {
@@ -85,7 +114,26 @@ impl SchemaStamp {
             .iter()
             .map(BoundColumn::from_column)
             .collect();
-        *self == Self::new(id, table.name(), &columns, definition.primary_key())
+        let actual = Self::new(id, table.name(), &columns, definition.primary_key())
+            .with_indexes(&ready_indexes(table));
+        self.accepts(&actual)
+    }
+
+    fn with_indexes(mut self, indexes: &[BoundIndex]) -> Self {
+        let mut ordered: Vec<&BoundIndex> = indexes.iter().collect();
+        ordered.sort_by_key(|index| index.id);
+        let mut out = Vec::new();
+        put_len(&mut out, ordered.len());
+        for index in ordered {
+            out.extend(index.id.get().to_le_bytes());
+            out.push(u8::from(index.unique));
+            put_len(&mut out, index.columns.len());
+            for &position in index.columns.iter() {
+                put_len(&mut out, position);
+            }
+        }
+        self.indexes = Some(out.into());
+        self
     }
 
     pub(crate) fn new(
@@ -116,9 +164,27 @@ impl SchemaStamp {
         Self {
             table_id,
             fingerprint: out.into(),
+            indexes: None,
             descriptor: None,
         }
+        .with_indexes(&[])
     }
+}
+
+/// The ready secondary indexes of a storage descriptor, in descriptor order. Indexes still being
+/// built are left out: queries never use them, and finishing one changes the stamp.
+fn ready_indexes(table: &Table) -> Vec<BoundIndex> {
+    table
+        .indexes()
+        .iter()
+        .filter(|index| index.is_ready())
+        .map(|index| BoundIndex {
+            id: ObjectId::new(index.id().get()),
+            name: index.name().to_owned(),
+            columns: index.columns().into(),
+            unique: index.is_unique(),
+        })
+        .collect()
 }
 
 fn put_len(out: &mut Vec<u8>, len: usize) {
@@ -194,6 +260,17 @@ impl BoundColumn {
     }
 }
 
+/// A ready secondary index of a bound table, as the planner sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundIndex {
+    /// The storage index id. Stable for the life of the index and never reused.
+    pub id: ObjectId,
+    pub name: String,
+    /// Table column positions, in index order.
+    pub columns: Arc<[usize]>,
+    pub unique: bool,
+}
+
 /// Bound tables remembered per thread by [`BoundTableRef::from_descriptor`].
 const BOUND_MEMO: usize = 8;
 
@@ -207,6 +284,8 @@ pub struct BoundTableRef {
     /// the column list.
     pub columns: Arc<[BoundColumn]>,
     pub primary_key: Arc<[usize]>,
+    /// Ready secondary indexes, in descriptor order.
+    pub indexes: Arc<[BoundIndex]>,
 }
 
 impl BoundTableRef {
@@ -224,7 +303,17 @@ impl BoundTableRef {
             stamp,
             columns,
             primary_key,
+            indexes: Arc::from(Vec::new()),
         }
+    }
+
+    /// This table with `indexes` as its ready secondary indexes. The stamp's index section is
+    /// recomputed.
+    #[must_use]
+    pub fn with_indexes(mut self, indexes: Vec<BoundIndex>) -> Self {
+        self.stamp = self.stamp.with_indexes(&indexes);
+        self.indexes = indexes.into();
+        self
     }
 
     /// The bound form of a storage descriptor. Descriptors are immutable and shared through the
@@ -250,7 +339,8 @@ impl BoundTableRef {
             table.name(),
             table.id().into(),
             table.layout().definition(),
-        );
+        )
+        .with_indexes(ready_indexes(table));
         bound.stamp.descriptor = Some(Arc::clone(table));
         MEMO.with(|memo| {
             if let Ok(mut memo) = memo.try_borrow_mut() {
