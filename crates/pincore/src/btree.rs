@@ -841,17 +841,120 @@ impl NodeCache {
         }
     }
 
-    pub(crate) fn load_guard<P: TreePager>(
-        &self,
-        pager: &P,
-        page: PageRef,
-        admit: bool,
-    ) -> PagerResult<P, Arc<Node>> {
-        match self.load_with_admission(pager, page, admit)? {
-            ReadNode::Root(root) => Ok(Arc::clone(root)),
-            ReadNode::Shared(node) => Ok(node),
-            ReadNode::Owned(node) => Ok(Arc::new(node)),
+    /// A resident node for exactly this reference, without loading anything. Counts a hit or
+    /// a miss.
+    pub(crate) fn lookup(&self, page: PageRef) -> Option<Arc<Node>> {
+        if page == self.root_page {
+            let root = self.root.get().map(Arc::clone);
+            let counter = if root.is_some() {
+                &self.root_hits
+            } else {
+                &self.root_misses
+            };
+            counter.fetch_add(1, AtomicOrdering::Relaxed);
+            return root;
         }
+        let (shard, set) = self.index(page.id());
+        let mut state = lock_cache(&self.shards[shard].resident);
+        let start = set * self.ways;
+        let found = state.slots[start..start + self.ways]
+            .iter()
+            .flatten()
+            .find(|entry| entry.page == page)
+            .map(|entry| Arc::clone(&entry.node));
+        if found.is_some() {
+            state.stats.reads.hits += 1;
+        } else {
+            state.stats.reads.misses += 1;
+            if state.slots[start..start + self.ways]
+                .iter()
+                .all(Option::is_some)
+            {
+                state.stats.collisions += 1;
+            }
+        }
+        found
+    }
+
+    /// A node for this reference that another loader admitted after this caller's miss, without
+    /// counting a second lookup.
+    pub(crate) fn coalesced(&self, page: PageRef) -> Option<Arc<Node>> {
+        if page == self.root_page {
+            let root = self.root.get().map(Arc::clone);
+            if root.is_some() {
+                self.root_coalesced.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            return root;
+        }
+        let (shard, set) = self.index(page.id());
+        let mut state = lock_cache(&self.shards[shard].resident);
+        let start = set * self.ways;
+        let found = state.slots[start..start + self.ways]
+            .iter()
+            .flatten()
+            .find(|entry| entry.page == page)
+            .map(|entry| Arc::clone(&entry.node));
+        if found.is_some() {
+            state.stats.coalesced_loads += 1;
+        }
+        found
+    }
+
+    /// Admits a node the caller loaded for exactly this reference from the state the cache
+    /// describes, as `load_with_admission` would after its own read. The caller
+    /// must exclude invalidation of this page between its read and this call.
+    pub(crate) fn admit_loaded(&self, page: PageRef, node: Node, admit: bool) -> Arc<Node> {
+        if page == self.root_page {
+            return Arc::clone(self.root.get_or_init(|| Arc::new(node)));
+        }
+        let (shard, set) = self.index(page.id());
+        let mut state = lock_cache(&self.shards[shard].resident);
+        if node.is_leaf() {
+            state.stats.leaf_loads += 1;
+        } else {
+            state.stats.internal_loads += 1;
+        }
+        let start = set * self.ways;
+        // Another loader may have admitted the same page meanwhile; share its node.
+        if let Some(entry) = state.slots[start..start + self.ways]
+            .iter()
+            .flatten()
+            .find(|entry| entry.page == page)
+        {
+            return Arc::clone(&entry.node);
+        }
+        if !admit {
+            return Arc::new(node);
+        }
+        let entries = &state.slots[start..start + self.ways];
+        let free = entries.iter().position(Option::is_none);
+        let victim = free.or_else(|| {
+            entries
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| entry.as_ref().map(|entry| (slot, entry)))
+                .filter(|(_, entry)| Arc::strong_count(&entry.node) == 1)
+                .min_by_key(|(_, entry)| (self.ways > 1 && !entry.node.is_leaf(), entry.stamp))
+                .map(|(slot, _)| slot)
+        });
+        let node = Arc::new(node);
+        let Some(victim) = victim else {
+            state.stats.pinned_bypasses += 1;
+            return node;
+        };
+        let stamp = state.next_stamp;
+        state.next_stamp = stamp.wrapping_add(1);
+        let old = state.slots[start + victim].replace(CacheEntry {
+            page,
+            node: Arc::clone(&node),
+            stamp,
+        });
+        if old.is_some() {
+            state.stats.evictions += 1;
+        } else {
+            state.stats.reads.resident_pages += 1;
+        }
+        node
     }
 
     #[cfg(test)]

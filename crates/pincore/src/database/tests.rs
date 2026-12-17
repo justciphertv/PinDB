@@ -1394,3 +1394,158 @@ fn savepoint_cost_does_not_grow_with_the_overlay() {
     assert_eq!(tx.get(&7u32.to_be_bytes()).unwrap().unwrap(), b"value");
     assert_eq!(tx.writes.len(), 3000);
 }
+
+/// A database whose buffer pool is small enough that snapshot reads miss, with 400 keys of
+/// 1500-byte values spread over many leaves.
+fn missing_reads_database(main: &TempFile, wal: &TempFile, start: WalStart) -> Database {
+    let config = TransactionConfig {
+        buffer_pool: BufferPoolConfig {
+            memory_budget_bytes: 256 * 1024,
+            ..BufferPoolConfig::default()
+        },
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 1024, start, config).unwrap();
+    for batch in 0..8u16 {
+        let mut edit = db.begin_write().unwrap();
+        for index in batch * 50..batch * 50 + 50 {
+            edit.put(&miss_key(index), &[1; 1500]).unwrap();
+        }
+        edit.commit().unwrap();
+    }
+    db
+}
+
+fn miss_key(index: u16) -> [u8; 64] {
+    let mut key = [0xee; 64];
+    key[..2].copy_from_slice(&index.to_be_bytes());
+    key
+}
+
+/// Installs a hook that runs `commits` times, once after each of the next unlocked reads.
+fn commit_during_reads(
+    db: &Database,
+    commits: usize,
+    mut commit: impl FnMut(&Database) + Send + 'static,
+) {
+    let handle = db.clone();
+    let mut left = commits;
+    *db.shared.read.load_hook.lock().unwrap() = Some(Box::new(move || {
+        if left > 0 {
+            left -= 1;
+            commit(&handle);
+        }
+    }));
+}
+
+#[test]
+fn unlocked_load_discards_an_image_published_during_the_read() {
+    let (main, wal, start) = files();
+    let db = missing_reads_database(&main, &wal, start);
+    let reader = db.begin_read().unwrap();
+    commit_during_reads(&db, 1, |db| {
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..400 {
+            edit.put(&miss_key(index), &[2; 1500]).unwrap();
+        }
+        edit.commit().unwrap();
+    });
+    let before = db.stats().unwrap();
+    assert_eq!(reader.get(&miss_key(217)).unwrap().unwrap(), [1; 1500]);
+    let after = db.stats().unwrap();
+    assert!(after.page_load_retries > before.page_load_retries);
+    // Every key the old snapshot reads is from its own commit, including pages it loads
+    // after the publication; a new snapshot sees only the newer commit.
+    for index in 0..400 {
+        assert_eq!(reader.get(&miss_key(index)).unwrap().unwrap(), [1; 1500]);
+    }
+    let now = db.begin_read().unwrap();
+    for index in 0..400 {
+        assert_eq!(now.get(&miss_key(index)).unwrap().unwrap(), [2; 1500]);
+    }
+}
+
+#[test]
+fn unlocked_load_survives_freed_and_reused_slots_during_the_read() {
+    let (main, wal, start) = files();
+    let db = missing_reads_database(&main, &wal, start);
+    let reader = db.begin_read().unwrap();
+    commit_during_reads(&db, 1, |db| {
+        // Free every leaf, then reuse the slots for different keys.
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..400 {
+            edit.delete(&miss_key(index)).unwrap();
+        }
+        edit.commit().unwrap();
+        let mut edit = db.begin_write().unwrap();
+        for index in 1000..1300 {
+            edit.put(&miss_key(index), &[3; 1500]).unwrap();
+        }
+        edit.commit().unwrap();
+    });
+    for index in (0..400).rev() {
+        assert_eq!(reader.get(&miss_key(index)).unwrap().unwrap(), [1; 1500]);
+    }
+    assert!(reader.get(&miss_key(1100)).unwrap().is_none());
+    let now = db.begin_read().unwrap();
+    assert!(now.get(&miss_key(5)).unwrap().is_none());
+    assert_eq!(now.get(&miss_key(1100)).unwrap().unwrap(), [3; 1500]);
+    assert!(db.stats().unwrap().page_load_retries > 0);
+}
+
+#[test]
+fn unlocked_load_falls_back_to_a_locked_read_under_continuous_publication() {
+    let (main, wal, start) = files();
+    let db = missing_reads_database(&main, &wal, start);
+    let reader = db.begin_read().unwrap();
+    let mut generation = 10u8;
+    commit_during_reads(&db, UNLOCKED_ATTEMPTS, move |db| {
+        generation += 1;
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..400 {
+            edit.put(&miss_key(index), &[generation; 1500]).unwrap();
+        }
+        edit.commit().unwrap();
+    });
+    assert_eq!(reader.get(&miss_key(333)).unwrap().unwrap(), [1; 1500]);
+    let stats = db.stats().unwrap();
+    assert!(stats.page_load_retries >= UNLOCKED_ATTEMPTS as u64);
+    assert!(stats.locked_page_loads >= 1 || stats.historical_page_reads >= 1);
+}
+
+#[test]
+fn concurrent_missing_readers_see_whole_commits_while_the_writer_publishes() {
+    use std::sync::Barrier;
+    let (main, wal, start) = files();
+    let db = missing_reads_database(&main, &wal, start);
+    let ready = Barrier::new(9);
+    std::thread::scope(|scope| {
+        for reader in 0..8u16 {
+            let (db, ready) = (&db, &ready);
+            scope.spawn(move || {
+                ready.wait();
+                for round in 0..24u16 {
+                    let view = db.begin_read().unwrap();
+                    // Each reader walks the keys in its own order so misses interleave.
+                    let first = (reader * 53 + round * 17) % 400;
+                    let expected = view.get(&miss_key(first)).unwrap().unwrap()[0];
+                    for step in 0..400u16 {
+                        let index = (first + step * 7) % 400;
+                        let value = view.get(&miss_key(index)).unwrap().unwrap();
+                        assert!(value.iter().all(|&byte| byte == expected));
+                    }
+                }
+            });
+        }
+        ready.wait();
+        for generation in 2..40u8 {
+            let mut edit = db.begin_write().unwrap();
+            for index in 0..400 {
+                edit.put(&miss_key(index), &[generation; 1500]).unwrap();
+            }
+            edit.commit().unwrap();
+        }
+    });
+    let stats = db.stats().unwrap();
+    assert!(stats.unlocked_page_loads > 0);
+}

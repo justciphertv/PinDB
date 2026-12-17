@@ -4,7 +4,7 @@
 //! Profiling harness for PinDB. Not a benchmark of record: the counting allocator adds a few
 //! nanoseconds per allocation, so compare its numbers with each other, not with `sqlbench`.
 //!
-//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile batch`, `pinprofile commit` or `pinprofile workers`. The work directory must come from `PINBENCH_WORK_DIR`; each run
+//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile batch`, `pinprofile commit`, `pinprofile workers` or `pinprofile snapio`. The work directory must come from `PINBENCH_WORK_DIR`; each run
 //! creates and removes its own subdirectory there.
 
 mod alloc;
@@ -17,6 +17,7 @@ mod frontend;
 mod memory;
 mod results;
 mod rows;
+mod snapio;
 mod workers;
 
 use std::{
@@ -50,6 +51,7 @@ fn main() -> BenchResult<()> {
         "batch" => batch::run(&scratch),
         "commit" => commit::run(&scratch),
         "workers" => workers::run(&scratch),
+        "snapio" => snapio::run(&scratch),
         _ => Err(
             "usage: pinprofile rows|memory|frontend|results|barrier|batch|commit|workers".into(),
         ),

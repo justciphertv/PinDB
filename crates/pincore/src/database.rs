@@ -9,7 +9,7 @@ use std::{
     ops::Bound,
     path::Path,
     sync::{
-        Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
@@ -22,7 +22,7 @@ use pindb_types::{Error, PageGeneration, PageId};
 use crate::{
     btree::{
         BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, MAX_KEY_SIZE,
-        MAX_VALUE_SIZE, Node, NodeCache, ReadNode,
+        MAX_VALUE_SIZE, Node, NodeCache, ReadNode, read_node,
     },
     file_pages::{FilePageError, SnapshotFile},
     format::{PAGE_SIZE, decode_page},
@@ -151,6 +151,12 @@ pub struct TransactionStats {
     pub accounted_history_bytes: usize,
     pub reclaimed_entries: u64,
     pub historical_page_reads: u64,
+    /// Snapshot page loads that read storage without holding the history lock.
+    pub unlocked_page_loads: u64,
+    /// Unlocked loads repeated because a commit was published during the read.
+    pub page_load_retries: u64,
+    /// Loads that fell back to reading storage under the history lock.
+    pub locked_page_loads: u64,
     pub buffer_pool: BufferPoolStats,
 }
 
@@ -295,12 +301,19 @@ impl Database {
             btree,
             file,
             historical_reads: AtomicU64::new(0),
+            unlocked_loads: AtomicU64::new(0),
+            load_retries: AtomicU64::new(0),
+            locked_loads: AtomicU64::new(0),
+            load_gates: std::array::from_fn(|_| Mutex::new(())),
             failed: AtomicBool::new(false),
             #[cfg(test)]
             publication_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            load_hook: std::sync::Mutex::new(None),
             pins: Pins::new(config.max_active_transactions, sequence, pages),
             current: RwLock::new(History {
                 sequence,
+                publications: 0,
                 cache,
                 prior: BTreeMap::new(),
                 keys: BTreeMap::new(),
@@ -412,6 +425,9 @@ impl Database {
             accounted_history_bytes: state.bytes + state.pending_bytes,
             reclaimed_entries: state.reclaimed,
             historical_page_reads: self.shared.read.historical_reads.load(Ordering::Relaxed),
+            unlocked_page_loads: self.shared.read.unlocked_loads.load(Ordering::Relaxed),
+            page_load_retries: self.shared.read.load_retries.load(Ordering::Relaxed),
+            locked_page_loads: self.shared.read.locked_loads.load(Ordering::Relaxed),
             buffer_pool: state.cache.details(),
         })
     }
@@ -464,9 +480,18 @@ struct ReadState {
     btree: BTree,
     file: SnapshotFile,
     historical_reads: AtomicU64,
+    unlocked_loads: AtomicU64,
+    load_retries: AtomicU64,
+    locked_loads: AtomicU64,
+    /// Serializes concurrent misses on the same page so one of them reads storage. Always
+    /// taken before, never while holding, the history lock.
+    load_gates: [Mutex<()>; LOAD_GATES],
     failed: AtomicBool,
     #[cfg(test)]
     publication_hook: std::sync::Mutex<Option<PublicationHook>>,
+    /// Runs after each unlocked snapshot read, before its publication count is rechecked.
+    #[cfg(test)]
+    load_hook: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
     pins: Pins,
     current: RwLock<History>,
 }
@@ -494,6 +519,10 @@ impl ReadState {
 
 struct History {
     sequence: u64,
+    /// Incremented by every publication, inside the section that writes committed images to
+    /// the tree file. A snapshot load that sees the same count before and after reading
+    /// storage read no image a publication was writing.
+    publications: u64,
     cache: NodeCache,
     prior: BTreeMap<(PageId, u64), RetainedNode>,
     keys: BTreeMap<Arc<[u8]>, u64>,
@@ -679,7 +708,60 @@ impl SnapshotPager {
         self.load(page, admit).map(ReadNode::Shared)
     }
 
+    /// Resolves a page for this snapshot. Storage is read without holding the history lock.
+    ///
+    /// Only a publication writes the tree file while the database is open, and it does so
+    /// inside the history write lock, after incrementing `publications`. A load notes the
+    /// count, reads and decodes the image unlocked, then retakes the read lock: an unchanged
+    /// count means no publication overlapped the read, so the image is the committed one
+    /// this snapshot sees (no retained prior image existed for it, and none can appear
+    /// without a publication). Otherwise the page may have a prior image now, or the read
+    /// may have seen a newer or partly written image: the load discards it and checks again.
+    /// After [`UNLOCKED_ATTEMPTS`] it reads under the lock, as before, so it always finishes.
     fn load(&self, page: PageRef, admit: bool) -> Result<Arc<Node>, FilePageError> {
+        if let Visible::Node(node) = self.visible(page, false)? {
+            return Ok(node);
+        }
+        let _gate = self.read.load_gates[page.id().get() as usize % LOAD_GATES]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A loader that held the gate may have admitted the page meanwhile.
+        let mut publications = match self.visible(page, true)? {
+            Visible::Node(node) => return Ok(node),
+            Visible::Load(publications) => publications,
+        };
+        for _ in 0..UNLOCKED_ATTEMPTS {
+            let loaded = read_node(&ImageReader(&self.read.file), page);
+            #[cfg(test)]
+            {
+                // Taken out while it runs, so a hook may itself read through a snapshot.
+                let hook = self.read.load_hook.lock().unwrap().take();
+                if let Some(mut hook) = hook {
+                    hook();
+                    let mut slot = self.read.load_hook.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(hook);
+                    }
+                }
+            }
+            let state = self.read.read()?;
+            if self.read.failed.load(Ordering::Acquire) {
+                return Err(FilePageError::NeedsReopen);
+            }
+            if state.publications == publications {
+                self.read.unlocked_loads.fetch_add(1, Ordering::Relaxed);
+                return Ok(state.cache.admit_loaded(page, loaded?, admit));
+            }
+            self.read.load_retries.fetch_add(1, Ordering::Relaxed);
+            if let Some(prior) = state.prior(page, self.pin.sequence) {
+                self.read.historical_reads.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(prior.node(page)?));
+            }
+            if let Some(node) = state.cache.coalesced(page) {
+                return Ok(node);
+            }
+            publications = state.publications;
+        }
         let state = self.read.read()?;
         if self.read.failed.load(Ordering::Acquire) {
             return Err(FilePageError::NeedsReopen);
@@ -688,11 +770,46 @@ impl SnapshotPager {
             self.read.historical_reads.fetch_add(1, Ordering::Relaxed);
             return Ok(Arc::clone(prior.node(page)?));
         }
-        state
-            .cache
-            .load_guard(&ImageReader(&self.read.file), page, admit)
+        if let Some(node) = state.cache.coalesced(page) {
+            return Ok(node);
+        }
+        self.read.locked_loads.fetch_add(1, Ordering::Relaxed);
+        let node = read_node(&ImageReader(&self.read.file), page)?;
+        Ok(state.cache.admit_loaded(page, node, admit))
+    }
+
+    /// The node this snapshot sees if it is retained or cached, or else the publication
+    /// count to load it against.
+    fn visible(&self, page: PageRef, recheck: bool) -> Result<Visible, FilePageError> {
+        let state = self.read.read()?;
+        if self.read.failed.load(Ordering::Acquire) {
+            return Err(FilePageError::NeedsReopen);
+        }
+        if let Some(prior) = state.prior(page, self.pin.sequence) {
+            self.read.historical_reads.fetch_add(1, Ordering::Relaxed);
+            return Ok(Visible::Node(Arc::clone(prior.node(page)?)));
+        }
+        let cached = if recheck {
+            state.cache.coalesced(page)
+        } else {
+            state.cache.lookup(page)
+        };
+        Ok(match cached {
+            Some(node) => Visible::Node(node),
+            None => Visible::Load(state.publications),
+        })
     }
 }
+
+enum Visible {
+    Node(Arc<Node>),
+    Load(u64),
+}
+
+/// Unlocked read attempts before a snapshot load reads under the history lock.
+const UNLOCKED_ATTEMPTS: usize = 2;
+/// Load gates shared by all pages; a collision only serializes two unrelated misses.
+const LOAD_GATES: usize = 64;
 
 struct ImageReader<'a>(&'a SnapshotFile);
 
@@ -1633,6 +1750,9 @@ fn persist_commit(
         if let Some(sample) = &mut sample {
             sample.publication_gate_wait = lap(&mut gate_clock);
         }
+        // Before any image is written: an unlocked snapshot load overlapping this section
+        // sees a different count afterwards, even if the write fails part way.
+        state.publications = state.publications.wrapping_add(1);
         state.cache.invalidate(stage.frames().map(|frame| frame.id));
         let result = pager.publish(stage);
         if let Some(sample) = &mut sample {
