@@ -259,6 +259,63 @@ fn bounded_history_rejects_before_wal_and_releases_after_last_old_reader() {
     );
 }
 
+/// History that only an already-closed reader needed is reclaimable. A commit whose
+/// reservation fits once that history is gone must not get `HistoryFull`, even when far
+/// more than one reclamation budget of entries is queued ahead of it.
+#[test]
+fn reservation_reclaims_all_eligible_history_before_rejecting() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig {
+        max_history_bytes: 1200 * PAGE_CHARGE,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 8192, start, config).unwrap();
+    let value = |seed: usize| vec![(seed % 251) as u8; 1000];
+    let key = |index: usize| format!("k{index:05}").into_bytes();
+    for batch in 0..8 {
+        let mut edit = db.begin_write().unwrap();
+        for index in batch * 500..(batch + 1) * 500 {
+            edit.put(&key(index), &value(index)).unwrap();
+        }
+        edit.commit().unwrap();
+    }
+
+    // An old reader retains every before-image until history is full.
+    let old = db.begin_read().unwrap();
+    let mut commits = 0;
+    loop {
+        let mut edit = db.begin_write().unwrap();
+        edit.put(&key(commits * 37 % 4000), &value(commits + 1))
+            .unwrap();
+        match edit.commit() {
+            Ok(_) => commits += 1,
+            Err(DatabaseError::HistoryFull) => break,
+            Err(error) => panic!("{error}"),
+        }
+        assert!(commits < 10_000, "history never filled");
+    }
+    let retained = db.stats().unwrap().retained_pages;
+    assert!(retained > 400, "retained {retained}");
+
+    // A newer reader stays open, so the commit cannot skip retention. Everything the old
+    // reader needed becomes reclaimable when it closes.
+    let newer = db.begin_read().unwrap();
+    drop(old);
+    let mut edit = db.begin_write().unwrap();
+    for step in 0..300 {
+        edit.put(&key(step * 13), &value(step + 7)).unwrap();
+    }
+    edit.commit().unwrap();
+    // The newer snapshot still sees the first loop write; a fresh one sees the big commit.
+    assert_eq!(newer.get(&key(0)).unwrap().unwrap(), value(1));
+    assert_eq!(
+        db.begin_read().unwrap().get(&key(0)).unwrap().unwrap(),
+        value(7)
+    );
+    drop(newer);
+    db.shutdown().unwrap();
+}
+
 #[test]
 fn compact_wal_recovers_torn_root_without_snapshot_history() {
     let (main, wal, start) = files();

@@ -1689,6 +1689,19 @@ impl<'a> HistoryReservation<'a> {
     ) -> Result<Self, DatabaseError> {
         let mut state = read.write()?;
         read.reclaim_locked(&mut state, GC_BUDGET)?;
+        // The routine budget keeps commits short. When the charge still does not fit, keep
+        // reclaiming eligible history before rejecting: rejection would otherwise depend on
+        // how much reclaimable history happened to be queued, not on what live readers need.
+        // Each round removes at least one entry and the queue is bounded by the history
+        // limit. The gate is released between rounds so page resolution never waits for more
+        // than one round. Only this worker reserves, so nothing else can claim the space.
+        if let Some(charge) = bytes {
+            while charge > limit - state.bytes && read.reclaim_locked(&mut state, GC_BUDGET)? > 0 {
+                drop(state);
+                std::thread::yield_now();
+                state = read.write()?;
+            }
+        }
         let mut retain = true;
         if let Some(bytes) = bytes.filter(|&charge| charge <= limit - state.bytes) {
             state.pending_bytes = bytes;
