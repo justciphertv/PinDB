@@ -1851,9 +1851,18 @@ fn shared_result_columns_are_reused_outlive_statements_and_stay_correct_concurre
     let mut stmt = s.prepare("SELECT a, b FROM t WHERE id = $1").unwrap();
     let (first, rows1) = select(&mut s, &mut stmt, 5);
     let (second, rows2) = select(&mut s, &mut stmt, 6);
-    assert!(Arc::ptr_eq(&first, &second), "executions share one column list");
-    assert_eq!(rows1, vec![vec![Value::Text("a5".into()), Value::Int64(15)]]);
-    assert_eq!(rows2, vec![vec![Value::Text("a6".into()), Value::Int64(18)]]);
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "executions share one column list"
+    );
+    assert_eq!(
+        rows1,
+        vec![vec![Value::Text("a5".into()), Value::Int64(15)]]
+    );
+    assert_eq!(
+        rows2,
+        vec![vec![Value::Text("a6".into()), Value::Int64(18)]]
+    );
 
     // A schema change rebinds the statement to a new list; old results keep theirs.
     run(&mut s, "CREATE INDEX t_b ON t (b)");
@@ -1861,7 +1870,11 @@ fn shared_result_columns_are_reused_outlive_statements_and_stay_correct_concurre
     assert_eq!(third.len(), 2);
     drop(stmt);
     assert_eq!(first.len(), 2, "result columns outlive the statement");
-    assert_eq!(Arc::strong_count(&first), 2, "only the two results hold the old list");
+    assert_eq!(
+        Arc::strong_count(&first),
+        2,
+        "only the two results hold the old list"
+    );
     drop(second);
     assert_eq!(Arc::strong_count(&first), 1);
 
