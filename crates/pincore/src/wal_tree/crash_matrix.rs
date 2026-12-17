@@ -844,6 +844,203 @@ fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
 }
 
 #[test]
+fn indexes_and_constraints_recover_at_wal_journal_and_tree_cuts() {
+    use crate::{
+        database::TransactionConfig,
+        relational::{
+            Column, DataType, Error, ForeignKeyDefinition, IndexDefinition, ReferentialAction,
+            RelationalDatabase, TableConstraints, TableDefinition, ValueRef,
+        },
+    };
+
+    let source = Files::new();
+    let target = Files::new();
+    let config = TransactionConfig::default();
+    let open = |files: &Files, repair: bool| {
+        if repair {
+            RelationalDatabase::open_repairing_tail(
+                &files.tree.path,
+                &files.wal.path,
+                CAPACITY,
+                START,
+                config,
+            )
+        } else {
+            RelationalDatabase::open(&files.tree.path, &files.wal.path, CAPACITY, START, config)
+        }
+        .unwrap()
+    };
+    let payload = |id: i64| vec![id as u8; 1792];
+    let child = |tx: &mut crate::relational::RelationalWrite<'static>, id: i64, parent: i64| {
+        let mut table = tx.open_table("public", "child").unwrap();
+        let email = format!("c{id}");
+        let blob = payload(id);
+        table.insert(&[
+            ValueRef::Int64(id),
+            ValueRef::Int64(parent),
+            ValueRef::Text(&email),
+            ValueRef::Blob(&blob),
+        ])
+    };
+
+    // Before: a parent table and a child with a UNIQUE constraint and a foreign key.
+    let db =
+        RelationalDatabase::create(&source.tree.path, &source.wal.path, CAPACITY, START, config)
+            .unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table(
+        "public",
+        "parent",
+        TableDefinition::new(vec![Column::new("id", DataType::Int64)], vec![0]).unwrap(),
+    )
+    .unwrap();
+    tx.create_table_with(
+        "public",
+        "child",
+        TableDefinition::new(
+            vec![
+                Column::new("id", DataType::Int64),
+                Column::new("parent", DataType::Int64),
+                Column::new("email", DataType::Text),
+                Column::new("payload", DataType::Blob),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+        TableConstraints::new()
+            .unique("child_email", vec![2])
+            .foreign_key(ForeignKeyDefinition {
+                name: "child_parent".into(),
+                columns: vec![1],
+                parent_schema: "public".into(),
+                parent_table: "parent".into(),
+                on_delete: ReferentialAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+            }),
+    )
+    .unwrap();
+    let mut parent = tx.open_table("public", "parent").unwrap();
+    for id in 1..=3 {
+        parent.insert(&[ValueRef::Int64(id)]).unwrap();
+    }
+    drop(parent);
+    for id in 1..=3 {
+        child(&mut tx, id, id).unwrap();
+    }
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+    let before = source.capture();
+
+    // The change: a new index, inserts that split leaves, a delete and a key-column update.
+    let db = open(&source, false);
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index(
+        "public",
+        "child",
+        "by_parent",
+        IndexDefinition::new(vec![1]),
+    )
+    .unwrap();
+    for id in 4..=12 {
+        child(&mut tx, id, 1 + id % 3).unwrap();
+    }
+    let mut table = tx.open_table("public", "child").unwrap();
+    assert!(table.delete(&[ValueRef::Int64(1)]).unwrap());
+    let blob = payload(2);
+    table
+        .update(
+            &[ValueRef::Int64(2)],
+            &[
+                ValueRef::Int64(2),
+                ValueRef::Int64(3),
+                ValueRef::Text("moved"),
+                ValueRef::Blob(&blob),
+            ],
+        )
+        .unwrap();
+    drop(table);
+    tx.commit().unwrap();
+    db.shutdown().unwrap();
+    let after = source.capture();
+
+    let assert_state = |db: RelationalDatabase, committed: bool| {
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("public", "child").unwrap();
+        let report = table.verify_indexes().unwrap();
+        assert!(report.is_consistent(), "committed={committed}: {report:?}");
+        let names: Vec<_> = table
+            .definition()
+            .indexes()
+            .iter()
+            .map(|index| index.name().to_owned())
+            .collect();
+        assert_eq!(names.iter().any(|name| name == "by_parent"), committed);
+        assert!(names.iter().any(|name| name == "child_email"));
+        assert!(names.iter().any(|name| name == "child_parent"));
+        assert_eq!(report.rows, if committed { 11 } else { 3 });
+        drop(table);
+        drop(read);
+        // The recovered constraints are still enforced.
+        let mut tx = db.begin_write().unwrap();
+        assert!(matches!(
+            child(&mut tx, 100, 99),
+            Err(Error::ForeignKeyViolation(_))
+        ));
+        let mut table = tx.open_table("public", "child").unwrap();
+        let blob = payload(101);
+        assert!(matches!(
+            table.insert(&[
+                ValueRef::Int64(101),
+                ValueRef::Int64(1),
+                ValueRef::Text("c3"),
+                ValueRef::Blob(&blob),
+            ]),
+            Err(Error::UniqueViolation(_))
+        ));
+        drop(table);
+        let mut parent = tx.open_table("public", "parent").unwrap();
+        assert!(matches!(
+            parent.delete(&[ValueRef::Int64(3)]),
+            Err(Error::ForeignKeyViolation(_))
+        ));
+        drop(parent);
+        tx.rollback();
+        db.shutdown().unwrap();
+    };
+
+    assert_state(open(&source, false), true);
+    let appended = after.wal.len() - before.wal.len();
+    for cut in [1, 64, PAGE_SIZE, appended / 2, appended - 1] {
+        target.restore(&Images {
+            wal: after.wal[..before.wal.len() + cut].to_vec(),
+            ..before.clone()
+        });
+        assert_state(open(&target, true), false);
+    }
+    for cut in [0, 48, 96, PAGE_SIZE] {
+        target.restore(&Images {
+            wal: after.wal.clone(),
+            journal: torn_journal(&before.journal, &after.journal, cut),
+            ..before.clone()
+        });
+        assert_state(open(&target, false), true);
+    }
+    for cut in [
+        1,
+        PAGE_SIZE - 1,
+        PAGE_SIZE + 31,
+        after.tree.len() / 2,
+        after.tree.len() - PAGE_SIZE - 1,
+    ] {
+        target.restore(&Images {
+            tree: written_prefix(&before.tree, &after.tree, PAGE_SIZE, cut),
+            ..after.clone()
+        });
+        assert_state(open(&target, false), true);
+    }
+}
+
+#[test]
 fn interrupted_relational_bootstrap_completes_at_every_wal_cut() {
     use crate::{
         database::TransactionConfig,
