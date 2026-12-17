@@ -1,0 +1,33 @@
+# idxbench (PinSQL Phase 13)
+# commit=unknown
+# os=windows arch=x86_64
+# rows=100000 trials=3 ops=10000 update_ops=50 insert_batches=3x500 cache_mib=16
+# load_s=4.0
+# plan pk_point: Project [id, score]
+# plan pk_point:   Scan public.items PointLookup [id: $1]
+# plan unique_point: Project [id, score]
+# plan unique_point:   Scan public.items UniqueIndex by_email [email: $1]
+# plan prefix_eq16: Project [id, score]
+# plan prefix_eq16:   Scan public.items Index by_grp_score [grp: $1] covering
+# plan composite_eq_range: Project [id, score]
+# plan composite_eq_range:   Scan public.items Index by_grp_score [grp: $1] score<$2 covering
+# plan range32: Project [id, score]
+# plan range32:   Scan public.items Index by_score [] score>=$1 score<$2 covering
+# plan range1024: Project [id, score]
+# plan range1024:   Scan public.items Index by_score [] score>=$1 score<$2 covering
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+pk_point,pindb_prepared,100000,10000,4486.2,1900,19800
+pk_point,pindb_visit_ref,100000,10000,4915.3,2400,19900
+unique_point,pindb_prepared,100000,10000,12480.9,13400,35100
+unique_point,pindb_visit_ref,100000,10000,11979.4,12800,33400
+prefix_eq16,pindb_prepared,100000,10000,9669.3,6800,30300
+prefix_eq16,pindb_visit_ref,100000,10000,8513.2,5800,27200
+composite_eq_range,pindb_prepared,100000,10000,7437.9,4900,25000
+composite_eq_range,pindb_visit_ref,100000,10000,6655.2,4200,23400
+range32,pindb_prepared,100000,10000,10913.9,9300,28000
+range32,pindb_visit_ref,100000,10000,9146.4,7600,25100
+range1024,pindb_prepared,100000,1000,218818.8,213100,311000
+range1024,pindb_visit_ref,100000,1000,192006.6,187600,272400
+update_indexed,pindb_prepared,100000,50,1793394.0,1708900,2532400
+insert_indexed,pindb_prepared,100000,3,24841.3,24736,25605
+insert_plain,pindb_prepared,100000,3,8315.0,8244,8470
