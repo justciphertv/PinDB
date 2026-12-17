@@ -1,0 +1,13 @@
+# sqlite-sqlbench (SQLite counterpart of sqlbench)
+# sqlite=3.55.0 source_id=2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985
+# journal_mode=wal synchronous=full page_size=8192
+# work_dir=C:\Users\ciphe\AppData\Local\Temp\pindb-sq
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=3 read_ops=10000 update_ops=200
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,sqlite_unprepared,100000,10000,7095.0,6899,14700
+range_read,sqlite_unprepared,100000,10000,12762.3,12100,29100
+update_one,sqlite_unprepared,100000,200,759549.6,735001,1231500
+point_read,sqlite_prepared,100000,10000,4035.4,3900,7400
+range_read,sqlite_prepared,100000,10000,8600.8,8100,19901
+update_one,sqlite_prepared,100000,200,743146.0,705599,1167599

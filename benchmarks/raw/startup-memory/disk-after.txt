@@ -1,0 +1,2 @@
+Filesystem      Size  Used Avail Use% Mounted on
+C:              953G  917G   37G  97% /c
