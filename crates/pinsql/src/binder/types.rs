@@ -6,7 +6,8 @@
 use std::{cell::RefCell, ptr, sync::Arc};
 
 use pincore::relational::{
-    Column, DataType, IndexDefinition, Table, TableDefinition, TableId, Value, ValueRef,
+    Column, DataType, IndexDefinition, Table, TableConstraints, TableDefinition, TableId, Value,
+    ValueRef,
 };
 
 use crate::Span;
@@ -477,6 +478,8 @@ pub struct BoundCreateTable {
     /// Validated with `pincore`'s own rules. Passed to `create_table` when `already_exists` is
     /// false.
     pub definition: TableDefinition,
+    /// UNIQUE, CHECK and FOREIGN KEY constraints, with generated names where none was given.
+    pub constraints: TableConstraints,
 }
 
 #[derive(Clone, Debug, PartialEq)]

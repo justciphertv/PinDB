@@ -936,6 +936,29 @@ impl WriteTransaction {
         Ok(())
     }
 
+    /// Registers `key` as a commit-time read dependency: the commit fails with `Conflict` if a
+    /// transaction that committed after this snapshot wrote it. Charged as `apply` charges its
+    /// check key, and undone by savepoint rollback.
+    pub(crate) fn check_key(&mut self, key: Vec<u8>) -> Result<(), DatabaseError> {
+        if self.checked.contains(&key) || self.writes.contains_key(&key) {
+            return Ok(());
+        }
+        let config = self.read.shared.config;
+        let bytes = self
+            .bytes
+            .checked_add(key.len())
+            .ok_or(DatabaseError::WriteLimit)?;
+        if bytes > config.max_write_bytes || self.key_count() >= config.max_write_keys {
+            return Err(DatabaseError::WriteLimit);
+        }
+        if self.savepoints > 0 {
+            self.undo.push(Undo::Checked(key.clone()));
+        }
+        self.checked.insert(key);
+        self.bytes = bytes;
+        Ok(())
+    }
+
     /// Registers a phantom check over `[lower, upper)`. The commit fails with `Conflict` if a
     /// transaction that committed after this snapshot wrote any key in the range. The range is
     /// charged as one key plus its bound bytes against the write limits. A range identical to one

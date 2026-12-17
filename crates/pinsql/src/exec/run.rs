@@ -91,7 +91,25 @@ pub(crate) fn write(
     match root {
         PlanNode::CreateTable(create) => {
             if !create.already_exists {
-                tx.create_table(&create.schema, &create.name, create.definition.clone())?;
+                match tx.create_table_with(
+                    &create.schema,
+                    &create.name,
+                    create.definition.clone(),
+                    create.constraints.clone(),
+                ) {
+                    Err(pincore::relational::Error::AlreadyExists)
+                        if !create.constraints.is_empty() =>
+                    {
+                        return Err(Error::new(
+                            ErrorKind::Semantic,
+                            format!(
+                                "table `{}` or an index named after one of its constraints already exists",
+                                create.name
+                            ),
+                        ));
+                    }
+                    result => result?,
+                }
             }
             Ok(QueryResult::Ddl)
         }

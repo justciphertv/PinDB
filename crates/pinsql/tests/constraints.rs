@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! UNIQUE, CHECK and FOREIGN KEY constraints through PinSQL.
+
+use std::path::PathBuf;
+
+use pincore::{
+    database::TransactionConfig,
+    relational::{Error as EngineError, RelationalDatabase, Value},
+    wal::WalIdentity,
+    wal_file::{WalPosition, WalStart},
+};
+use pinsql::{ErrorKind, QueryResult, Session};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("pinsql-constraints-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn database(scratch: &Scratch) -> RelationalDatabase {
+    let start = WalStart {
+        identity: WalIdentity {
+            database_id: [11; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+    RelationalDatabase::create(
+        scratch.0.join("tree.pin"),
+        scratch.0.join("pages.pin"),
+        512,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap()
+}
+
+fn run(session: &mut Session<'_>, sql: &str) -> QueryResult {
+    session
+        .execute(sql, &[])
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn fail(session: &mut Session<'_>, sql: &str) -> pinsql::Error {
+    match session.execute(sql, &[]) {
+        Ok(result) => panic!("{sql} unexpectedly succeeded: {result:?}"),
+        Err(error) => error,
+    }
+}
+
+fn engine(error: &pinsql::Error) -> &EngineError {
+    error
+        .engine_error()
+        .unwrap_or_else(|| panic!("not an engine error: {error}"))
+}
+
+fn count(session: &mut Session<'_>, sql: &str) -> usize {
+    match run(session, sql) {
+        QueryResult::Select { rows, .. } => rows.len(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+#[test]
+fn constraint_syntax_and_contextual_words() {
+    let scratch = Scratch::new("syntax");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE p (id BIGINT PRIMARY KEY, check INT, constraint TEXT)",
+    );
+    // Column-level, named, and table-level forms. Contextual words remain usable as names.
+    run(
+        &mut s,
+        "CREATE TABLE c (
+            id BIGINT PRIMARY KEY,
+            pid BIGINT REFERENCES p ON DELETE NO ACTION ON UPDATE RESTRICT,
+            code TEXT UNIQUE,
+            qty INT CONSTRAINT qty_positive CHECK (qty > 0),
+            foreign INT,
+            references TEXT,
+            CONSTRAINT pair UNIQUE (code, qty),
+            CHECK (qty < 1000 OR code IS NOT NULL),
+            FOREIGN KEY (pid) REFERENCES p (id) MATCH SIMPLE
+        )",
+    );
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "c").unwrap();
+    let definition = table.definition();
+    let checks: Vec<_> = definition
+        .checks()
+        .iter()
+        .map(|c| c.name().to_owned())
+        .collect();
+    assert_eq!(checks, ["qty_positive", "c_check"]);
+    let keys: Vec<_> = definition
+        .foreign_keys()
+        .iter()
+        .map(|f| f.name().to_owned())
+        .collect();
+    assert_eq!(keys, ["c_pid_fkey", "c_pid_fkey1"]);
+    for name in ["c_code_key", "pair"] {
+        assert!(definition.index(name).unwrap().is_constraint());
+    }
+    drop(table);
+    drop(read);
+
+    let rejected = [
+        ("ON DELETE CASCADE", ErrorKind::Unsupported),
+        ("ON UPDATE SET NULL", ErrorKind::Unsupported),
+        ("ON DELETE SET DEFAULT", ErrorKind::Unsupported),
+        ("DEFERRABLE", ErrorKind::Unsupported),
+        ("MATCH FULL", ErrorKind::Unsupported),
+        ("ON DELETE RESTRICT ON DELETE NO ACTION", ErrorKind::Syntax),
+    ];
+    for (suffix, kind) in rejected {
+        let sql =
+            format!("CREATE TABLE bad (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p {suffix})");
+        assert_eq!(fail(&mut s, &sql).kind(), kind, "{sql}");
+    }
+    let invalid = [
+        // Only the primary key can be referenced.
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, x INT REFERENCES p (check))",
+            ErrorKind::Unsupported,
+        ),
+        // Types must match the referenced key exactly.
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, pid INT REFERENCES p)",
+            ErrorKind::TypeMismatch,
+        ),
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES missing)",
+            ErrorKind::UnknownTable,
+        ),
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, x INT CHECK (x + 1))",
+            ErrorKind::TypeMismatch,
+        ),
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, x INT CHECK (y > 0))",
+            ErrorKind::UnknownColumn,
+        ),
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, x INT CHECK (x > $1))",
+            ErrorKind::Semantic,
+        ),
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, x REAL UNIQUE)",
+            ErrorKind::Semantic,
+        ),
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, x INT, UNIQUE (x, x))",
+            ErrorKind::Semantic,
+        ),
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, x INT, CONSTRAINT k UNIQUE (x), CONSTRAINT k CHECK (x > 0))",
+            ErrorKind::Semantic,
+        ),
+        (
+            "CREATE TABLE bad (id BIGINT CONSTRAINT pk PRIMARY KEY)",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "CREATE TABLE bad (CONSTRAINT pk PRIMARY KEY (id), id BIGINT)",
+            ErrorKind::Unsupported,
+        ),
+        // The index named after a UNIQUE constraint must not already exist.
+        (
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, x INT CONSTRAINT c_code_key UNIQUE)",
+            ErrorKind::Semantic,
+        ),
+    ];
+    for (sql, kind) in invalid {
+        let error = s.execute(sql, &[]).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind(), kind, "{sql}: {error}");
+    }
+    assert!(
+        db.begin_read()
+            .unwrap()
+            .open_table("public", "bad")
+            .is_err()
+    );
+}
+
+#[test]
+fn constraints_are_enforced_by_sql_statements() {
+    let scratch = Scratch::new("enforce");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE p (id BIGINT PRIMARY KEY, name TEXT NOT NULL DEFAULT 'none')",
+    );
+    run(
+        &mut s,
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p, code TEXT UNIQUE, \
+         qty INT NOT NULL DEFAULT 1 CHECK (qty > 0))",
+    );
+    run(&mut s, "INSERT INTO p (id) VALUES (1), (2)");
+    // DEFAULT and NOT NULL.
+    run(&mut s, "INSERT INTO c (id, pid) VALUES (1, 1)");
+    assert_eq!(count(&mut s, "SELECT id FROM c WHERE qty = 1"), 1);
+    // A literal NULL is rejected when binding, a NULL parameter before execution.
+    assert_eq!(
+        fail(&mut s, "INSERT INTO c (id, qty) VALUES (2, NULL)").kind(),
+        ErrorKind::Semantic
+    );
+    let error = s
+        .execute("INSERT INTO c (id, qty) VALUES (2, $1)", &[Value::Null])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Parameter, "{error}");
+    // CHECK, on insert and update.
+    assert!(matches!(
+        engine(&fail(&mut s, "INSERT INTO c (id, qty) VALUES (2, 0)")),
+        EngineError::CheckViolation(name) if name == "c_qty_check"
+    ));
+    assert!(matches!(
+        engine(&fail(&mut s, "UPDATE c SET qty = qty - 5")),
+        EngineError::CheckViolation(_)
+    ));
+    // UNIQUE: repeated NULLs are allowed.
+    run(
+        &mut s,
+        "INSERT INTO c (id, code) VALUES (3, 'a'), (4, NULL), (5, NULL)",
+    );
+    assert!(matches!(
+        engine(&fail(&mut s, "INSERT INTO c (id, code) VALUES (6, 'a')")),
+        EngineError::UniqueViolation(name) if name == "c_code_key"
+    ));
+    // FOREIGN KEY, both sides.
+    assert!(matches!(
+        engine(&fail(&mut s, "INSERT INTO c (id, pid) VALUES (7, 9)")),
+        EngineError::ForeignKeyViolation(name) if name == "c_pid_fkey"
+    ));
+    assert!(matches!(
+        engine(&fail(&mut s, "DELETE FROM p WHERE id = 1")),
+        EngineError::ForeignKeyViolation(_)
+    ));
+    assert!(matches!(
+        engine(&fail(&mut s, "UPDATE p SET id = 10 WHERE id = 1")),
+        EngineError::ForeignKeyViolation(_)
+    ));
+    run(&mut s, "UPDATE p SET name = 'kept' WHERE id = 1");
+    run(&mut s, "DELETE FROM p WHERE id = 2");
+    // A failed statement inside a transaction leaves the transaction usable.
+    run(&mut s, "BEGIN");
+    run(&mut s, "INSERT INTO p (id) VALUES (3)");
+    fail(&mut s, "INSERT INTO c (id, pid, qty) VALUES (8, 3, -1)");
+    run(&mut s, "INSERT INTO c (id, pid) VALUES (8, 3)");
+    fail(&mut s, "DELETE FROM p WHERE id = 3");
+    run(&mut s, "COMMIT");
+    assert_eq!(count(&mut s, "SELECT id FROM c WHERE pid = 3"), 1);
+    // Prepared statements are checked on every execution.
+    let mut insert = s
+        .prepare("INSERT INTO c (id, pid, qty) VALUES ($1, $2, $3)")
+        .unwrap();
+    s.execute_prepared(
+        &mut insert,
+        &[Value::Int64(20), Value::Int64(1), Value::Int32(5)],
+    )
+    .unwrap();
+    let error = s
+        .execute_prepared(
+            &mut insert,
+            &[Value::Int64(21), Value::Int64(99), Value::Int32(5)],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        engine(&error),
+        EngineError::ForeignKeyViolation(_)
+    ));
+    let error = s
+        .execute_prepared(
+            &mut insert,
+            &[Value::Int64(21), Value::Int64(1), Value::Int32(0)],
+        )
+        .unwrap_err();
+    assert!(matches!(engine(&error), EngineError::CheckViolation(_)));
+    // Constraint indexes cannot be dropped, and a referenced table cannot be dropped.
+    assert!(matches!(
+        engine(&fail(&mut s, "DROP INDEX c_code_key")),
+        EngineError::InvalidDefinition(_)
+    ));
+    assert!(matches!(
+        engine(&fail(&mut s, "DROP TABLE p")),
+        EngineError::ForeignKeyViolation(_)
+    ));
+    run(&mut s, "DROP TABLE c");
+    run(&mut s, "DROP TABLE p");
+}
+
+#[test]
+fn constraint_index_backs_queries() {
+    let scratch = Scratch::new("plan");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE p (id BIGINT PRIMARY KEY)");
+    run(
+        &mut s,
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p, code TEXT UNIQUE)",
+    );
+    let plan = |s: &mut Session<'_>, sql: &str| match run(s, sql) {
+        QueryResult::Select { rows, .. } => rows
+            .iter()
+            .map(|row| format!("{:?}", row[0]))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        plan(&mut s, "EXPLAIN SELECT id FROM c WHERE code = 'x'")
+            .contains("UniqueIndex c_code_key")
+    );
+    assert!(plan(&mut s, "EXPLAIN SELECT id FROM c WHERE pid = 1").contains("Index c_pid_fkey"));
+}
+
+/// Deterministic generator of CHECK expressions over `a INT, b BIGINT, t TEXT` (all nullable).
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+
+    fn int(&mut self, depth: u32) -> String {
+        if depth == 0 {
+            return ["a", "b", "0", "1", "7", "-3", "2147483647"][self.next(7) as usize].to_owned();
+        }
+        match self.next(8) {
+            0 => format!("-({})", self.int(depth - 1)),
+            1..=5 => {
+                let op = ["+", "-", "*", "/", "%"][self.next(5) as usize];
+                format!("({} {op} {})", self.int(depth - 1), self.int(depth - 1))
+            }
+            _ => self.int(0),
+        }
+    }
+
+    fn text(&mut self, depth: u32) -> String {
+        if depth == 0 || self.next(2) == 0 {
+            return ["t", "''", "'a'", "'zz'"][self.next(4) as usize].to_owned();
+        }
+        format!("({} || {})", self.text(depth - 1), self.text(depth - 1))
+    }
+
+    fn boolean(&mut self, depth: u32) -> String {
+        let cmp = ["=", "<>", "<", "<=", ">", ">="][self.next(6) as usize];
+        if depth == 0 {
+            return format!("{} {cmp} {}", self.int(1), self.int(1));
+        }
+        match self.next(7) {
+            0 => format!(
+                "({} AND {})",
+                self.boolean(depth - 1),
+                self.boolean(depth - 1)
+            ),
+            1 => format!(
+                "({} OR {})",
+                self.boolean(depth - 1),
+                self.boolean(depth - 1)
+            ),
+            2 => format!("NOT ({})", self.boolean(depth - 1)),
+            3 => format!("{} IS NOT NULL", self.int(1)),
+            4 => format!("{} {cmp} {}", self.text(1), self.text(1)),
+            _ => format!("{} {cmp} {}", self.int(depth), self.int(depth)),
+        }
+    }
+}
+
+/// The class of an outcome, comparable across the engine's CHECK evaluator and PinSQL's.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Pass,
+    Reject,
+    DivisionByZero,
+    Overflow,
+}
+
+/// Every generated CHECK accepts or rejects a row exactly when PinSQL evaluates the same
+/// expression on that row to non-FALSE or FALSE, and fails with the same error class.
+#[test]
+fn engine_check_evaluation_matches_pinsql() {
+    let scratch = Scratch::new("differential");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    let rows: Vec<String> = {
+        let a = ["NULL", "0", "1", "-1", "7", "2147483647", "-2147483648"];
+        let b = ["NULL", "0", "3", "-5", "9223372036854775807"];
+        let t = ["NULL", "''", "'a'", "'zz'"];
+        let mut rows = Vec::new();
+        for (i, a) in a.iter().enumerate() {
+            for (j, b) in b.iter().enumerate() {
+                rows.push(format!("{a}, {b}, {}", t[(i + j) % t.len()]));
+            }
+        }
+        rows
+    };
+    let mut generator = Gen(0x5eed);
+    let (mut expressions, mut compared, mut rejected) = (0, 0, 0);
+    while expressions < 150 {
+        let expr = generator.boolean(2);
+        run(&mut s, "BEGIN");
+        let created = s.execute(
+            &format!(
+                "CREATE TABLE k (id BIGINT PRIMARY KEY, a INT, b BIGINT, t TEXT, CHECK ({expr}))"
+            ),
+            &[],
+        );
+        if let Err(error) = created {
+            // Some generated expressions do not bind (for example, mixed signedness).
+            assert!(
+                matches!(
+                    error.kind(),
+                    ErrorKind::TypeMismatch | ErrorKind::NumericOverflow | ErrorKind::Semantic
+                ),
+                "{expr}: {error}"
+            );
+            run(&mut s, "ROLLBACK");
+            continue;
+        }
+        expressions += 1;
+        run(
+            &mut s,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, a INT, b BIGINT, t TEXT)",
+        );
+        for (id, row) in rows.iter().enumerate() {
+            run(&mut s, &format!("INSERT INTO u VALUES ({id}, {row})"));
+            let expected = match s.execute(&format!("SELECT {expr} FROM u WHERE id = {id}"), &[]) {
+                Ok(QueryResult::Select { rows, .. }) => match rows[0][0] {
+                    Value::Boolean(false) => Outcome::Reject,
+                    _ => Outcome::Pass,
+                },
+                Ok(other) => panic!("{other:?}"),
+                Err(error) => match error.kind() {
+                    ErrorKind::DivisionByZero => Outcome::DivisionByZero,
+                    ErrorKind::NumericOverflow => Outcome::Overflow,
+                    _ => panic!("{expr} on ({row}): {error}"),
+                },
+            };
+            let actual = match s.execute(&format!("INSERT INTO k VALUES ({id}, {row})"), &[]) {
+                Ok(_) => Outcome::Pass,
+                Err(error) => match error.engine_error() {
+                    Some(EngineError::CheckViolation(_)) => Outcome::Reject,
+                    Some(EngineError::DivisionByZero) => Outcome::DivisionByZero,
+                    Some(EngineError::IntegerOverflow) => Outcome::Overflow,
+                    _ => panic!("{expr} on ({row}): {error}"),
+                },
+            };
+            assert_eq!(actual, expected, "CHECK ({expr}) on ({row})");
+            compared += 1;
+            rejected += usize::from(actual != Outcome::Pass);
+        }
+        run(&mut s, "ROLLBACK");
+    }
+    // The generator must exercise both outcomes.
+    assert!(
+        rejected > compared / 10 && rejected < compared,
+        "{rejected} of {compared}"
+    );
+}

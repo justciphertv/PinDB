@@ -121,7 +121,46 @@ pub struct CreateTable {
     pub columns: Vec<ColumnDef>,
     /// Table-level `PRIMARY KEY (...)`, if present.
     pub primary_key: Option<Vec<Ident>>,
+    /// UNIQUE, CHECK and FOREIGN KEY constraints in source order. A column-level constraint
+    /// appears here with that column as its column list.
+    pub constraints: Vec<TableConstraint>,
     pub span: Span,
+}
+
+/// `[CONSTRAINT name] UNIQUE (...) | CHECK (expr) | FOREIGN KEY (...) REFERENCES ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableConstraint {
+    pub name: Option<Ident>,
+    pub kind: ConstraintKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ConstraintKind {
+    Unique(Vec<Ident>),
+    Check(Expr),
+    ForeignKey(ForeignKeyClause),
+}
+
+/// `FOREIGN KEY (columns) REFERENCES parent [(parent_columns)] [ON DELETE a] [ON UPDATE a]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignKeyClause {
+    pub columns: Vec<Ident>,
+    pub parent: TableName,
+    /// `None` references the parent's primary key.
+    pub parent_columns: Option<Vec<Ident>>,
+    pub on_delete: ReferentialAction,
+    pub on_update: ReferentialAction,
+}
+
+/// Supported referential actions. Constraints are checked immediately, so both reject a
+/// change that would leave a referencing row without its referenced row.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReferentialAction {
+    #[default]
+    NoAction,
+    Restrict,
 }
 
 #[derive(Clone, Debug, PartialEq)]

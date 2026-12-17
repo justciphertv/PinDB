@@ -7,8 +7,11 @@ use super::catalog::{
     self, DROPPED_INDEX_TAG, DROPPED_TAG, DescriptorCache, INDEX_NAME_TAG, META, NAME_TAG,
     SCHEMA_TAG, TABLE_TAG, name_key, object_key,
 };
+use super::check;
+use super::constraint::{ForeignKey, Reference, TableConstraints};
 use super::index::{self, Index, IndexDefinition, IndexId, IndexState, MAX_INDEXES};
 use super::key::NAMESPACE_LEN;
+use super::types::identifier;
 use super::{
     Column, Error, PrimaryKey, Result, RowLayout, RowRef, SchemaId, Table, TableDefinition,
     TableId, Value, ValueRef, key,
@@ -137,30 +140,200 @@ impl RelationalWrite<'_> {
         name: &str,
         definition: TableDefinition,
     ) -> Result<()> {
-        let schema = self.schema(schema)?;
-        let key = name_key(object_key(NAME_TAG, schema.0), name)?;
+        self.create_table_with(schema, name, definition, TableConstraints::new())
+    }
+
+    /// Creates a table together with its UNIQUE, CHECK and FOREIGN KEY constraints.
+    ///
+    /// UNIQUE constraints and foreign keys get constraint indexes named after the constraint.
+    /// A foreign key must reference the parent's full primary key with columns of the same
+    /// types; the parent's descriptor records the reference, so the parent cannot be dropped
+    /// while the child exists. See `docs/CONSTRAINTS.md`.
+    pub fn create_table_with(
+        &mut self,
+        schema: &str,
+        name: &str,
+        definition: TableDefinition,
+        constraints: TableConstraints,
+    ) -> Result<()> {
+        let schema_id = self.schema(schema)?;
+        let key = name_key(object_key(NAME_TAG, schema_id.0), name)?;
         if self.tx().with_value(&key, |_| ())?.is_some() {
             return Err(Error::AlreadyExists);
         }
-        let (id, meta) = self.allocate()?;
-        let table = Table {
-            id: TableId(id),
-            schema,
+        let TableConstraints {
+            unique,
+            checks,
+            foreign_keys,
+        } = constraints;
+        // Constraint names share one namespace per table.
+        let names = unique
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .chain(checks.iter().map(|check| check.name.as_str()))
+            .chain(foreign_keys.iter().map(|fk| fk.name.as_str()));
+        let mut seen: Vec<&str> = Vec::new();
+        for constraint in names {
+            identifier(constraint)?;
+            if seen.contains(&constraint) {
+                return Err(Error::InvalidDefinition("duplicate constraint name"));
+            }
+            seen.push(constraint);
+        }
+        if unique.len() + foreign_keys.len() > MAX_INDEXES {
+            return Err(Error::LimitExceeded);
+        }
+        for check in &checks {
+            check.expr.validate(&definition)?;
+        }
+
+        // One identifier for the table, then one per constraint index.
+        let (id, _) = self.allocate()?;
+        let count = (unique.len() + foreign_keys.len()) as u64;
+        let next = id
+            .checked_add(count)
+            .and_then(|last| last.checked_add(1))
+            .ok_or(Error::IdExhausted)?;
+        let table_id = TableId(id);
+        let mut writes = Writes::from([
+            (META.to_vec(), Some(catalog::meta(self.identity, next))),
+            (key, Some(id.to_le_bytes().to_vec())),
+        ]);
+        let mut indexes = Vec::with_capacity(count as usize);
+        let mut index_id = id;
+        let mut add_index = |writes: &mut Writes,
+                             tx: &WriteTransaction,
+                             name: &str,
+                             index_definition: IndexDefinition|
+         -> Result<IndexId> {
+            index_definition.validate(&definition)?;
+            index_id += 1;
+            let record = name_key(object_key(INDEX_NAME_TAG, schema_id.0), name)?;
+            if tx.with_value(&record, |_| ())?.is_some() || writes.contains_key(&record) {
+                return Err(Error::AlreadyExists);
+            }
+            writes.insert(
+                record,
+                Some(catalog::index_name_value(table_id, IndexId(index_id))),
+            );
+            indexes.push(Index {
+                id: IndexId(index_id),
+                name: name.to_owned(),
+                definition: index_definition,
+                state: IndexState::Ready,
+                constraint: true,
+            });
+            Ok(IndexId(index_id))
+        };
+        for (constraint, columns) in &unique {
+            add_index(
+                &mut writes,
+                self.tx(),
+                constraint,
+                IndexDefinition::new(columns.clone()).unique(),
+            )?;
+        }
+
+        let mut keys = Vec::with_capacity(foreign_keys.len());
+        let mut self_references = Vec::new();
+        let mut parents: BTreeMap<u64, Table> = BTreeMap::new();
+        for fk in &foreign_keys {
+            let self_reference = fk.parent_schema == schema && fk.parent_table == name;
+            let parent_definition = if self_reference {
+                definition.clone()
+            } else {
+                let parent = match parents.values().find(|parent| {
+                    parent.name == fk.parent_table
+                        && self.schema(&fk.parent_schema).ok() == Some(parent.schema)
+                }) {
+                    Some(parent) => parent.clone(),
+                    None => Arc::unwrap_or_clone(self.table(&fk.parent_schema, &fk.parent_table)?),
+                };
+                let layout_definition = parent.layout.definition().clone();
+                parents.entry(parent.id.0).or_insert(parent);
+                layout_definition
+            };
+            let parent_key = parent_definition.primary_key();
+            if fk.columns.len() != parent_key.len() {
+                return Err(Error::InvalidDefinition(
+                    "foreign key must list one column per referenced primary-key column",
+                ));
+            }
+            for (&child, &parent) in fk.columns.iter().zip(parent_key) {
+                let child = definition
+                    .columns()
+                    .get(child)
+                    .ok_or(Error::ColumnOutOfRange)?;
+                if child.data_type() != parent_definition.columns()[parent].data_type() {
+                    return Err(Error::InvalidDefinition(
+                        "foreign key column types must match the referenced primary key",
+                    ));
+                }
+            }
+            let index = add_index(
+                &mut writes,
+                self.tx(),
+                &fk.name,
+                IndexDefinition::new(fk.columns.clone()),
+            )?;
+            let parent_id = if self_reference {
+                self_references.push(fk.name.clone());
+                table_id
+            } else {
+                let parent_id = parents
+                    .values()
+                    .find(|parent| parent.name == fk.parent_table)
+                    .map(|parent| parent.id)
+                    .ok_or(Error::NotFound)?;
+                parents
+                    .get_mut(&parent_id.0)
+                    .ok_or(Error::NotFound)?
+                    .constraints
+                    .referenced_by
+                    .push(Reference {
+                        child: table_id,
+                        name: fk.name.clone(),
+                    });
+                parent_id
+            };
+            keys.push(ForeignKey {
+                name: fk.name.clone(),
+                columns: fk.columns.clone(),
+                parent: parent_id,
+                index,
+                on_delete: fk.on_delete,
+                on_update: fk.on_update,
+            });
+        }
+
+        let mut table = Table {
+            id: table_id,
+            schema: schema_id,
             name: name.to_owned(),
-            indexes: Vec::new(),
+            indexes,
+            constraints: Default::default(),
             layout: RowLayout::new(definition),
         };
-        self.tx_mut().apply(
-            Writes::from([
-                (META.to_vec(), Some(meta)),
-                (key, Some(id.to_le_bytes().to_vec())),
-                (
-                    object_key(TABLE_TAG, id),
-                    Some(catalog::encode_table(&table)?),
-                ),
-            ]),
-            None,
-        )?;
+        table.constraints.checks = checks;
+        table.constraints.foreign_keys = keys;
+        table.constraints.referenced_by = self_references
+            .into_iter()
+            .map(|name| Reference {
+                child: table_id,
+                name,
+            })
+            .collect();
+        writes.insert(
+            object_key(TABLE_TAG, id),
+            Some(catalog::encode_table(&table)?),
+        );
+        for parent in parents.values() {
+            writes.insert(
+                object_key(TABLE_TAG, parent.id.0),
+                Some(catalog::encode_table(parent)?),
+            );
+        }
+        self.tx_mut().apply(writes, None)?;
         Ok(())
     }
 
@@ -170,10 +343,12 @@ impl RelationalWrite<'_> {
 
     pub fn open_table(&mut self, schema: &str, name: &str) -> Result<WriteTable<'_>> {
         let table = self.table(schema, name)?;
+        let cache = Arc::clone(&self.cache);
         Ok(WriteTable {
             table,
             identity: self.identity,
             config: self.config,
+            cache,
             tx: self.tx_mut(),
         })
     }
@@ -226,9 +401,38 @@ impl RelationalWrite<'_> {
     }
 
     /// Drops the catalog entry atomically. Retired rows may be purged in later transactions.
+    ///
+    /// A table referenced by another table's foreign key cannot be dropped. Dropping a child
+    /// removes its references from the parents' descriptors.
     pub fn drop_table(&mut self, schema: &str, name: &str) -> Result<TableId> {
         let table = self.table(schema, name)?;
         let id = table.id;
+        if let Some(reference) = table
+            .constraints
+            .referenced_by
+            .iter()
+            .find(|reference| reference.child != id)
+        {
+            return Err(Error::ForeignKeyViolation(reference.name.clone()));
+        }
+        let mut parents: BTreeMap<u64, Table> = BTreeMap::new();
+        for fk in table
+            .constraints
+            .foreign_keys
+            .iter()
+            .filter(|fk| fk.parent != id)
+        {
+            let parent = match parents.entry(fk.parent.0) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(Arc::unwrap_or_clone(self.table_by_id(fk.parent)?))
+                }
+            };
+            parent
+                .constraints
+                .referenced_by
+                .retain(|reference| !(reference.child == id && reference.name == fk.name));
+        }
         let mut writes = Writes::from([
             (name_key(object_key(NAME_TAG, table.schema.0), name)?, None),
             (object_key(TABLE_TAG, id.0), None),
@@ -240,6 +444,12 @@ impl RelationalWrite<'_> {
                 None,
             );
             writes.insert(object_key(DROPPED_INDEX_TAG, index.id.0), Some(vec![]));
+        }
+        for parent in parents.values() {
+            writes.insert(
+                object_key(TABLE_TAG, parent.id.0),
+                Some(catalog::encode_table(parent)?),
+            );
         }
         self.tx_mut().apply(writes, None)?;
         Ok(id)
@@ -572,6 +782,7 @@ pub struct WriteTable<'tx> {
     table: Arc<Table>,
     identity: [u8; 16],
     config: TransactionConfig,
+    cache: Arc<DescriptorCache>,
     tx: &'tx mut WriteTransaction,
 }
 
@@ -621,12 +832,170 @@ impl WriteTable<'_> {
         Ok(self.tx.with_value(key, |_| ())?.is_some())
     }
 
-    /// The stored bytes of a row, read only when the table has indexes to maintain.
+    /// The stored bytes of a row, read only when the table has indexes to maintain or is
+    /// referenced by a foreign key.
     fn prior(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if self.table.indexes.is_empty() {
+        if self.table.indexes.is_empty() && self.table.constraints.referenced_by.is_empty() {
             return Ok(None);
         }
         Ok(self.tx.get(key)?)
+    }
+
+    /// Rejects a row that makes a CHECK constraint FALSE. `values` may omit trailing columns,
+    /// which take their defaults.
+    fn check_row(&self, values: &[ValueRef<'_>]) -> Result<()> {
+        let definition = self.table.layout.definition();
+        for constraint in &self.table.constraints.checks {
+            let column = |c: usize| match values.get(c) {
+                Some(value) => Ok(*value),
+                None => definition
+                    .columns()
+                    .get(c)
+                    .ok_or(Error::ColumnOutOfRange)?
+                    .missing(),
+            };
+            if !check::satisfied(&constraint.expr, &column)? {
+                return Err(Error::CheckViolation(constraint.name.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The descriptor of a table this one references or is referenced by.
+    fn related(&self, id: TableId) -> Result<Arc<Table>> {
+        if id == self.table.id {
+            return Ok(Arc::clone(&self.table));
+        }
+        catalog::table_by_id(&*self.tx, &self.cache, id)
+    }
+
+    /// Child side of the foreign keys: every foreign key whose referencing values are all
+    /// non-NULL, and changed from `old`, must find its referenced row in this transaction's
+    /// view (or among `writes`). The referenced row's key becomes a commit-time dependency, so
+    /// a concurrent delete or re-key of the parent makes one of the two commits conflict.
+    fn check_parents(
+        &mut self,
+        writes: &Writes,
+        old: Option<(&[u8], &[u8])>,
+        new: &[ValueRef<'_>],
+    ) -> Result<()> {
+        if self.table.constraints.foreign_keys.is_empty() {
+            return Ok(());
+        }
+        let layout = &self.table.layout;
+        let definition = layout.definition();
+        let old = old
+            .map(|(key, bytes)| layout.decode(key, bytes))
+            .transpose()?;
+        let mut dependencies = Vec::new();
+        for fk in &self.table.constraints.foreign_keys {
+            let values = fk
+                .columns
+                .iter()
+                .map(|&c| match new.get(c) {
+                    Some(value) => Ok(*value),
+                    None => definition.columns()[c].missing(),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if values.iter().any(|value| matches!(value, ValueRef::Null)) {
+                continue;
+            }
+            if let Some(row) = &old {
+                let mut unchanged = true;
+                for (&c, value) in fk.columns.iter().zip(&values) {
+                    unchanged &= row.get(c)? == *value;
+                }
+                if unchanged {
+                    continue;
+                }
+            }
+            let parent = self.related(fk.parent)?;
+            let key = key::encode(
+                parent.id,
+                self.identity,
+                parent.layout.definition(),
+                values.iter().copied().map(Ok),
+            )?
+            .0;
+            let exists = match writes.get(&key) {
+                Some(staged) => staged.is_some(),
+                None => self.has(&key)?,
+            };
+            if !exists {
+                return Err(Error::ForeignKeyViolation(fk.name.clone()));
+            }
+            if !writes.contains_key(&key) {
+                dependencies.push(key);
+            }
+        }
+        for key in dependencies {
+            self.tx.check_key(key)?;
+        }
+        Ok(())
+    }
+
+    /// Parent side of the foreign keys: a row removed or re-keyed by `writes` must not be
+    /// referenced by any visible row. Each referencing index range becomes a commit-time phantom
+    /// check, so a concurrent insert of a referencing row makes one of the two commits
+    /// conflict.
+    fn check_children(&mut self, writes: &Writes, old_key: &[u8], old_bytes: &[u8]) -> Result<()> {
+        if self.table.constraints.referenced_by.is_empty() {
+            return Ok(());
+        }
+        let row = self.table.layout.decode(old_key, old_bytes)?;
+        let primary = self
+            .table
+            .layout
+            .definition()
+            .primary_key()
+            .iter()
+            .map(|&c| row.get(c))
+            .collect::<Result<Vec<_>>>()?;
+        let mut ranges = Vec::new();
+        for reference in &self.table.constraints.referenced_by {
+            let child = self.related(reference.child)?;
+            let fk = child
+                .foreign_key(&reference.name)
+                .ok_or(Error::Corrupt("dangling foreign key reference"))?;
+            let index = child
+                .index_by_id(fk.index)
+                .ok_or(Error::Corrupt("missing foreign key index"))?;
+            let Some((Bound::Included(lower), Bound::Excluded(upper))) = index::bounds(
+                index,
+                child.layout.definition(),
+                &primary,
+                Bound::Unbounded,
+                Bound::Unbounded,
+            )?
+            else {
+                return Err(Error::Corrupt("foreign key index range"));
+            };
+            let range = (
+                Bound::Included(lower.as_slice()),
+                Bound::Excluded(upper.as_slice()),
+            );
+            // Entries this operation deletes do not count; entries it adds do.
+            let mut removed = 0;
+            for (_, staged) in writes.range::<[u8], _>(range) {
+                if staged.is_some() {
+                    return Err(Error::ForeignKeyViolation(fk.name.clone()));
+                }
+                removed += 1;
+            }
+            let referenced = self
+                .tx
+                .range(range.0, range.1, removed + 1)?
+                .iter()
+                .any(|(entry, _)| !matches!(writes.get(entry), Some(None)));
+            if referenced {
+                return Err(Error::ForeignKeyViolation(fk.name.clone()));
+            }
+            ranges.push((lower, upper));
+        }
+        for (lower, upper) in ranges {
+            self.tx.check_range(lower, upper)?;
+        }
+        Ok(())
     }
 
     /// Stages the index entries that change when a row goes from `old` (its key and stored
@@ -786,12 +1155,14 @@ impl WriteTable<'_> {
 
     pub fn insert(&mut self, row: &[ValueRef<'_>]) -> Result<()> {
         let (key, value) = self.encode(row)?;
+        self.check_row(row)?;
         if self.has(&key)? {
             return Err(Error::DuplicateKey);
         }
         let mut writes = Writes::new();
         self.stage_indexes(&mut writes, None, Some((&key, row)))?;
         writes.insert(key, Some(value));
+        self.check_parents(&writes, None, row)?;
         self.tx.apply(writes, Some(self.schema_key()))?;
         Ok(())
     }
@@ -799,6 +1170,7 @@ impl WriteTable<'_> {
     /// Inserts or replaces the entire row at its primary key.
     pub fn upsert(&mut self, row: &[ValueRef<'_>]) -> Result<()> {
         let (key, value) = self.encode(row)?;
+        self.check_row(row)?;
         let mut writes = Writes::new();
         let prior = self.prior(&key)?;
         self.stage_indexes(
@@ -806,7 +1178,12 @@ impl WriteTable<'_> {
             prior.as_deref().map(|bytes| (key.as_slice(), bytes)),
             Some((&key, row)),
         )?;
-        writes.insert(key, Some(value));
+        writes.insert(key.clone(), Some(value));
+        self.check_parents(
+            &writes,
+            prior.as_deref().map(|bytes| (key.as_slice(), bytes)),
+            row,
+        )?;
         self.tx.apply(writes, Some(self.schema_key()))?;
         Ok(())
     }
@@ -815,6 +1192,7 @@ impl WriteTable<'_> {
     pub fn update(&mut self, old_key: &[ValueRef<'_>], row: &[ValueRef<'_>]) -> Result<()> {
         let old_key = self.key(old_key)?.0;
         let (key, value) = self.encode(row)?;
+        self.check_row(row)?;
         if !self.has(&old_key)? {
             return Err(Error::NotFound);
         }
@@ -828,10 +1206,16 @@ impl WriteTable<'_> {
             prior.as_deref().map(|bytes| (old_key.as_slice(), bytes)),
             Some((&key, row)),
         )?;
-        if old_key != key {
-            writes.insert(old_key, None);
+        let moved = old_key != key;
+        if moved {
+            writes.insert(old_key.clone(), None);
         }
         writes.insert(key, Some(value));
+        let old = prior.as_deref().map(|bytes| (old_key.as_slice(), bytes));
+        self.check_parents(&writes, old, row)?;
+        if moved && let Some((old_key, bytes)) = old {
+            self.check_children(&writes, old_key, bytes)?;
+        }
         self.tx.apply(writes, Some(self.schema_key()))?;
         Ok(())
     }
@@ -848,7 +1232,10 @@ impl WriteTable<'_> {
             prior.as_deref().map(|bytes| (key.as_slice(), bytes)),
             None,
         )?;
-        writes.insert(key, None);
+        writes.insert(key.clone(), None);
+        if let Some(bytes) = prior.as_deref() {
+            self.check_children(&writes, &key, bytes)?;
+        }
         self.tx.apply(writes, Some(self.schema_key()))?;
         Ok(true)
     }
@@ -876,8 +1263,11 @@ impl WriteTable<'_> {
     ) -> Result<()> {
         let mut writes = BTreeMap::new();
         let mut bytes = 0_usize;
-        for row in rows {
+        let rows: Vec<&[ValueRef<'_>]> = rows.into_iter().collect();
+        let mut priors = Vec::new();
+        for &row in &rows {
             let (key, value) = self.encode(row)?;
+            self.check_row(row)?;
             if writes.contains_key(&key) {
                 return Err(Error::DuplicateKey);
             }
@@ -892,6 +1282,9 @@ impl WriteTable<'_> {
                 prior.as_deref().map(|bytes| (key.as_slice(), bytes)),
                 Some((&key, row)),
             )?;
+            if !self.table.constraints.foreign_keys.is_empty() {
+                priors.push((key.clone(), prior));
+            }
             bytes = bytes
                 .checked_add(key.len() + value.len())
                 .ok_or(Error::LimitExceeded)?;
@@ -899,6 +1292,11 @@ impl WriteTable<'_> {
                 return Err(Error::LimitExceeded);
             }
             writes.insert(key, Some(value));
+        }
+        // Referenced rows may be inserted by the same batch, so parents are checked last.
+        for (&row, (key, prior)) in rows.iter().zip(&priors) {
+            let old = prior.as_deref().map(|bytes| (key.as_slice(), bytes));
+            self.check_parents(&writes, old, row)?;
         }
         if !writes.is_empty() {
             self.tx.apply(writes, Some(self.schema_key()))?;

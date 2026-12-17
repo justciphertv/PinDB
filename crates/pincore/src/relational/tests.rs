@@ -391,6 +391,7 @@ fn unknown_table_descriptor_format_is_unsupported() {
         schema: SchemaId(1),
         name: "items".into(),
         indexes: Vec::new(),
+        constraints: Default::default(),
         layout: RowLayout::new(items_definition()),
     };
     let valid = catalog::encode_table(&table).unwrap();
@@ -706,6 +707,7 @@ fn descriptor_cache_total_is_bounded_and_poisoning_is_a_miss() {
         schema: SchemaId(1),
         name: "items".into(),
         indexes: Vec::new(),
+        constraints: Default::default(),
         layout: RowLayout::new(items_definition()),
     });
     let cache = catalog::DescriptorCache::new();
@@ -753,6 +755,7 @@ fn cached_descriptor_with_different_bytes_is_never_returned() {
         schema: SchemaId(1),
         name: "impostor".into(),
         indexes: Vec::new(),
+        constraints: Default::default(),
         layout: RowLayout::new(
             TableDefinition::new(vec![Column::new("id", DataType::Int64)], vec![0]).unwrap(),
         ),

@@ -369,20 +369,22 @@ fn unsupported_column_types_and_constraints() {
         "VARCHAR(n)",
         "VARCHAR(10)",
     );
+    // UNIQUE, CHECK and REFERENCES are supported; the referential actions and
+    // deferred checking they could carry are not.
     assert_unsupported(
-        "CREATE TABLE t (a INT PRIMARY KEY, b INT UNIQUE)",
-        "UNIQUE",
-        "UNIQUE",
+        "CREATE TABLE t (a INT PRIMARY KEY, b INT REFERENCES u (c) ON DELETE CASCADE)",
+        "CASCADE",
+        "CASCADE",
     );
     assert_unsupported(
-        "CREATE TABLE t (a INT PRIMARY KEY, b INT CHECK (b > 0))",
-        "CHECK",
-        "CHECK",
+        "CREATE TABLE t (a INT PRIMARY KEY, b INT REFERENCES u (c) ON DELETE SET NULL)",
+        "SET NULL",
+        "SET NULL",
     );
     assert_unsupported(
-        "CREATE TABLE t (a INT PRIMARY KEY, b INT REFERENCES u (c))",
-        "REFERENCES",
-        "REFERENCES",
+        "CREATE TABLE t (a INT PRIMARY KEY, b INT REFERENCES u (c) DEFERRABLE)",
+        "deferred",
+        "DEFERRABLE",
     );
 }
 

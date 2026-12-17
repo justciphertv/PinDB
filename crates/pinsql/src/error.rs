@@ -96,8 +96,12 @@ impl Error {
 
 impl From<pincore::relational::Error> for Error {
     fn from(error: pincore::relational::Error) -> Self {
+        let kind = match error {
+            pincore::relational::Error::DivisionByZero => ErrorKind::DivisionByZero,
+            _ => ErrorKind::Engine,
+        };
         Self {
-            kind: ErrorKind::Engine,
+            kind,
             message: error.to_string(),
             span: None,
             source: Some(error),

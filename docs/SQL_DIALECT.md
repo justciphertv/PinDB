@@ -24,6 +24,14 @@ with an `Unsupported` or `Syntax` error, so none of the later columns apply.
 | `CREATE TABLE [IF NOT EXISTS] t (...)` | Yes | Yes | Yes | No | No |
 | Column constraints `NOT NULL`, `NULL`, `PRIMARY KEY`, `DEFAULT literal` | Yes | Yes | Yes | No | No |
 | Table constraint `PRIMARY KEY (a, b, ...)` | Yes | Yes | Yes | No | No |
+| `[CONSTRAINT n] UNIQUE`, column or `UNIQUE (a, ...)` | Yes | Yes | Yes | No | No |
+| `[CONSTRAINT n] CHECK (expr)`, column or table level | Yes | Yes | Yes | No | No |
+| `[CONSTRAINT n] REFERENCES t [(pk cols)]`, `FOREIGN KEY (a, ...) REFERENCES ...` | Yes | Yes | Yes | No | No |
+| `ON DELETE`/`ON UPDATE` `NO ACTION` or `RESTRICT`, `MATCH SIMPLE` | Yes | Yes | Yes | No | No |
+| `CASCADE`, `SET NULL`, `SET DEFAULT`, `MATCH FULL`/`PARTIAL`, `DEFERRABLE`, `INITIALLY` | Yes | No | No | No | Yes |
+| Foreign keys to UNIQUE columns other than the primary key | Yes | No | No | No | Yes |
+| `CONSTRAINT n` on `PRIMARY KEY`, `NULL`, `NOT NULL` or `DEFAULT` | Yes | No | No | No | Yes |
+| `ALTER TABLE ... ADD CONSTRAINT` | No | No | No | No | Yes |
 | `DROP TABLE [IF EXISTS] t` | Yes | Yes | Yes | No | No |
 | `CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a [ASC], ...)` | Yes | Yes | Yes | No | No |
 | `DESC` index columns, indexes on `REAL`/`DOUBLE` columns | Yes | No | No | No | Yes |
@@ -153,6 +161,19 @@ PinSQL is not SQLite-compatible. These are deliberate:
   in and never executed. Parameter values may be omitted. The format is PinDB's own, not
   SQLite's `EXPLAIN` bytecode or `EXPLAIN QUERY PLAN` output. `EXPLAIN` is a contextual word,
   still usable as a name.
+- **Constraints are checked per row, immediately.** CHECK, UNIQUE and FOREIGN KEY are enforced
+  by the engine as each row is written, for SQL, prepared statements and the typed API alike.
+  A failed row fails the statement; inside `BEGIN` only that statement is undone. Nothing is
+  deferred to `COMMIT`, so `NO ACTION` and `RESTRICT` behave identically, and a parent row
+  must exist before its child is inserted (or be inserted by the same multi-row `INSERT`
+  through the typed batch API). A CHECK passes unless its expression is FALSE; NULL passes.
+  CHECK expressions may use columns, literals and the operators of the dialect, but not
+  parameters. Errors while evaluating a CHECK (division by zero, overflow) fail the statement.
+- **Unnamed constraints get PostgreSQL-style names**: `t_a_b_key` (UNIQUE), `t_a_fkey`
+  (FOREIGN KEY), `t_a_check` (column CHECK) or `t_check` (table CHECK), with a number appended
+  on a repeat. UNIQUE and FOREIGN KEY constraints are backed by indexes of the same name, which
+  the planner uses and `DROP INDEX` refuses to drop. A table referenced by another table's
+  foreign key cannot be dropped.
 - **Index names are per schema.** As in PostgreSQL, an index name is unique within its table's
   schema, and `DROP INDEX` takes the schema, not the table.
 - **SQL `CREATE INDEX` builds in the statement's transaction.** The whole build must fit the

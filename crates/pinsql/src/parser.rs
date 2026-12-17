@@ -16,9 +16,9 @@ mod tests;
 use std::fmt::Display;
 
 use crate::ast::{
-    Assignment, ColumnDef, CreateIndex, CreateTable, Delete, DropIndex, DropTable, Expr, ExprKind,
-    Ident, Insert, Literal, ParsedStatement, Select, SelectItem, Statement, TableName, TypeName,
-    Update,
+    Assignment, ColumnDef, ConstraintKind, CreateIndex, CreateTable, Delete, DropIndex, DropTable,
+    Expr, ExprKind, ForeignKeyClause, Ident, Insert, Literal, ParsedStatement, ReferentialAction,
+    Select, SelectItem, Statement, TableConstraint, TableName, TypeName, Update,
 };
 use crate::lexer::{Keyword, Token, TokenKind, identifier_text, tokenize};
 use crate::{Error, ErrorKind, Limits, Result, Span};
@@ -87,8 +87,9 @@ enum ParamStyle {
 
 /// One item of a `CREATE TABLE` body before the key rules are checked.
 enum TableElement {
-    Column(ColumnDef),
+    Column(ColumnDef, Vec<TableConstraint>),
     PrimaryKey { columns: Vec<Ident>, span: Span },
+    Constraint(TableConstraint),
 }
 
 impl<'a> Parser<'a> {
@@ -281,17 +282,61 @@ impl<'a> Parser<'a> {
         let max = self.limits.max_list_items;
         let elements = self.comma_list(max, "table elements", |p| p.table_element())?;
         self.expect(TokenKind::RParen, "`)`")?;
-        let (columns, primary_key) = assemble_table(&table, elements)?;
+        let (columns, primary_key, constraints) = assemble_table(&table, elements)?;
         Ok(Statement::CreateTable(CreateTable {
             if_not_exists,
             table,
             columns,
             primary_key,
+            constraints,
             span: self.span_from(start),
         }))
     }
 
     fn table_element(&mut self) -> Result<TableElement> {
+        // CONSTRAINT, CHECK and FOREIGN are contextual words: a column may be named after
+        // them, and is then followed by a type keyword rather than what a constraint needs.
+        let named = self.is_word_at(0, "constraint")
+            && matches!(
+                self.peek_nth_kind(1),
+                Some(TokenKind::Identifier | TokenKind::QuotedIdentifier)
+            );
+        if named
+            || self.is_kw(Keyword::Unique)
+            || (self.is_word_at(0, "check") && self.peek_nth_kind(1) == Some(TokenKind::LParen))
+            || (self.is_word_at(0, "foreign")
+                && self.peek_nth_kind(1) == Some(TokenKind::Keyword(Keyword::Key)))
+        {
+            let start = self.current_span();
+            let name = if named {
+                self.advance();
+                Some(self.ident()?)
+            } else {
+                None
+            };
+            if self.is_kw(Keyword::Primary) {
+                return Err(unsupported_at(
+                    self.current_span(),
+                    "naming a PRIMARY KEY constraint",
+                ));
+            }
+            let kind = if self.eat_kw(Keyword::Unique) {
+                ConstraintKind::Unique(self.column_list("UNIQUE columns")?)
+            } else if self.eat_word("check") {
+                ConstraintKind::Check(self.check_body()?)
+            } else if self.eat_word("foreign") {
+                self.expect_kw(Keyword::Key)?;
+                let columns = self.column_list("foreign key columns")?;
+                ConstraintKind::ForeignKey(self.references(columns)?)
+            } else {
+                return Err(self.unexpected("UNIQUE, CHECK or FOREIGN KEY"));
+            };
+            return Ok(TableElement::Constraint(TableConstraint {
+                name,
+                kind,
+                span: self.span_from(start),
+            }));
+        }
         if self.is_kw(Keyword::Primary) {
             let start = self.advance();
             self.expect_kw(Keyword::Key)?;
@@ -304,17 +349,151 @@ impl<'a> Parser<'a> {
                 span: self.span_from(start),
             });
         }
-        Ok(TableElement::Column(self.column_def()?))
+        let (column, constraints) = self.column_def()?;
+        Ok(TableElement::Column(column, constraints))
     }
 
-    fn column_def(&mut self) -> Result<ColumnDef> {
+    /// `'(' ident { ',' ident } ')'`.
+    fn column_list(&mut self, what: &str) -> Result<Vec<Ident>> {
+        self.expect(TokenKind::LParen, "`(`")?;
+        let max = self.limits.max_list_items;
+        let columns = self.comma_list(max, what, |p| p.ident())?;
+        self.expect(TokenKind::RParen, "`)`")?;
+        Ok(columns)
+    }
+
+    /// `'(' expr ')'` after `CHECK`.
+    fn check_body(&mut self) -> Result<Expr> {
+        self.expect(TokenKind::LParen, "`(`")?;
+        let expr = self.expr()?;
+        self.expect(TokenKind::RParen, "`)`")?;
+        Ok(expr)
+    }
+
+    /// `REFERENCES table [(columns)] { ON DELETE action | ON UPDATE action }`, with the
+    /// cursor on `REFERENCES`. Unsupported actions and options are rejected, never ignored.
+    fn references(&mut self, columns: Vec<Ident>) -> Result<ForeignKeyClause> {
+        self.expect_word("references")?;
+        let parent = self.table_name()?;
+        let parent_columns = if self.peek_kind() == Some(TokenKind::LParen) {
+            Some(self.column_list("referenced columns")?)
+        } else {
+            None
+        };
+        let mut on_delete = None;
+        let mut on_update = None;
+        loop {
+            let at = self.current_span();
+            if self.is_word_at(0, "match") {
+                self.advance();
+                if !self.eat_word("simple") {
+                    return Err(unsupported_at(self.current_span(), "MATCH FULL or PARTIAL"));
+                }
+                continue;
+            }
+            if self.is_word_at(0, "deferrable")
+                || self.is_word_at(0, "initially")
+                || (self.is_kw(Keyword::Not) && self.is_word_at(1, "deferrable"))
+            {
+                return Err(unsupported_at(at, "deferred constraint checking"));
+            }
+            if !self.eat_kw(Keyword::On) {
+                break;
+            }
+            let slot = if self.eat_kw(Keyword::Delete) {
+                &mut on_delete
+            } else if self.eat_kw(Keyword::Update) {
+                &mut on_update
+            } else {
+                return Err(self.unexpected("DELETE or UPDATE"));
+            };
+            let action_at = self.current_span();
+            let action = if self.eat_word("restrict") {
+                ReferentialAction::Restrict
+            } else if self.eat_word("no") {
+                self.expect_word("action")?;
+                ReferentialAction::NoAction
+            } else if self.eat_word("cascade") {
+                return Err(unsupported_at(action_at, "ON DELETE/UPDATE CASCADE"));
+            } else if self.eat_kw(Keyword::Set) {
+                return Err(unsupported_at(
+                    action_at.to(self.current_span()),
+                    "SET NULL and SET DEFAULT referential actions",
+                ));
+            } else {
+                return Err(self.unexpected("NO ACTION or RESTRICT"));
+            };
+            if slot.replace(action).is_some() {
+                return Err(duplicate_at(at, self.last, "referential action"));
+            }
+        }
+        Ok(ForeignKeyClause {
+            columns,
+            parent,
+            parent_columns,
+            on_delete: on_delete.unwrap_or_default(),
+            on_update: on_update.unwrap_or_default(),
+        })
+    }
+
+    /// Whether the token `n` places ahead is the unquoted word `word`.
+    fn is_word_at(&self, n: usize, word: &str) -> bool {
+        self.tokens
+            .get(self.pos + n)
+            .is_some_and(|&token| self.is_word(token, word))
+    }
+
+    fn column_def(&mut self) -> Result<(ColumnDef, Vec<TableConstraint>)> {
         let name = self.ident()?;
         let (type_name, type_span) = self.type_name()?;
         let mut not_null = None;
         let mut primary_key = false;
         let mut default = None;
+        let mut constraints = Vec::new();
         loop {
             let at = self.current_span();
+            let named = self.is_word_at(0, "constraint");
+            if named
+                || self.is_kw(Keyword::Unique)
+                || (self.is_word_at(0, "check") && self.peek_nth_kind(1) == Some(TokenKind::LParen))
+                || self.is_word_at(0, "references")
+            {
+                let constraint_name = if named {
+                    self.advance();
+                    Some(self.ident()?)
+                } else {
+                    None
+                };
+                let column = || vec![name.clone()];
+                let kind = if self.eat_kw(Keyword::Unique) {
+                    ConstraintKind::Unique(column())
+                } else if self.is_word_at(0, "check")
+                    && self.peek_nth_kind(1) == Some(TokenKind::LParen)
+                {
+                    self.advance();
+                    ConstraintKind::Check(self.check_body()?)
+                } else if self.is_word_at(0, "references") {
+                    ConstraintKind::ForeignKey(self.references(column())?)
+                } else if matches!(
+                    self.peek_kind(),
+                    Some(TokenKind::Keyword(
+                        Keyword::Primary | Keyword::Not | Keyword::Null | Keyword::Default
+                    ))
+                ) {
+                    return Err(unsupported_at(
+                        self.current_span(),
+                        "naming a PRIMARY KEY, NULL, NOT NULL or DEFAULT constraint",
+                    ));
+                } else {
+                    return Err(self.unexpected("UNIQUE, CHECK or REFERENCES"));
+                };
+                constraints.push(TableConstraint {
+                    name: constraint_name,
+                    kind,
+                    span: self.span_from(at),
+                });
+                continue;
+            }
             match self.peek_kind() {
                 Some(TokenKind::Keyword(Keyword::Not)) => {
                     self.advance();
@@ -349,15 +528,18 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        Ok(ColumnDef {
-            span: name.span.to(self.last),
-            name,
-            type_name,
-            type_span,
-            not_null,
-            primary_key,
-            default,
-        })
+        Ok((
+            ColumnDef {
+                span: name.span.to(self.last),
+                name,
+                type_name,
+                type_span,
+                not_null,
+                primary_key,
+                default,
+            },
+            constraints,
+        ))
     }
 
     /// A type name. `DECIMAL` and `NUMERIC` are unsupported, and `VARCHAR(n)` is rejected
@@ -907,16 +1089,18 @@ impl<'a> Parser<'a> {
 
 /// Checks the key rules of `CREATE TABLE` and splits the elements into columns and the optional
 /// table-level key. A table needs exactly one key, given either per column or at table level.
-fn assemble_table(
-    table: &TableName,
-    elements: Vec<TableElement>,
-) -> Result<(Vec<ColumnDef>, Option<Vec<Ident>>)> {
+type TableParts = (Vec<ColumnDef>, Option<Vec<Ident>>, Vec<TableConstraint>);
+
+fn assemble_table(table: &TableName, elements: Vec<TableElement>) -> Result<TableParts> {
     let mut columns = Vec::new();
+    let mut constraints = Vec::new();
     let mut column_key: Option<Span> = None;
     let mut table_key: Option<(Vec<Ident>, Span)> = None;
     for element in elements {
         match element {
-            TableElement::Column(column) => {
+            TableElement::Constraint(constraint) => constraints.push(constraint),
+            TableElement::Column(column, column_constraints) => {
+                constraints.extend(column_constraints);
                 if column.primary_key {
                     if column_key.is_some() {
                         return Err(Error::at(
@@ -955,7 +1139,7 @@ fn assemble_table(
             span,
             "PRIMARY KEY is declared both on a column and at table level",
         )),
-        (_, key) => Ok((columns, key.map(|(keys, _)| keys))),
+        (_, key) => Ok((columns, key.map(|(keys, _)| keys), constraints)),
     }
 }
 

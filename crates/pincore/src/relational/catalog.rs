@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use super::check::{Check, CheckExpr};
+use super::constraint::{ForeignKey, Reference, ReferentialAction};
 use super::index::{self, ENCODING, INDEX_TAG, Index, IndexDefinition, IndexId, IndexState};
 use super::types::{MAX_COLUMNS, decode_value, identifier};
 use super::{
@@ -60,6 +62,21 @@ pub struct Table {
     pub(crate) layout: RowLayout,
     /// Secondary indexes in creation order, including ones still being built.
     pub(crate) indexes: Vec<Index>,
+    pub(crate) constraints: Constraints,
+}
+
+/// CHECK constraints, foreign keys, and the foreign keys that reference the table.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Constraints {
+    pub(crate) checks: Vec<Check>,
+    pub(crate) foreign_keys: Vec<ForeignKey>,
+    pub(crate) referenced_by: Vec<Reference>,
+}
+
+impl Constraints {
+    fn is_empty(&self) -> bool {
+        self.checks.is_empty() && self.foreign_keys.is_empty() && self.referenced_by.is_empty()
+    }
 }
 
 impl Table {
@@ -85,6 +102,24 @@ impl Table {
     }
     pub fn index_by_id(&self, id: IndexId) -> Option<&Index> {
         self.indexes.iter().find(|index| index.id == id)
+    }
+    /// CHECK constraints, in declaration order.
+    pub fn checks(&self) -> &[Check] {
+        &self.constraints.checks
+    }
+    /// Foreign keys of this table, in declaration order.
+    pub fn foreign_keys(&self) -> &[ForeignKey] {
+        &self.constraints.foreign_keys
+    }
+    pub fn foreign_key(&self, name: &str) -> Option<&ForeignKey> {
+        self.constraints
+            .foreign_keys
+            .iter()
+            .find(|fk| fk.name == name)
+    }
+    /// Foreign keys, of any table, that reference this table.
+    pub fn referenced_by(&self) -> &[Reference] {
+        &self.constraints.referenced_by
     }
 }
 
@@ -421,14 +456,25 @@ fn table_resolved<S: CatalogSnapshot>(
 
 /// Descriptor section holding the secondary indexes (format 2).
 const SECTION_INDEXES: u8 = 1;
+/// CHECK constraints.
+const SECTION_CHECKS: u8 = 2;
+/// Foreign keys of the table.
+const SECTION_FOREIGN_KEYS: u8 = 3;
+/// Foreign keys that reference the table.
+const SECTION_REFERENCES: u8 = 4;
 const FLAG_UNIQUE: u8 = 1;
 const FLAG_BUILDING: u8 = 2;
 const FLAG_CONSTRAINT: u8 = 4;
 
 /// Format 1 is written while a table has no format-2 sections, so databases that never
-/// create an index stay readable by earlier releases.
+/// create an index or constraint stay readable by earlier releases. A reader that meets a
+/// section it does not know reports `UnsupportedFormat` rather than misreading the table.
 pub(crate) fn encode_table(table: &Table) -> Result<Vec<u8>> {
-    let format = if table.indexes.is_empty() { 1 } else { 2 };
+    let format = if table.indexes.is_empty() && table.constraints.is_empty() {
+        1
+    } else {
+        2
+    };
     let mut out = vec![format];
     out.extend(table.id.0.to_le_bytes());
     out.extend(table.schema.0.to_le_bytes());
@@ -483,6 +529,44 @@ pub(crate) fn encode_table(table: &Table) -> Result<Vec<u8>> {
             section.extend(index.columns().iter().map(|&n| n as u8));
         }
         write_section(&mut out, SECTION_INDEXES, &section)?;
+    }
+    let constraints = &table.constraints;
+    if !constraints.checks.is_empty() {
+        let mut section =
+            vec![u8::try_from(constraints.checks.len()).map_err(|_| Error::CatalogTooLarge)?];
+        for check in &constraints.checks {
+            write_name(&mut section, &check.name);
+            let mut expr = Vec::new();
+            check.expr.encode(&mut expr)?;
+            let len = u16::try_from(expr.len()).map_err(|_| Error::CatalogTooLarge)?;
+            section.extend(len.to_le_bytes());
+            section.extend(expr);
+        }
+        write_section(&mut out, SECTION_CHECKS, &section)?;
+    }
+    if !constraints.foreign_keys.is_empty() {
+        let mut section =
+            vec![u8::try_from(constraints.foreign_keys.len()).map_err(|_| Error::CatalogTooLarge)?];
+        for fk in &constraints.foreign_keys {
+            write_name(&mut section, &fk.name);
+            section.push(fk.columns.len() as u8);
+            section.extend(fk.columns.iter().map(|&n| n as u8));
+            section.extend(fk.parent.0.to_le_bytes());
+            section.extend(fk.index.0.to_le_bytes());
+            section.push(fk.on_delete as u8);
+            section.push(fk.on_update as u8);
+        }
+        write_section(&mut out, SECTION_FOREIGN_KEYS, &section)?;
+    }
+    if !constraints.referenced_by.is_empty() {
+        let mut section = vec![
+            u8::try_from(constraints.referenced_by.len()).map_err(|_| Error::CatalogTooLarge)?,
+        ];
+        for reference in &constraints.referenced_by {
+            section.extend(reference.child.0.to_le_bytes());
+            write_name(&mut section, &reference.name);
+        }
+        write_section(&mut out, SECTION_REFERENCES, &section)?;
     }
     if out.len() > MAX_VALUE_SIZE {
         return Err(Error::CatalogTooLarge);
@@ -544,6 +628,96 @@ fn decode_indexes(payload: &[u8], definition: &TableDefinition) -> Result<Vec<In
     }
     input.finish()?;
     Ok(indexes)
+}
+
+fn decode_checks(payload: &[u8], definition: &TableDefinition) -> Result<Vec<Check>> {
+    let mut input = Input(payload);
+    let count = usize::from(input.u8()?);
+    if count == 0 {
+        return Err(Error::Corrupt("check count"));
+    }
+    let mut checks: Vec<Check> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = input.name()?.to_owned();
+        let len = usize::from(input.u16()?);
+        let mut bytes = input.take(len)?;
+        let expr = CheckExpr::decode(&mut bytes, 1)?;
+        if !bytes.is_empty() {
+            return Err(Error::Corrupt("trailing check expression bytes"));
+        }
+        expr.validate(definition)
+            .map_err(|_| Error::Corrupt("check expression type"))?;
+        if checks.iter().any(|other| other.name == name) {
+            return Err(Error::Corrupt("duplicate check"));
+        }
+        checks.push(Check { name, expr });
+    }
+    input.finish()?;
+    Ok(checks)
+}
+
+fn decode_foreign_keys(
+    payload: &[u8],
+    definition: &TableDefinition,
+    indexes: &[Index],
+) -> Result<Vec<ForeignKey>> {
+    let mut input = Input(payload);
+    let count = usize::from(input.u8()?);
+    if count == 0 {
+        return Err(Error::Corrupt("foreign key count"));
+    }
+    let mut keys: Vec<ForeignKey> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = input.name()?.to_owned();
+        let len = usize::from(input.u8()?);
+        let columns: Vec<usize> = input.take(len)?.iter().copied().map(usize::from).collect();
+        let parent = TableId(input.id()?);
+        let index = IndexId(input.id()?);
+        let on_delete =
+            ReferentialAction::from_tag(input.u8()?).ok_or(Error::Corrupt("referential action"))?;
+        let on_update =
+            ReferentialAction::from_tag(input.u8()?).ok_or(Error::Corrupt("referential action"))?;
+        let valid_index = indexes
+            .iter()
+            .any(|i| i.id == index && i.constraint && i.columns() == columns.as_slice());
+        if columns.is_empty()
+            || columns.iter().any(|&c| c >= definition.columns().len())
+            || !valid_index
+            || keys.iter().any(|other| other.name == name)
+        {
+            return Err(Error::Corrupt("foreign key definition"));
+        }
+        keys.push(ForeignKey {
+            name,
+            columns,
+            parent,
+            index,
+            on_delete,
+            on_update,
+        });
+    }
+    input.finish()?;
+    Ok(keys)
+}
+
+fn decode_references(payload: &[u8]) -> Result<Vec<Reference>> {
+    let mut input = Input(payload);
+    let count = usize::from(input.u8()?);
+    if count == 0 {
+        return Err(Error::Corrupt("reference count"));
+    }
+    let mut references: Vec<Reference> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let child = TableId(input.id()?);
+        let name = input.name()?.to_owned();
+        let reference = Reference { child, name };
+        if references.contains(&reference) {
+            return Err(Error::Corrupt("duplicate reference"));
+        }
+        references.push(reference);
+    }
+    input.finish()?;
+    Ok(references)
 }
 
 fn write_name(out: &mut Vec<u8>, name: &str) {
@@ -620,6 +794,7 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
     let definition =
         TableDefinition::new(columns, primary).map_err(|_| Error::Corrupt("table definition"))?;
     let mut indexes = Vec::new();
+    let mut constraints = Constraints::default();
     if format == 2 {
         // Sections appear once each, in increasing tag order, and at least one is present.
         let mut last = 0;
@@ -633,6 +808,11 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
             last = tag;
             match tag {
                 SECTION_INDEXES => indexes = decode_indexes(payload, &definition)?,
+                SECTION_CHECKS => constraints.checks = decode_checks(payload, &definition)?,
+                SECTION_FOREIGN_KEYS => {
+                    constraints.foreign_keys = decode_foreign_keys(payload, &definition, &indexes)?;
+                }
+                SECTION_REFERENCES => constraints.referenced_by = decode_references(payload)?,
                 _ => return Err(Error::UnsupportedFormat(u16::from(tag) << 8 | 2)),
             }
         }
@@ -647,6 +827,7 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
         name,
         layout: RowLayout::with_versions(definition, versions),
         indexes,
+        constraints,
     })
 }
 

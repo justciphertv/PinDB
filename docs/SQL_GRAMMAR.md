@@ -38,9 +38,20 @@ statement     = create_table | drop_table | create_index | drop_index
 
 create_table  = CREATE TABLE [IF NOT EXISTS] table_name
                 '(' table_element { ',' table_element } ')'
-table_element = column_def | PRIMARY KEY '(' ident { ',' ident } ')'
+table_element = column_def | PRIMARY KEY '(' ident { ',' ident } ')' | table_constraint
 column_def    = ident type_name { column_constraint }
 column_constraint = NOT NULL | NULL | PRIMARY KEY | DEFAULT literal_expr
+              | [CONSTRAINT ident] ( UNIQUE | CHECK '(' expr ')' | references )
+table_constraint = [CONSTRAINT ident]
+                ( UNIQUE '(' ident { ',' ident } ')'
+                | CHECK '(' expr ')'
+                | FOREIGN KEY '(' ident { ',' ident } ')' references )
+references    = REFERENCES table_name [ '(' ident { ',' ident } ')' ] [MATCH SIMPLE]
+                { ON (DELETE | UPDATE) (NO ACTION | RESTRICT) }
+                -- CONSTRAINT, CHECK, FOREIGN, REFERENCES, MATCH, SIMPLE, NO, ACTION and
+                -- RESTRICT are contextual words, not reserved: they remain valid names.
+                -- CASCADE, SET NULL, SET DEFAULT, MATCH FULL/PARTIAL and DEFERRABLE are
+                -- recognized and rejected as Unsupported.
 
 drop_table    = DROP TABLE [IF EXISTS] table_name
 

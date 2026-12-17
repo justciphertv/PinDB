@@ -8,6 +8,8 @@ use std::fmt;
 use crate::database::DatabaseError;
 
 mod catalog;
+mod check;
+mod constraint;
 mod database;
 mod index;
 mod key;
@@ -16,6 +18,10 @@ mod types;
 mod write;
 pub(crate) use catalog::{META, is_reserved_key};
 pub use catalog::{SchemaId, Table};
+pub use check::{Check, CheckExpr, CheckOp, MAX_CHECK_DEPTH};
+pub use constraint::{
+    ForeignKey, ForeignKeyDefinition, Reference, ReferentialAction, TableConstraints,
+};
 pub use database::{
     IndexCheck, IndexCursor, IndexEntry, ReadTable, RelationalDatabase, RelationalRead, RowCursor,
 };
@@ -52,6 +58,13 @@ pub enum Error {
     LimitExceeded,
     /// A unique index already holds the indexed values. Carries the index name.
     UniqueViolation(String),
+    /// A row makes a CHECK constraint FALSE. Carries the constraint name.
+    CheckViolation(String),
+    /// A referencing row has no referenced row, or a referenced row is still referenced.
+    /// Carries the foreign key name.
+    ForeignKeyViolation(String),
+    /// Integer division or remainder by zero while evaluating a CHECK constraint.
+    DivisionByZero,
 }
 
 impl From<DatabaseError> for Error {
@@ -69,6 +82,10 @@ impl fmt::Display for Error {
             Self::Corrupt(reason) => write!(f, "corrupt relational record: {reason}"),
             Self::UniqueViolation(index) => {
                 write!(f, "unique index {index} already contains these values")
+            }
+            Self::CheckViolation(name) => write!(f, "row violates CHECK constraint {name}"),
+            Self::ForeignKeyViolation(name) => {
+                write!(f, "operation violates foreign key {name}")
             }
             Self::UnsupportedFormat(version) => {
                 write!(f, "unsupported relational format {version}")
@@ -88,6 +105,7 @@ impl fmt::Display for Error {
                 Self::RawDatabase => "relational catalog marker is missing",
                 Self::IdExhausted => "catalog object identifiers exhausted",
                 Self::LimitExceeded => "relational operation exceeds its configured limit",
+                Self::DivisionByZero => "division by zero in a CHECK constraint",
                 _ => unreachable!(),
             }),
         }
@@ -113,3 +131,6 @@ mod integration;
 
 #[cfg(test)]
 mod index_integration;
+
+#[cfg(test)]
+mod constraint_integration;

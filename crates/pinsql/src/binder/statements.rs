@@ -3,7 +3,10 @@
 
 //! Statement binding: DDL, DML and transaction pass-through.
 
-use pincore::relational::{Column, DataType, IndexDefinition, TableDefinition, Value};
+use pincore::relational::{
+    CheckExpr, CheckOp, Column, DataType, ForeignKeyDefinition, IndexDefinition,
+    ReferentialAction as Action, TableConstraints, TableDefinition, Value,
+};
 
 use super::Binder;
 use super::DEFAULT_SCHEMA;
@@ -12,11 +15,12 @@ use super::expr::{Pre, Scope, type_name};
 use super::types::{
     BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
     BoundDropTable, BoundExpr, BoundExprKind, BoundInsert, BoundProjection, BoundSelect,
-    BoundStatementKind, BoundTableRef, BoundUpdate, SqlType,
+    BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId, SqlType,
 };
 use crate::ast::{
-    CreateIndex, CreateTable, Delete, DropIndex, DropTable, Expr, ExprKind, Ident, Insert, Select,
-    SelectItem, Statement, TableName, TypeName, UnaryOp, Update,
+    BinaryOp, ConstraintKind, CreateIndex, CreateTable, Delete, DropIndex, DropTable, Expr,
+    ExprKind, ForeignKeyClause, Ident, Insert, ReferentialAction, Select, SelectItem, Statement,
+    TableName, TypeName, UnaryOp, Update,
 };
 use crate::{Error, ErrorKind, Result, Span};
 
@@ -144,13 +148,209 @@ impl Binder<'_> {
             already_exists = true;
         }
         let definition = self.table_definition(create)?;
+        let constraints = self.table_constraints(create, &schema, &name, &definition)?;
         Ok(BoundCreateTable {
             schema,
             name,
             if_not_exists: create.if_not_exists,
             already_exists,
             definition,
+            constraints,
         })
+    }
+
+    /// Binds UNIQUE, CHECK and FOREIGN KEY constraints. Unnamed constraints get PostgreSQL-style
+    /// names: `table_cols_key`, `table_cols_fkey`, `table_col_check` (column-level CHECK) or
+    /// `table_check`, with a number appended on a repeat.
+    fn table_constraints(
+        &mut self,
+        create: &CreateTable,
+        schema: &str,
+        name: &str,
+        definition: &TableDefinition,
+    ) -> Result<TableConstraints> {
+        let mut constraints = TableConstraints::new();
+        let mut taken: Vec<String> = Vec::new();
+        let columns_of = |list: &[Ident]| -> Result<Vec<usize>> {
+            let mut positions = Vec::with_capacity(list.len());
+            for ident in list {
+                let position = definition.column_position(&ident.name).ok_or_else(|| {
+                    Error::at(
+                        ErrorKind::UnknownColumn,
+                        ident.span,
+                        format!("column `{}` does not exist", ident.name),
+                    )
+                })?;
+                if positions.contains(&position) {
+                    return Err(Error::at(
+                        ErrorKind::Semantic,
+                        ident.span,
+                        format!("column `{}` appears twice in a constraint", ident.name),
+                    ));
+                }
+                positions.push(position);
+            }
+            Ok(positions)
+        };
+        for constraint in &create.constraints {
+            let explicit = match &constraint.name {
+                Some(ident) => {
+                    check_name(ident)?;
+                    Some(ident.name.clone())
+                }
+                None => None,
+            };
+            match &constraint.kind {
+                ConstraintKind::Unique(list) => {
+                    let positions = columns_of(list)?;
+                    for (ident, &position) in list.iter().zip(&positions) {
+                        let data_type = definition.columns()[position].data_type();
+                        if !data_type.can_key() {
+                            return Err(Error::at(
+                                ErrorKind::Semantic,
+                                ident.span,
+                                format!(
+                                    "column `{}` of type {} cannot be in a UNIQUE constraint",
+                                    ident.name,
+                                    type_name(data_type)
+                                ),
+                            ));
+                        }
+                    }
+                    let name =
+                        constraint_name(explicit, name, list, "key", constraint.span, &mut taken)?;
+                    constraints = constraints.unique(name, positions);
+                }
+                ConstraintKind::Check(expr) => {
+                    let column = column_level_check(create, constraint.span);
+                    let label: Vec<Ident> = column.into_iter().cloned().collect();
+                    let check_name = constraint_name(
+                        explicit,
+                        name,
+                        &label,
+                        "check",
+                        constraint.span,
+                        &mut taken,
+                    )?;
+                    let table = BoundTableRef::new(schema, name, ObjectId::new(0), definition);
+                    let pre = self.expr(
+                        expr,
+                        Scope {
+                            table: Some(&table),
+                        },
+                    )?;
+                    let bound = self.default_pre(pre)?;
+                    if !matches!(bound.ty, SqlType::Null | SqlType::Known(DataType::Boolean)) {
+                        return Err(Error::at(
+                            ErrorKind::TypeMismatch,
+                            expr.span,
+                            "CHECK expression must be BOOLEAN",
+                        ));
+                    }
+                    constraints = constraints.check(check_name, lower_check(&bound)?);
+                }
+                ConstraintKind::ForeignKey(clause) => {
+                    let positions = columns_of(&clause.columns)?;
+                    let fk_name = constraint_name(
+                        explicit,
+                        name,
+                        &clause.columns,
+                        "fkey",
+                        constraint.span,
+                        &mut taken,
+                    )?;
+                    let (parent_schema, parent_table) =
+                        self.foreign_key_target(clause, schema, name, definition, &positions)?;
+                    let action = |action: ReferentialAction| match action {
+                        ReferentialAction::NoAction => Action::NoAction,
+                        ReferentialAction::Restrict => Action::Restrict,
+                    };
+                    constraints = constraints.foreign_key(ForeignKeyDefinition {
+                        name: fk_name,
+                        columns: positions,
+                        parent_schema,
+                        parent_table,
+                        on_delete: action(clause.on_delete),
+                        on_update: action(clause.on_update),
+                    });
+                }
+            }
+        }
+        Ok(constraints)
+    }
+
+    /// Resolves a foreign key's parent and checks that it references the parent's primary key
+    /// with columns of the same types.
+    fn foreign_key_target(
+        &mut self,
+        clause: &ForeignKeyClause,
+        schema: &str,
+        name: &str,
+        definition: &TableDefinition,
+        positions: &[usize],
+    ) -> Result<(String, String)> {
+        let (parent_schema, parent_name) = self.qualified_name(&clause.parent)?;
+        let parent = if parent_schema == schema && parent_name == name {
+            BoundTableRef::new(schema, name, ObjectId::new(0), definition)
+        } else {
+            let parent = self.resolve_table(&clause.parent)?;
+            self.depend(&parent);
+            parent
+        };
+        if let Some(list) = &clause.parent_columns {
+            let mut referenced = Vec::with_capacity(list.len());
+            for ident in list {
+                referenced.push(parent.column_position(&ident.name).ok_or_else(|| {
+                    Error::at(
+                        ErrorKind::UnknownColumn,
+                        ident.span,
+                        format!("column `{}` does not exist in `{parent_name}`", ident.name),
+                    )
+                })?);
+            }
+            if referenced != *parent.primary_key {
+                return Err(Error::at(
+                    ErrorKind::Unsupported,
+                    clause.parent.span,
+                    "a foreign key must reference the parent's primary key columns, in key order; \
+                     references to other UNIQUE columns are not supported yet",
+                ));
+            }
+        }
+        if positions.len() != parent.primary_key.len() {
+            return Err(Error::at(
+                ErrorKind::Semantic,
+                clause.parent.span,
+                format!(
+                    "foreign key has {} columns but the primary key of `{parent_name}` has {}",
+                    positions.len(),
+                    parent.primary_key.len()
+                ),
+            ));
+        }
+        for ((ident, &child), &key) in clause
+            .columns
+            .iter()
+            .zip(positions)
+            .zip(&*parent.primary_key)
+        {
+            let child_type = definition.columns()[child].data_type();
+            let parent_type = parent.columns[key].data_type;
+            if child_type != parent_type {
+                return Err(Error::at(
+                    ErrorKind::TypeMismatch,
+                    ident.span,
+                    format!(
+                        "foreign key column `{}` is {} but the referenced column `{}` is {}",
+                        ident.name,
+                        type_name(child_type),
+                        parent.columns[key].name,
+                        type_name(parent_type)
+                    ),
+                ));
+            }
+        }
+        Ok((parent_schema, parent_name))
     }
 
     fn table_definition(&mut self, create: &CreateTable) -> Result<TableDefinition> {
@@ -620,5 +820,111 @@ fn omitted_value(column: &super::BoundColumn, span: Span) -> Result<BoundExpr> {
         kind: BoundExprKind::Literal(value),
         ty: SqlType::Known(column.data_type),
         span,
+    })
+}
+
+/// The column of a column-level constraint, found by its span, or `None` for a table-level one.
+fn column_level_check(create: &CreateTable, span: Span) -> Option<&Ident> {
+    create
+        .columns
+        .iter()
+        .find(|column| column.span.start <= span.start && span.end <= column.span.end)
+        .map(|column| &column.name)
+}
+
+/// The constraint's own name, or a generated `table[_cols]_suffix` not used yet in this table.
+fn constraint_name(
+    explicit: Option<String>,
+    table: &str,
+    columns: &[Ident],
+    suffix: &str,
+    span: Span,
+    taken: &mut Vec<String>,
+) -> Result<String> {
+    let name = match explicit {
+        Some(name) => name,
+        None => {
+            let mut base = table.to_owned();
+            for column in columns {
+                base.push('_');
+                base.push_str(&column.name);
+            }
+            base.push('_');
+            base.push_str(suffix);
+            let mut candidate = base.clone();
+            let mut n = 1;
+            while taken.contains(&candidate) {
+                candidate = format!("{base}{n}");
+                n += 1;
+            }
+            if candidate.len() > 63 {
+                return Err(Error::at(
+                    ErrorKind::Semantic,
+                    span,
+                    format!(
+                        "generated constraint name `{candidate}` is longer than 63 bytes; \
+                         name the constraint with CONSTRAINT name"
+                    ),
+                ));
+            }
+            candidate
+        }
+    };
+    if taken.contains(&name) {
+        return Err(Error::at(
+            ErrorKind::Semantic,
+            span,
+            format!("constraint `{name}` is declared twice"),
+        ));
+    }
+    taken.push(name.clone());
+    Ok(name)
+}
+
+/// Lowers a bound CHECK expression to the engine's stored form.
+fn lower_check(expr: &BoundExpr) -> Result<CheckExpr> {
+    let lower = |inner: &BoundExpr| lower_check(inner).map(Box::new);
+    Ok(match &expr.kind {
+        BoundExprKind::Literal(value) => CheckExpr::Literal(value.clone()),
+        BoundExprKind::Column(position) => CheckExpr::Column(*position),
+        BoundExprKind::Not(operand) => CheckExpr::Not(lower(operand)?),
+        BoundExprKind::Negate(operand) => CheckExpr::Negate(lower(operand)?),
+        BoundExprKind::Widen(operand) => match expr.ty {
+            SqlType::Known(target) => CheckExpr::Widen(target, lower(operand)?),
+            SqlType::Null => {
+                return Err(Error::at(
+                    ErrorKind::Semantic,
+                    expr.span,
+                    "internal error: widening without a type",
+                ));
+            }
+        },
+        BoundExprKind::IsNull { operand, negated } => CheckExpr::IsNull(*negated, lower(operand)?),
+        BoundExprKind::Binary { op, left, right } => {
+            let op = match op {
+                BinaryOp::Or => CheckOp::Or,
+                BinaryOp::And => CheckOp::And,
+                BinaryOp::Eq => CheckOp::Eq,
+                BinaryOp::NotEq => CheckOp::NotEq,
+                BinaryOp::Lt => CheckOp::Lt,
+                BinaryOp::LtEq => CheckOp::LtEq,
+                BinaryOp::Gt => CheckOp::Gt,
+                BinaryOp::GtEq => CheckOp::GtEq,
+                BinaryOp::Concat => CheckOp::Concat,
+                BinaryOp::Add => CheckOp::Add,
+                BinaryOp::Sub => CheckOp::Sub,
+                BinaryOp::Mul => CheckOp::Mul,
+                BinaryOp::Div => CheckOp::Div,
+                BinaryOp::Rem => CheckOp::Rem,
+            };
+            CheckExpr::Binary(op, lower(left)?, lower(right)?)
+        }
+        BoundExprKind::Parameter(_) => {
+            return Err(Error::at(
+                ErrorKind::Semantic,
+                expr.span,
+                "parameters are not allowed in a CHECK constraint",
+            ));
+        }
     })
 }
