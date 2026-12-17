@@ -67,7 +67,34 @@ bytes (10M). No growth across cycles. (Descriptor counts are Linux-only.)
 
 - Heap follows the budget: going from 1 to 64 workers adds ≤0.4 MB (about 6 KB per session).
   Everything is freed at shutdown. Windows has no RSS column here; the Linux run reports it.
-- **Limitation found:** while the working set misses the buffer pool (4–64 MiB here), point-read
-  throughput does not scale with workers (flat from 1 to 64). Once the working set fits
-  (128–512 MiB), it scales 3.5–3.7× from 1 to 16 workers. The miss path is the scaling limit; it was
-  not changed in this phase.
+- **Limitation found (Windows):** while the working set misses the buffer pool (4–64 MiB here),
+  point-read throughput does not scale with workers (flat from 1 to 64). Once the working set
+  fits (128–512 MiB), it scales 3.5–3.7× from 1 to 16 workers. On the Linux VM (below) the
+  miss-bound cells do scale (4 MiB: 76k → 244k/s), so the flat curve is specific to this Windows
+  host (its I/O path or the nearly full drive); the cause was not isolated and nothing was changed.
+
+## Linux VM (`startup-linux.csv`)
+
+boxd `pindb-linux`: Ubuntu 24.04.5, 4 vCPU, 16 GiB, virtual disk, same revision. 5 trials,
+100k and 1M rows. **Not comparable with the Windows timings above.**
+
+| Rows | Clean open p50 | p95 | Page scan | Tree validate | Recovery open p50 (50→250 batches) |
+|---:|---:|---:|---:|---:|---:|
+| 100,000 | 24.7 ms | 25.5 | 8.8 | 9.9 | 122 ms |
+| 1,000,000 | 225 ms | 284 | 87 | 92 | 356 ms |
+
+Memory matrix at 1M rows, heap and process RSS (`VmRSS`; `VmHWM` is the process high-water mark,
+which includes the fixture build and replay phases that ran earlier in the same process):
+
+| Budget | Reads/s, 1 → 64 workers | Heap during reads | RSS during reads | HWM |
+|---:|---|---:|---:|---:|
+| 4 MiB | 76,138 → 243,515 | 5.2–5.5 MB | 43–73 MB | 75 MB |
+| 16 MiB | 117,951 → 298,619 (peak 361,143 at 32) | 17.7–17.9 MB | 88–129 MB | 131 MB |
+| 64 MiB | 175,279 → 481,363 | 67.1–67.4 MB | 189–245 MB | 246 MB |
+| 128 MiB | 396,518 → 604,063 (peak 710,497 at 16) | 101.8–102.0 MB | 306–339 MB | 339 MB |
+| 512 MiB | 417,641 → 816,361 | 107.1–107.3 MB | 365–413 MB | 413 MB |
+
+RSS runs about 3–14× above the live heap. It includes glibc's retained free memory and the
+up-to-64 worker thread stacks, and it is not released when the database shuts down (heap after
+shutdown: 34–36 bytes). The split between those causes was not measured. Open/close cycles:
+heap 14,801 → 14,801 bytes and open descriptors 4 → 4 over 30 cycles (428 ms per cycle at 1M).

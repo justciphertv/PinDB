@@ -12,6 +12,7 @@
 //!   reads); one extra writer commits 16 random updates per transaction throughout.
 //! - `write`: every worker commits 16 random updates per transaction.
 //! - `mixed`: half the workers read, half write.
+//! - `writeheavy`: a quarter of the workers (at least one) read, the rest write.
 //!
 //! Columns: reads and commits per second; read p50/p99 and commit p50/p99 (µs); the writer's
 //! wait for the history write lock at publication (`gate_wait`, p50/p99/max, µs, from the
@@ -117,6 +118,7 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                 "read" => (n, 1),
                 "write" => (0, n),
                 "mixed" => (n.div_ceil(2), (n / 2).max(1)),
+                "writeheavy" => (n.div_ceil(4), (n - n.div_ceil(4)).max(1)),
                 other => return Err(format!("unknown mix {other}").into()),
             };
             let _ = receive.try_iter().count();
@@ -210,7 +212,9 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                 percentile(&sync, 0.99),
             );
             if checkpoint_each {
+                let t0 = Instant::now();
                 db.checkpoint()?;
+                println!("# checkpoint {mix} {n} ms={:.1}", t0.elapsed().as_secs_f64() * 1e3);
             }
         }
     }
