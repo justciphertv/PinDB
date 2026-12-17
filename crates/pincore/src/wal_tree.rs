@@ -25,13 +25,14 @@ use crate::{
     },
     file_pager::{FilePager, PreparedStage, StagedPager},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
-    pager::PageRef,
+    pager::{PageRef, TreePager},
     recovery_boundary::{ActiveGeneration, RecoveryBoundary, RecoveryJournal},
     wal::{BatchMetadata, MAX_BATCH_PAGES, PageFrame},
     wal_file::{
         PreparedWalGroup, TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
         encode_generation_header,
     },
+    write_back::NodeBuffer,
 };
 
 const BINDING_ID: u64 = 1;
@@ -577,6 +578,11 @@ impl WalTree {
         self.read_cache =
             NodeCache::with_config(self.tree.root(), config).map_err(FilePageError::from)?;
         Ok(())
+    }
+
+    /// Staging-cache hits and misses: committed nodes reused by commit staging.
+    pub fn staging_cache_stats(&self) -> (u64, u64) {
+        self.pager.staging_cache_stats()
     }
 
     pub fn buffer_pool_stats(&self) -> BufferPoolStats {
@@ -1155,14 +1161,21 @@ fn stage_batch(
         .try_reserve_exact(mutations.len())
         .map_err(|_| FilePageError::Storage(Error::LimitExceeded))?;
     // All operations share one staged view. Publication starts only after
-    // every operation has succeeded.
-    for mutation in mutations {
-        previous_values.push(match mutation {
-            WalMutation::Insert { key, value } => tree.insert(stage, key, value)?,
-            WalMutation::Delete { key } => tree.delete(stage, key)?,
-        });
-    }
-    Ok(previous_values)
+    // every operation has succeeded. Decoded nodes are buffered for the whole
+    // batch and each changed page is encoded once; running the batch as one
+    // stage mutation makes any error, including a deferred write's, fail the
+    // stage.
+    stage.apply_mutation(|stage| {
+        let mut nodes = NodeBuffer::new(stage);
+        for mutation in mutations {
+            previous_values.push(match mutation {
+                WalMutation::Insert { key, value } => tree.insert_entry(&mut nodes, key, value)?,
+                WalMutation::Delete { key } => tree.delete_entry(&mut nodes, key)?,
+            });
+        }
+        nodes.finish()?;
+        Ok(previous_values)
+    })
 }
 
 fn timed_sync(file: &File, elapsed: &mut Option<Duration>) -> io::Result<()> {

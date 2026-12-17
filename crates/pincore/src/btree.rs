@@ -185,19 +185,19 @@ impl BTree {
         key: &[u8],
         value: &[u8],
     ) -> PagerResult<P, Option<Vec<u8>>> {
-        pager.apply_mutation(|pager| self.insert_entry(pager, key, value))
+        pager.apply_mutation(|pager| self.insert_entry(&mut Direct(pager), key, value))
     }
 
-    fn insert_entry<P: TreePager>(
+    pub(crate) fn insert_entry<S: NodeStore>(
         self,
-        pager: &mut P,
+        store: &mut S,
         key: &[u8],
         value: &[u8],
-    ) -> PagerResult<P, Option<Vec<u8>>> {
+    ) -> PagerResult<S::Pager, Option<Vec<u8>>> {
         if key.len() > MAX_KEY_SIZE || value.len() > MAX_VALUE_SIZE {
             return Err(Error::LimitExceeded.into());
         }
-        let mut path = self.descend(pager, Some(key))?;
+        let mut path = self.descend(store, Some(key))?;
         let (page, mut leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let (slot, previous) = match leaf.search(key) {
             Ok(slot) => {
@@ -212,7 +212,7 @@ impl BTree {
         let record = leaf_record(key, value);
         let root = path.first().map_or(&leaf, |(_, root)| root);
         let entries = self
-            .entry_count(pager, root)?
+            .entry_count(store, root)?
             .checked_add(u32::from(previous.is_none()))
             .ok_or(Error::LimitExceeded)?;
         let root_count_changed = path.first_mut().is_some_and(|(_, root)| {
@@ -227,8 +227,8 @@ impl BTree {
         };
         match stored {
             Ok(()) => {
-                pager.write(page, &leaf.encode())?;
-                self.write_root_count(pager, &path, root_count_changed)?;
+                store.put(page, leaf)?;
+                self.write_root_count(store, &mut path, root_count_changed)?;
                 return Ok(previous);
             }
             Err(Error::PageFull) => {}
@@ -236,7 +236,7 @@ impl BTree {
         }
 
         // Every level may split, and splitting the root takes two pages.
-        if pager.free_pages() < path.len() + 2 {
+        if store.free_pages() < path.len() + 2 {
             return Err(Error::LimitExceeded.into());
         }
         let mut records: Vec<_> = leaf.area.iter().collect();
@@ -246,7 +246,7 @@ impl BTree {
         } else {
             records.insert(slot, &record);
         }
-        let mut split = self.split(pager, page, &leaf, &records, entries, append)?;
+        let mut split = self.split(store, page, &leaf, &records, entries, append)?;
         while let Some((separator, right)) = split {
             let (page, mut parent) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
             let slot = parent
@@ -256,35 +256,36 @@ impl BTree {
             let record = interior_record(&separator, right);
             match parent.area.insert(slot, &record) {
                 Ok(()) => {
-                    pager.write(page, &parent.encode())?;
+                    store.put(page, parent)?;
                     split = None;
                 }
                 Err(Error::PageFull) => {
                     let mut records: Vec<_> = parent.area.iter().collect();
                     records.insert(slot, &record);
-                    split = self.split(pager, page, &parent, &records, entries, false)?;
+                    split = self.split(store, page, &parent, &records, entries, false)?;
                 }
                 Err(error) => return Err(error.into()),
             }
         }
-        self.write_root_count(pager, &path, root_count_changed)?;
+        self.write_root_count(store, &mut path, root_count_changed)?;
         Ok(previous)
     }
 
-    fn write_root_count<P: TreePager>(
+    fn write_root_count<S: NodeStore>(
         self,
-        pager: &mut P,
-        path: &[(PageRef, Node)],
+        store: &mut S,
+        path: &mut Vec<(PageRef, Node)>,
         changed: bool,
-    ) -> PagerResult<P, ()> {
+    ) -> PagerResult<S::Pager, ()> {
         // If the split reached the root, its new count was already stored.
-        if changed && let Some((_, root)) = path.first() {
-            pager.write(self.root, &root.encode())?;
+        if changed && !path.is_empty() {
+            let (_, root) = path.swap_remove(0);
+            store.put(self.root, root)?;
         }
         Ok(())
     }
 
-    fn entry_count<P: TreePager>(self, pager: &P, root: &Node) -> PagerResult<P, u32> {
+    fn entry_count<S: NodeStore>(self, store: &mut S, root: &Node) -> PagerResult<S::Pager, u32> {
         if root.is_leaf() {
             return u32::try_from(root.area.len()).map_err(|_| Error::LimitExceeded.into());
         }
@@ -292,7 +293,8 @@ impl BTree {
             return Ok(root.root_entries);
         }
         // A zero count on an interior root identifies an older node.
-        u32::try_from(self.inspect(pager)?.stats.entries).map_err(|_| Error::LimitExceeded.into())
+        let entries = self.inspect(store.settle()?)?.stats.entries;
+        u32::try_from(entries).map_err(|_| Error::LimitExceeded.into())
     }
 
     /// Removes a key and returns its value, reclaiming pages through sibling
@@ -302,22 +304,22 @@ impl BTree {
         pager: &mut P,
         key: &[u8],
     ) -> PagerResult<P, Option<Vec<u8>>> {
-        pager.apply_mutation(|pager| self.delete_entry(pager, key))
+        pager.apply_mutation(|pager| self.delete_entry(&mut Direct(pager), key))
     }
 
-    fn delete_entry<P: TreePager>(
+    pub(crate) fn delete_entry<S: NodeStore>(
         self,
-        pager: &mut P,
+        store: &mut S,
         key: &[u8],
-    ) -> PagerResult<P, Option<Vec<u8>>> {
-        let mut path = self.descend(pager, Some(key))?;
+    ) -> PagerResult<S::Pager, Option<Vec<u8>>> {
+        let mut path = self.descend(store, Some(key))?;
         let (page, mut leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let Ok(slot) = leaf.search(key) else {
             return Ok(None);
         };
         let root = path.first().map_or(&leaf, |(_, root)| root);
         let entries = self
-            .entry_count(pager, root)?
+            .entry_count(store, root)?
             .checked_sub(1)
             .ok_or(Error::Corruption(
                 "root count is below the leaf record count",
@@ -331,16 +333,13 @@ impl BTree {
         } else if entries == 0 {
             // Verify every reachable page and the count before releasing any
             // branch. This is the only traversal on deletion of a counted tree.
-            let inspection = self.inspect(pager)?;
-            edits.frees.extend(
-                inspection
-                    .visited
-                    .into_values()
-                    .filter(|&page| page != self.root),
-            );
+            let visited = self.inspect(store.settle()?)?.visited;
+            edits
+                .frees
+                .extend(visited.into_values().filter(|&page| page != self.root));
             edits.writes.push((self.root, Node::new(0, None)?));
         } else {
-            if !plan_merge(pager, &mut path, key, page, &leaf, &mut edits)? {
+            if !plan_merge(store, &mut path, key, page, &leaf, &mut edits)? {
                 edits.writes.push((page, leaf));
             }
             if let Some((_, root)) = edits.writes.iter_mut().find(|(page, _)| *page == self.root) {
@@ -348,12 +347,12 @@ impl BTree {
                     root.root_entries = entries;
                 }
             } else {
-                let mut root = read_node(pager, self.root)?;
+                let mut root = store.node(self.root)?;
                 root.root_entries = entries;
                 edits.writes.push((self.root, root));
             }
         }
-        edits.apply(pager)?;
+        edits.apply(store)?;
         Ok(Some(previous))
     }
 
@@ -484,20 +483,23 @@ impl BTree {
 
     /// Reads the nodes from the root to the leaf that would hold `key`, or to
     /// the leftmost leaf when `key` is `None`.
-    fn descend<P: TreePager>(
+    fn descend<S: NodeStore>(
         self,
-        pager: &P,
+        store: &S,
         key: Option<&[u8]>,
-    ) -> PagerResult<P, Vec<(PageRef, Node)>> {
+    ) -> PagerResult<S::Pager, Vec<(PageRef, Node)>> {
         let mut page = self.root;
-        let mut node = read_node(pager, page)?;
+        let mut node = store.node(page)?;
         let mut path = Vec::new();
         while !node.is_leaf() {
             let child = match key {
                 Some(key) => node.child_for(key)?,
                 None => node.leftmost()?,
             };
-            let child_node = read_child(pager, child)?;
+            let child_node = store.node(child)?;
+            if child_node.root_entries != 0 {
+                return Err(Error::Corruption("entry count on non-root node").into());
+            }
             if child_node.level.checked_add(1) != Some(node.level) {
                 return Err(Error::Corruption("child level mismatch").into());
             }
@@ -511,15 +513,15 @@ impl BTree {
     /// Splits an overflowing node whose full record list is `records`. Returns
     /// the separator and new right page for the parent, or `None` after the
     /// root has grown in place.
-    fn split<P: TreePager>(
+    fn split<S: NodeStore>(
         self,
-        pager: &mut P,
+        store: &mut S,
         page: PageRef,
         node: &Node,
         records: &[&[u8]],
         entries: u32,
         append: bool,
-    ) -> PagerResult<P, Option<(Vec<u8>, PageRef)>> {
+    ) -> PagerResult<S::Pager, Option<(Vec<u8>, PageRef)>> {
         let middle = split_point(records, !node.is_leaf(), append)?;
         let (left_records, right_records) = records.split_at(middle);
         let (separator, right_link, right_records) = if node.is_leaf() {
@@ -536,24 +538,23 @@ impl BTree {
                 &right_records[1..],
             )
         };
-        let right =
-            pager.allocate(&Node::with_records(node.level, right_link, right_records)?.encode())?;
+        let right = store.allocate(Node::with_records(node.level, right_link, right_records)?)?;
         let left_link = if node.is_leaf() {
             Some(right)
         } else {
             node.link
         };
-        let left = Node::with_records(node.level, left_link, left_records)?.encode();
+        let left = Node::with_records(node.level, left_link, left_records)?;
         if page != self.root {
-            pager.write(page, &left)?;
+            store.put(page, left)?;
             return Ok(Some((separator, right)));
         }
-        let left = pager.allocate(&left)?;
+        let left = store.allocate(left)?;
         let level = node.level.checked_add(1).ok_or(Error::LimitExceeded)?;
         let mut root =
             Node::with_records(level, Some(left), &[interior_record(&separator, right)])?;
         root.root_entries = entries;
-        pager.write(page, &root.encode())?;
+        store.put(page, root)?;
         Ok(None)
     }
 }
@@ -1058,6 +1059,7 @@ impl<P: TreePager> Validation<'_, P> {
 
 /// A decoded node. Records are validated on decode, so accessors may slice
 /// them without further checks.
+#[derive(Clone)]
 pub(crate) struct Node {
     level: u16,
     /// Nonzero only on a counted interior root.
@@ -1149,7 +1151,7 @@ impl Node {
         payload
     }
 
-    fn is_leaf(&self) -> bool {
+    pub(crate) fn is_leaf(&self) -> bool {
         self.level == 0
     }
 
@@ -1194,6 +1196,55 @@ impl Node {
     }
 }
 
+/// Node-level storage for one mutation. [`Direct`] decodes and encodes on every access; the
+/// staged write path buffers decoded nodes for a whole batch (`write_back::NodeBuffer`).
+///
+/// A store must return, for any page, the node most recently `put` or `allocate`d for it, or
+/// else the pager's current node.
+pub(crate) trait NodeStore {
+    type Pager: TreePager;
+
+    /// An owned copy of a page's node.
+    fn node(&self, page: PageRef) -> PagerResult<Self::Pager, Node>;
+    fn put(&mut self, page: PageRef, node: Node) -> PagerResult<Self::Pager, ()>;
+    fn allocate(&mut self, node: Node) -> PagerResult<Self::Pager, PageRef>;
+    fn free(&mut self, page: PageRef) -> PagerResult<Self::Pager, ()>;
+    fn free_pages(&self) -> usize;
+    /// Writes any buffered nodes and returns the pager, for whole-tree inspection.
+    fn settle(&mut self) -> PagerResult<Self::Pager, &Self::Pager>;
+}
+
+/// Unbuffered node access straight through a pager.
+pub(crate) struct Direct<'pager, P>(pub(crate) &'pager mut P);
+
+impl<P: TreePager> NodeStore for Direct<'_, P> {
+    type Pager = P;
+
+    fn node(&self, page: PageRef) -> PagerResult<P, Node> {
+        read_node(self.0, page)
+    }
+
+    fn put(&mut self, page: PageRef, node: Node) -> PagerResult<P, ()> {
+        self.0.write(page, &node.encode())
+    }
+
+    fn allocate(&mut self, node: Node) -> PagerResult<P, PageRef> {
+        self.0.allocate(&node.encode())
+    }
+
+    fn free(&mut self, page: PageRef) -> PagerResult<P, ()> {
+        self.0.free(page)
+    }
+
+    fn free_pages(&self) -> usize {
+        self.0.free_pages()
+    }
+
+    fn settle(&mut self) -> PagerResult<P, &P> {
+        Ok(self.0)
+    }
+}
+
 #[derive(Default)]
 struct DeleteEdits {
     writes: Vec<(PageRef, Node)>,
@@ -1201,14 +1252,14 @@ struct DeleteEdits {
 }
 
 impl DeleteEdits {
-    fn apply<P: TreePager>(self, pager: &mut P) -> PagerResult<P, ()> {
+    fn apply<S: NodeStore>(self, store: &mut S) -> PagerResult<S::Pager, ()> {
         // All touched pages were read while planning, and encoding fits a
         // fixed page. Publish links before returning any slots to the pager.
         for (page, node) in self.writes {
-            pager.write(page, &node.encode())?;
+            store.put(page, node)?;
         }
         for page in self.frees {
-            pager.free(page)?;
+            store.free(page)?;
         }
         Ok(())
     }
@@ -1217,14 +1268,14 @@ impl DeleteEdits {
 /// Tries the right sibling, then the left. A merge consumes the right page
 /// and its separator. A unary non-root parent must merge or borrow a child
 /// before either change can be published.
-fn plan_merge<P: TreePager>(
-    pager: &P,
+fn plan_merge<S: NodeStore>(
+    store: &S,
     path: &mut Vec<(PageRef, Node)>,
     key: &[u8],
     page: PageRef,
     node: &Node,
     edits: &mut DeleteEdits,
-) -> PagerResult<P, bool> {
+) -> PagerResult<S::Pager, bool> {
     let Some((parent_page, mut parent)) = path.pop() else {
         return Ok(false);
     };
@@ -1246,7 +1297,10 @@ fn plan_merge<P: TreePager>(
         if sibling_page.id() == page.id() {
             return Err(Error::Corruption("siblings share a page").into());
         }
-        let sibling = read_child(pager, sibling_page)?;
+        let sibling = store.node(sibling_page)?;
+        if sibling.root_entries != 0 {
+            return Err(Error::Corruption("entry count on non-root node").into());
+        }
         let (left, right) = if is_left {
             (node, &sibling)
         } else {
@@ -1281,7 +1335,7 @@ fn plan_merge<P: TreePager>(
             edits.frees.extend([left_page, right_page]);
             return Ok(true);
         }
-        if !plan_merge(pager, path, key, parent_page, &parent, edits)? {
+        if !plan_merge(store, path, key, parent_page, &parent, edits)? {
             if unary {
                 return Ok(false);
             }

@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Node buffering while one batch of mutations is staged.
+//!
+//! Through a plain pager, the B+ tree decodes every node on its path for each key and encodes
+//! the changed leaf, and the root (whose entry count changes on every insert), after each key.
+//! Every encode builds a page image and computes its checksum. A [`NodeBuffer`] keeps the
+//! decoded node of every page changed during the batch. Later keys read those nodes without
+//! decoding them again, and each changed page is encoded once, at [`finish`](NodeBuffer::finish).
+//!
+//! Pages the batch did not change are read through the pager's [`StagingCache`]: decoded,
+//! validated nodes of committed pages, so the root and interior nodes are not read, checksummed
+//! and decoded from the file for every key.
+//!
+//! The batch is all-or-nothing at the stage level: the caller runs it inside the stage's
+//! `apply_mutation`, so any error, including one from a deferred write, fails the whole stage
+//! and nothing is published.
+
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use pindb_types::PageId;
+
+use crate::{
+    btree::{Node, NodeStore, read_node},
+    pager::{PageRef, TreePager},
+};
+
+/// Pages held by a [`StagingCache`]: 2,048 decoded nodes, about 16 MiB. Tests use a tiny
+/// cache so that every test also exercises eviction and collisions.
+pub(crate) const STAGING_CACHE_PAGES: usize = if cfg!(test) { 7 } else { 2048 };
+
+/// Decoded nodes of committed pages, owned by the file pager and used only by staging.
+///
+/// Correctness rests on two rules. A node is admitted only when it was read from committed
+/// state: never from a page staged by the current group. And every path that changes a
+/// committed page (publication, direct writes and frees) invalidates that page first. Entries
+/// carry their page generation, so a reallocated slot never matches an old node.
+///
+/// One cache slot: the cached page reference (with its generation) and its decoded node.
+type CacheSlot = Option<(PageRef, Arc<Node>)>;
+
+/// Direct-mapped by page identifier. Interior nodes may replace leaves, but a leaf never
+/// replaces an interior node, so the upper levels stay resident.
+pub(crate) struct StagingCache {
+    slots: Mutex<Vec<CacheSlot>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl StagingCache {
+    pub(crate) fn new(pages: usize) -> Self {
+        let mut slots = Vec::new();
+        slots.resize_with(pages.max(1), || None);
+        Self {
+            slots: Mutex::new(slots),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    fn slot(len: usize, id: PageId) -> usize {
+        (id.get() % len as u64) as usize
+    }
+
+    fn get(&self, page: PageRef) -> Option<Arc<Node>> {
+        let slots = self.slots.lock().ok()?;
+        let found = slots[Self::slot(slots.len(), page.id())]
+            .as_ref()
+            .filter(|(cached, _)| *cached == page)
+            .map(|(_, node)| Arc::clone(node));
+        drop(slots);
+        let counter = if found.is_some() {
+            &self.hits
+        } else {
+            &self.misses
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        found
+    }
+
+    pub(crate) fn admit(&self, page: PageRef, node: Arc<Node>) {
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        let index = Self::slot(slots.len(), page.id());
+        let keep = slots[index].as_ref().is_some_and(|(cached, resident)| {
+            cached.id() != page.id() && !resident.is_leaf() && node.is_leaf()
+        });
+        if !keep {
+            slots[index] = Some((page, node));
+        }
+    }
+
+    /// Drops any node held for these pages.
+    pub(crate) fn invalidate(&self, ids: impl IntoIterator<Item = PageId>) {
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        let len = slots.len();
+        for id in ids {
+            let slot = &mut slots[Self::slot(len, id)];
+            if slot.as_ref().is_some_and(|(page, _)| page.id() == id) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Drops every node.
+    pub(crate) fn clear(&self) {
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.iter_mut().for_each(|slot| *slot = None);
+        }
+    }
+
+    /// Hits and misses since creation.
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// A pager that stages changes over committed state and can say which pages it has staged.
+pub(crate) trait StagedView: TreePager {
+    /// Whether this page's current image comes from the stage rather than committed state.
+    fn is_staged(&self, id: PageId) -> bool;
+    /// The committed-node cache, if the pager has one.
+    fn staging_cache(&self) -> Option<&StagingCache>;
+    /// Records the decoded node a staged page was just written from, for the cache to admit
+    /// once the stage is published.
+    fn record_node(&mut self, page: PageRef, node: Arc<Node>);
+}
+
+type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
+
+/// Buffered nodes are flushed early beyond this many, bounding memory to about
+/// `FLUSH_PAGES` decoded nodes (8 KiB each) per batch. Tests flush after a few pages so that
+/// every test also reads pages the batch has already flushed to the stage.
+const FLUSH_PAGES: usize = if cfg!(test) { 3 } else { 1024 };
+
+pub(crate) struct NodeBuffer<'pager, P: StagedView> {
+    inner: &'pager mut P,
+    /// Keyed by page identity and generation, so a reallocated slot never sees a stale node.
+    dirty: BTreeMap<(u64, u64), (PageRef, Node)>,
+    stats: BufferStats,
+    decoded: Cell<u64>,
+    reused: Cell<u64>,
+    cached: Cell<u64>,
+}
+
+/// Counters for one batch, used by tests and profiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BufferStats {
+    /// Nodes read from the pager (decoded and validated).
+    pub decoded: u64,
+    /// Node reads served from this batch's changed nodes.
+    pub reused: u64,
+    /// Node reads served from the staging cache.
+    pub cached: u64,
+    /// Node writes requested by the tree.
+    pub puts: u64,
+    /// Page writes issued to the pager (each encodes and checksums one image).
+    pub encoded: u64,
+}
+
+fn key(page: PageRef) -> (u64, u64) {
+    (page.id().get(), page.generation().get())
+}
+
+impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
+    pub(crate) fn new(inner: &'pager mut P) -> Self {
+        Self {
+            inner,
+            dirty: BTreeMap::new(),
+            stats: BufferStats::default(),
+            decoded: Cell::new(0),
+            reused: Cell::new(0),
+            cached: Cell::new(0),
+        }
+    }
+
+    fn flush(&mut self) -> PagerResult<P, ()> {
+        while let Some((_, (page, node))) = self.dirty.pop_first() {
+            self.inner.write(page, &node.encode())?;
+            self.inner.record_node(page, Arc::new(node));
+            self.stats.encoded += 1;
+        }
+        Ok(())
+    }
+
+    /// Writes every buffered node and returns the batch counters.
+    pub(crate) fn finish(mut self) -> PagerResult<P, BufferStats> {
+        self.flush()?;
+        Ok(BufferStats {
+            decoded: self.decoded.get(),
+            reused: self.reused.get(),
+            cached: self.cached.get(),
+            ..self.stats
+        })
+    }
+}
+
+impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
+    type Pager = P;
+
+    fn node(&self, page: PageRef) -> PagerResult<P, Node> {
+        if let Some((_, node)) = self.dirty.get(&key(page)) {
+            self.reused.set(self.reused.get() + 1);
+            return Ok(node.clone());
+        }
+        // A staged page (written by an earlier batch of the group, or flushed early by this
+        // one) is newer than any committed node: read it from the stage, and never cache it.
+        let cache = self
+            .inner
+            .staging_cache()
+            .filter(|_| !self.inner.is_staged(page.id()));
+        if let Some(node) = cache.and_then(|cache| cache.get(page)) {
+            self.cached.set(self.cached.get() + 1);
+            return Ok((*node).clone());
+        }
+        let node = read_node(self.inner, page)?;
+        self.decoded.set(self.decoded.get() + 1);
+        if let Some(cache) = cache {
+            cache.admit(page, Arc::new(node.clone()));
+        }
+        Ok(node)
+    }
+
+    fn put(&mut self, page: PageRef, node: Node) -> PagerResult<P, ()> {
+        self.stats.puts += 1;
+        if self.dirty.len() >= FLUSH_PAGES && !self.dirty.contains_key(&key(page)) {
+            self.flush()?;
+        }
+        self.dirty.insert(key(page), (page, node));
+        Ok(())
+    }
+
+    fn allocate(&mut self, node: Node) -> PagerResult<P, PageRef> {
+        // Allocation is rare (splits) and must reserve a slot now.
+        self.stats.encoded += 1;
+        self.inner.allocate(&node.encode())
+    }
+
+    fn free(&mut self, page: PageRef) -> PagerResult<P, ()> {
+        // A freed page's pending node is dropped: the slot's next image is its free marker.
+        self.dirty.remove(&key(page));
+        self.inner.free(page)
+    }
+
+    fn free_pages(&self) -> usize {
+        self.inner.free_pages()
+    }
+
+    fn settle(&mut self) -> PagerResult<P, &P> {
+        self.flush()?;
+        Ok(self.inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        file_pages::tests::TempFile,
+        wal::WalIdentity,
+        wal_file::{WalPosition, WalStart},
+        wal_tree::{WalMutation, WalTree, WalWriteBatch},
+    };
+
+    const START: WalStart = WalStart {
+        identity: WalIdentity {
+            database_id: [41; 16],
+            epoch: 1,
+        },
+        position: WalPosition {
+            first_lsn: 1,
+            commit_sequence: 1,
+        },
+    };
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    struct Files {
+        main: TempFile,
+        log: TempFile,
+    }
+
+    fn files() -> Files {
+        let main = TempFile::new();
+        let mut log = TempFile::new();
+        log.track_extra(log.path.with_file_name(format!(
+            "{}.boundary",
+            log.path.file_name().unwrap().to_string_lossy()
+        )));
+        log.track_extra(log.path.with_file_name(format!(
+            "{}.alternate",
+            log.path.file_name().unwrap().to_string_lossy()
+        )));
+        Files { main, log }
+    }
+
+    fn key(n: u64) -> Vec<u8> {
+        // Clustered and scattered keys share one tree.
+        format!("k{:06}", n * 7919 % 4000).into_bytes()
+    }
+
+    /// Values from 1 to ~700 bytes, so replacements grow and shrink records and pages split
+    /// and merge.
+    fn value(rng: &mut Rng) -> Vec<u8> {
+        let len = match rng.below(10) {
+            0 => 600 + rng.below(100),
+            1..=3 => 1 + rng.below(8),
+            _ => 20 + rng.below(120),
+        } as usize;
+        vec![b'a' + rng.below(26) as u8; len]
+    }
+
+    enum Op {
+        Put(Vec<u8>, Vec<u8>),
+        Del(Vec<u8>),
+    }
+
+    fn mutations(ops: &[Op]) -> Vec<WalMutation<'_>> {
+        ops.iter()
+            .map(|op| match op {
+                Op::Put(key, value) => WalMutation::Insert { key, value },
+                Op::Del(key) => WalMutation::Delete { key },
+            })
+            .collect()
+    }
+
+    /// A batch with repeated keys, insert-delete-insert sequences and growing and shrinking
+    /// values, drawn from a small key space so that most operations hit existing keys.
+    fn batch(rng: &mut Rng, keys: u64, len: u64) -> Vec<Op> {
+        let mut ops = Vec::new();
+        let mut last = None;
+        for _ in 0..len {
+            let n = match last {
+                // Repeat the previous key a third of the time.
+                Some(n) if rng.below(3) == 0 => n,
+                _ => rng.below(keys),
+            };
+            last = Some(n);
+            ops.push(if rng.below(4) == 0 {
+                Op::Del(key(n))
+            } else {
+                Op::Put(key(n), value(rng))
+            });
+        }
+        ops
+    }
+
+    fn contents(tree: &WalTree) -> Vec<(Vec<u8>, Vec<u8>)> {
+        tree.range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// Buffered batches against the model and against the same operations committed one key
+    /// at a time through the unbuffered path: same previous values, same final contents, same
+    /// tree shape, and a valid tree after every batch and after reopening.
+    #[test]
+    fn buffered_batches_match_unbuffered_commits_and_the_model() {
+        let (a, b) = (files(), files());
+        let mut buffered = WalTree::create(&a.main.path, &a.log.path, 4096, START).unwrap();
+        let mut single = WalTree::create(&b.main.path, &b.log.path, 4096, START).unwrap();
+        let mut model = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        let mut rng = Rng(0x51ab_1e5e_ed00_0001);
+        let (mut id_a, mut id_b) = (1, 1);
+        for round in 0..60 {
+            let len = 1 + rng.below(400);
+            let ops = batch(&mut rng, if round < 30 { 4000 } else { 300 }, len);
+            let previous = buffered.write_batch(id_a, &mutations(&ops)).unwrap();
+            id_a += 1;
+            for (op, previous) in ops.iter().zip(&previous) {
+                let (expected, actual) = match op {
+                    Op::Put(key, value) => (
+                        model.insert(key.clone(), value.clone()),
+                        single_put(&mut single, &mut id_b, key, value),
+                    ),
+                    Op::Del(key) => (model.remove(key), single_del(&mut single, &mut id_b, key)),
+                };
+                assert_eq!(previous, &expected, "round {round}");
+                assert_eq!(actual, expected, "round {round}");
+            }
+            let stats = buffered.validate().unwrap();
+            assert_eq!(stats, single.validate().unwrap(), "round {round}");
+            assert_eq!(stats.entries, model.len());
+        }
+        let (hits, misses) = buffered.staging_cache_stats();
+        assert!(hits > 100 && misses > 100, "hits {hits}, misses {misses}");
+        let expected: Vec<_> = model.into_iter().collect();
+        assert_eq!(contents(&buffered), expected);
+        assert_eq!(contents(&single), expected);
+        drop(buffered);
+        let reopened = WalTree::open(&a.main.path, &a.log.path, 4096, START).unwrap();
+        reopened.validate().unwrap();
+        assert_eq!(contents(&reopened), expected);
+    }
+
+    fn single_put(tree: &mut WalTree, id: &mut u64, key: &[u8], value: &[u8]) -> Option<Vec<u8>> {
+        *id += 1;
+        tree.insert(*id, key, value).unwrap()
+    }
+
+    fn single_del(tree: &mut WalTree, id: &mut u64, key: &[u8]) -> Option<Vec<u8>> {
+        *id += 1;
+        tree.delete(*id, key).unwrap()
+    }
+
+    /// Group commits: each transaction stages over the previous ones in the same group, so
+    /// later batches read pages that earlier batches staged. The staging cache must never
+    /// serve a committed node for a staged page.
+    #[test]
+    fn grouped_batches_see_earlier_staged_pages() {
+        let (a, b) = (files(), files());
+        let mut grouped = WalTree::create(&a.main.path, &a.log.path, 4096, START).unwrap();
+        let mut serial = WalTree::create(&b.main.path, &b.log.path, 4096, START).unwrap();
+        let mut rng = Rng(0x0dd5_eed5_0000_0002);
+        let mut id = 1;
+        for _ in 0..40 {
+            let count = 1 + rng.below(4);
+            let batches: Vec<Vec<Op>> = (0..count)
+                .map(|_| {
+                    let len = 1 + rng.below(120);
+                    batch(&mut rng, 600, len)
+                })
+                .collect();
+            let owned: Vec<Vec<WalMutation<'_>>> =
+                batches.iter().map(|ops| mutations(ops)).collect();
+            let group: Vec<WalWriteBatch<'_>> = owned
+                .iter()
+                .map(|mutations| {
+                    id += 1;
+                    WalWriteBatch {
+                        transaction_id: id,
+                        mutations,
+                    }
+                })
+                .collect();
+            let grouped_results = grouped.write_group(&group).unwrap();
+            for (batch, results) in group.iter().zip(grouped_results) {
+                assert_eq!(
+                    serial
+                        .write_batch(batch.transaction_id, batch.mutations)
+                        .unwrap(),
+                    results
+                );
+            }
+            assert_eq!(grouped.validate().unwrap(), serial.validate().unwrap());
+        }
+        assert_eq!(contents(&grouped), contents(&serial));
+    }
+
+    /// A batch that fails part-way (a value over the size limit) publishes nothing and leaves
+    /// no stale cached node: later batches still match the model.
+    #[test]
+    fn failed_batches_leave_tree_and_cache_consistent() {
+        let a = files();
+        let mut tree = WalTree::create(&a.main.path, &a.log.path, 4096, START).unwrap();
+        let mut model = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        let mut rng = Rng(0xfa11_ed00_0000_0003);
+        let oversized = vec![0u8; crate::btree::MAX_VALUE_SIZE + 1];
+        for round in 1..=60u64 {
+            let len = 1 + rng.below(200);
+            let mut ops = batch(&mut rng, 800, len);
+            let fail = round % 3 == 0;
+            if fail {
+                let at = rng.below(ops.len() as u64) as usize;
+                ops.insert(at, Op::Put(key(1), oversized.clone()));
+                assert!(tree.write_batch(round, &mutations(&ops)).is_err());
+                continue;
+            }
+            tree.write_batch(round, &mutations(&ops)).unwrap();
+            for op in ops {
+                match op {
+                    Op::Put(key, value) => model.insert(key, value),
+                    Op::Del(key) => model.remove(&key),
+                };
+            }
+            tree.validate().unwrap();
+            assert_eq!(
+                contents(&tree),
+                model.clone().into_iter().collect::<Vec<_>>(),
+                "round {round}"
+            );
+        }
+    }
+}

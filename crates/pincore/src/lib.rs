@@ -20,3 +20,4 @@ mod wal_delta;
 pub mod wal_file;
 pub mod wal_queue;
 pub mod wal_tree;
+mod write_back;

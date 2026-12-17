@@ -6,15 +6,17 @@
 //! The allocator works over either the file or a private set of pending page
 //! images. Both paths use the same free-slot and generation checks.
 
-use std::{borrow::Cow, cmp::Ordering, path::Path, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, path::Path, sync::Arc};
 
 use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
+    btree::Node,
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     format::{PageImage, decode_slot, encode_free_slot, encode_page},
     pager::{PageRef, TreePager},
     wal::{MAX_BATCH_PAGES, PageFrame},
+    write_back::{STAGING_CACHE_PAGES, StagedView, StagingCache},
 };
 
 /// A bounded allocator whose free slots and generations survive reopening a
@@ -22,6 +24,8 @@ use crate::{
 pub struct FilePager {
     store: FilePageStore,
     allocator: SlotAllocator,
+    /// Decoded committed nodes for staging. Every change to a committed page invalidates it.
+    staging_cache: StagingCache,
 }
 
 struct SlotAllocator {
@@ -41,6 +45,7 @@ impl FilePager {
                 live_pages: 0,
                 max_pages,
             },
+            staging_cache: StagingCache::new(STAGING_CACHE_PAGES),
         })
     }
 
@@ -73,6 +78,7 @@ impl FilePager {
                 live_pages,
                 max_pages,
             },
+            staging_cache: StagingCache::new(STAGING_CACHE_PAGES),
         })
     }
 
@@ -118,11 +124,18 @@ impl FilePager {
     }
 
     pub fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<(), FilePageError> {
+        self.staging_cache.invalidate([page.id()]);
         SlotAllocator::write(&mut self.store, page, payload)
     }
 
     pub fn free(&mut self, page: PageRef) -> Result<(), FilePageError> {
+        self.staging_cache.invalidate([page.id()]);
         self.allocator.free(&mut self.store, page)
+    }
+
+    /// Staging-cache hits and misses since this pager was opened.
+    pub fn staging_cache_stats(&self) -> (u64, u64) {
+        self.staging_cache.stats()
     }
 
     /// Creates a private write set with a limit on distinct page images.
@@ -134,6 +147,8 @@ impl FilePager {
         }
 
         Ok(StagedPager {
+            cache: &self.staging_cache,
+            nodes: BTreeMap::new(),
             store: StagedImages {
                 base: &self.store,
                 page_count: self.store.page_count(),
@@ -150,6 +165,7 @@ impl FilePager {
     }
 
     pub(crate) fn require_reopen(&mut self) {
+        self.staging_cache.clear();
         self.store.require_reopen();
     }
 
@@ -157,6 +173,9 @@ impl FilePager {
     /// The coordinator must have synced both the WAL batch and its journal
     /// boundary. A checkpoint syncs these page images before recycling WAL.
     pub(crate) fn publish(&mut self, stage: PreparedStage) -> Result<(), FilePageError> {
+        // Invalidate before writing: a failed write leaves no stale node behind.
+        self.staging_cache
+            .invalidate(stage.frames().map(|frame| frame.id));
         for frame in stage.frames() {
             self.store.write_image(frame.id, frame.image)?;
         }
@@ -166,6 +185,10 @@ impl FilePager {
         self.allocator.free_slots.clear();
         self.allocator.free_slots.extend(stage.allocator.free_slots);
         self.allocator.live_pages = stage.allocator.live_pages;
+        // Every image is now committed, so the nodes they were encoded from are too.
+        for (page, node) in stage.nodes.into_values() {
+            self.staging_cache.admit(page, node);
+        }
         Ok(())
     }
 
@@ -228,6 +251,27 @@ impl TreePager for FilePager {
 pub struct StagedPager<'file> {
     store: StagedImages<'file>,
     allocator: SlotAllocator,
+    cache: &'file StagingCache,
+    /// The decoded node of each page whose staged image was written from one, admitted to the
+    /// staging cache once the stage is published. Any other write or free of the page drops it.
+    nodes: BTreeMap<u64, (PageRef, Arc<Node>)>,
+}
+
+impl StagedView for StagedPager<'_> {
+    fn is_staged(&self, id: PageId) -> bool {
+        self.store
+            .images
+            .binary_search_by_key(&id, |(staged, _)| *staged)
+            .is_ok()
+    }
+
+    fn staging_cache(&self) -> Option<&StagingCache> {
+        Some(self.cache)
+    }
+
+    fn record_node(&mut self, page: PageRef, node: Arc<Node>) {
+        self.nodes.insert(page.id().get(), (page, node));
+    }
 }
 
 impl StagedPager<'_> {
@@ -249,6 +293,8 @@ impl StagedPager<'_> {
                 ..self.store
             },
             allocator: self.allocator.for_stage(self.store.max_frames)?,
+            cache: self.cache,
+            nodes: self.nodes.clone(),
         })
     }
     /// Returns the final image for each changed slot in ascending page-ID
@@ -284,6 +330,7 @@ impl StagedPager<'_> {
         Ok(PreparedStage {
             images: self.store.images,
             allocator: self.allocator,
+            nodes: self.nodes,
         })
     }
 }
@@ -291,6 +338,7 @@ impl StagedPager<'_> {
 pub(crate) struct PreparedStage {
     images: Vec<(PageId, Arc<PageImage>)>,
     allocator: SlotAllocator,
+    nodes: BTreeMap<u64, (PageRef, Arc<Node>)>,
 }
 
 impl PreparedStage {
@@ -335,10 +383,12 @@ impl TreePager for StagedPager<'_> {
     }
 
     fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<(), Self::Error> {
+        self.nodes.remove(&page.id().get());
         SlotAllocator::write(&mut self.store, page, payload)
     }
 
     fn free(&mut self, page: PageRef) -> Result<(), Self::Error> {
+        self.nodes.remove(&page.id().get());
         self.allocator.free(&mut self.store, page)
     }
 
