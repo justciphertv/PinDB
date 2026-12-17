@@ -11,7 +11,7 @@ or SQL `CREATE TABLE`); there is no `ALTER TABLE ... ADD CONSTRAINT`.
 | Primary-key uniqueness | One physical key per logical row; duplicate inserts fail locally and concurrent same-key writes conflict |
 | NOT NULL | Validation before staging, checked in row framing |
 | Type and column count | Exact declared types; excess fields rejected |
-| Defaults | Constant defaults fill omitted trailing columns; nullable omitted columns without defaults become NULL |
+| Defaults | Constant literal defaults. PinSQL fills any omitted column, in any position; the typed API fills omitted trailing columns. An omitted nullable column without a default becomes NULL; an explicit NULL is never replaced |
 | UNIQUE | A unique constraint index; see [UNIQUE_CONSTRAINTS.md](UNIQUE_CONSTRAINTS.md) |
 | CHECK | A stored typed expression evaluated against every written row |
 | FOREIGN KEY | Referenced row required on child writes; referencing rows block parent deletes and key changes |
@@ -96,9 +96,43 @@ Constraints live in the table descriptor as format-2 sections
 format 1. A reader that predates a section rejects the descriptor with `UnsupportedFormat`
 instead of ignoring the constraint.
 
-## Remaining limits
+## Unsupported functionality
 
-* No `ALTER TABLE ... ADD/DROP CONSTRAINT`; constraints are fixed at creation.
-* No deferred constraints, cascading actions, or foreign keys to non-primary UNIQUE columns.
-* Snapshot isolation still permits write skew for application invariants that span rows
-  without a declared constraint.
+Nothing here is silently accepted. PinSQL rejects each form with `ErrorKind::Unsupported` and a
+source span; the typed API has no way to express it.
+
+| Feature | PinSQL | Typed API |
+| --- | --- | --- |
+| `ON DELETE` / `ON UPDATE CASCADE` | Unsupported | `ReferentialAction` has only `NoAction` and `Restrict` |
+| `SET NULL`, `SET DEFAULT` actions | Unsupported | Not representable |
+| `DEFERRABLE`, `INITIALLY DEFERRED` | Unsupported | Not representable; every check is immediate |
+| `ALTER TABLE ... ADD/DROP CONSTRAINT` (any `ALTER TABLE`) | Unsupported | No API; constraints are fixed at `create_table_with`. `add_column` adds a column without constraints |
+| Foreign key to a non-primary UNIQUE column | Unsupported | `ForeignKeyDefinition` names a parent table only and always references its full primary key |
+| `MATCH FULL` / `MATCH PARTIAL` | Unsupported | MATCH SIMPLE only |
+| `DROP INDEX` of a constraint index | `InvalidDefinition` | `InvalidDefinition` |
+| `DROP TABLE` of a referenced table | `ForeignKeyViolation` | `ForeignKeyViolation` |
+
+Snapshot isolation still permits write skew for application invariants that span rows without
+a declared constraint.
+
+## Verification
+
+* `relational::constraint_integration` (engine): CHECK NULL/FALSE semantics, UNIQUE, both sides
+  of a foreign key, savepoint rollback, both commit orders of a child insert against a parent
+  delete, self and composite references, reopen, descriptor corruption, and
+  `randomized_concurrent_writers_preserve_constraints`: 300 rounds of 2-3 interleaved writers
+  inserting, updating, re-keying and deleting parents and children, with savepoints rolled back
+  on purpose, whole transactions rolled back, and commits in random order. After every round,
+  every committed state has no orphaned child, no duplicate UNIQUE value, no CHECK violation, and
+  indexes that match their rows; the same holds after reopening.
+* `pinsql/tests/constraints.rs`: SQL syntax, SQL enforcement, prepared re-execution,
+  `engine_check_evaluation_matches_pinsql` (150 random CHECK expressions against PinSQL's
+  evaluator), `sql_and_typed_api_enforce_identical_constraints` (800 random statements through
+  PinSQL and the typed API on two databases: identical outcome per statement and identical final
+  rows), `concurrent_sql_sessions_cannot_orphan_children`, and
+  `defaults_and_not_null_through_sql_and_typed_api`.
+* `wal_tree::crash_matrix::indexes_and_constraints_recover_at_wal_journal_and_tree_cuts`.
+
+One intended front-end difference: PinSQL types parameters statically, so a NULL parameter
+assigned to a NOT NULL column fails with `ErrorKind::Parameter` even when the UPDATE matches no
+rows. The typed API validates only rows it writes.

@@ -684,3 +684,180 @@ fn check_expressions_round_trip_and_reject_corruption() {
         Err(Error::LimitExceeded)
     ));
 }
+
+/// A deterministic generator for the randomized concurrency test.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+const PARENTS: i64 = 5;
+const CHILDREN: i64 = 10;
+const CODES: u64 = 4;
+
+/// One random write applied inside its own savepoint, so a constraint failure leaves
+/// the transaction usable. Returns whether the write took effect.
+fn random_write(tx: &mut RelationalWrite<'_>, rng: &mut Rng) -> bool {
+    let op = rng.below(7);
+    let p = rng.below(PARENTS as u64) as i64;
+    let c = rng.below(CHILDREN as u64) as i64;
+    let to = rng.below(PARENTS as u64) as i64;
+    let code = (rng.below(3) == 0).then(|| format!("c{}", rng.below(CODES)));
+    let parent_ref = (rng.below(5) != 0).then_some(p);
+    let qty = if rng.below(10) == 0 { 0 } else { 1 + c };
+    // A savepoint the test deliberately rolls back after a successful write.
+    let abandon = rng.below(6) == 0;
+    let result: Result<bool> = tx.with_savepoint(|tx| {
+        let done = match op {
+            0 => {
+                tx.open_table("public", "parents")?
+                    .upsert(&refs(&parent(p)))?;
+                true
+            }
+            1 => tx
+                .open_table("public", "parents")?
+                .delete(&[ValueRef::Int64(p)])?,
+            2 => {
+                // Changing a parent key: RESTRICT when referenced.
+                let mut table = tx.open_table("public", "parents")?;
+                if table.get(&[ValueRef::Int64(p)])?.is_some()
+                    && table.get(&[ValueRef::Int64(to)])?.is_none()
+                {
+                    table.update(&[ValueRef::Int64(p)], &refs(&parent(to)))?;
+                    true
+                } else {
+                    false
+                }
+            }
+            3 | 4 => {
+                tx.open_table("public", "children")?.upsert(&refs(&child(
+                    c,
+                    parent_ref,
+                    qty,
+                    code.as_deref(),
+                )))?;
+                true
+            }
+            5 => {
+                let mut table = tx.open_table("public", "children")?;
+                match table.get(&[ValueRef::Int64(c)])? {
+                    Some(mut row) => {
+                        row[1] = parent_ref.map_or(Value::Null, Value::Int64);
+                        table.update(&[ValueRef::Int64(c)], &refs(&row))?;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => tx
+                .open_table("public", "children")?
+                .delete(&[ValueRef::Int64(c)])?,
+        };
+        if abandon {
+            // Any error rolls the savepoint back; this one is not a constraint failure.
+            return Err(Error::InvalidDefinition("abandoned savepoint"));
+        }
+        Ok(done)
+    });
+    match result {
+        Ok(done) => done,
+        Err(
+            Error::ForeignKeyViolation(_)
+            | Error::UniqueViolation(_)
+            | Error::CheckViolation(_)
+            | Error::InvalidDefinition("abandoned savepoint"),
+        ) => false,
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
+}
+
+/// Every committed state satisfies every constraint and matches its indexes.
+fn assert_consistent(db: &RelationalDatabase) {
+    let read = db.begin_read().unwrap();
+    let parents = read.open_table("public", "parents").unwrap();
+    let children = read.open_table("public", "children").unwrap();
+    let mut codes = std::collections::BTreeSet::new();
+    for c in 0..CHILDREN {
+        let Some(row) = children.get(&[ValueRef::Int64(c)]).unwrap() else {
+            continue;
+        };
+        if let Value::Int64(p) = row[1] {
+            assert!(
+                parents.get(&[ValueRef::Int64(p)]).unwrap().is_some(),
+                "child {c} references missing parent {p}"
+            );
+        }
+        assert!(
+            matches!(row[2], Value::Int64(q) if q > 0),
+            "CHECK broken: {row:?}"
+        );
+        if let Value::Text(code) = &row[3] {
+            assert!(codes.insert(code.clone()), "duplicate code {code}");
+        }
+    }
+    for table in [&parents, &children] {
+        let report = table.verify_indexes().unwrap();
+        assert_eq!(
+            (report.missing, report.mismatched, report.unexpected),
+            (0, 0, 0),
+            "{report:?}"
+        );
+    }
+}
+
+/// Interleaved writers insert, update and delete parents and children, sometimes rolling
+/// back savepoints or whole transactions, and commit in random order. Whatever commits,
+/// no committed state violates a foreign key, UNIQUE or CHECK constraint.
+#[test]
+fn randomized_concurrent_writers_preserve_constraints() {
+    let files = files();
+    let db = create(&files);
+    setup(&db);
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let (mut committed, mut conflicts, mut rolled_back, mut writes) = (0, 0, 0, 0);
+    for _round in 0..300 {
+        let writers = 2 + rng.below(2) as usize;
+        let mut txs: Vec<_> = (0..writers).map(|_| db.begin_write().unwrap()).collect();
+        for tx in &mut txs {
+            for _ in 0..1 + rng.below(3) {
+                writes += usize::from(random_write(tx, &mut rng));
+            }
+        }
+        while !txs.is_empty() {
+            let tx = txs.swap_remove(rng.below(txs.len() as u64) as usize);
+            if rng.below(8) == 0 {
+                tx.rollback();
+                rolled_back += 1;
+                continue;
+            }
+            match tx.commit() {
+                Ok(_) => committed += 1,
+                Err(Error::Storage(DatabaseError::Conflict)) => conflicts += 1,
+                Err(other) => panic!("commit failed: {other:?}"),
+            }
+        }
+        assert_consistent(&db);
+    }
+    // The run must actually exercise both outcomes.
+    assert!(
+        committed > 200 && conflicts > 10 && writes > 300,
+        "{committed} {conflicts} {writes}"
+    );
+    eprintln!(
+        "committed {committed}, conflicts {conflicts}, rolled back {rolled_back}, writes {writes}"
+    );
+    db.shutdown().unwrap();
+    // Constraints and indexes also hold after reopening.
+    let db = open(&files);
+    assert_consistent(&db);
+    db.shutdown().unwrap();
+}

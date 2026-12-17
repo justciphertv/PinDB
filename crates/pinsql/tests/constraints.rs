@@ -481,3 +481,336 @@ fn engine_check_evaluation_matches_pinsql() {
         "{rejected} of {compared}"
     );
 }
+
+/// Outcome classes compared between PinSQL and the typed relational API.
+#[derive(Debug, PartialEq, Eq)]
+enum ApiOutcome {
+    Ok,
+    NotNull,
+    Unique,
+    Check,
+    ForeignKey,
+    DuplicateKey,
+    Other(String),
+}
+
+fn engine_outcome(error: &EngineError) -> ApiOutcome {
+    match error {
+        EngineError::NullRequired => ApiOutcome::NotNull,
+        EngineError::UniqueViolation(_) => ApiOutcome::Unique,
+        EngineError::CheckViolation(_) => ApiOutcome::Check,
+        EngineError::ForeignKeyViolation(_) => ApiOutcome::ForeignKey,
+        EngineError::DuplicateKey => ApiOutcome::DuplicateKey,
+        other => ApiOutcome::Other(format!("{other:?}")),
+    }
+}
+
+fn sql_outcome(result: Result<QueryResult, pinsql::Error>) -> ApiOutcome {
+    match result {
+        Ok(_) => ApiOutcome::Ok,
+        // PinSQL rejects a NULL parameter for a NOT NULL column before the engine sees it.
+        Err(error) if error.kind() == ErrorKind::Parameter => ApiOutcome::NotNull,
+        Err(error) => match error.engine_error() {
+            Some(engine) => engine_outcome(engine),
+            None => ApiOutcome::Other(error.to_string()),
+        },
+    }
+}
+
+const PARITY_SCHEMA: [&str; 2] = [
+    "CREATE TABLE p (id BIGINT PRIMARY KEY, name TEXT NOT NULL DEFAULT 'none')",
+    "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p, code TEXT UNIQUE, \
+     qty INT NOT NULL DEFAULT 1 CHECK (qty > 0))",
+];
+
+fn opt_i64(value: Option<i64>) -> Value {
+    value.map_or(Value::Null, Value::Int64)
+}
+
+/// The same random statement stream through PinSQL on one database and through the typed
+/// relational API on another must produce the same outcome for every statement and the same
+/// final rows: both front ends share one constraint implementation.
+#[test]
+fn sql_and_typed_api_enforce_identical_constraints() {
+    let (sql_dir, typed_dir) = (Scratch::new("parity-sql"), Scratch::new("parity-typed"));
+    let (sql_db, typed_db) = (database(&sql_dir), database(&typed_dir));
+    let mut s = Session::new(&sql_db);
+    let mut t = Session::new(&typed_db);
+    for ddl in PARITY_SCHEMA {
+        run(&mut s, ddl);
+        run(&mut t, ddl);
+    }
+    drop(t);
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for step in 0..800 {
+        let id = next(8) as i64;
+        let pid = (next(6) != 0).then(|| next(6) as i64);
+        let code = (next(3) == 0).then(|| format!("k{}", next(4)));
+        let qty = match next(8) {
+            0 => None,
+            1 => Some(0),
+            n => Some(n as i32),
+        };
+        let name = (next(6) != 0).then(|| format!("n{id}"));
+        let op = next(6);
+        let (sql, params): (&str, Vec<Value>) = match op {
+            0 => (
+                "INSERT INTO p (id, name) VALUES ($1, $2)",
+                vec![
+                    Value::Int64(id),
+                    name.clone().map_or(Value::Null, Value::Text),
+                ],
+            ),
+            1 => ("DELETE FROM p WHERE id = $1", vec![Value::Int64(id)]),
+            2 => (
+                "UPDATE p SET id = $2 WHERE id = $1",
+                vec![Value::Int64(id), Value::Int64(next(8) as i64)],
+            ),
+            3 => (
+                "INSERT INTO c (id, pid, code, qty) VALUES ($1, $2, $3, $4)",
+                vec![
+                    Value::Int64(id),
+                    opt_i64(pid),
+                    code.clone().map_or(Value::Null, Value::Text),
+                    qty.map_or(Value::Null, Value::Int32),
+                ],
+            ),
+            4 => (
+                "UPDATE c SET pid = $2, qty = $3 WHERE id = $1",
+                vec![
+                    Value::Int64(id),
+                    opt_i64(pid),
+                    qty.map_or(Value::Null, Value::Int32),
+                ],
+            ),
+            _ => ("DELETE FROM c WHERE id = $1", vec![Value::Int64(id)]),
+        };
+        let expected = sql_outcome(s.execute(sql, &params));
+        let mut actual = typed_apply(&typed_db, op, &params);
+        // PinSQL types parameters statically: a NULL bound to a NOT NULL assignment fails
+        // even when the UPDATE matches no row. The typed API only validates rows it writes.
+        if op == 4 && params[2] == Value::Null && actual == ApiOutcome::Ok {
+            actual = ApiOutcome::NotNull;
+        }
+        assert_eq!(actual, expected, "step {step}: {sql} {params:?}");
+        *seen.entry(format!("{expected:?}")).or_default() += 1;
+    }
+    // Every constraint class was exercised.
+    for class in [
+        "Ok",
+        "NotNull",
+        "Unique",
+        "Check",
+        "ForeignKey",
+        "DuplicateKey",
+    ] {
+        assert!(
+            seen.get(class).copied().unwrap_or(0) > 5,
+            "{class}: {seen:?}"
+        );
+    }
+    // Same final rows.
+    let mut t = Session::new(&typed_db);
+    for query in ["SELECT * FROM p", "SELECT * FROM c"] {
+        let (QueryResult::Select { rows: a, .. }, QueryResult::Select { rows: b, .. }) =
+            (run(&mut s, query), run(&mut t, query))
+        else {
+            panic!("not a select");
+        };
+        assert_eq!(a.into_vecs(), b.into_vecs(), "{query}");
+    }
+}
+
+fn refs(values: &[Value]) -> Vec<pincore::relational::ValueRef<'_>> {
+    values.iter().map(Value::as_ref).collect()
+}
+
+/// Applies one parity operation through the typed API, in its own transaction.
+fn typed_apply(db: &RelationalDatabase, op: u64, params: &[Value]) -> ApiOutcome {
+    let mut tx = db.begin_write().unwrap();
+    match typed_op(&mut tx, op, params) {
+        Ok(()) => {
+            tx.commit().unwrap();
+            ApiOutcome::Ok
+        }
+        Err(error) => engine_outcome(&error),
+    }
+}
+
+fn typed_op(
+    tx: &mut pincore::relational::RelationalWrite<'_>,
+    op: u64,
+    params: &[Value],
+) -> Result<(), EngineError> {
+    let key = [params[0].as_ref()];
+    match op {
+        0 => tx.open_table("public", "p")?.insert(&refs(params)),
+        1 => tx.open_table("public", "p")?.delete(&key).map(drop),
+        2 => {
+            let mut table = tx.open_table("public", "p")?;
+            match table.get(&key)? {
+                Some(mut row) => {
+                    row[0] = params[1].clone();
+                    table.update(&key, &refs(&row))
+                }
+                None => Ok(()),
+            }
+        }
+        3 => tx.open_table("public", "c")?.insert(&refs(params)),
+        4 => {
+            let mut table = tx.open_table("public", "c")?;
+            match table.get(&key)? {
+                Some(mut row) => {
+                    row[1] = params[1].clone();
+                    row[3] = params[2].clone();
+                    table.update(&key, &refs(&row))
+                }
+                None => Ok(()),
+            }
+        }
+        _ => tx.open_table("public", "c")?.delete(&key).map(drop),
+    }
+}
+
+/// Two SQL sessions inside BEGIN: a child insert and the delete of its parent cannot both
+/// commit, in either commit order, and a rolled-back child does not block the delete.
+#[test]
+fn concurrent_sql_sessions_cannot_orphan_children() {
+    for child_first in [true, false] {
+        let scratch = Scratch::new(if child_first { "conc-a" } else { "conc-b" });
+        let db = database(&scratch);
+        let mut a = Session::new(&db);
+        let mut b = Session::new(&db);
+        for ddl in PARITY_SCHEMA {
+            run(&mut a, ddl);
+        }
+        run(&mut a, "INSERT INTO p (id) VALUES (1), (2)");
+        run(&mut a, "BEGIN");
+        run(&mut b, "BEGIN");
+        run(&mut a, "INSERT INTO c (id, pid) VALUES (1, 1)");
+        run(&mut b, "DELETE FROM p WHERE id = 1");
+        let (first, second) = if child_first {
+            (&mut a, &mut b)
+        } else {
+            (&mut b, &mut a)
+        };
+        run(first, "COMMIT");
+        let error = fail(second, "COMMIT");
+        assert!(
+            matches!(
+                engine(&error),
+                EngineError::Storage(pincore::database::DatabaseError::Conflict)
+            ),
+            "{error}"
+        );
+        // Exactly one side survived, and no child is orphaned.
+        let parents = count(&mut a, "SELECT id FROM p WHERE id = 1");
+        let children = count(&mut a, "SELECT id FROM c WHERE pid = 1");
+        assert_eq!(parents + children, if child_first { 2 } else { 0 });
+        // A child update that moves away from parent 2, rolled back, leaves 2 deletable
+        // only when nothing references it.
+        run(&mut a, "BEGIN");
+        run(&mut a, "INSERT INTO c (id, pid) VALUES (5, 2)");
+        run(&mut a, "ROLLBACK");
+        run(&mut b, "DELETE FROM p WHERE id = 2");
+    }
+}
+
+/// DEFAULT and NOT NULL through both front ends.
+#[test]
+fn defaults_and_not_null_through_sql_and_typed_api() {
+    use pincore::relational::ValueRef;
+    let scratch = Scratch::new("defaults");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE d (id BIGINT PRIMARY KEY, a INT NOT NULL DEFAULT 7, b TEXT DEFAULT 'x', \
+         c TEXT, e BIGINT NOT NULL DEFAULT -3)",
+    );
+    // SQL: omitted columns take their default, or NULL when nullable without one, in any
+    // position, not only trailing.
+    run(&mut s, "INSERT INTO d (id, c) VALUES (1, 'given')");
+    run(&mut s, "INSERT INTO d (e, id) VALUES (9, 2)");
+    let QueryResult::Select { rows, .. } = run(&mut s, "SELECT * FROM d") else {
+        panic!()
+    };
+    let rows = rows.into_vecs();
+    assert_eq!(
+        rows[0],
+        vec![
+            Value::Int64(1),
+            Value::Int32(7),
+            Value::Text("x".into()),
+            Value::Text("given".into()),
+            Value::Int64(-3)
+        ]
+    );
+    assert_eq!(
+        rows[1][1..],
+        [
+            Value::Int32(7),
+            Value::Text("x".into()),
+            Value::Null,
+            Value::Int64(9)
+        ]
+    );
+    // An explicit NULL is not replaced by the default.
+    run(&mut s, "INSERT INTO d (id, b) VALUES (3, NULL)");
+    assert_eq!(
+        count(&mut s, "SELECT id FROM d WHERE id = 3 AND b IS NULL"),
+        1
+    );
+    // NOT NULL: literal NULL at bind time, NULL parameter before execution, computed NULL
+    // never arises (no NULL-producing expressions on NOT NULL columns pass the binder).
+    assert_eq!(
+        fail(&mut s, "UPDATE d SET a = NULL").kind(),
+        ErrorKind::Semantic
+    );
+    let error = s
+        .execute("UPDATE d SET e = $1 WHERE id = 1", &[Value::Null])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Parameter);
+    // Typed API: a NULL for a NOT NULL column is NullRequired; omitted trailing columns
+    // take their default.
+    let mut tx = db.begin_write().unwrap();
+    let mut table = tx.open_table("public", "d").unwrap();
+    assert!(matches!(
+        table.insert(&[
+            ValueRef::Int64(4),
+            ValueRef::Null,
+            ValueRef::Null,
+            ValueRef::Null,
+            ValueRef::Int64(1)
+        ]),
+        Err(EngineError::NullRequired)
+    ));
+    table.insert(&[ValueRef::Int64(5)]).unwrap();
+    assert_eq!(
+        table.get(&[ValueRef::Int64(5)]).unwrap().unwrap(),
+        vec![
+            Value::Int64(5),
+            Value::Int32(7),
+            Value::Text("x".into()),
+            Value::Null,
+            Value::Int64(-3)
+        ]
+    );
+    tx.commit().unwrap();
+    // A DEFAULT that violates the column is rejected when the table is created.
+    fail(
+        &mut s,
+        "CREATE TABLE bad (id BIGINT PRIMARY KEY, a INT NOT NULL DEFAULT NULL)",
+    );
+    fail(
+        &mut s,
+        "CREATE TABLE bad (id BIGINT PRIMARY KEY, a INT DEFAULT 'text')",
+    );
+}
