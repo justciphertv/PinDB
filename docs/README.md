@@ -99,6 +99,7 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 
 ### Latest updates
 
+- **Phase 13.5 complete.** Review fixes (including a Windows positioned-write bug and a false `HistoryFull`), cheaper commit staging (512 scattered keys 9.0 → ~4.5 ms), commits that no longer wait for snapshot readers doing I/O (lock wait p99 up to 25 ms → under 1 µs), prepared point reads **1.47 µs** against SQLite 3.55.0's 4.17 µs. Indexed inserts (25.0 vs 6.5 µs/row) and durable updates (1.59 vs 0.76 ms) still trail SQLite. `shutdown()` does not checkpoint. Storage figures are provisional (drive 97% full). [Phase 13.5 report](PHASE13_5_REPORT.md) · [Phase 14 proposal](PHASE14_PROPOSAL.md) · [Developer preview checklist](DEVELOPER_PREVIEW_CHECKLIST.md)
 - **Phase 12 complete.** Prepared point reads went from 3.26 to **1.62 µs** (SQLite 3.95 µs) and prepared 32-row ranges from 19.7 to **8.30 µs** on Windows NVMe. A bounded result-chunk cache recovered the Phase 12G Linux large-result regression, and a `pinpower` harness prepares physical power-loss qualification, which has not been run yet. [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Physical durability testing](PHYSICAL_DURABILITY_TESTING.md)
 - **Phase 13 complete.** Secondary indexes (unique, composite, covering scans), `EXPLAIN`, and CHECK, UNIQUE and FOREIGN KEY constraints. Covering index ranges match SQLite; indexed writes remain the main gap. Physical power-loss testing has not been run. [Phase 13 report](PHASE13_REPORT.md) · [Constraints](CONSTRAINTS.md)
 - **One-flush commits qualified (Phase 12H).** The opt-in Windows direct journal cut NVMe durable updates from **1.54 to 0.90 ms** and raised 32-writer throughput from 5,941 to **9,273 tx/s**, without a format change. The USB hard drive was found to acknowledge write-through writes before persisting them, which narrows lost-tail detection in that mode. The two-flush default is unchanged. [Analysis](research/UNIFIED_COMMIT_WAL.md#phase-12h-single-flush-qualification-2026-12-15)
@@ -228,6 +229,8 @@ PinDB is in active development. The storage and native relational APIs are avail
 | [Buffer pool architecture](BUFFER_POOL_ARCHITECTURE.md) · [Hybrid WAL architecture](WAL_ARCHITECTURE.md) | Cache accounting, page loading, compact replay records, and compatibility. |
 | [Optimization history](OPTIMIZATION_LOG.md) · [Architecture decisions](adr) | Implementation changes, trade-offs, and verification. |
 | [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Physical durability testing](PHYSICAL_DURABILITY_TESTING.md) | Phase 12 results, Phase 13 readiness, and the power-loss qualification procedure. |
+| [Phase 13 report](PHASE13_REPORT.md) · [Phase 13.5 report](PHASE13_5_REPORT.md) · [Phase 14 proposal](PHASE14_PROPOSAL.md) | Indexes and constraints; storage hardening, qualification and the Phase 14 readiness decision; the next phase's plan. |
+| [Developer preview checklist](DEVELOPER_PREVIEW_CHECKLIST.md) · [Storage roadmap](research/STORAGE_ROADMAP.md) | What a public preview still needs; deferred storage work. |
 | [Development roadmap](pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
 | [Security disclosure](#security) | How to report a suspected vulnerability privately. |
 
@@ -241,8 +244,8 @@ PinDB is in active development. The storage and native relational APIs are avail
 | Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
 | Transaction isolation | **Implemented for key-value, relational and SQL transactions.** Qualify snapshot isolation under sustained histories. |
 | Relational foundation | **Implemented and audited.** Native tables, typed data, and snapshot-visible schema changes. The [Phase 10 audit](PHASE10_AUDIT.md) found no critical issue; composite-key prefix scans, the raw-API catalog guard and recovery of an interrupted `create` (`open_completing_bootstrap`) are now in place. |
-| SQL execution and query optimization | **Implemented for the Phase 11 subset.** The current planner uses primary-key rules. Broader SQL operators and query optimization are future work. |
-| Production qualification | **Unverified.** Physical power-loss testing (procedure and `pinpower` harness ready, not yet run) and a macOS runtime suite remain open; the Linux suite runs on a VM. Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
+| SQL execution and query optimization | **Implemented for single-table SQL with secondary indexes, constraints and `EXPLAIN`.** Access paths use fixed rules. Joins, aggregates, `ORDER BY` and cost-based planning are [Phase 14](PHASE14_PROPOSAL.md). |
+| Production qualification | **Unverified.** Physical power-loss testing (procedure and `pinpower` harness ready, not yet run) and a macOS runtime suite remain open; the Linux suite and fuzzing run on a VM. A developer preview also needs the items in the [checklist](DEVELOPER_PREVIEW_CHECKLIST.md). Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
 | Developer ecosystem | **Planned.** Stabilize the native API and develop tooling and language bindings. |
 
 ## Security

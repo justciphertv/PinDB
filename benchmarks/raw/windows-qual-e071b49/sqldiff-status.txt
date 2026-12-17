@@ -1,0 +1,13 @@
+REV e071b49
+python 3.10.11 sqlite 3.40.1
+base seed 1 rc=0 statements=3000 mismatches=0
+base seed 2 rc=0 statements=3000 mismatches=0
+base seed 3 rc=0 statements=3000 mismatches=0
+base seed 4 rc=0 statements=3000 mismatches=0
+base seed 5 rc=0 statements=3000 mismatches=0
+indexed seed 1 rc=0 statements=3000 mismatches=0
+indexed seed 2 rc=0 statements=3000 mismatches=0
+indexed seed 3 rc=0 statements=3000 mismatches=0
+indexed seed 4 rc=0 statements=3000 mismatches=0
+indexed seed 5 rc=0 statements=3000 mismatches=0
+SDDONE

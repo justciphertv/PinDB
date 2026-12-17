@@ -1,0 +1,14 @@
+REV e071b49d17ae8d9730f37837511cdba87109068f DIRTY=0
+FMT_OK
+CLIPPY_OK
+== cfg 
+passed 646 failed 0
+== cfg --all-features
+passed 647 failed 0
+== cfg --features pincore/windows-direct-journal
+passed 647 failed 0
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+END e071b49d17ae8d9730f37837511cdba87109068f DIRTY=0
+GATE_DONE

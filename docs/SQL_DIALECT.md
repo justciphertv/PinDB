@@ -182,7 +182,13 @@ PinSQL is not SQLite-compatible. These are deliberate:
 
 ## Execution limits of this phase
 
-- A `SELECT` materializes its rows before `LIMIT` and `OFFSET` apply. Scans are not streamed.
+- A `SELECT` runs as one fused scan: filter, projection, `OFFSET` and `LIMIT` are applied row by
+  row, and the scan stops once `LIMIT` is reached. `execute`/`execute_prepared` collect the kept
+  rows into a `Rows` result under `Limits::max_result_bytes` (default 256 MiB);
+  `visit_prepared`/`visit_prepared_ref` deliver them one at a time without collecting
+  ([query memory](QUERY_MEMORY.md)).
+- Result columns are an `Arc<[ResultColumn]>` shared by every execution of a prepared
+  statement ([migration notes](QUERY_MEMORY.md#result-columns-phase-135-62e6aa8)).
 - A write transaction scans in pages of 512 rows, so a scan does not exceed the transaction's key
   budget (`pincore`'s `max_write_keys` default is 4096).
 - `LIMIT` and `OFFSET` counts are `u64` and checked. `u64::MAX` is a valid count.

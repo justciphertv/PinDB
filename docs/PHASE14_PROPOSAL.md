@@ -1,0 +1,69 @@
+# Phase 14 proposal: relational query execution and cost-based planning
+
+Status: **proposal, not started.** Phase 14 begins only after the Phase 13.5 readiness decision in
+[PHASE13_5_REPORT.md](PHASE13_5_REPORT.md#9-phase-14-readiness-decision). Nothing here changes the
+on-disk format, the WAL, or the default two-flush commit protocol.
+
+## 1. Starting point
+
+PinSQL today runs single-table `SELECT`, `INSERT`, `UPDATE`, `DELETE`, index DDL and `EXPLAIN`.
+Access paths are chosen by a fixed rule order ([INDEX_QUERY_PLANNING.md](INDEX_QUERY_PLANNING.md));
+there are no statistics. A `SELECT` is one fused, streaming scan with filter, projection,
+`OFFSET` and `LIMIT`; owned results are bounded by `Limits::max_result_bytes`. `ORDER BY`,
+`GROUP BY`, `HAVING`, `DISTINCT`, aggregates and joins are rejected as unsupported.
+
+Phase 14 adds the operators that need memory beyond one row (sort, aggregate, join), the
+statistics a planner needs to choose among them, and the controls (memory budgets,
+cancellation) that keep them predictable in an embedded process.
+
+## 2. Principles
+
+- Every new operator runs under an explicit per-statement memory budget and fails with
+  `LimitExceeded` rather than growing without bound. Spilling to disk is a later stage, not a
+  precondition.
+- Results stay deterministic: an operator that changes row order states the order it produces.
+- The rule-based planner remains the fallback; the cost model may only choose among plans the
+  rule planner could also run, and `EXPLAIN` shows which one it chose and why.
+- Each stage is an independently reviewable commit series with its own tests and benchmarks.
+
+## 3. Stages, dependencies and acceptance criteria
+
+| Stage | Scope | Depends on | Acceptance criteria |
+|---|---|---|---|
+| 14A Operator framework | Pull-based operator tree (scan, filter, project, limit) replacing the fused pipeline internally; per-statement memory meter shared by all operators; cooperative cancellation token checked every N rows | — | All existing tests and the SQLite differential pass unchanged; prepared point and 32-row range within ±5% of Phase 13.5 (`sqlbench`, 8 alternating rounds); cancellation stops a 1M-row scan within 10 ms of the request |
+| 14B `ORDER BY` | In-memory sort under the budget; sort elision when an index or the primary key already yields the order; `ORDER BY … LIMIT k` as a bounded top-k heap | 14A | Differential tests with `ORDER BY` (SQLite comparison no longer needs `--unordered` for ordered queries); top-k memory O(k); over-budget sort returns `LimitExceeded`, never a partial result |
+| 14C Aggregation | `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` with SQL NULL semantics and checked overflow; `GROUP BY` (hash aggregation under the budget; streaming aggregation over an index in group order); `HAVING`; `DISTINCT` as grouping | 14A, 14B for sorted grouping | Differential coverage of NULL groups, empty input and overflow; hash aggregation memory charged per group; group-ordered index input uses O(1) group memory |
+| 14D Joins | Inner and left outer joins; nested-loop join with index lookup on the inner side; hash join under the budget; join conditions on any columns, residual filters | 14A, 14C (shared hash tables) | Differential tests for 2–4 table joins including NULL join keys and outer-join padding; index nested-loop join on a PK/unique key at least as fast as N separate prepared lookups |
+| 14E Statistics | Per-table row count; per-index distinct-key estimate and a fixed-size equi-depth histogram on the leading column; `ANALYZE` statement; statistics stored in the catalog with the existing descriptor format rules (new optional section, format-1 tables unaffected) | 14A | Statistics survive reopen and crash recovery (crash matrix extended); stale statistics never change results, only plans; `ANALYZE` on 1M rows completes in bounded memory |
+| 14F Cardinality estimation and cost model | Selectivity for equality, ranges, conjunctions (independence assumption, documented); cost of scan, index scan (covering and non-covering, using the measured pool-miss cost), sort, aggregate and join; join order for up to ~6 tables by dynamic programming, greedy beyond | 14E | Planner picks the measured-faster plan on a benchmark suite of at least 20 queries with known best plans; no query regresses more than 10% against the rule planner on the existing `idxbench` workloads |
+| 14G Pushdown and index selection | Predicate pushdown into scans and below joins; projection pushdown so covering scans apply under joins and aggregates; composite index selection by the cost model (prefix length, covering, order) | 14D, 14F | `EXPLAIN` shows pushed predicates; covering scans chosen under joins when they cover; differential suite passes |
+| 14H `EXPLAIN` improvements | Estimated rows and cost per operator; chosen versus rejected access paths; `EXPLAIN ANALYZE` with actual rows, time and memory per operator | 14F | Output documented and stable enough for tests; `EXPLAIN ANALYZE` overhead under 5% on a 32-row range |
+| 14I Memory-bounded execution, phase two | Optional spill of sort runs and hash partitions to temporary files under a byte budget, with cleanup on error and on cancellation | 14B–14D | Sort and hash join of a result 10× the budget complete; temporary files removed after success, error, cancellation and process restart |
+
+`LIMIT`/`OFFSET` already exist; Phase 14 keeps their semantics and applies them after `ORDER BY`.
+
+## 4. Correctness testing
+
+- SQLite differential: extend the generator with `ORDER BY`, aggregates, `GROUP BY`/`HAVING`,
+  `DISTINCT` and joins; compare ordered results exactly and unordered ones as multisets.
+- Reference-model tests for each operator over random inputs, including NULLs, duplicates,
+  empty inputs and budget boundaries.
+- Plan-independence tests: the same query forced through every legal plan returns the same rows.
+- Snapshot tests: long-running joins and aggregates see one snapshot while writers commit.
+- Fuzzing: new targets for the parser and binder extensions and for operator trees.
+- Crash matrix: statistics and any spill files across WAL, journal and tree cuts.
+
+## 5. Performance benchmarks
+
+- `sqlbench`/`idxbench` regressions (must stay within ±5%).
+- New `joinbench` and `aggbench` with matched SQLite 3.55.0 counterparts: 2-table PK/FK join,
+  3-table star join, `GROUP BY` on an indexed and a non-indexed column, top-k with and without
+  an index, `COUNT(*)` over 1M rows.
+- Planner benchmark: a fixed query suite with known best plans, scored by chosen-plan latency.
+- Memory: peak heap per operator against the budget; spill throughput.
+
+## 6. Out of scope for Phase 14
+
+Window functions, subqueries beyond what join rewriting covers, `UNION`/`INTERSECT`, views,
+parallel query execution, adaptive re-optimization, storage format changes, and any change to
+the commit protocol.
