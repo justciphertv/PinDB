@@ -241,13 +241,25 @@ impl BTree {
             return Err(Error::LimitExceeded.into());
         }
         let mut records: Vec<_> = leaf.area.iter().collect();
-        let append = leaf.link.is_none() && slot == records.len();
+        let hint = if previous.is_some() {
+            Split::Balanced
+        } else if slot == records.len() {
+            // Past the leaf's last key: the right edge of the tree, or the end of a run whose
+            // successors live in the next leaf.
+            Split::Append
+        } else if run_end(&records, slot, key) {
+            // The new key ends a run of related keys (in the shared tree, a table or index
+            // appended to in key order with other namespaces after it). Keep the run's page full.
+            Split::RunEnd(slot + 1)
+        } else {
+            Split::Balanced
+        };
         if previous.is_some() {
             records[slot] = &record;
         } else {
             records.insert(slot, &record);
         }
-        let mut split = self.split(store, page, &leaf, &records, entries, append)?;
+        let mut split = self.split(store, page, &leaf, &records, entries, hint)?;
         while let Some((separator, right)) = split {
             let (page, parent) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
             let mut parent = store.own(page, parent);
@@ -267,7 +279,7 @@ impl BTree {
                 Err(Error::PageFull) => {
                     let mut records: Vec<_> = parent.area.iter().collect();
                     records.insert(slot, &record);
-                    split = self.split(store, page, &parent, &records, entries, false)?;
+                    split = self.split(store, page, &parent, &records, entries, Split::Balanced)?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -535,9 +547,9 @@ impl BTree {
         node: &Node,
         records: &[&[u8]],
         entries: u32,
-        append: bool,
+        hint: Split,
     ) -> PagerResult<S::Pager, Option<(Vec<u8>, PageRef)>> {
-        let middle = split_point(records, !node.is_leaf(), append)?;
+        let middle = split_point(records, !node.is_leaf(), hint)?;
         let (left_records, right_records) = records.split_at(middle);
         let (separator, right_link, right_records) = if node.is_leaf() {
             (
@@ -1626,10 +1638,39 @@ fn read_child<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
     Ok(child)
 }
 
+/// How a full leaf should split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Split {
+    /// The fullness of both halves is balanced.
+    Balanced,
+    /// An insert past the last key of the tree: pack the left leaf to about 90%.
+    Append,
+    /// An insert that ends a run of related keys: split right after it (this record index), or
+    /// right before it when that does not fit, if the left leaf stays at least 7/8 full.
+    RunEnd(usize),
+}
+
+/// Whether inserting `key` at `slot` of `records` (before the insert) ends a run: it shares a
+/// longer prefix with the key before it than with the key after it. Sequential keys followed by
+/// another namespace match; random keys match about half the time, but [`Split::RunEnd`] then
+/// only applies when the insert is in the last eighth of the leaf.
+fn run_end(records: &[&[u8]], slot: usize, key: &[u8]) -> bool {
+    let shared = |a: &[u8], b: &[u8]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    match (slot.checked_sub(1).map(|p| records[p]), records.get(slot)) {
+        (Some(before), Some(after)) => {
+            shared(record_key(before), key) > shared(key, record_key(after))
+        }
+        _ => false,
+    }
+}
+
 /// Picks a split that fits both pages. Appends on the right edge can
 /// pack the left leaf to about 90%, with a balanced fallback when the record
-/// sizes leave no split near that fill. Interior nodes promote the middle record.
-fn split_point(records: &[&[u8]], interior: bool, append: bool) -> Result<usize> {
+/// sizes leave no split near that fill. A run end splits right after the inserted record, or
+/// right before it, when the left leaf stays at least 7/8 full. Interior nodes promote the
+/// middle record.
+fn split_point(records: &[&[u8]], interior: bool, hint: Split) -> Result<usize> {
+    let append = hint == Split::Append;
     let cost = |record: &&[u8]| record.len() + SLOT_SIZE;
     let total: usize = records.iter().map(cost).sum();
     let mut left = 0;
@@ -1645,6 +1686,14 @@ fn split_point(records: &[&[u8]], interior: bool, append: bool) -> Result<usize>
             && (!interior || middle + 1 < records.len());
         if feasible {
             if append && append_fill.contains(&left) {
+                dense = Some(middle);
+            }
+            // A run end splits right after the inserted record if that fits, otherwise right
+            // before it; later inserts of the run then go to the right page.
+            if let Split::RunEnd(after) = hint
+                && (middle == after || middle + 1 == after)
+                && left >= NODE_CAPACITY * 7 / 8
+            {
                 dense = Some(middle);
             }
             if best.is_none_or(|(_, larger)| left.max(right) < larger) {
@@ -1926,6 +1975,39 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn runs_inside_the_tree_pack_leaves_like_appends_at_the_right_edge() {
+        // In the shared tree a table or index appended in key order is followed by other
+        // namespaces, so its inserts never land past the tree's last key. They must still pack
+        // leaves densely instead of splitting them in half.
+        let leaves = |sentinel: bool, keys: &mut dyn Iterator<Item = u64>| {
+            let mut pager = MemoryPager::new(2048).unwrap();
+            let tree = BTree::create(&mut pager).unwrap();
+            if sentinel {
+                tree.insert(&mut pager, &[0xff; 9], b"x").unwrap();
+            }
+            let mut count = 0;
+            for key in keys {
+                tree.insert(&mut pager, &key.to_be_bytes(), &[7u8; 40])
+                    .unwrap();
+                count += 1;
+            }
+            let stats = tree.validate(&pager).unwrap();
+            assert_eq!(stats.entries, count + usize::from(sentinel));
+            stats.leaf_pages
+        };
+        let n = 12_000u64;
+        let edge = leaves(false, &mut (0..n));
+        let middle = leaves(true, &mut (0..n));
+        let random = leaves(
+            true,
+            &mut (0..n).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 8),
+        );
+        assert!(middle <= edge + edge / 8, "middle {middle} vs edge {edge}");
+        // Random inserts still split near the middle, leaving pages about 70% full.
+        assert!(random > middle, "random {random} vs middle {middle}");
     }
 
     #[test]
@@ -2619,5 +2701,85 @@ mod tests {
         assert!(matches!(tree.get(&pager, b"x"), Err(Error::Corruption(_))));
         assert!(matches!(tree.validate(&pager), Err(Error::Corruption(_))));
         assert!(tree.range(&pager, Unbounded, Unbounded).is_err());
+    }
+}
+
+#[cfg(test)]
+mod miss_cost {
+    use super::*;
+    use std::time::Instant;
+
+    /// Splits the cost of loading one committed node: file read with checksum and header checks,
+    /// then slotted-area validation, then node record validation. Timing only; run with
+    /// `cargo test --release -p pincore --lib miss_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing harness, not a correctness test"]
+    fn miss_cost_breakdown() {
+        use crate::file_pages::tests::TempFile;
+        let temp = TempFile::new();
+        let (tree, mut pager) = BTree::create_file(&temp.path, 4096).unwrap();
+        for index in 0..60_000u32 {
+            let key = format!(
+                "u{index:08}@x.test-{:08}",
+                index.wrapping_mul(2_654_435_761)
+            );
+            tree.insert(&mut pager, key.as_bytes(), &index.to_be_bytes())
+                .unwrap();
+        }
+        let root = read_node(&pager, tree.root).unwrap();
+        assert!(!root.is_leaf());
+        let mut pages = vec![root.leftmost().unwrap()];
+        for slot in 0..root.area.len() {
+            pages.push(child_ref(root.record(slot)).unwrap());
+        }
+        let payloads: Vec<Vec<u8>> = pages
+            .iter()
+            .map(|&page| pager.read_with(page, |p| Ok(p.to_vec())).unwrap())
+            .collect();
+        let records: usize = payloads
+            .iter()
+            .map(|p| Node::decode(p).unwrap().area.len())
+            .sum();
+        let rounds = 200;
+        let n = (pages.len() * rounds) as f64;
+        let time = |f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            for _ in 0..rounds {
+                f();
+            }
+            t.elapsed().as_nanos() as f64 / n
+        };
+        let read = time(&mut || {
+            for &page in &pages {
+                std::hint::black_box(pager.read_with(page, |p| Ok(p.len())).unwrap());
+            }
+        });
+        let slotted = time(&mut || {
+            for p in &payloads {
+                std::hint::black_box(SlottedPage::decode(&p[NODE_HEADER_SIZE..]).unwrap());
+            }
+        });
+        let node = time(&mut || {
+            for p in &payloads {
+                std::hint::black_box(Node::decode(p).unwrap());
+            }
+        });
+        let full = time(&mut || {
+            for &page in &pages {
+                std::hint::black_box(read_node(&pager, page).unwrap());
+            }
+        });
+        let image = [0u8; crate::format::PAGE_SIZE];
+        let crc = time(&mut || {
+            for _ in 0..pages.len() {
+                std::hint::black_box(crate::format::crc32c(std::hint::black_box(&image)));
+            }
+        });
+        eprintln!(
+            "pages={} records_per_page={:.0} ns/page: read+crc+header={read:.0} crc_only={crc:.0} \
+             slotted_decode={slotted:.0} node_decode(incl slotted)={node:.0} read_node={full:.0}",
+            pages.len(),
+            records as f64 / pages.len() as f64
+        );
     }
 }
