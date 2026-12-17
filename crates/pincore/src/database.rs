@@ -362,6 +362,7 @@ impl Database {
             id,
             writes: BTreeMap::new(),
             checked: BTreeSet::new(),
+            checked_only: 0,
             ranges: Vec::new(),
             bytes: 0,
             undo: Vec::new(),
@@ -767,6 +768,9 @@ pub struct WriteTransaction {
     id: u64,
     writes: Writes,
     checked: BTreeSet<Vec<u8>>,
+    /// Keys in `checked` that are not also in `writes`. Maintained by every overlay change
+    /// so the distinct-key limit costs O(1) per mutation instead of a scan of `checked`.
+    checked_only: usize,
     ranges: Vec<CheckedRange>,
     bytes: usize,
     /// Overlay changes made while a savepoint is open, oldest first; empty otherwise. Rolling
@@ -807,6 +811,12 @@ impl WriteTransaction {
 
     /// Distinct keys held by the overlay or a commit-time check, each counted once.
     fn key_count(&self) -> usize {
+        self.writes.len() + self.ranges.len() + self.checked_only
+    }
+
+    /// Recomputes `key_count` from scratch; test oracle for the maintained counter.
+    #[cfg(test)]
+    fn recount(&self) -> usize {
         self.writes.len()
             + self.ranges.len()
             + self
@@ -814,6 +824,35 @@ impl WriteTransaction {
                 .iter()
                 .filter(|key| !self.writes.contains_key(key.as_slice()))
                 .count()
+    }
+
+    fn insert_write(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
+        let added = !self.writes.contains_key(&key);
+        if added && self.checked.contains(&key) {
+            self.checked_only -= 1;
+        }
+        self.writes.insert(key, value)
+    }
+
+    fn remove_write(&mut self, key: &[u8]) {
+        if self.writes.remove(key).is_some() && self.checked.contains(key) {
+            self.checked_only += 1;
+        }
+    }
+
+    fn insert_checked(&mut self, key: Vec<u8>) -> bool {
+        let only = !self.writes.contains_key(&key);
+        let inserted = self.checked.insert(key);
+        if inserted && only {
+            self.checked_only += 1;
+        }
+        inserted
+    }
+
+    fn remove_checked(&mut self, key: &[u8]) {
+        if self.checked.remove(key) && !self.writes.contains_key(key) {
+            self.checked_only -= 1;
+        }
     }
 
     /// Stages a write. Keys reserved by the relational layer are refused with
@@ -872,9 +911,9 @@ impl WriteTransaction {
         }
         let key = key.to_vec();
         if self.savepoints == 0 {
-            self.writes.insert(key, value.map(<[u8]>::to_vec));
+            self.insert_write(key, value.map(<[u8]>::to_vec));
         } else {
-            let prior = self.writes.insert(key.clone(), value.map(<[u8]>::to_vec));
+            let prior = self.insert_write(key.clone(), value.map(<[u8]>::to_vec));
             self.undo.push(Undo::Write(key, prior));
         }
         self.bytes = bytes;
@@ -919,15 +958,19 @@ impl WriteTransaction {
             return Err(DatabaseError::WriteLimit);
         }
         if self.savepoints == 0 {
-            self.writes.extend(writes);
-            self.checked.extend(check);
+            for (key, value) in writes {
+                self.insert_write(key, value);
+            }
+            if let Some(key) = check {
+                self.insert_checked(key);
+            }
         } else {
             for (key, value) in writes {
-                let prior = self.writes.insert(key.clone(), value);
+                let prior = self.insert_write(key.clone(), value);
                 self.undo.push(Undo::Write(key, prior));
             }
             if let Some(key) = check
-                && self.checked.insert(key.clone())
+                && self.insert_checked(key.clone())
             {
                 self.undo.push(Undo::Checked(key));
             }
@@ -954,7 +997,7 @@ impl WriteTransaction {
         if self.savepoints > 0 {
             self.undo.push(Undo::Checked(key.clone()));
         }
-        self.checked.insert(key);
+        self.insert_checked(key);
         self.bytes = bytes;
         Ok(())
     }
@@ -1079,16 +1122,18 @@ impl WriteTransaction {
 
     /// Closes the innermost savepoint, undoing every change made since `mark`.
     fn undo_savepoint(&mut self, mark: Mark) {
-        for entry in self.undo.drain(mark.undo..).rev() {
+        // Newest first. Popping keeps the log borrow short so each undo can use the helpers.
+        while self.undo.len() > mark.undo {
+            let entry = self.undo.pop().expect("undo entry above the mark");
             match entry {
                 Undo::Write(key, Some(prior)) => {
-                    self.writes.insert(key, prior);
+                    self.insert_write(key, prior);
                 }
                 Undo::Write(key, None) => {
-                    self.writes.remove(&key);
+                    self.remove_write(&key);
                 }
                 Undo::Checked(key) => {
-                    self.checked.remove(&key);
+                    self.remove_checked(&key);
                 }
             }
         }

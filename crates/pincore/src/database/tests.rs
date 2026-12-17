@@ -1310,6 +1310,8 @@ fn savepoint_walk(tx: &mut WriteTransaction, seed: &mut u64, depth: usize) {
                 upper.push(0xff);
                 tx.check_range(lower, upper).unwrap();
             }
+            // Check keys that may also be written, so the overlap accounting is exercised.
+            7 => tx.check_key(vec![b'k', (next(seed) % 24) as u8]).unwrap(),
             _ if depth < 4 => {
                 let before = overlay_state(tx);
                 let mut save = tx.savepoint();
@@ -1322,10 +1324,16 @@ fn savepoint_walk(tx: &mut WriteTransaction, seed: &mut u64, depth: usize) {
                     drop(save);
                     assert!(overlay_state(tx) == before, "rollback restores the overlay");
                 }
+                assert_eq!(tx.key_count(), tx.recount(), "after savepoint close");
                 return;
             }
             _ => {}
         }
+        assert_eq!(
+            tx.key_count(),
+            tx.recount(),
+            "maintained distinct-key count"
+        );
     }
 }
 
