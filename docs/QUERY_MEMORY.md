@@ -56,6 +56,33 @@ beyond the meter, and UPDATE/DELETE target lists the unused tail of their outer 
 undoes it and the transaction stays usable. Row visits do not use this budget: they hold one
 row at a time under their own `max_row_bytes`.
 
+## Result columns (Phase 13.5, `62e6aa8`)
+
+`QueryResult::Select { columns, .. }` is `Arc<[ResultColumn]>` instead of `Vec<ResultColumn>`.
+A prepared statement builds its column list once and every execution shares it, so an
+execution no longer clones each column name (width + 1 allocations per query). An unprepared
+`execute` builds a fresh `Arc` per call, so its allocations are unchanged.
+
+This is a public field type change (source-breaking for some callers):
+
+| Caller code | Status |
+|---|---|
+| `columns.len()`, `columns[i]`, `columns.iter()`, `&columns[..]` | Unchanged: `Arc<[T]>` dereferences to `[T]` |
+| Passing `&columns` where `&[ResultColumn]` is expected | Write `&*columns` or `&columns[..]` |
+| Needing an owned, mutable `Vec<ResultColumn>` (`push`, `sort`, by-value `into_iter`) | Call `columns.to_vec()`; it copies the names once |
+| Comparing with a `Vec<ResultColumn>` | Compare slices: `*columns == *expected` |
+| Building a `QueryResult::Select` in tests | `columns: vec![..].into()` |
+
+`ResultColumn` and `Rows` are unchanged. The shared list holds only names and types, never row
+values, and is immutable, so sharing it across results and threads exposes nothing from one
+execution to another. A result keeps the `Arc` alive after its prepared statement is dropped;
+the list is freed when the last holder goes.
+
+Inside row visits (`visit_prepared`, `visit_prepared_ref`), a primary-key point lookup now lends
+the stored row to the callback instead of copying it: streamed point reads fell from 20.3 to
+1.0 allocations per query. There is no API change; borrowed values were already scoped to the
+callback.
+
 ## Result layout (Phase 12G)
 
 `QueryResult::Select { rows }` is a [`Rows`] value instead of `Vec<Vec<Value>>`. Rows are packed

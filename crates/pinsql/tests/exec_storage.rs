@@ -1814,3 +1814,91 @@ fn wide_projections_match_stored_rows() {
         }
     }
 }
+
+/// Result columns are shared with the prepared statement (`Arc<[ResultColumn]>`): executions
+/// reuse one list, a result outlives its statement, a schema change produces a new list
+/// without touching results already returned, and concurrent sessions each get correct rows.
+#[test]
+fn shared_result_columns_are_reused_outlive_statements_and_stay_correct_concurrently() {
+    use std::sync::Arc;
+
+    let scratch = Scratch::new("shared-columns");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a TEXT, b BIGINT NULL)",
+    );
+    for id in 0..64i64 {
+        s.execute(
+            "INSERT INTO t (id, a, b) VALUES ($1, $2, $3)",
+            &[
+                Value::Int64(id),
+                Value::Text(format!("a{id}")),
+                Value::Int64(id * 3),
+            ],
+        )
+        .unwrap();
+    }
+    let select = |s: &mut Session<'_>, stmt: &mut pinsql::PreparedStatement, id: i64| {
+        let QueryResult::Select { columns, rows } =
+            s.execute_prepared(stmt, &[Value::Int64(id)]).unwrap()
+        else {
+            panic!("rows expected");
+        };
+        (columns, rows)
+    };
+    let mut stmt = s.prepare("SELECT a, b FROM t WHERE id = $1").unwrap();
+    let (first, rows1) = select(&mut s, &mut stmt, 5);
+    let (second, rows2) = select(&mut s, &mut stmt, 6);
+    assert!(Arc::ptr_eq(&first, &second), "executions share one column list");
+    assert_eq!(rows1, vec![vec![Value::Text("a5".into()), Value::Int64(15)]]);
+    assert_eq!(rows2, vec![vec![Value::Text("a6".into()), Value::Int64(18)]]);
+
+    // A schema change rebinds the statement to a new list; old results keep theirs.
+    run(&mut s, "CREATE INDEX t_b ON t (b)");
+    let (third, _) = select(&mut s, &mut stmt, 7);
+    assert_eq!(third.len(), 2);
+    drop(stmt);
+    assert_eq!(first.len(), 2, "result columns outlive the statement");
+    assert_eq!(Arc::strong_count(&first), 2, "only the two results hold the old list");
+    drop(second);
+    assert_eq!(Arc::strong_count(&first), 1);
+
+    // Concurrent sessions, each reusing its own prepared statement, while a writer updates.
+    std::thread::scope(|scope| {
+        for worker in 0..4i64 {
+            let db = &db;
+            scope.spawn(move || {
+                let mut s = Session::new(db);
+                let mut stmt = s.prepare("SELECT id, a FROM t WHERE id = $1").unwrap();
+                let mut list = None;
+                for round in 0..200i64 {
+                    let id = (worker * 17 + round) % 64;
+                    let QueryResult::Select { columns, rows } =
+                        s.execute_prepared(&mut stmt, &[Value::Int64(id)]).unwrap()
+                    else {
+                        panic!("rows expected");
+                    };
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0][0], Value::Int64(id));
+                    assert_eq!(rows[0][1], Value::Text(format!("a{id}")));
+                    if let Some(previous) = &list {
+                        assert!(Arc::ptr_eq(previous, &columns));
+                    }
+                    list = Some(columns);
+                }
+            });
+        }
+        scope.spawn(|| {
+            let mut w = Session::new(&db);
+            for round in 0..100i64 {
+                w.execute(
+                    "UPDATE t SET b = $1 WHERE id = $2",
+                    &[Value::Int64(round), Value::Int64(round % 64)],
+                )
+                .unwrap();
+            }
+        });
+    });
+}
