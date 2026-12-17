@@ -271,7 +271,9 @@ impl FilePageStore {
         // names its own offset, so a reader's cursor movement can never redirect a write.
         #[cfg(any(unix, windows))]
         if !self.direct {
-            return self.state.write_image(&mut Positioned(&self.file), id, image);
+            return self
+                .state
+                .write_image(&mut Positioned(&self.file), id, image);
         }
         let file = &self.file;
         self.state.write_image(

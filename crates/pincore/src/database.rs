@@ -1248,12 +1248,12 @@ fn coordinate(
                             let _ = reply.send(outcome);
                         }
                     }
-                    Err(error) if group.len() == 1 => {
+                    Err(NotPersisted(error)) if group.len() == 1 => {
                         let request = group.pop().expect("single request");
                         release_snapshot(request.snapshot, sample.as_mut());
                         let _ = request.reply.send(Err(error));
                     }
-                    Err(_) => {
+                    Err(NotPersisted(_)) => {
                         // The failed attempt did not append WAL. Resolve each
                         // accepted request independently in admission order.
                         if let Some(sample) = &mut sample {
@@ -1267,6 +1267,7 @@ fn coordinate(
                                 history_limit,
                                 None,
                             )
+                            .map_err(|NotPersisted(error)| error)
                             .and_then(|mut result| result.pop().expect("single outcome"));
                             release_snapshot(request.snapshot, sample.as_mut());
                             let _ = request.reply.send(outcome);
@@ -1393,18 +1394,62 @@ fn select_requests(read: &ReadState, group: &[WriteRequest]) -> Result<Vec<usize
 
 type Outcomes = Vec<Result<CommitReceipt, DatabaseError>>;
 
+/// A group failure proven to have occurred before any WAL append for the group, so no
+/// member can be durable. Only this type lets the coordinator retry group members.
+/// Failures after persistence begins are never returned as `Err`; they become per-request
+/// `Storage` or `OutcomeUnknown` outcomes inside `Ok`.
+struct NotPersisted(DatabaseError);
+
+/// Selection and staging finished without touching the WAL.
+enum Prepared<'a> {
+    /// Nothing to persist: every request conflicted or no request wrote a key.
+    Done(Outcomes),
+    Persist(Box<PreparedGroup<'a>>),
+}
+
+struct PreparedGroup<'a> {
+    selected: Vec<usize>,
+    sequences: Vec<Option<u64>>,
+    outcomes: Outcomes,
+    wal: crate::wal_file::PreparedWalGroup,
+    stage: crate::file_pager::PreparedStage,
+    end: u64,
+    reservation: HistoryReservation<'a>,
+    before: Vec<(PageId, RetainedNode)>,
+    keys: Vec<Arc<[u8]>>,
+    charge: usize,
+}
+
 fn commit_group(
     tree: &mut WalTree,
     read: &ReadState,
     group: &[WriteRequest],
     limit: usize,
     mut sample: Option<&mut CommitGroupSample>,
-) -> Result<Outcomes, DatabaseError> {
+) -> Result<Outcomes, NotPersisted> {
     let mut clock = sample.as_ref().map(|_| Instant::now());
+    let prepared =
+        prepare_commit(tree, read, group, limit, &mut sample, &mut clock).map_err(NotPersisted)?;
+    Ok(match prepared {
+        Prepared::Done(outcomes) => outcomes,
+        // Infallible at the group level by construction: there is no `?` past this point.
+        Prepared::Persist(prepared) => persist_commit(tree, read, group, *prepared, sample, clock),
+    })
+}
+
+/// Everything before the WAL append. Any error here leaves every request unpersisted.
+fn prepare_commit<'a>(
+    tree: &mut WalTree,
+    read: &'a ReadState,
+    group: &[WriteRequest],
+    limit: usize,
+    sample: &mut Option<&mut CommitGroupSample>,
+    clock: &mut Option<Instant>,
+) -> Result<Prepared<'a>, DatabaseError> {
     let selected = select_requests(read, group)?;
     let mut outcomes: Outcomes = group.iter().map(|_| Err(DatabaseError::Conflict)).collect();
     if selected.is_empty() {
-        return Ok(outcomes);
+        return Ok(Prepared::Done(outcomes));
     }
     let borrowed: Vec<Vec<_>> = selected
         .iter()
@@ -1429,8 +1474,8 @@ fn commit_group(
         .collect();
     let mut sequences = Vec::with_capacity(selected.len());
     let (wal, stage, _) = tree.prepare_shared_group(&batches, |seq| sequences.push(seq))?;
-    if let Some(sample) = &mut sample {
-        sample.persistence.staging = lap(&mut clock);
+    if let Some(sample) = sample {
+        sample.persistence.staging = lap(clock);
     }
     let Some(end) = wal.last_sequence() else {
         for &index in &selected {
@@ -1439,7 +1484,7 @@ fn commit_group(
                 commit_sequence: None,
             });
         }
-        return Ok(outcomes);
+        return Ok(Prepared::Done(outcomes));
     };
 
     // Reserve space before allocating any historical images. This upper bound
@@ -1459,9 +1504,9 @@ fn commit_group(
         });
     let worst_case =
         key_charge.and_then(|keys| page_count.checked_mul(PAGE_CHARGE)?.checked_add(keys));
-    let mut reservation = HistoryReservation::new(read, worst_case, limit, group.len())?;
-    if let Some(sample) = &mut sample {
-        sample.history_reservation = lap(&mut clock);
+    let reservation = HistoryReservation::new(read, worst_case, limit, group.len())?;
+    if let Some(sample) = sample {
+        sample.history_reservation = lap(clock);
     }
 
     let mut before = Vec::new();
@@ -1489,7 +1534,42 @@ fn commit_group(
             }
         }
     }
+    Ok(Prepared::Persist(Box::new(PreparedGroup {
+        selected,
+        sequences,
+        outcomes,
+        wal,
+        stage,
+        end,
+        reservation,
+        before,
+        keys,
+        charge,
+    })))
+}
 
+/// The WAL append, journal advance and publication. Returns one outcome per request and
+/// never a group-level error, so no caller can mistake a persisted group for a retryable one.
+fn persist_commit(
+    tree: &mut WalTree,
+    read: &ReadState,
+    group: &[WriteRequest],
+    prepared: PreparedGroup<'_>,
+    mut sample: Option<&mut CommitGroupSample>,
+    mut clock: Option<Instant>,
+) -> Outcomes {
+    let PreparedGroup {
+        selected,
+        sequences,
+        mut outcomes,
+        wal,
+        stage,
+        end,
+        mut reservation,
+        before,
+        keys,
+        charge,
+    } = prepared;
     let mut io = WalCommitPhaseTimings::default();
     if let Some(sample) = &mut sample {
         sample.history_capture = lap(&mut clock);
@@ -1583,7 +1663,7 @@ fn commit_group(
             }
         }
     }
-    Ok(outcomes)
+    outcomes
 }
 
 fn lap(clock: &mut Option<Instant>) -> Duration {

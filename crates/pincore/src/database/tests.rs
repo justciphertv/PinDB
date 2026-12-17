@@ -407,6 +407,56 @@ fn durable_publication_failure_is_unknown_and_recovers_without_versions() {
     );
 }
 
+/// A group whose publication fails after its WAL append must report every member as
+/// unknown and never re-run any of them; recovery decides what is durable.
+#[test]
+fn post_wal_group_failure_reports_every_member_unknown_without_retry() {
+    use std::time::Duration;
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = Database::create(&main.path, &wal.path, 256, start, config).unwrap();
+    let (stopped, resume) = stop_before_publication(&db);
+    let mut first = db.begin_write().unwrap();
+    first.put(b"first", b"1").unwrap();
+    let first = submit(&db, first);
+    stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let mut a = db.begin_write().unwrap();
+    let mut b = db.begin_write().unwrap();
+    a.put(b"a", b"in group").unwrap();
+    b.put(b"b", b"in group").unwrap();
+    let a = submit(&db, a);
+    let b = submit(&db, b);
+    *db.shared.read.publication_hook.lock().unwrap() = Some(PublicationHook {
+        before: Box::new(|| true),
+    });
+    resume.send(()).unwrap();
+    first
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let a = a.recv_timeout(Duration::from_secs(10)).unwrap();
+    let b = b.recv_timeout(Duration::from_secs(10)).unwrap();
+    for outcome in [&a, &b] {
+        assert!(
+            matches!(
+                outcome,
+                Err(DatabaseError::OutcomeUnknown(_) | DatabaseError::Closed)
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert!(matches!(a, Err(DatabaseError::OutcomeUnknown(_))));
+    assert!(matches!(db.begin_read(), Err(DatabaseError::Closed)));
+    db.shutdown().unwrap();
+
+    let reopened = Database::open(&main.path, &wal.path, 256, start, config).unwrap();
+    let now = reopened.begin_read().unwrap();
+    assert_eq!(now.get(b"first").unwrap().unwrap(), b"1");
+    // The WAL append completed, so recovery restores the unknown member exactly once.
+    assert_eq!(now.get(b"a").unwrap().unwrap(), b"in group");
+}
+
 #[test]
 fn oversized_reservation_pauses_only_new_snapshots_without_external_pins() {
     use std::time::Duration;
