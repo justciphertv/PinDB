@@ -22,11 +22,17 @@ const WRITE_PAGE: usize = 512;
 /// tuple is unbounded on its side, as in `pincore`.
 pub(crate) trait Store {
     /// The row with the full primary key `key`, if it exists.
-    fn get(
+    /// Visits the row with primary key `key`, if any, borrowed for the callback.
+    ///
+    /// The callback is a trait object on purpose: passing the executor's row closure here as a
+    /// second generic call site changed how it was inlined into the range loop, and narrow
+    /// streamed ranges ran 8-14% slower (Phase 13.5 Stage 4B).
+    fn visit_point(
         &mut self,
         table: &BoundTableRef,
-        key: &[Value],
-    ) -> pincore::relational::Result<Option<Vec<Value>>>;
+        key: &[ValueRef<'_>],
+        visit: &mut dyn FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()>;
 
     /// Visits a range in primary-key order until the consumer stops or runs out of rows.
     fn visit_range(
@@ -219,13 +225,18 @@ pub(crate) fn primary_key(table: &BoundTableRef, row: &[Value]) -> Vec<Value> {
 }
 
 impl Store for RelationalRead {
-    fn get(
+    fn visit_point(
         &mut self,
         table: &BoundTableRef,
-        key: &[Value],
-    ) -> pincore::relational::Result<Option<Vec<Value>>> {
+        key: &[ValueRef<'_>],
+        visit: &mut dyn FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let handle = self.open_table(&table.schema, &table.name)?;
-        handle.get(&refs(key))
+        if let Some(step) = handle.with_row(key, |row| Ok(visit(ScanRow::Borrowed(row))))? {
+            // One row at most: whether it asked to stop changes nothing.
+            let _ = step?;
+        }
+        Ok(())
     }
 
     fn visit_range(
@@ -294,13 +305,18 @@ impl Store for RelationalRead {
 }
 
 impl Store for RelationalWrite<'_> {
-    fn get(
+    fn visit_point(
         &mut self,
         table: &BoundTableRef,
-        key: &[Value],
-    ) -> pincore::relational::Result<Option<Vec<Value>>> {
+        key: &[ValueRef<'_>],
+        visit: &mut dyn FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let handle = self.open_table(&table.schema, &table.name)?;
-        handle.get(&refs(key))
+        if let Some(step) = handle.with_row(key, |row| Ok(visit(ScanRow::Borrowed(row))))? {
+            // One row at most: whether it asked to stop changes nothing.
+            let _ = step?;
+        }
+        Ok(())
     }
 
     fn visit_range(

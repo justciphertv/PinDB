@@ -9,6 +9,7 @@
 use std::cmp::Ordering;
 use std::mem::size_of;
 use std::ops::{Bound, ControlFlow};
+use std::sync::Arc;
 
 use pincore::relational::{RelationalWrite, Value, ValueRef};
 
@@ -30,7 +31,7 @@ const EMPTY: &[Value] = &[];
 pub(crate) fn select<S: Store + ?Sized>(
     store: &mut S,
     root: &PlanNode,
-    columns: &[ResultColumn],
+    columns: &Arc<[ResultColumn]>,
     params: &[Value],
     limits: &Limits,
 ) -> Result<QueryResult> {
@@ -44,7 +45,7 @@ pub(crate) fn select<S: Store + ?Sized>(
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(QueryResult::Select {
-        columns: columns.to_vec(),
+        columns: Arc::clone(columns),
         rows,
     })
 }
@@ -84,7 +85,7 @@ fn result_limit() -> Error {
 pub(crate) fn write(
     tx: &mut RelationalWrite<'_>,
     root: &PlanNode,
-    columns: &[ResultColumn],
+    columns: &Arc<[ResultColumn]>,
     params: &[Value],
     limits: &Limits,
 ) -> Result<QueryResult> {
@@ -323,10 +324,9 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
 ) -> Result<()> {
     match access {
         AccessPath::PointLookup { key } => {
-            if let Some(key) = key_values(key, params)?
-                && let Some(row) = store.get(table, key.as_slice())?
-            {
-                let _ = visit(ScanRow::Owned(row))?;
+            if let Some(key) = key_values(key, params)? {
+                let refs = key.refs();
+                store.visit_point(table, refs.as_slice(), &mut |row| visit(row))?;
             }
         }
         AccessPath::PrefixRange { prefix } => {

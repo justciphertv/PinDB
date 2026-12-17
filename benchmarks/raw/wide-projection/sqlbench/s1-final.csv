@@ -1,0 +1,23 @@
+# sqlbench (PinSQL Phase 11.9)
+# commit=unknown
+# os=windows arch=x86_64
+# work_dir=C:\Users\ciphe\AppData\Local\Temp\pindb-sb drive=C:
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=3 read_ops=10000 update_ops=20
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,664.8,600,1100
+range_read,raw_autocommit,100000,10000,1621.7,1500,2200
+point_read,raw_read_txn,100000,10000,485.4,500,800
+range_read,raw_read_txn,100000,10000,1463.2,1400,2200
+update_one,raw_autocommit,100000,20,1481800.0,1426500,1890300
+point_read,relational_typed,100000,10000,1241.7,1200,1700
+range_read,relational_typed,100000,10000,8511.2,8400,11100
+update_one,relational_typed,100000,20,1487255.0,1422100,1968000
+point_read,sql_unprepared,100000,10000,5383.9,5300,7600
+range_read,sql_unprepared,100000,10000,15143.5,14800,20000
+update_one,sql_unprepared,100000,20,1413885.0,1322100,2071200
+point_read,sql_prepared,100000,10000,1385.3,1300,2100
+range_read,sql_prepared,100000,10000,9474.3,8600,24200
+range_read,sql_visit,100000,10000,8160.8,8000,11000
+range_read,sql_visit_ref,100000,10000,5656.9,5500,7500
+update_one,sql_prepared,100000,20,1435145.0,1357600,2190800

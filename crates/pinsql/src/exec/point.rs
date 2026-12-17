@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+use std::sync::Arc;
+
 use pincore::relational::{Error as StorageError, RelationalRead, Value};
 
 use crate::binder::{BoundExprKind, SqlType};
@@ -81,7 +83,7 @@ pub(super) fn select(
     // The row's own vector becomes the result's value run: no second allocation.
     let rows = row.map_or_else(|| Rows::new(columns.len()), Rows::single);
     Ok(Some(QueryResult::Select {
-        columns: statement.result_columns().to_vec(),
+        columns: Arc::clone(statement.shared_columns()),
         rows,
     }))
 }

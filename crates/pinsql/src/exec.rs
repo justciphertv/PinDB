@@ -27,6 +27,7 @@ mod stream;
 mod tests;
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use pincore::relational::{RelationalDatabase, RelationalWrite, Value, ValueRef};
 
@@ -45,7 +46,9 @@ pub enum QueryResult {
     /// A `SELECT`: its output columns and its rows, in primary-key order. The rows are stored
     /// contiguously; see [`Rows`].
     Select {
-        columns: Vec<ResultColumn>,
+        /// Shared with the prepared statement that produced the result: one allocation per
+        /// statement, not per execution. It reads as a slice (`columns[0].name`, `.len()`).
+        columns: Arc<[ResultColumn]>,
         rows: Rows,
     },
     /// An `INSERT`, `UPDATE` or `DELETE`: the number of rows written, removed or matched.
@@ -112,7 +115,7 @@ impl<'db> Session<'db> {
             return run::select(
                 &mut read,
                 &statement.plan().root,
-                statement.result_columns(),
+                statement.shared_columns(),
                 params,
                 &self.limits,
             );
@@ -148,7 +151,7 @@ impl<'db> Session<'db> {
             stmt.validated_plan(&mut *tx)?;
             stmt.check_parameters(params)?;
             let root = &stmt.plan().root;
-            let columns = stmt.result_columns();
+            let columns = stmt.shared_columns();
             return if select {
                 run::select(&mut *tx, root, columns, params, &limits)
             } else {
@@ -168,7 +171,7 @@ impl<'db> Session<'db> {
             return run::select(
                 &mut read,
                 &stmt.plan().root,
-                stmt.result_columns(),
+                stmt.shared_columns(),
                 params,
                 &limits,
             );
@@ -179,7 +182,7 @@ impl<'db> Session<'db> {
         let result = run::write(
             &mut tx,
             &stmt.plan().root,
-            stmt.result_columns(),
+            stmt.shared_columns(),
             params,
             &limits,
         )?;
@@ -214,7 +217,7 @@ impl<'db> Session<'db> {
                 .map_err(|_| Error::new(ErrorKind::LimitExceeded, "EXPLAIN output too large"))?;
         }
         Ok(QueryResult::Select {
-            columns: stmt.result_columns().to_vec(),
+            columns: Arc::clone(stmt.shared_columns()),
             rows,
         })
     }

@@ -15,6 +15,8 @@ mod params;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use crate::ast::ParsedStatement;
 use crate::binder::{
     BoundStatement, BoundStatementKind, BoundTableRef, Catalog, ParameterSlot, SchemaStamp,
@@ -55,7 +57,7 @@ pub struct PreparedStatement {
     plan: LogicalPlan,
     guards: Vec<TableGuard>,
     parameter_nullable: Vec<bool>,
-    result_columns: Vec<ResultColumn>,
+    result_columns: Arc<[ResultColumn]>,
     invalidated: bool,
     database_identity: Option<[u8; 16]>,
 }
@@ -82,7 +84,7 @@ pub(crate) fn prepare_parsed(
         plan: compiled.plan,
         guards: compiled.guards,
         parameter_nullable: compiled.parameter_nullable,
-        result_columns: compiled.result_columns,
+        result_columns: compiled.result_columns.into(),
         invalidated: false,
         database_identity: catalog.database_identity(),
     })
@@ -103,6 +105,12 @@ impl PreparedStatement {
 
     /// The output columns of a `SELECT`, in output order. Empty for other statements.
     pub fn result_columns(&self) -> &[ResultColumn] {
+        &self.result_columns
+    }
+
+    /// The result columns as one shared allocation, so each execution hands its
+    /// [`QueryResult::Select`](crate::QueryResult::Select) a reference instead of a copy.
+    pub(crate) fn shared_columns(&self) -> &Arc<[ResultColumn]> {
         &self.result_columns
     }
 
@@ -167,7 +175,7 @@ impl PreparedStatement {
                 "parameter types changed; prepare the statement again",
             ));
         }
-        if compiled.result_columns != self.result_columns {
+        if compiled.result_columns[..] != self.result_columns[..] {
             return Err(Error::new(
                 ErrorKind::SchemaChanged,
                 "result columns changed; prepare the statement again",
@@ -176,7 +184,7 @@ impl PreparedStatement {
         self.plan = compiled.plan;
         self.guards = compiled.guards;
         self.parameter_nullable = compiled.parameter_nullable;
-        self.result_columns = compiled.result_columns;
+        self.result_columns = compiled.result_columns.into();
         self.invalidated = false;
         Ok(Revalidation::Rebound)
     }

@@ -1689,3 +1689,128 @@ fn repeated_unprepared_binds_follow_schema_changes() {
     drop(session);
     db.shutdown().unwrap();
 }
+
+/// Projections wider than the small stack buffer (17-64 columns: the wide stack buffer) and
+/// wider than both (spilled to the heap) return the same values as the stored row, through point
+/// and range access, owned and borrowed, in a snapshot and inside an open transaction.
+#[test]
+fn wide_projections_match_stored_rows() {
+    let scratch = Scratch::new("wide-projection");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    let columns: Vec<String> = (1..32)
+        .map(|i| match i % 3 {
+            0 => format!("c{i} TEXT"),
+            1 => format!("c{i} BIGINT NULL"),
+            _ => format!("c{i} BLOB"),
+        })
+        .collect();
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE w (id BIGINT PRIMARY KEY, {})",
+            columns.join(", ")
+        ),
+    );
+    let value = |id: i64, i: usize| match i % 3 {
+        0 => Value::Text(format!("t{id}-{i}")),
+        1 if (id + i as i64) % 2 == 0 => Value::Null,
+        1 => Value::Int64(id * 100 + i as i64),
+        _ => Value::Blob(vec![id as u8, i as u8]),
+    };
+    let row = |id: i64| -> Vec<Value> {
+        std::iter::once(Value::Int64(id))
+            .chain((1..32).map(|i| value(id, i)))
+            .collect()
+    };
+    let insert = |s: &mut Session<'_>, id: i64| {
+        let names: Vec<String> = (1..32).map(|i| format!("c{i}")).collect();
+        let marks: Vec<String> = (1..=32).map(|i| format!("${i}")).collect();
+        s.execute(
+            &format!(
+                "INSERT INTO w (id, {}) VALUES ({})",
+                names.join(", "),
+                marks.join(", ")
+            ),
+            &row(id),
+        )
+        .unwrap();
+    };
+    for id in 0..20 {
+        insert(&mut s, id);
+    }
+    for width in [1usize, 16, 17, 32, 64, 65, 80] {
+        let picks: Vec<usize> = (0..width).map(|i| (i * 7) % 32).collect();
+        let list = picks
+            .iter()
+            .map(|&c| {
+                if c == 0 {
+                    "id".to_owned()
+                } else {
+                    format!("c{c}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let expect =
+            |id: i64| -> Vec<Value> { picks.iter().map(|&c| row(id)[c].clone()).collect() };
+        for in_tx in [false, true] {
+            if in_tx {
+                run(&mut s, "BEGIN");
+                insert(&mut s, 100);
+            }
+            let ids: Vec<i64> = if in_tx { vec![3, 100] } else { vec![3] };
+            for &id in &ids {
+                let mut point = s
+                    .prepare(&format!("SELECT {list} FROM w WHERE id = $1"))
+                    .unwrap();
+                let QueryResult::Select { columns, rows } =
+                    s.execute_prepared(&mut point, &[Value::Int64(id)]).unwrap()
+                else {
+                    panic!("rows expected");
+                };
+                assert_eq!(columns.len(), width);
+                assert_eq!(rows, vec![expect(id)], "width {width} owned point {id}");
+                let mut seen = Vec::new();
+                s.visit_prepared_ref(&mut point, &[Value::Int64(id)], 1 << 20, |_, values| {
+                    seen.push(
+                        values
+                            .iter()
+                            .map(|v| ValueRef::to_owned(*v))
+                            .collect::<Vec<Value>>(),
+                    );
+                    std::ops::ControlFlow::Continue(())
+                })
+                .unwrap();
+                assert_eq!(seen, vec![expect(id)], "width {width} borrowed point {id}");
+            }
+            let mut missing = s
+                .prepare(&format!("SELECT {list} FROM w WHERE id = $1"))
+                .unwrap();
+            let QueryResult::Select { rows, .. } = s
+                .execute_prepared(&mut missing, &[Value::Int64(55)])
+                .unwrap()
+            else {
+                panic!("rows expected");
+            };
+            assert!(rows.is_empty());
+            let mut range = s
+                .prepare(&format!("SELECT {list} FROM w WHERE id >= $1 AND id < $2"))
+                .unwrap();
+            let QueryResult::Select { rows, .. } = s
+                .execute_prepared(&mut range, &[Value::Int64(5), Value::Int64(9)])
+                .unwrap()
+            else {
+                panic!("rows expected");
+            };
+            assert_eq!(
+                rows,
+                (5..9).map(expect).collect::<Vec<_>>(),
+                "width {width} range"
+            );
+            if in_tx {
+                run(&mut s, "ROLLBACK");
+            }
+        }
+    }
+}
