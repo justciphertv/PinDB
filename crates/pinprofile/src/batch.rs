@@ -46,7 +46,7 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
             .to_vec(),
     };
     println!(
-        "layout,keys,commits,commit_us,staging_us,wal_append_us,wal_sync_us,journal_us,publication_us,wal_bytes_per_commit,base_reads,check_reads,checks_skipped,staged_reads,in_place"
+        "layout,keys,commits,commit_us,staging_us,wal_append_us,wal_sync_us,journal_us,publication_us,wal_bytes_per_commit,base_reads,check_reads,checks_skipped,staged_reads,in_place,node_copies,node_moves"
     );
     for layout in layouts.iter().map(String::as_str) {
         for &k in &batches {
@@ -119,7 +119,7 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
             };
             let per = |n: u64| n as f64 / commits as f64;
             println!(
-                "{layout},{k},{commits},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.1},{:.1},{:.1},{:.1},{:.1}",
+                "{layout},{k},{commits},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}",
                 total / commits as f64 * 1e6,
                 mean(&|g| Some(g.persistence.staging)),
                 mean(&|g| g.persistence.wal_append),
@@ -132,6 +132,8 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                 per(counters.checks_skipped),
                 per(counters.staged_reads),
                 per(counters.encoded_in_place),
+                per(counters.node_copies),
+                per(counters.node_moves),
             );
             db.shutdown()?;
         }
@@ -146,5 +148,7 @@ fn delta(before: StagingCounters, after: StagingCounters) -> StagingCounters {
         check_reads: after.check_reads - before.check_reads,
         checks_skipped: after.checks_skipped - before.checks_skipped,
         encoded_in_place: after.encoded_in_place - before.encoded_in_place,
+        node_copies: after.node_copies - before.node_copies,
+        node_moves: after.node_moves - before.node_moves,
     }
 }

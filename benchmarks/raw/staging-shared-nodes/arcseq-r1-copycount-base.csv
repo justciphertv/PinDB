@@ -1,0 +1,2 @@
+layout,keys,commits,commit_us,staging_us,wal_append_us,wal_sync_us,journal_us,publication_us,wal_bytes_per_commit,base_reads,check_reads,checks_skipped,staged_reads,in_place,node_copies,node_moves
+sequential,2000,20,7999,4193,1290,1159,785,556,239512,0.0,0.0,3.0,41.4,26.2,5958.6,0.0

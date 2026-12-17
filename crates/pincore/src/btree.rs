@@ -31,6 +31,7 @@ use crate::{
     format::MAX_PAYLOAD_SIZE,
     pager::{MemoryPager, PageRef, TreePager},
     slotted::{self, SLOT_SIZE, SlottedPage},
+    write_back::STAGE_COUNTERS,
 };
 
 /// Largest accepted key, in bytes.
@@ -198,7 +199,7 @@ impl BTree {
             return Err(Error::LimitExceeded.into());
         }
         let mut path = self.descend(store, Some(key))?;
-        let (page, mut leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
+        let (page, leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let (slot, previous) = match leaf.search(key) {
             Ok(slot) => {
                 let old_value = leaf_value(leaf.record(slot));
@@ -210,16 +211,16 @@ impl BTree {
             Err(slot) => (slot, None),
         };
         let record = leaf_record(key, value);
-        let root = path.first().map_or(&leaf, |(_, root)| root);
+        let root = path.first().map_or(&*leaf, |(_, root)| &**root);
         let entries = self
             .entry_count(store, root)?
             .checked_add(u32::from(previous.is_none()))
             .ok_or(Error::LimitExceeded)?;
-        let root_count_changed = path.first_mut().is_some_and(|(_, root)| {
-            let changed = root.root_entries != entries;
-            root.root_entries = entries;
-            changed
-        });
+        let root_count_changed = path
+            .first()
+            .is_some_and(|(_, root)| root.root_entries != entries);
+        // From here the leaf is rewritten (in place or by a split), so take it to modify.
+        let mut leaf = store.own(page, leaf);
         let stored = if previous.is_some() {
             leaf.area.update(slot, &record)
         } else {
@@ -228,7 +229,7 @@ impl BTree {
         match stored {
             Ok(()) => {
                 store.put(page, leaf)?;
-                self.write_root_count(store, &mut path, root_count_changed)?;
+                self.write_root_count(store, &mut path, root_count_changed, entries)?;
                 return Ok(previous);
             }
             Err(Error::PageFull) => {}
@@ -248,7 +249,11 @@ impl BTree {
         }
         let mut split = self.split(store, page, &leaf, &records, entries, append)?;
         while let Some((separator, right)) = split {
-            let (page, mut parent) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
+            let (page, parent) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
+            let mut parent = store.own(page, parent);
+            if page == self.root {
+                parent.root_entries = entries;
+            }
             let slot = parent
                 .search(&separator)
                 .err()
@@ -267,19 +272,22 @@ impl BTree {
                 Err(error) => return Err(error.into()),
             }
         }
-        self.write_root_count(store, &mut path, root_count_changed)?;
+        self.write_root_count(store, &mut path, root_count_changed, entries)?;
         Ok(previous)
     }
 
     fn write_root_count<S: NodeStore>(
         self,
         store: &mut S,
-        path: &mut Vec<(PageRef, Node)>,
+        path: &mut Vec<(PageRef, Arc<Node>)>,
         changed: bool,
+        entries: u32,
     ) -> PagerResult<S::Pager, ()> {
         // If the split reached the root, its new count was already stored.
         if changed && !path.is_empty() {
-            let (_, root) = path.swap_remove(0);
+            let (page, root) = path.swap_remove(0);
+            let mut root = store.own(page, root);
+            root.root_entries = entries;
             store.put(self.root, root)?;
         }
         Ok(())
@@ -313,11 +321,11 @@ impl BTree {
         key: &[u8],
     ) -> PagerResult<S::Pager, Option<Vec<u8>>> {
         let mut path = self.descend(store, Some(key))?;
-        let (page, mut leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
+        let (page, leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let Ok(slot) = leaf.search(key) else {
             return Ok(None);
         };
-        let root = path.first().map_or(&leaf, |(_, root)| root);
+        let root = path.first().map_or(&*leaf, |(_, root)| &**root);
         let entries = self
             .entry_count(store, root)?
             .checked_sub(1)
@@ -325,6 +333,7 @@ impl BTree {
                 "root count is below the leaf record count",
             ))?;
         let previous = leaf_value(leaf.record(slot)).to_vec();
+        let mut leaf = store.own(page, leaf);
         leaf.area.delete(slot)?;
 
         let mut edits = DeleteEdits::default();
@@ -347,7 +356,13 @@ impl BTree {
                     root.root_entries = entries;
                 }
             } else {
-                let mut root = store.node(self.root)?;
+                // Take the root from the path when merging left it there, so a buffered root
+                // has no second reference and is not copied.
+                let root = match path.first() {
+                    Some((page, _)) if *page == self.root => path.swap_remove(0).1,
+                    _ => store.node(self.root)?,
+                };
+                let mut root = store.own(self.root, root);
                 root.root_entries = entries;
                 edits.writes.push((self.root, root));
             }
@@ -487,7 +502,7 @@ impl BTree {
         self,
         store: &S,
         key: Option<&[u8]>,
-    ) -> PagerResult<S::Pager, Vec<(PageRef, Node)>> {
+    ) -> PagerResult<S::Pager, Vec<(PageRef, Arc<Node>)>> {
         let mut page = self.root;
         let mut node = store.node(page)?;
         let mut path = Vec::new();
@@ -1319,8 +1334,17 @@ impl Node {
 pub(crate) trait NodeStore {
     type Pager: TreePager;
 
-    /// An owned copy of a page's node.
-    fn node(&self, page: PageRef) -> PagerResult<Self::Pager, Node>;
+    /// A page's node, shared: reading never copies it.
+    fn node(&self, page: PageRef) -> PagerResult<Self::Pager, Arc<Node>>;
+    /// Takes `node`, just read from `page`, for modification. A store that holds the only
+    /// other reference (a node it buffered as changed) releases it, so the caller owns the
+    /// node without a copy; a node also held elsewhere (a cached committed node) is copied,
+    /// leaving the shared one unchanged. The caller must store the result back to `page`
+    /// (or free the page), or fail the whole batch.
+    fn own(&mut self, page: PageRef, node: Arc<Node>) -> Node {
+        let _ = page;
+        own_node(node)
+    }
     fn put(&mut self, page: PageRef, node: Node) -> PagerResult<Self::Pager, ()>;
     fn allocate(&mut self, node: Node) -> PagerResult<Self::Pager, PageRef>;
     fn free(&mut self, page: PageRef) -> PagerResult<Self::Pager, ()>;
@@ -1329,14 +1353,33 @@ pub(crate) trait NodeStore {
     fn settle(&mut self) -> PagerResult<Self::Pager, &Self::Pager>;
 }
 
+/// Takes a shared node for modification: moved out when this is the only reference, copied
+/// otherwise. Counted for staging profiles.
+pub(crate) fn own_node(node: Arc<Node>) -> Node {
+    match Arc::try_unwrap(node) {
+        Ok(node) => {
+            STAGE_COUNTERS
+                .node_moves
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            node
+        }
+        Err(shared) => {
+            STAGE_COUNTERS
+                .node_copies
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            Node::clone(&shared)
+        }
+    }
+}
+
 /// Unbuffered node access straight through a pager.
 pub(crate) struct Direct<'pager, P>(pub(crate) &'pager mut P);
 
 impl<P: TreePager> NodeStore for Direct<'_, P> {
     type Pager = P;
 
-    fn node(&self, page: PageRef) -> PagerResult<P, Node> {
-        read_node(self.0, page)
+    fn node(&self, page: PageRef) -> PagerResult<P, Arc<Node>> {
+        read_node(self.0, page).map(Arc::new)
     }
 
     fn put(&mut self, page: PageRef, node: Node) -> PagerResult<P, ()> {
@@ -1385,15 +1428,18 @@ impl DeleteEdits {
 /// before either change can be published.
 fn plan_merge<S: NodeStore>(
     store: &S,
-    path: &mut Vec<(PageRef, Node)>,
+    path: &mut Vec<(PageRef, Arc<Node>)>,
     key: &[u8],
     page: PageRef,
     node: &Node,
     edits: &mut DeleteEdits,
 ) -> PagerResult<S::Pager, bool> {
-    let Some((parent_page, mut parent)) = path.pop() else {
+    let Some((parent_page, parent)) = path.pop() else {
         return Ok(false);
     };
+    // Merges are rare; a parent still buffered as changed is copied here and replaced when
+    // the edits are applied.
+    let mut parent = own_node(parent);
     let index = parent.child_index(key);
     let separators = [
         Some(index).filter(|&slot| slot < parent.area.len()),
@@ -1417,9 +1463,9 @@ fn plan_merge<S: NodeStore>(
             return Err(Error::Corruption("entry count on non-root node").into());
         }
         let (left, right) = if is_left {
-            (node, &sibling)
+            (node, &*sibling)
         } else {
-            (&sibling, node)
+            (&*sibling, node)
         };
         let Some(merged) = merge_nodes(
             left,
@@ -1430,8 +1476,14 @@ fn plan_merge<S: NodeStore>(
         else {
             if !node.is_leaf()
                 && node.area.is_empty()
-                && let Some((borrower, donor)) =
-                    borrow_child(node, sibling, is_left, &mut parent, separator, right_page)?
+                && let Some((borrower, donor)) = borrow_child(
+                    node,
+                    own_node(sibling),
+                    is_left,
+                    &mut parent,
+                    separator,
+                    right_page,
+                )?
             {
                 edits.writes.extend([
                     (parent_page, parent),

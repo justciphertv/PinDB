@@ -29,7 +29,7 @@ use std::{
 use pindb_types::PageId;
 
 use crate::{
-    btree::{Node, NodeStore, read_node},
+    btree::{Node, NodeStore, own_node, read_node},
     pager::{PageRef, TreePager},
 };
 
@@ -161,6 +161,8 @@ pub(crate) struct StageCounters {
     pub(crate) check_reads: AtomicU64,
     pub(crate) checks_skipped: AtomicU64,
     pub(crate) encoded_in_place: AtomicU64,
+    pub(crate) node_copies: AtomicU64,
+    pub(crate) node_moves: AtomicU64,
 }
 
 pub(crate) static STAGE_COUNTERS: StageCounters = StageCounters {
@@ -169,6 +171,8 @@ pub(crate) static STAGE_COUNTERS: StageCounters = StageCounters {
     check_reads: AtomicU64::new(0),
     checks_skipped: AtomicU64::new(0),
     encoded_in_place: AtomicU64::new(0),
+    node_copies: AtomicU64::new(0),
+    node_moves: AtomicU64::new(0),
 };
 
 /// A snapshot of the staging counters, cumulative since process start (profiling only).
@@ -184,6 +188,10 @@ pub struct StagingCounters {
     pub checks_skipped: u64,
     /// Staged images rewritten in their own buffer rather than a new one.
     pub encoded_in_place: u64,
+    /// Full copies of a decoded node (an 8 KiB page area each) made during staging.
+    pub node_copies: u64,
+    /// Decoded nodes taken for modification without a copy.
+    pub node_moves: u64,
 }
 
 /// The current staging counters (profiling only).
@@ -195,6 +203,8 @@ pub fn staging_counters() -> StagingCounters {
         check_reads: c.check_reads.load(Ordering::Relaxed),
         checks_skipped: c.checks_skipped.load(Ordering::Relaxed),
         encoded_in_place: c.encoded_in_place.load(Ordering::Relaxed),
+        node_copies: c.node_copies.load(Ordering::Relaxed),
+        node_moves: c.node_moves.load(Ordering::Relaxed),
     }
 }
 
@@ -212,7 +222,7 @@ const VALIDATED_LIMIT: usize = if cfg!(test) { 5 } else { 8 * FLUSH_PAGES };
 pub(crate) struct NodeBuffer<'pager, P: StagedView> {
     inner: &'pager mut P,
     /// Keyed by page identity and generation, so a reallocated slot never sees a stale node.
-    dirty: BTreeMap<(u64, u64), (PageRef, Node)>,
+    dirty: BTreeMap<(u64, u64), (PageRef, Arc<Node>)>,
     /// Committed references this batch read and validated (or took from the staging cache),
     /// so rewriting them need not check committed state again.
     validated: RefCell<BTreeSet<(u64, u64)>>,
@@ -267,7 +277,7 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
         while let Some((key, (page, node))) = self.dirty.pop_first() {
             let checked = self.validated.borrow().contains(&key);
             self.inner.write_node(page, &node, checked)?;
-            self.inner.record_node(page, Arc::new(node));
+            self.inner.record_node(page, node);
             self.stats.encoded += 1;
         }
         Ok(())
@@ -288,10 +298,10 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
 impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
     type Pager = P;
 
-    fn node(&self, page: PageRef) -> PagerResult<P, Node> {
+    fn node(&self, page: PageRef) -> PagerResult<P, Arc<Node>> {
         if let Some((_, node)) = self.dirty.get(&key(page)) {
             self.reused.set(self.reused.get() + 1);
-            return Ok(node.clone());
+            return Ok(Arc::clone(node));
         }
         // A staged page (written by an earlier batch of the group, or flushed early by this
         // one) is newer than any committed node: read it from the stage, and never cache it.
@@ -302,15 +312,15 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
         if let Some(node) = cache.and_then(|cache| cache.get(page)) {
             self.cached.set(self.cached.get() + 1);
             self.note_validated(page);
-            return Ok((*node).clone());
+            return Ok(node);
         }
-        let node = read_node(self.inner, page)?;
+        let node = Arc::new(read_node(self.inner, page)?);
         self.decoded.set(self.decoded.get() + 1);
         if let Some(cache) = cache {
             // Only a committed page is admitted, so only then is the reference known to
             // match committed state. A staged page's rewrite is checked against the stage.
             self.note_validated(page);
-            cache.admit(page, Arc::new(node.clone()));
+            cache.admit(page, Arc::clone(&node));
         }
         Ok(node)
     }
@@ -320,8 +330,23 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
         if self.dirty.len() >= FLUSH_PAGES && !self.dirty.contains_key(&key(page)) {
             self.flush()?;
         }
-        self.dirty.insert(key(page), (page, node));
+        self.dirty.insert(key(page), (page, Arc::new(node)));
         Ok(())
+    }
+
+    fn own(&mut self, page: PageRef, node: Arc<Node>) -> Node {
+        // A node this batch changed is held only here and by the caller: drop the buffered
+        // reference so the caller takes it without a copy. The caller stores it back (or
+        // frees the page), or the batch fails and this buffer is discarded with the stage.
+        let key = key(page);
+        if self
+            .dirty
+            .get(&key)
+            .is_some_and(|(_, held)| Arc::ptr_eq(held, &node))
+        {
+            self.dirty.remove(&key);
+        }
+        own_node(node)
     }
 
     fn allocate(&mut self, node: Node) -> PagerResult<P, PageRef> {
