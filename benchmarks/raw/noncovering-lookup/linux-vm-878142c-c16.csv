@@ -1,0 +1,13 @@
+# plan by_email: Text("Project [id, score]") | Text("  Scan public.items UniqueIndex by_email [email: 'x']")
+# plan by_score: Text("Project [id, note]") | Text("  Scan public.items Index by_score [] score>=1 score<2")
+# lookup rows=100000 cache_mib=16 ops=10000 trials=3 capacity_pages=2017 resident=1982 leaf_loads=405506 internal_loads=7913
+stage,ns_per_op,p50_ns,allocs_per_op,alloc_bytes_per_op,pool_hits_per_op,pool_misses_per_op
+begin,407.6,400,0.00,0.0,3.00,0.00
+pk_row,2847.6,1659,2.91,3543.6,4.68,0.32
+idx_seek,2226.3,1450,7.59,2337.6,4.84,0.16
+idx_entry,2174.1,1649,7.12,1700.0,4.89,0.11
+idx_row,6191.2,6620,13.05,9219.1,6.25,0.75
+sql_pk,3519.1,2361,7.77,3832.8,6.69,0.31
+sql_unique,7312.2,7480,15.27,9571.2,8.24,0.77
+sql_unique_owned,7783.7,7680,20.09,9742.6,8.26,0.75
+sql_range_nc,78556.1,77171,101.31,119327.3,60.85,10.31

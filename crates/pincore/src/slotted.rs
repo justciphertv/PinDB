@@ -65,31 +65,42 @@ impl SlottedPage {
         if heap_start < directory_end || heap_start > bytes.len() {
             return Err(Error::Corruption("invalid record heap start"));
         }
-        let mut extents = Vec::with_capacity(page.len());
+        // Each live record as `offset << 16 | length`: both fit 16 bits because the area does,
+        // so sorting one `u32` orders by offset. One allocation; no per-gap list.
+        let mut extents: Vec<u32> = Vec::with_capacity(page.len());
+        let mut sorted = true;
         for slot in 0..page.len() {
             let (offset, length) = page.slot(slot);
             if offset < heap_start || offset + length > bytes.len() {
                 return Err(Error::Corruption("record out of bounds"));
             }
             if length > 0 {
-                extents.push((offset, length));
+                let extent = (offset as u32) << 16 | length as u32;
+                sorted &= extents.last().is_none_or(|&last| last <= extent);
+                extents.push(extent);
             }
         }
-        extents.sort_unstable();
+        if !sorted {
+            extents.sort_unstable();
+        }
+        let split = |extent: u32| ((extent >> 16) as usize, (extent & 0xffff) as usize);
         let mut covered_to = heap_start;
-        let mut unused = vec![(directory_end, heap_start)];
-        for (offset, length) in extents {
+        for &extent in &extents {
+            let (offset, length) = split(extent);
             if offset < covered_to {
                 return Err(Error::Corruption("overlapping records"));
             }
-            unused.push((covered_to, offset));
             covered_to = offset + length;
         }
-        unused.push((covered_to, bytes.len()));
-        if !unused
-            .into_iter()
-            .all(|(start, end)| all_zero(&bytes[start..end]))
-        {
+        // Free space: between the directory and the heap, between records, and after the last.
+        let mut zero = all_zero(&bytes[directory_end..heap_start]);
+        let mut covered_to = heap_start;
+        for &extent in &extents {
+            let (offset, length) = split(extent);
+            zero &= all_zero(&bytes[covered_to..offset]);
+            covered_to = offset + length;
+        }
+        if !(zero && all_zero(&bytes[covered_to..])) {
             return Err(Error::Corruption("nonzero slotted free space"));
         }
         Ok(page)
