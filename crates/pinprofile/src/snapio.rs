@@ -214,7 +214,10 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
             if checkpoint_each {
                 let t0 = Instant::now();
                 db.checkpoint()?;
-                println!("# checkpoint {mix} {n} ms={:.1}", t0.elapsed().as_secs_f64() * 1e3);
+                println!(
+                    "# checkpoint {mix} {n} ms={:.1}",
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
             }
         }
     }
