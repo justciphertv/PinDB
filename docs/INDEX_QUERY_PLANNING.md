@@ -30,8 +30,13 @@ An `Index` path whose equalities cover every column of a unique index reads at m
    type. `<>`, `OR`, `NOT`, `IS [NOT] NULL`, arithmetic, column-to-column comparisons and
    comparisons with NULL are never usable; they stay in the residual filter.
 3. The primary key and every ready secondary index each form a candidate: equalities on their
-   leading columns in order, then the first lower and first upper bound on the next column. A
-   candidate that consumes nothing is dropped.
+   leading columns in order, then one lower and one upper bound on the next column. A
+   candidate that consumes nothing is dropped. When every bound on a side is a literal, the
+   tightest is used (largest lower, smallest upper; on a tie the exclusive operator) and the
+   others are consumed, since the range implies them: `id > 10 AND id > 100` scans from 100.
+   If any bound on a side is a parameter, its value is unknown when planning, so the first
+   bound on that side is used and the rest stay in the residual filter. An empty range such as
+   `id >= 100 AND id < 50` is kept as a range and returns no rows.
 4. The best candidate wins. Candidates are compared on these properties in order, and the
    first difference decides:
    1. reads at most one row;

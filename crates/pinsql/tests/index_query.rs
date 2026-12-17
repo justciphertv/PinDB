@@ -313,8 +313,14 @@ fn b_value(rng: &mut Rng) -> String {
 
 /// One comparison on a random column, with a literal (sometimes NULL) of its type.
 fn comparison(rng: &mut Rng) -> String {
+    let column = rng.below(5);
+    comparison_on(rng, column)
+}
+
+/// A comparison on column number `column` (0 id, 1 a, 2 b, 3 c, 4 e).
+fn comparison_on(rng: &mut Rng, column: u64) -> String {
     let op = ["=", "=", "<", "<=", ">", ">="][rng.below(6) as usize];
-    let (column, value) = match rng.below(5) {
+    let (column, value) = match column {
         0 => ("id", rng.below(60).to_string()),
         1 => ("a", a_value(rng)),
         2 => ("b", b_value(rng)),
@@ -347,6 +353,13 @@ fn flip(op: &str) -> &str {
 /// A WHERE clause: a conjunction of comparisons, sometimes with a residual-only term.
 fn predicate(rng: &mut Rng) -> String {
     let mut terms: Vec<String> = (0..=rng.below(3)).map(|_| comparison(rng)).collect();
+    // Several bounds on one column exercise the planner's choice of the tightest bound.
+    if rng.below(3) == 0 {
+        let column = rng.below(5);
+        for _ in 0..=rng.below(2) {
+            terms.push(comparison_on(rng, column));
+        }
+    }
     match rng.below(6) {
         0 => terms.push("a IS NULL".to_owned()),
         1 => terms.push(format!("({} OR {})", comparison(rng), comparison(rng))),

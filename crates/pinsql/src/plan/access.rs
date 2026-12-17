@@ -11,12 +11,13 @@
 //!    column comparisons, comparisons with NULL, and mismatched or widened types.
 //! 3. Equalities on the primary key are consumed in key order while they match. If they cover
 //!    the whole key, the path is a `PointLookup`.
-//! 4. Otherwise, for the next key column, the first lower bound (`>`, `>=`) and first upper
-//!    bound (`<`, `<=`) are consumed. With no bound at all, the path is a `PrefixRange` when
+//! 4. Otherwise, for the next key column, one lower bound (`>`, `>=`) and one upper bound
+//!    (`<`, `<=`) are consumed: the tightest when every bound on that side is a literal (the
+//!    implied looser ones are consumed too), else the first (see [`bounds`]). With no bound at all, the path is a `PrefixRange` when
 //!    some prefix matched, else a `FullScan`. With a bound, the path is a `Range` whose tuples
 //!    are the matched prefix followed by the bound value.
 //! 5. Every ready secondary index is tried the same way over its own columns: equalities on
-//!    its leading columns in index order, then the first lower and upper bound on the next
+//!    its leading columns in index order, then a lower and upper bound as in rule 4 on the next
 //!    column (only when the equalities do not already cover every index column). An index
 //!    with neither is not a candidate.
 //! 6. The candidate that constrains the most is chosen, compared in this order, first
@@ -38,6 +39,8 @@
 //! it again. That is why `=` and range conjuncts are consumed only when their type matches the
 //! key column: `pincore` compares keys in the column's own encoding, and matching types make
 //! that equal to SQL comparison.
+
+use std::cmp::Ordering;
 
 use crate::ast::BinaryOp;
 use crate::binder::{BoundExpr, BoundExprKind, BoundIndex, BoundTableRef, SqlType};
@@ -211,18 +214,78 @@ fn equalities(
     prefix
 }
 
-/// The first unused lower and upper bound on `column`, marked used.
+/// The tightest unused lower and upper bound on `column`, marked used.
+///
+/// When every candidate bound on a side is a literal, the tightest one is chosen (largest
+/// lower, smallest upper; on a tie the exclusive operator) and the bounds it implies are
+/// consumed too, since the range already enforces them. If any candidate on a side is a
+/// parameter, its value is unknown at plan time, so the first candidate is used as before and
+/// the others stay in the residual filter. Either way the rows produced are the same.
 fn bounds(
     found: &[Option<Comparison>],
     used: &mut [bool],
     column: usize,
 ) -> (Option<usize>, Option<usize>) {
-    let lower = find(found, used, column, &[Cmp::Gt, Cmp::GtEq]);
-    let upper = find(found, used, column, &[Cmp::Lt, Cmp::LtEq]);
-    for index in lower.iter().chain(&upper) {
-        used[*index] = true;
-    }
+    let lower = tightest(
+        found,
+        used,
+        column,
+        &[Cmp::Gt, Cmp::GtEq],
+        Ordering::Greater,
+    );
+    let upper = tightest(found, used, column, &[Cmp::Lt, Cmp::LtEq], Ordering::Less);
     (lower, upper)
+}
+
+/// See [`bounds`]. `tighter` is the ordering of a value that narrows this side.
+fn tightest(
+    found: &[Option<Comparison>],
+    used: &mut [bool],
+    column: usize,
+    ops: &[Cmp],
+    tighter: Ordering,
+) -> Option<usize> {
+    let candidates: Vec<usize> = (0..found.len())
+        .filter(|&index| {
+            found[index].as_ref().is_some_and(|candidate| {
+                !used[index] && candidate.column == column && ops.contains(&candidate.op)
+            })
+        })
+        .collect();
+    let first = *candidates.first()?;
+    let literal = |index: usize| match &found[index].as_ref()?.value.kind {
+        BoundExprKind::Literal(value) => Some(value),
+        _ => None,
+    };
+    if candidates.iter().any(|&index| literal(index).is_none()) {
+        used[first] = true;
+        return Some(first);
+    }
+    let mut best = first;
+    for &index in &candidates[1..] {
+        let (Some(value), Some(current)) = (literal(index), literal(best)) else {
+            continue;
+        };
+        let narrows = match value.as_ref().compare(current.as_ref()) {
+            Ok(order) if order == tighter => true,
+            // Equal values: the exclusive operator excludes the bound itself.
+            Ok(Ordering::Equal) => !is_inclusive(found, index) && is_inclusive(found, best),
+            Ok(_) => false,
+            // Types are checked by `comparison`; never guess on a mismatch.
+            Err(_) => {
+                used[first] = true;
+                return Some(first);
+            }
+        };
+        if narrows {
+            best = index;
+        }
+    }
+    // The chosen bound implies every other literal bound on this side.
+    for &index in &candidates {
+        used[index] = true;
+    }
+    Some(best)
 }
 
 /// The primary-key candidate (rules 3 and 4), or `None` when it constrains nothing.

@@ -224,6 +224,73 @@ fn each_range_operator_on_a_single_key() {
 }
 
 #[test]
+fn several_literal_bounds_on_one_column_use_the_tightest() {
+    let cases = [
+        (
+            "id > 10 AND id > 100",
+            "Range lower>[id: 100] upper=unbounded",
+            None,
+        ),
+        (
+            "id > 100 AND id > 10",
+            "Range lower>[id: 100] upper=unbounded",
+            None,
+        ),
+        (
+            "id >= 10 AND id > 10",
+            "Range lower>[id: 10] upper=unbounded",
+            None,
+        ),
+        (
+            "id > 10 AND id >= 10",
+            "Range lower>[id: 10] upper=unbounded",
+            None,
+        ),
+        (
+            "id < 50 AND id <= 9",
+            "Range lower=unbounded upper<=[id: 9]",
+            None,
+        ),
+        (
+            "id <= 9 AND id < 9",
+            "Range lower=unbounded upper<[id: 9]",
+            None,
+        ),
+        (
+            "id >= 1 AND id > 5 AND id < 50 AND id <= 20",
+            "Range lower>[id: 5] upper<=[id: 20]",
+            None,
+        ),
+        // An empty range stays a range; the scan finds nothing.
+        (
+            "id >= 100 AND id < 50",
+            "Range lower>=[id: 100] upper<[id: 50]",
+            None,
+        ),
+        // A parameter's value is unknown when planning: the first bound is used and the other
+        // stays in the residual filter.
+        (
+            "id > $1 AND id > 100",
+            "Range lower>[id: $1] upper=unbounded",
+            Some("(id > 100)"),
+        ),
+    ];
+    let mut c = catalog();
+    for (predicate, access, residual) in cases {
+        let sql = format!("SELECT id FROM users WHERE {predicate}");
+        let expected = match residual {
+            None => lines(&["Project [id]", &format!("  Scan public.users {access}")]),
+            Some(filter) => lines(&[
+                "Project [id]",
+                &format!("  Filter {filter}"),
+                &format!("    Scan public.users {access}"),
+            ]),
+        };
+        assert_eq!(tree(&mut c, &sql), expected, "{sql}");
+    }
+}
+
+#[test]
 fn range_on_the_key_column_after_an_equality_prefix() {
     let mut c = catalog();
     assert_eq!(
@@ -255,8 +322,9 @@ fn range_on_the_key_column_after_an_equality_prefix() {
 }
 
 #[test]
-fn only_the_first_bound_on_a_column_is_used_and_the_rest_is_residual() {
+fn tightest_literal_bound_after_a_prefix_and_parameters_stay_residual() {
     let mut c = catalog();
+    // Both bounds are literals: the tighter one is the range and the other is implied.
     assert_eq!(
         tree(
             &mut c,
@@ -264,8 +332,19 @@ fn only_the_first_bound_on_a_column_is_used_and_the_rest_is_residual() {
         ),
         lines(&[
             "Project [tenant, day, seq, payload]",
+            "  Scan public.events Range lower>[tenant: 1, day: 3] upper<=[tenant: 1]",
+        ])
+    );
+    // A parameter bound cannot be compared at plan time: the first bound is the range.
+    assert_eq!(
+        tree(
+            &mut c,
+            "SELECT * FROM events WHERE tenant = 1 AND day > $1 AND day > 3"
+        ),
+        lines(&[
+            "Project [tenant, day, seq, payload]",
             "  Filter (day > 3)",
-            "    Scan public.events Range lower>[tenant: 1, day: 2] upper<=[tenant: 1]",
+            "    Scan public.events Range lower>[tenant: 1, day: $1] upper<=[tenant: 1]",
         ])
     );
 }
