@@ -465,6 +465,10 @@ mod tests {
         on_fresh_thread(|| {
             drop(full_rows(ON, 6));
             assert_eq!(chunk_cache::local_chunks(), chunk_cache::MAX_THREAD_CHUNKS);
+            assert_eq!(
+                chunk_cache::local_list_capacity(),
+                chunk_cache::MAX_THREAD_CHUNKS
+            );
             // Reused chunks are empty, full-capacity and give the same rows.
             let chunk = chunk_cache::acquire(ON).unwrap();
             assert!(chunk.is_empty());

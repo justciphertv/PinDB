@@ -155,7 +155,10 @@ pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
             if !reserve_process(policy.process_bytes) {
                 return;
             }
-            if local.chunks.try_reserve_exact(MAX_THREAD_CHUNKS).is_err() {
+            // `try_reserve_exact` takes additional slots, not a total. Asking for the
+            // remaining room keeps the list at MAX_THREAD_CHUNKS headers and allocates once.
+            let room = MAX_THREAD_CHUNKS - local.chunks.len();
+            if local.chunks.try_reserve_exact(room).is_err() {
                 RETAINED.fetch_sub(CHUNK_BYTES, Ordering::Relaxed);
                 return;
             }
@@ -190,6 +193,14 @@ pub fn trim_result_cache() {
 /// Bytes of chunk capacity currently retained by all threads' result caches.
 pub fn result_cache_retained_bytes() -> usize {
     RETAINED.load(Ordering::Relaxed)
+}
+
+/// Capacity of the calling thread's chunk list, in chunk headers.
+#[cfg(test)]
+pub(crate) fn local_list_capacity() -> usize {
+    LOCAL
+        .try_with(|local| local.try_borrow().map_or(0, |l| l.chunks.capacity()))
+        .unwrap_or(0)
 }
 
 /// Chunks the calling thread's cache holds.
