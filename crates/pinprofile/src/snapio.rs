@@ -36,6 +36,9 @@ use pincore::{
 use crate::fixture::{BenchResult, config, files, max_pages};
 
 const VALUE: usize = 400;
+// Hashed keys scatter every load commit across the tree; 1,000 keys per commit exceed the
+// 1,024-page WAL batch limit once the tree has ~1,000 leaves (LimitExceeded from 20k rows).
+const LOAD_BATCH: u64 = 100;
 
 fn key(id: u64) -> [u8; 8] {
     (id.wrapping_mul(0x9e37_79b9_7f4a_7c15)).to_be_bytes()
@@ -77,11 +80,11 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
     let mut id = 0;
     while id < rows {
         let mut tx = db.begin_write()?;
-        for r in id..(id + 1000).min(rows) {
+        for r in id..(id + LOAD_BATCH).min(rows) {
             tx.put(&key(r), &[7; VALUE])?;
         }
         tx.commit()?;
-        id += 1000;
+        id += LOAD_BATCH;
     }
     db.checkpoint()?;
     println!(

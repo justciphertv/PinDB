@@ -1,0 +1,5 @@
+mix,workers,reads_per_s,commits_per_s,read_p50_us,read_p99_us,commit_p50_us,commit_p99_us,gate_wait_p50_us,gate_wait_p99_us,gate_wait_max_us,unlocked_loads,load_retries,locked_loads,pool_misses
+write,1,0,419,0.0,0.0,2135,6550,0.1,0.3,1.0,0,0,0,0
+write,4,0,1016,0.0,0.0,3378,9428,0.0,0.1,0.2,0,0,0,0
+write,16,0,1774,0.0,0.0,7281,21501,0.1,0.2,0.5,0,0,0,0
+write,64,0,2212,0.0,0.0,26618,50685,0.1,0.4,0.5,0,0,0,0
