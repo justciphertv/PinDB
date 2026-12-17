@@ -4,7 +4,7 @@
 //! Profiling harness for PinDB. Not a benchmark of record: the counting allocator adds a few
 //! nanoseconds per allocation, so compare its numbers with each other, not with `sqlbench`.
 //!
-//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile batch`, `pinprofile commit`, `pinprofile workers`, `pinprofile snapio`, `pinprofile lookup` or `pinprofile projection`. The work directory must come from `PINBENCH_WORK_DIR`; each run
+//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile batch`, `pinprofile commit`, `pinprofile workers`, `pinprofile snapio`, `pinprofile lookup`, `pinprofile projection` or `pinprofile startup`. The work directory must come from `PINBENCH_WORK_DIR`; each run
 //! creates and removes its own subdirectory there.
 
 mod alloc;
@@ -20,6 +20,7 @@ mod projection;
 mod results;
 mod rows;
 mod snapio;
+mod startup;
 mod workers;
 
 use std::{
@@ -35,6 +36,10 @@ static GLOBAL: alloc::Counting = alloc::Counting;
 
 fn main() -> BenchResult<()> {
     let command = env::args().nth(1).unwrap_or_default();
+    if command == "startup-dirty" {
+        // Child of `startup`: works in the parent's directory and exits without cleanup.
+        return startup::dirty_child();
+    }
     let base = PathBuf::from(
         env::var_os("PINBENCH_WORK_DIR").ok_or("PINBENCH_WORK_DIR must name a directory")?,
     );
@@ -56,6 +61,7 @@ fn main() -> BenchResult<()> {
         "snapio" => snapio::run(&scratch),
         "lookup" => lookup::run(&scratch),
         "projection" => projection::run(&scratch),
+        "startup" => startup::run(&scratch),
         _ => Err(
             "usage: pinprofile rows|memory|frontend|results|barrier|batch|commit|workers".into(),
         ),

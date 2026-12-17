@@ -177,6 +177,29 @@ pub struct WalTree {
     wal: WalFile,
     journal: RecoveryJournal,
     standby: Option<File>,
+    open_timings: Option<WalTreeOpenTimings>,
+}
+
+/// Where the time of [`WalTree::open`] went, for startup profiling. Every phase runs on every
+/// open; the two whole-file passes (`page_scan` and `tree_validate`) grow with the tree file.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WalTreeOpenTimings {
+    /// Opening the tree file, checking its binding page, and reading the recovery journal.
+    pub files: Duration,
+    /// Locking the WAL files and validating every record of the active generation.
+    pub wal_inspect: Duration,
+    /// Syncing a recovered WAL tail and advancing the journal (or re-syncing its selection).
+    pub recovery_sync: Duration,
+    /// Rewriting the page images of batches after the last checkpoint, then syncing the tree.
+    pub replay: Duration,
+    /// Reading and checking every page slot to rebuild the free list.
+    pub page_scan: Duration,
+    /// Walking and validating the whole B+ tree, and checking no live page is unreachable.
+    pub tree_validate: Duration,
+    /// Page slots in the tree file after replay.
+    pub page_slots: u64,
+    /// WAL batches replayed.
+    pub replayed_batches: u64,
 }
 
 /// Identifies the committed revision captured by a read snapshot.
@@ -340,6 +363,7 @@ impl WalTree {
             wal,
             journal,
             standby,
+            open_timings: None,
         })
     }
 
@@ -378,6 +402,13 @@ impl WalTree {
         expected: WalStart,
         tail: TailPolicy,
     ) -> Result<Self, WalTreeError> {
+        let mut timings = WalTreeOpenTimings::default();
+        let mut mark = Instant::now();
+        let mut lap = |slot: &mut Duration| {
+            let now = Instant::now();
+            *slot = now - mark;
+            mark = now;
+        };
         let binding =
             encode_generation_header(expected, BINDING_MAGIC).map_err(WalFileError::from)?;
         let capacity = file_capacity(max_pages)?;
@@ -423,6 +454,7 @@ impl WalTree {
             (primary, None)
         };
 
+        lap(&mut timings.files);
         // Check the entire active generation before replay can overwrite any page.
         let mut extent = ReplayExtent {
             logical_slots: ROOT_ID.max(active.base_slots),
@@ -475,6 +507,7 @@ impl WalTree {
         // Only the opt-in scanner can return an incomplete tail. The checked
         // prefix, journal, and tree extent above establish the cut point.
         wal.trim_inspected_tail()?;
+        lap(&mut timings.wal_inspect);
 
         // A newer complete batch may have survived an ambiguous commit.
         // Secure its WAL bytes and journal position before replay can expose it.
@@ -487,17 +520,22 @@ impl WalTree {
             journal.sync_selected().map_err(WalTreeError::Journal)?;
         }
 
+        lap(&mut timings.recovery_sync);
         // Redo writes full images at fixed offsets. It can replace a torn
         // previous image without decoding it first.
         wal.visit_batches(active.start, |batch| {
+            timings.replayed_batches += 1;
             for frame in batch.frames() {
                 store.write_image(frame.id, frame.image)?;
             }
             Ok::<(), WalTreeError>(())
         })?;
         store.sync()?;
+        lap(&mut timings.replay);
+        timings.page_slots = store.page_count();
 
         let pager = FilePager::from_store(store, capacity)?;
+        lap(&mut timings.page_scan);
         let tree = BTree::open(PageRef::from_parts(
             PageId::new(ROOT_ID).unwrap(),
             PageGeneration::INITIAL,
@@ -509,6 +547,7 @@ impl WalTree {
             ))
             .into());
         }
+        lap(&mut timings.tree_validate);
         Ok(Self {
             tree,
             read_cache: NodeCache::new(tree.root()),
@@ -516,11 +555,17 @@ impl WalTree {
             wal,
             journal,
             standby,
+            open_timings: Some(timings),
         })
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, WalTreeError> {
         self.with_value(key, <[u8]>::to_vec)
+    }
+
+    /// Phase timings of the open that produced this tree; `None` for a newly created tree.
+    pub fn open_timings(&self) -> Option<WalTreeOpenTimings> {
+        self.open_timings
     }
 
     /// Calls `read` with a value pinned for the duration of the call.

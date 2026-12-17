@@ -17,7 +17,13 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+/* Build against the Windows SDK's winsqlite3 by default, or against a SQLite amalgamation with
+ * -DPINBENCH_SQLITE_AMALGAMATION -I<amalgamation dir> and sqlite3.c on the command line. */
+#ifdef PINBENCH_SQLITE_AMALGAMATION
+#include "sqlite3.h"
+#else
 #include <winsqlite/winsqlite3.h>
+#endif
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>

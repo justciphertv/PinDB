@@ -1,0 +1,44 @@
+# Deferred storage architecture roadmap (Phase 13.5 close-out)
+
+Status: research only. Nothing in this document is implemented, and none of it changes the
+persistent format, the WAL format, or the default two-flush commit protocol. It lists the
+storage-engine opportunities that Phases 12 to 13.5 measured but deliberately left for later,
+so that Phase 14 (query optimization) can start on a stable engine.
+
+Every figure below is a Windows 11 measurement on the i9-9900K workstation with the Intel
+SSDPEKNW010T8 NVMe drive (C:) unless stated otherwise. The drive was 94-95% full during Phase
+13.5, so absolute write and flush latencies carry that caveat (see
+`docs/PHASE13_5_REPORT.md`, "Benchmark reliability"). Relative comparisons were paired and
+alternated.
+
+Estimates are engineering estimates from the measured cost breakdowns, not promises.
+
+| # | Opportunity | Measured bottleneck | Estimated benefit | Complexity | Correctness risk | Compatibility | Phase |
+|---|---|---|---|---|---|---|---|
+| 1 | Mutable slotted pages (edit staged pages in place) | Scattered commits re-encode and checksum every dirty page: a 512-key scattered commit touches ~580 pages and stages in 4.5-5.2 ms; copies were removed in 878142c, encoding remains | Indexed insert 24.7 -> ~15-17 µs/row; scattered staging roughly halved | High: new staged-page representation, split/merge on mutable pages | Medium: staged images must stay byte-identical on encode; every recovery test applies | None if the on-disk page encoding is unchanged | 15 (storage) |
+| 2 | Compact record encoding | Rows carry per-column slot tables and padding; PinDB records are larger than SQLite's for the same row, which is most of the remaining insert gap after item 1 | Fewer pages per table (est. 15-30%), proportionally fewer dirty pages and WAL bytes | High | Medium: new decoder must be fuzzed like the current one | Format change: needs a row-format version and reader for both | 15+, after item 1 |
+| 3 | Adaptive page splitting | be4a29f packs leaves for key runs (657 -> 334 leaves on sequential data); random inserts still split 50/50 | Higher occupancy for mixed workloads; fewer pool misses on non-covering lookups (each miss ~10 µs on Windows) | Medium | Low-medium: split point only, tree invariants unchanged | None | 15 |
+| 4 | Improved page occupancy (merge/rebalance on delete-heavy workloads) | Not yet measured under delete-heavy load; reclamation keeps pages valid but not dense | Workload dependent | Medium | Medium: merges touch separators and free lists | None | 15+, measure first |
+| 5 | Scan-resistant buffer management | A 1,024-row range or full scan can evict the hot point-read working set from the 16 MiB default pool; non-covering lookups at 16 MiB pay ~0.6 misses each | Stable point-read latency under mixed scan load | Medium: admission policy (e.g. 2Q/LRU-K style probation) | Low: cache policy only | None | 14 or 15 (planner can pass scan hints) |
+| 6 | Random-write amplification reduction | 512 scattered keys write ~3.5 MB of WAL (full 8 KiB images); scattered pages are 90% full so zero-byte elision saves <10% | Requires item 1 or 7 to matter | - | - | - | with 1/7 |
+| 7 | WAL compression / delta records | Same as 6; full-image WAL is what recovery replays without decoding | 2-5x less WAL for scattered commits (estimate) | High | High: recovery becomes decode-dependent; needs a periodic full image and a new record type | WAL format change | Only after physical power-loss qualification of the current protocol |
+| 8 | Larger atomic transactions | Default limits: 4,096 keys and 1 MiB per transaction; 1,024 pages per WAL batch. A 2,000-key scattered commit or a 10,000-key transaction is refused (`LimitExceeded`) | Bulk loads and large UPDATE/DELETE without client-side chunking | Medium-high: spill of the write set, multi-record commit batches | High: atomicity across multiple WAL records must be provable at recovery | WAL format change for multi-record commits | 15+ |
+| 9 | Persistent allocation metadata | Every open reads and checks every page slot to rebuild the free list (`page_scan`) and then validates the whole tree (`tree_validate`); both grow linearly with file size (Stage 5 measurements) | Open time independent of file size for the free-list part; validation could become optional/deferred | Medium | Medium: a stale free map must be detected and rebuilt | Format addition (new metadata page), old files rebuilt on open | 15 |
+| 10 | Asynchronous storage I/O | Pool misses are synchronous positioned reads; under 4-64 readers the read p99 rises because readers queue on the device (Stage 3/5B) | Overlapped misses for scans; better tail latency | High (platform specific: IOCP / io_uring) | Medium | None | 16+ |
+| 11 | Snapshot retry optimization | Unlocked snapshot loads retry when a publication lands mid-read: 217-3,688 retries per 2 s phase, locked fallback never needed | Small: retries cost one extra read each | Low | Low | None | Opportunistic |
+| 12 | Single-flush durability | Default commit = WAL flush + journal flush: 1.48-1.54 ms vs SQLite 0.77 ms on NVMe; the opt-in direct journal is 0.90 ms | ~40% lower durable commit latency | Already implemented as `windows-direct-journal` | High: a one-barrier commit cannot detect loss of the newest acknowledged batch (Phase 12H); the USB HDD acknowledged write-through before persisting | None for the existing opt-in | Stays opt-in until physical power-loss qualification on target hardware |
+
+## Ordering
+
+1. Item 9 (allocation metadata) and item 3 (adaptive splits) are the cheapest structural wins
+   and do not touch the WAL.
+2. Item 1 (mutable slotted pages) is the main write-path project. Item 2 (compact records)
+   only after it, because item 1 decides how much of the remaining gap is encoding.
+3. Items 7 and 8 change the WAL and are gated on the physical power-loss qualification of the
+   current protocol (`docs/PHYSICAL_DURABILITY_TESTING.md`).
+4. Item 5 fits Phase 14 if the optimizer gains scan-size estimates it can pass to the pool.
+
+## Explicitly out of scope
+
+TOON or any replacement of JSON-related functionality, external storage engines, and any
+single-flush default.

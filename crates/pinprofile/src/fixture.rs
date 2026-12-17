@@ -54,7 +54,12 @@ pub fn config(cache_mib: usize) -> TransactionConfig {
 pub fn files(base: &Path, name: &str) -> BenchResult<(PathBuf, PathBuf, WalStart)> {
     let directory = base.join(name);
     fs::create_dir(&directory)?;
-    let start = WalStart {
+    Ok((directory.join("tree"), directory.join("wal"), start()))
+}
+
+/// The WAL start every fixture is created with.
+pub fn start() -> WalStart {
+    WalStart {
         identity: WalIdentity {
             database_id: [0x5c; 16],
             epoch: 1,
@@ -63,8 +68,7 @@ pub fn files(base: &Path, name: &str) -> BenchResult<(PathBuf, PathBuf, WalStart
             first_lsn: 1,
             commit_sequence: 1,
         },
-    };
-    Ok((directory.join("tree"), directory.join("wal"), start))
+    }
 }
 
 pub fn max_pages(rows: u64) -> usize {

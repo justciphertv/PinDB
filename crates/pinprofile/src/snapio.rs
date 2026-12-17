@@ -16,6 +16,12 @@
 //! Columns: reads and commits per second; read p50/p99 and commit p50/p99 (µs); the writer's
 //! wait for the history write lock at publication (`gate_wait`, p50/p99/max, µs, from the
 //! profiling channel); and the snapshot load counters (unlocked loads, retries, locked loads).
+//!
+//! Stage 5B additions: read p95 and p99.9; WAL flush (`wal_sync`) p50/p99 per commit group
+//! from the profiling channel; `wal_bytes`, the WAL files' size at the end of the cell. Each
+//! cell ends with a checkpoint outside the timed window (steady state, `PINPROFILE_CHECKPOINT`
+//! default `1`); `PINPROFILE_CHECKPOINT=0` keeps the old behaviour, letting the WAL grow across
+//! cells, for WAL-growth stress runs.
 
 use std::{
     env,
@@ -73,7 +79,22 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
         Ok(list) => list.split(',').map(str::to_owned).collect(),
         Err(_) => ["read", "write", "mixed"].map(str::to_owned).to_vec(),
     };
+    let checkpoint_each = env::var("PINPROFILE_CHECKPOINT").map_or(true, |v| v != "0");
     let (tree_path, wal_path, start) = files(scratch, "snapio")?;
+    let wal_dir = wal_path.parent().map(std::path::Path::to_path_buf);
+    let wal_bytes = move || -> u64 {
+        wal_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .map_or(0, |entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("wal"))
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            })
+    };
     let tree = WalTree::create(&tree_path, &wal_path, max_pages(rows * 6), start)?;
     let (send, receive) = mpsc::sync_channel::<CommitGroupSample>(1 << 20);
     let db = Database::from_tree_profiled(tree, config(16), send)?;
@@ -88,7 +109,7 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
     }
     db.checkpoint()?;
     println!(
-        "mix,workers,reads_per_s,commits_per_s,read_p50_us,read_p99_us,commit_p50_us,commit_p99_us,gate_wait_p50_us,gate_wait_p99_us,gate_wait_max_us,unlocked_loads,load_retries,locked_loads,pool_misses"
+        "mix,workers,reads_per_s,commits_per_s,read_p50_us,read_p99_us,commit_p50_us,commit_p99_us,gate_wait_p50_us,gate_wait_p99_us,gate_wait_max_us,unlocked_loads,load_retries,locked_loads,pool_misses,read_p95_us,read_p999_us,wal_sync_p50_us,wal_sync_p99_us,wal_bytes"
     );
     for mix in &mixes {
         for &n in &workers {
@@ -155,13 +176,21 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
             let mut commits = commits;
             reads.sort_by(f64::total_cmp);
             commits.sort_by(f64::total_cmp);
-            let mut gate: Vec<f64> = receive
-                .try_iter()
+            let samples: Vec<CommitGroupSample> = receive.try_iter().collect();
+            let mut gate: Vec<f64> = samples
+                .iter()
                 .map(|g| g.publication_gate_wait.as_secs_f64() * 1e6)
                 .collect();
             gate.sort_by(f64::total_cmp);
+            let mut sync: Vec<f64> = samples
+                .iter()
+                .filter_map(|g| g.persistence.wal_sync)
+                .map(|d| d.as_secs_f64() * 1e6)
+                .collect();
+            sync.sort_by(f64::total_cmp);
+            let wal_size = wal_bytes();
             println!(
-                "{mix},{n},{:.0},{:.0},{:.1},{:.1},{:.0},{:.0},{:.1},{:.1},{:.1},{},{},{},{}",
+                "{mix},{n},{:.0},{:.0},{:.1},{:.1},{:.0},{:.0},{:.1},{:.1},{:.1},{},{},{},{},{:.1},{:.1},{:.0},{:.0},{wal_size}",
                 reads.len() as f64 / seconds,
                 commits.len() as f64 / seconds,
                 percentile(&reads, 0.5),
@@ -175,7 +204,14 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                 after.page_load_retries - before.page_load_retries,
                 after.locked_page_loads - before.locked_page_loads,
                 after.buffer_pool.reads.misses - before.buffer_pool.reads.misses,
+                percentile(&reads, 0.95),
+                percentile(&reads, 0.999),
+                percentile(&sync, 0.5),
+                percentile(&sync, 0.99),
             );
+            if checkpoint_each {
+                db.checkpoint()?;
+            }
         }
     }
     db.shutdown()?;
