@@ -6,7 +6,7 @@
 use std::{
     fmt, io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
@@ -196,7 +196,13 @@ impl WalCommitQueue {
             return Err(WalCommitQueueError::RequestTooLarge);
         }
         let (reply, response) = sync_channel(1);
-        let guard = self.sender.lock().unwrap();
+        // A poisoned admission lock means a thread panicked while admitting or closing.
+        // The queue's state is then unknown, so it admits nothing further. No request has
+        // reached the worker yet, so refusing is safe and needs no recovery.
+        let guard = self
+            .sender
+            .lock()
+            .map_err(|_| WalCommitQueueError::Closed)?;
         let sender = guard.as_ref().ok_or(WalCommitQueueError::Closed)?;
         sender
             .try_send(Request {
@@ -233,7 +239,13 @@ impl WalCommitQueue {
     }
 
     fn close(&self) {
-        self.sender.lock().unwrap().take();
+        // Closing must still drop the sender after a poisoning panic, or the worker would
+        // never see the channel disconnect and shutdown would hang. The guarded value is
+        // only an Option, so taking it is valid whatever the panicking thread was doing.
+        self.sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -464,6 +476,42 @@ mod tests {
             key: b"key".to_vec(),
             value: value.to_vec(),
         }]
+    }
+
+    #[test]
+    fn poisoned_admission_refuses_new_work_and_still_shuts_down() {
+        let (main, wal) = files();
+        let tree = WalTree::create(&main.path, &wal.path, 8, START).unwrap();
+        let (queue, worker) = WalCommitQueue::start(tree, 4).unwrap();
+        queue
+            .write_batch(
+                1,
+                vec![WalOwnedMutation::Insert {
+                    key: b"k".to_vec(),
+                    value: b"v".to_vec(),
+                }],
+            )
+            .unwrap();
+        let sender = Arc::clone(&queue.sender);
+        let _ = thread::spawn(move || {
+            let _held = sender.lock().unwrap();
+            panic!("poison the admission lock");
+        })
+        .join();
+        assert!(queue.sender.is_poisoned());
+        assert!(matches!(
+            queue.enqueue(
+                2,
+                vec![WalOwnedMutation::Insert {
+                    key: b"x".to_vec(),
+                    value: b"y".to_vec()
+                }]
+            ),
+            Err(WalCommitQueueError::Closed)
+        ));
+        let tree = worker.shutdown().unwrap();
+        assert_eq!(tree.get(b"k").unwrap().unwrap(), b"v");
+        assert!(tree.get(b"x").unwrap().is_none());
     }
 
     #[test]
