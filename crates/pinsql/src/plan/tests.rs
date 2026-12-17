@@ -229,7 +229,7 @@ fn several_literal_bounds_on_one_column_use_the_tightest() {
         (
             "id > 10 AND id > 100",
             "Range lower>[id: 100] upper=unbounded",
-            None,
+            None::<&str>,
         ),
         (
             "id > 100 AND id > 10",
@@ -267,12 +267,12 @@ fn several_literal_bounds_on_one_column_use_the_tightest() {
             "Range lower>=[id: 100] upper<[id: 50]",
             None,
         ),
-        // A parameter's value is unknown when planning: the first bound is used and the other
-        // stays in the residual filter.
+        // A parameter's value is unknown when planning: both bounds are consumed and the
+        // executor uses the tighter one.
         (
             "id > $1 AND id > 100",
-            "Range lower>[id: $1] upper=unbounded",
-            Some("(id > 100)"),
+            "Range lower>[id: $1] lower>100 upper=unbounded",
+            None,
         ),
     ];
     let mut c = catalog();
@@ -322,7 +322,7 @@ fn range_on_the_key_column_after_an_equality_prefix() {
 }
 
 #[test]
-fn tightest_literal_bound_after_a_prefix_and_parameters_stay_residual() {
+fn tightest_literal_bound_after_a_prefix_and_parameter_alternatives() {
     let mut c = catalog();
     // Both bounds are literals: the tighter one is the range and the other is implied.
     assert_eq!(
@@ -335,7 +335,8 @@ fn tightest_literal_bound_after_a_prefix_and_parameters_stay_residual() {
             "  Scan public.events Range lower>[tenant: 1, day: 3] upper<=[tenant: 1]",
         ])
     );
-    // A parameter bound cannot be compared at plan time: the first bound is the range.
+    // A parameter bound cannot be compared at plan time: the first bound is the range and
+    // the other an alternative for its last element, chosen between at execution.
     assert_eq!(
         tree(
             &mut c,
@@ -343,8 +344,7 @@ fn tightest_literal_bound_after_a_prefix_and_parameters_stay_residual() {
         ),
         lines(&[
             "Project [tenant, day, seq, payload]",
-            "  Filter (day > 3)",
-            "    Scan public.events Range lower>[tenant: 1, day: $1] upper<=[tenant: 1]",
+            "  Scan public.events Range lower>[tenant: 1, day: $1] lower>3 upper<=[tenant: 1]",
         ])
     );
 }
@@ -1157,10 +1157,20 @@ fn selected_by(rows: &[Vec<Value>], access: &AccessPath, params: &[Value]) -> Ve
             }
         }
         AccessPath::Range { lower, upper } => {
+            // Every bound on a side, the chosen one and its parameter alternatives (which
+            // replace the last tuple element), is enforced: that is what consuming them means.
             let resolve = |bound: &Option<KeyBound>| match bound {
-                None => Some(None),
+                None => Some(Vec::new()),
                 Some(bound) => {
-                    key_values(&bound.values, params).map(|values| Some((values, bound.inclusive)))
+                    let values = key_values(&bound.values, params)?;
+                    let mut all = vec![(values.clone(), bound.inclusive)];
+                    for (expr, inclusive) in &bound.alternatives {
+                        let mut tuple = values.clone();
+                        *tuple.last_mut()? =
+                            key_values(std::slice::from_ref(expr), params)?.pop()?;
+                        all.push((tuple, *inclusive));
+                    }
+                    Some(all)
                 }
             };
             // A NULL bound compares unknown with every key, so nothing is selected.
@@ -1169,12 +1179,8 @@ fn selected_by(rows: &[Vec<Value>], access: &AccessPath, params: &[Value]) -> Ve
             };
             (0..rows.len())
                 .filter(|&i| {
-                    lower
-                        .as_ref()
-                        .is_none_or(|bound| within(&rows[i], bound, true))
-                        && upper
-                            .as_ref()
-                            .is_none_or(|bound| within(&rows[i], bound, false))
+                    lower.iter().all(|bound| within(&rows[i], bound, true))
+                        && upper.iter().all(|bound| within(&rows[i], bound, false))
                 })
                 .collect()
         }
@@ -1190,14 +1196,23 @@ fn selected_by(rows: &[Vec<Value>], access: &AccessPath, params: &[Value]) -> Ve
                 return Vec::new();
             };
             let resolve = |bound: &Option<IndexBound>| match bound {
-                None => Some(None),
-                Some(bound) => key_values(std::slice::from_ref(&bound.value), params)
-                    .map(|values| Some((values, bound.inclusive))),
+                None => Some(Vec::new()),
+                Some(bound) => std::iter::once((&bound.value, bound.inclusive))
+                    .chain(
+                        bound
+                            .alternatives
+                            .iter()
+                            .map(|(value, inclusive)| (value, *inclusive)),
+                    )
+                    .map(|(value, inclusive)| {
+                        key_values(std::slice::from_ref(value), params).map(|v| (v, inclusive))
+                    })
+                    .collect::<Option<Vec<_>>>(),
             };
             let (Some(lower), Some(upper)) = (resolve(lower), resolve(upper)) else {
                 return Vec::new();
             };
-            let ranged = lower.is_some() || upper.is_some();
+            let ranged = !lower.is_empty() || !upper.is_empty();
             (0..rows.len())
                 .filter(|&i| {
                     let row = &rows[i];
@@ -1215,11 +1230,11 @@ fn selected_by(rows: &[Vec<Value>], access: &AccessPath, params: &[Value]) -> Ve
                     let next = &row[index.columns[equal.len()]];
                     !matches!(next, Value::Null)
                         && lower
-                            .as_ref()
-                            .is_none_or(|bound| within(std::slice::from_ref(next), bound, true))
+                            .iter()
+                            .all(|bound| within(std::slice::from_ref(next), bound, true))
                         && upper
-                            .as_ref()
-                            .is_none_or(|bound| within(std::slice::from_ref(next), bound, false))
+                            .iter()
+                            .all(|bound| within(std::slice::from_ref(next), bound, false))
                 })
                 .collect()
         }
@@ -1402,13 +1417,13 @@ fn index_ranges_take_one_lower_and_one_upper_bound() {
             &mut c,
             "SELECT id FROM users WHERE age >= $1 AND age < $2 AND age > 0"
         ),
-        "Scan public.users Index by_age [] age>=$1 age<$2"
+        "Scan public.users Index by_age [] age>=$1 age>0 age<$2"
     );
     let plan = plan_of(
         &mut c,
         "SELECT id FROM users WHERE age >= $1 AND age < $2 AND age > 0",
     );
-    assert_eq!(scan_of(&plan).1.len(), 1);
+    assert_eq!(scan_of(&plan).1.len(), 0, "every bound is consumed");
 }
 
 #[test]

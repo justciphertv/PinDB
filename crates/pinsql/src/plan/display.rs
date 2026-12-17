@@ -244,14 +244,25 @@ fn access_path(access: &AccessPath, table: &BoundTableRef) -> String {
                 .and_then(|&position| table.columns.get(position))
                 .map_or("?", |column| column.name.as_str());
             for (bound, upper) in [(lower, false), (upper, true)] {
-                if let Some(IndexBound { value, inclusive }) = bound {
-                    let op = match (upper, inclusive) {
-                        (false, true) => ">=",
-                        (false, false) => ">",
-                        (true, true) => "<=",
-                        (true, false) => "<",
-                    };
-                    let _ = write!(text, " {next}{op}{}", expression(value, Some(table)));
+                if let Some(IndexBound {
+                    value,
+                    inclusive,
+                    alternatives,
+                }) = bound
+                {
+                    for (value, inclusive) in std::iter::once((value, *inclusive)).chain(
+                        alternatives
+                            .iter()
+                            .map(|(value, inclusive)| (value, *inclusive)),
+                    ) {
+                        let op = match (upper, inclusive) {
+                            (false, true) => ">=",
+                            (false, false) => ">",
+                            (true, true) => "<=",
+                            (true, false) => "<",
+                        };
+                        let _ = write!(text, " {next}{op}{}", expression(value, Some(table)));
+                    }
                 }
             }
             if *covering {
@@ -289,7 +300,18 @@ fn bound(name: &str, bound: Option<&KeyBound>, upper: bool, table: &BoundTableRe
                 (true, true) => "<=",
                 (true, false) => "<",
             };
-            format!("{name}{op}{}", tuple(&bound.values, table))
+            let mut text = format!("{name}{op}{}", tuple(&bound.values, table));
+            // Parameter alternatives for the last element; the tightest is used at execution.
+            for (value, inclusive) in &bound.alternatives {
+                let op = match (upper, inclusive) {
+                    (false, true) => ">=",
+                    (false, false) => ">",
+                    (true, true) => "<=",
+                    (true, false) => "<",
+                };
+                let _ = write!(text, " {name}{op}{}", expression(value, Some(table)));
+            }
+            text
         }
     }
 }

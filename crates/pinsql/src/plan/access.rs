@@ -13,7 +13,8 @@
 //!    the whole key, the path is a `PointLookup`.
 //! 4. Otherwise, for the next key column, one lower bound (`>`, `>=`) and one upper bound
 //!    (`<`, `<=`) are consumed: the tightest when every bound on that side is a literal (the
-//!    implied looser ones are consumed too), else the first (see [`bounds`]). With no bound at all, the path is a `PrefixRange` when
+//!    implied looser ones are consumed too); when a parameter is among them, all of them, and
+//!    the executor picks the tightest once the values are known (see [`bounds`]). With no bound at all, the path is a `PrefixRange` when
 //!    some prefix matched, else a `FullScan`. With a bound, the path is a `Range` whose tuples
 //!    are the matched prefix followed by the bound value.
 //! 5. Every ready secondary index is tried the same way over its own columns: equalities on
@@ -214,18 +215,23 @@ fn equalities(
     prefix
 }
 
+/// The chosen bound on one side and, when parameters are involved, the other bounds on that
+/// side for the executor to choose between.
+type Side = (usize, Vec<usize>);
+
 /// The tightest unused lower and upper bound on `column`, marked used.
 ///
 /// When every candidate bound on a side is a literal, the tightest one is chosen (largest
 /// lower, smallest upper; on a tie the exclusive operator) and the bounds it implies are
 /// consumed too, since the range already enforces them. If any candidate on a side is a
-/// parameter, its value is unknown at plan time, so the first candidate is used as before and
-/// the others stay in the residual filter. Either way the rows produced are the same.
+/// parameter, its value is unknown at plan time: every candidate is consumed, the first as
+/// the bound and the rest as alternatives, and the executor uses the tightest of them. All
+/// have the column's type (rule 2), so the executor can always compare them.
 fn bounds(
     found: &[Option<Comparison>],
     used: &mut [bool],
     column: usize,
-) -> (Option<usize>, Option<usize>) {
+) -> (Option<Side>, Option<Side>) {
     let lower = tightest(
         found,
         used,
@@ -244,7 +250,7 @@ fn tightest(
     column: usize,
     ops: &[Cmp],
     tighter: Ordering,
-) -> Option<usize> {
+) -> Option<Side> {
     let candidates: Vec<usize> = (0..found.len())
         .filter(|&index| {
             found[index].as_ref().is_some_and(|candidate| {
@@ -258,8 +264,10 @@ fn tightest(
         _ => None,
     };
     if candidates.iter().any(|&index| literal(index).is_none()) {
-        used[first] = true;
-        return Some(first);
+        for &index in &candidates {
+            used[index] = true;
+        }
+        return Some((first, candidates[1..].to_vec()));
     }
     let mut best = first;
     for &index in &candidates[1..] {
@@ -274,7 +282,7 @@ fn tightest(
             // Types are checked by `comparison`; never guess on a mismatch.
             Err(_) => {
                 used[first] = true;
-                return Some(first);
+                return Some((first, Vec::new()));
             }
         };
         if narrows {
@@ -285,7 +293,7 @@ fn tightest(
     for &index in &candidates {
         used[index] = true;
     }
-    Some(best)
+    Some((best, Vec::new()))
 }
 
 /// The primary-key candidate (rules 3 and 4), or `None` when it constrains nothing.
@@ -307,14 +315,16 @@ fn primary(table: &BoundTableRef, found: &[Option<Comparison>]) -> Option<Candid
             }
             (AccessPath::PrefixRange { prefix }, false)
         } else {
-            let side = |bound: Option<usize>| match bound {
-                Some(index) => Some(KeyBound {
+            let side = |bound: Option<Side>| match bound {
+                Some((index, rest)) => Some(KeyBound {
                     values: with_tail(&prefix, value_of(found, index)),
                     inclusive: is_inclusive(found, index),
+                    alternatives: alternatives(found, &rest),
                 }),
                 None => (!prefix.is_empty()).then(|| KeyBound {
                     values: prefix.clone(),
                     inclusive: true,
+                    alternatives: Vec::new(),
                 }),
             };
             let access = AccessPath::Range {
@@ -349,10 +359,11 @@ fn secondary(index: &BoundIndex, found: &[Option<Comparison>]) -> Option<Candida
     if equal.is_empty() && lower.is_none() && upper.is_none() {
         return None;
     }
-    let side = |bound: Option<usize>| {
-        bound.map(|position| IndexBound {
+    let side = |bound: Option<Side>| {
+        bound.map(|(position, rest)| IndexBound {
             value: value_of(found, position),
             inclusive: is_inclusive(found, position),
+            alternatives: alternatives(found, &rest),
         })
     };
     let ranged = lower.is_some() || upper.is_some();
@@ -381,6 +392,14 @@ fn value_of(found: &[Option<Comparison>], index: usize) -> BoundExpr {
         .as_ref()
         .map(|comparison| comparison.value.clone())
         .expect("index refers to a key comparison")
+}
+
+/// Values and inclusiveness of the comparisons at `indexes`.
+fn alternatives(found: &[Option<Comparison>], indexes: &[usize]) -> Vec<(BoundExpr, bool)> {
+    indexes
+        .iter()
+        .map(|&index| (value_of(found, index), is_inclusive(found, index)))
+        .collect()
 }
 
 /// Whether the comparison at `index` includes its bound (`>=` or `<=`).

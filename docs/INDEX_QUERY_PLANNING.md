@@ -34,9 +34,15 @@ An `Index` path whose equalities cover every column of a unique index reads at m
    candidate that consumes nothing is dropped. When every bound on a side is a literal, the
    tightest is used (largest lower, smallest upper; on a tie the exclusive operator) and the
    others are consumed, since the range implies them: `id > 10 AND id > 100` scans from 100.
-   If any bound on a side is a parameter, its value is unknown when planning, so the first
-   bound on that side is used and the rest stay in the residual filter. An empty range such as
-   `id >= 100 AND id < 50` is kept as a range and returns no rows.
+   If any bound on a side is a parameter, its value is unknown when planning, so every bound
+   on that side is consumed: the first is the bound and the others are alternatives. At
+   execution the executor evaluates them all and scans from the tightest, so
+   `id > $1 AND id > $2` never scans rows the other bound excludes. A NULL among them selects
+   no rows, as the comparison would. EXPLAIN lists the alternatives after the bound
+   (`lower>[id: $1] lower>$2`, `age>=$1 age>0`). All bounds on one column have the
+   column's own type (rule 2), so they can always be compared. An empty range such as
+   `id >= 100 AND id < 50`, or contradictory parameter values, scans nothing and returns no
+   rows.
 4. The best candidate wins. Candidates are compared on these properties in order, and the
    first difference decides:
    1. reads at most one row;

@@ -425,7 +425,7 @@ fn access_kind(root: &PlanNode) -> &'static str {
     match root {
         PlanNode::Project { input, .. } | PlanNode::Limit { input, .. } => access_kind(input),
         PlanNode::Filter { input, .. } => access_kind(input),
-        PlanNode::Scan { access, .. } => match access {
+        PlanNode::Scan { access, .. } => match &**access {
             AccessPath::PointLookup { .. } => "point",
             AccessPath::PrefixRange { .. } => "prefix",
             AccessPath::Range { .. } => "range",

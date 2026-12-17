@@ -988,3 +988,75 @@ fn covering_scans_read_only_index_and_key_columns() {
     .unwrap();
     assert_eq!(seen.len(), 3);
 }
+
+/// Several parameter bounds on one key or index column: the executor picks the tightest at
+/// run time, and the result must equal a scan of an unindexed copy with every bound as a
+/// filter. Values include equal bounds with mixed inclusiveness, contradictory and empty
+/// ranges, and NULL parameters. One prepared statement is reused for every parameter set.
+#[test]
+fn parameter_bounds_pick_the_tightest_at_execution() {
+    let scratch = Scratch::new("param-bounds");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, c BIGINT NOT NULL, k BIGINT NOT NULL, n BIGINT)",
+    );
+    run(
+        &mut s,
+        "CREATE TABLE plain (id BIGINT PRIMARY KEY, c BIGINT NOT NULL, k BIGINT NOT NULL, n BIGINT)",
+    );
+    run(&mut s, "CREATE INDEX by_c ON t (c)");
+    run(&mut s, "CREATE INDEX by_k_c ON t (k, c)");
+    for id in 0..60i64 {
+        let n = if id % 7 == 0 {
+            "NULL".to_string()
+        } else {
+            (id % 13).to_string()
+        };
+        for table in ["t", "plain"] {
+            run(
+                &mut s,
+                &format!(
+                    "INSERT INTO {table} VALUES ({id}, {}, {}, {n})",
+                    (id * 17) % 40,
+                    id % 3
+                ),
+            );
+        }
+    }
+    let shapes = [
+        ("id > $1 AND id >= $2 AND id < $3", "Range"),
+        ("id >= $1 AND id > $2 AND id <= $3 AND id < $4", "Range"),
+        ("c > $1 AND c >= $2 AND c < $3", "Index by_c"),
+        ("c <= $1 AND c < $2 AND c >= $3 AND c > 5", "Index by_c"),
+        ("k = $1 AND c > $2 AND c > $3 AND c < $4", "Index by_k_c"),
+    ];
+    let mut rng = Rng(0x5EED_B0B0);
+    let mut checked = 0;
+    for (predicate, path) in shapes {
+        let params = predicate.matches('$').count();
+        let indexed_sql = format!("SELECT id, c, k, n FROM t WHERE {predicate}");
+        let plain_sql = format!("SELECT id, c, k, n FROM plain WHERE {predicate}");
+        let mut indexed = s.prepare(&indexed_sql).unwrap();
+        let plan = indexed.plan().to_string();
+        assert!(plan.contains(path), "{indexed_sql}: {plan}");
+        assert!(!plan.contains("Filter"), "every bound is consumed: {plan}");
+        let mut plain = s.prepare(&plain_sql).unwrap();
+        for _ in 0..300 {
+            let values: Vec<Value> = (0..params)
+                .map(|_| match rng.below(12) {
+                    0 => Value::Null,
+                    // Equal values exercise inclusive/exclusive ties.
+                    1..=3 => Value::Int64(20),
+                    _ => Value::Int64(rng.below(70) as i64 - 5),
+                })
+                .collect();
+            let got = sorted(s.execute_prepared(&mut indexed, &values).unwrap());
+            let want = sorted(s.execute_prepared(&mut plain, &values).unwrap());
+            assert_eq!(got, want, "{indexed_sql} with {values:?}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 1500);
+}

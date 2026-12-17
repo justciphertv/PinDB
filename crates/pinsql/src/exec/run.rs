@@ -6,6 +6,7 @@
 //! Halloween rule). Both are charged against [`Limits::max_result_bytes`](crate::Limits).
 //! Access paths are evaluated once per call, before the scan.
 
+use std::cmp::Ordering;
 use std::mem::size_of;
 use std::ops::{Bound, ControlFlow};
 
@@ -203,13 +204,8 @@ fn in_key_order(input: &PlanNode, table: &BoundTableRef, targets: &mut [Vec<Valu
     while let PlanNode::Filter { input, .. } = node {
         node = input;
     }
-    if !matches!(
-        node,
-        PlanNode::Scan {
-            access: AccessPath::Index { .. },
-            ..
-        }
-    ) {
+    if !matches!(node, PlanNode::Scan { access, .. } if matches!(**access, AccessPath::Index { .. }))
+    {
         return;
     }
     targets.sort_by(|a, b| {
@@ -341,8 +337,8 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
             }
         }
         AccessPath::Range { lower, upper } => {
-            let lower = key_bound(lower.as_ref(), params)?;
-            let upper = key_bound(upper.as_ref(), params)?;
+            let lower = key_bound(lower.as_ref(), false, params)?;
+            let upper = key_bound(upper.as_ref(), true, params)?;
             // A NULL bound matches no rows, on either side.
             if let (Some(lower), Some(upper)) = (lower, upper) {
                 let (lower_refs, upper_refs) = (lower.0.refs(), upper.0.refs());
@@ -366,8 +362,8 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
                 return Ok(());
             };
             let (Some(lower), Some(upper)) = (
-                index_bound(lower.as_ref(), params)?,
-                index_bound(upper.as_ref(), params)?,
+                index_bound(lower.as_ref(), false, params)?,
+                index_bound(upper.as_ref(), true, params)?,
             ) else {
                 return Ok(());
             };
@@ -389,9 +385,13 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
     Ok(())
 }
 
-/// Evaluates one end of an index range. `Ok(None)` means the value is NULL; an absent end is
-/// `Unbounded`.
-fn index_bound(bound: Option<&IndexBound>, params: &[Value]) -> Result<Option<Bound<Value>>> {
+/// Evaluates one end of an index range. `Ok(None)` means a value is NULL; an absent end is
+/// `Unbounded`. With parameter alternatives the tightest value is used.
+fn index_bound(
+    bound: Option<&IndexBound>,
+    upper: bool,
+    params: &[Value],
+) -> Result<Option<Bound<Value>>> {
     let Some(bound) = bound else {
         return Ok(Some(Bound::Unbounded));
     };
@@ -399,11 +399,51 @@ fn index_bound(bound: Option<&IndexBound>, params: &[Value]) -> Result<Option<Bo
     if matches!(value, Value::Null) {
         return Ok(None);
     }
-    Ok(Some(if bound.inclusive {
+    let Some((value, inclusive)) =
+        tightest((value, bound.inclusive), &bound.alternatives, upper, params)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(if inclusive {
         Bound::Included(value)
     } else {
         Bound::Excluded(value)
     }))
+}
+
+/// The tightest of `chosen` and `alternatives` on one side of a range: the largest lower or
+/// smallest upper value, the exclusive one on a tie. `None` when an alternative is NULL, which
+/// matches no row. The planner only groups comparisons of the column's own type, so a failed
+/// comparison is an internal error rather than a reason to drop a predicate.
+fn tightest(
+    chosen: (Value, bool),
+    alternatives: &[(BoundExpr, bool)],
+    upper: bool,
+    params: &[Value],
+) -> Result<Option<(Value, bool)>> {
+    let mut best = chosen;
+    for (expr, inclusive) in alternatives {
+        let value = eval(expr, EMPTY, params)?;
+        if matches!(value, Value::Null) {
+            return Ok(None);
+        }
+        let order = value.as_ref().compare(best.0.as_ref()).map_err(|_| {
+            Error::at(
+                ErrorKind::TypeMismatch,
+                expr.span,
+                "range bounds on one column have different types",
+            )
+        })?;
+        let narrows = match order {
+            Ordering::Equal => !*inclusive && best.1,
+            Ordering::Greater => !upper,
+            Ordering::Less => upper,
+        };
+        if narrows {
+            best = (value, *inclusive);
+        }
+    }
+    Ok(Some(best))
 }
 
 fn value_bound(bound: Bound<&Value>) -> Bound<ValueRef<'_>> {
@@ -426,11 +466,31 @@ fn key_values(exprs: &[BoundExpr], params: &[Value]) -> Result<Option<Tuple<Valu
 
 /// Evaluates one end of a range. `Ok(None)` means the end is NULL. An absent end is an empty
 /// tuple, which is unbounded.
-fn key_bound(bound: Option<&KeyBound>, params: &[Value]) -> Result<Option<(Tuple<Value>, bool)>> {
+fn key_bound(
+    bound: Option<&KeyBound>,
+    upper: bool,
+    params: &[Value],
+) -> Result<Option<(Tuple<Value>, bool)>> {
     match bound {
         None => Ok(Some((Tuple::filled(0, || Value::Null), true))),
         Some(bound) => {
-            Ok(key_values(&bound.values, params)?.map(|values| (values, bound.inclusive)))
+            let Some(mut values) = key_values(&bound.values, params)? else {
+                return Ok(None);
+            };
+            if bound.alternatives.is_empty() {
+                return Ok(Some((values, bound.inclusive)));
+            }
+            let slots = values.as_mut_slice();
+            let last = slots
+                .last_mut()
+                .expect("a bound with alternatives has a value");
+            let chosen = (std::mem::replace(last, Value::Null), bound.inclusive);
+            let Some((value, inclusive)) = tightest(chosen, &bound.alternatives, upper, params)?
+            else {
+                return Ok(None);
+            };
+            *last = value;
+            Ok(Some((values, inclusive)))
         }
     }
 }

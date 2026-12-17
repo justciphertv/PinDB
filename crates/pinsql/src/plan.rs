@@ -54,7 +54,8 @@ pub enum PlanNode {
     /// include rows a residual filter above it then discards.
     Scan {
         table: BoundTableRef,
-        access: AccessPath,
+        /// Boxed: index paths with parameter bounds are much larger than every other node.
+        access: Box<AccessPath>,
     },
     /// Keeps the rows for which every predicate is TRUE. The predicates are a conjunction, in
     /// the order the WHERE clause wrote them.
@@ -162,6 +163,10 @@ impl AccessPath {
 pub struct IndexBound {
     pub value: BoundExpr,
     pub inclusive: bool,
+    /// Further bounds on the same side whose values are only known at execution (parameters).
+    /// The executor uses the tightest of `value` and these; every one was consumed, so none is
+    /// in the residual filter. Each entry is a value and whether it is inclusive.
+    pub alternatives: Vec<(BoundExpr, bool)>,
 }
 
 /// One end of a [`AccessPath::Range`]. The tuple is a leading prefix of the primary key, so it
@@ -175,6 +180,9 @@ pub struct IndexBound {
 pub struct KeyBound {
     pub values: Vec<BoundExpr>,
     pub inclusive: bool,
+    /// Further values for the last tuple element on the same side, chosen between at execution
+    /// as in [`IndexBound::alternatives`]. Empty unless a parameter bounds this side.
+    pub alternatives: Vec<(BoundExpr, bool)>,
 }
 
 /// Plans a bound statement. It never fails: every bound statement has a plan.
@@ -280,12 +288,12 @@ fn mark_covering(node: &mut PlanNode, projection: &[BoundProjection]) {
         PlanNode::Filter { input, predicates } => (input.as_mut(), predicates.as_slice()),
         scan => (scan, &[][..]),
     };
-    let PlanNode::Scan {
-        table,
-        access: AccessPath::Index {
-            index, covering, ..
-        },
-    } = scan
+    let PlanNode::Scan { table, access } = scan else {
+        return;
+    };
+    let AccessPath::Index {
+        index, covering, ..
+    } = access.as_mut()
     else {
         return;
     };
@@ -306,7 +314,10 @@ fn mark_covering(node: &mut PlanNode, projection: &[BoundProjection]) {
 /// The row source for a table with an optional WHERE clause.
 fn scan_with_filter(table: BoundTableRef, filter: Option<BoundExpr>) -> PlanNode {
     let (access, residual) = access::choose(&table, filter);
-    let scan = PlanNode::Scan { table, access };
+    let scan = PlanNode::Scan {
+        table,
+        access: Box::new(access),
+    };
     if residual.is_empty() {
         scan
     } else {
