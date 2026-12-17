@@ -72,8 +72,9 @@ impl From<Error> for FilePageError {
     }
 }
 
-/// A read-only capability for the same locked tree file. The version gate
-/// excludes seek-based publication while a snapshot reads a current image.
+/// A read-only capability for the same locked tree file. On Windows the clone shares one
+/// file object and cursor with the store, so every buffered transfer on either handle is
+/// positioned. The version gate still orders publication against snapshot visibility.
 pub(crate) struct SnapshotFile {
     file: File,
     #[cfg(not(any(unix, windows)))]
@@ -211,6 +212,12 @@ impl FilePageStore {
         generation: PageGeneration,
         payload: &[u8],
     ) -> Result<(), FilePageError> {
+        #[cfg(any(unix, windows))]
+        if !self.direct {
+            return self
+                .state
+                .write(&mut Positioned(&self.file), id, generation, payload);
+        }
         let file = &self.file;
         self.state.write(
             &mut PageIo {
@@ -238,9 +245,7 @@ impl FilePageStore {
     pub(crate) fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
         #[cfg(any(unix, windows))]
         if !self.direct {
-            return self.state.read_image_with(id, |buffer, offset| {
-                read_page_at(&self.file, buffer, offset)
-            });
+            return self.state.read_image(&mut Positioned(&self.file), id);
         }
         let _cursor = self
             .read_cursor
@@ -262,6 +267,12 @@ impl FilePageStore {
         id: PageId,
         image: &PageImage,
     ) -> Result<(), FilePageError> {
+        // Buffered tree files share one file object with snapshot readers. Every transfer
+        // names its own offset, so a reader's cursor movement can never redirect a write.
+        #[cfg(any(unix, windows))]
+        if !self.direct {
+            return self.state.write_image(&mut Positioned(&self.file), id, image);
+        }
         let file = &self.file;
         self.state.write_image(
             &mut PageIo {
@@ -289,8 +300,8 @@ fn read_page_at(file: &File, buffer: &mut PageImage, offset: u64) -> io::Result<
 #[cfg(windows)]
 fn read_page_at(file: &File, buffer: &mut PageImage, offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
-    // seek_read uses an explicit offset. Its cursor side effect cannot race
-    // seek-based writes, which require exclusive access to the store.
+    // seek_read uses an explicit offset. It moves the shared cursor as a side
+    // effect, which is harmless because buffered writes are positioned too.
     read_exact_positioned(buffer, offset, |remaining, position| {
         file.seek_read(remaining, position)
     })
@@ -307,6 +318,79 @@ fn read_exact_positioned(
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => {
                 (_, buffer) = buffer.split_at_mut(count);
+                offset = offset
+                    .checked_add(count as u64)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Whole-page transfers at an explicit file offset.
+trait PageAccess {
+    fn read_at(&mut self, image: &mut PageImage, offset: u64) -> io::Result<()>;
+    fn write_at(&mut self, image: &PageImage, offset: u64) -> io::Result<()>;
+}
+
+/// Cursor-based access. Used for direct journal handles, which are never shared with
+/// snapshot readers, and for deterministic test files.
+impl<T: Read + Write + Seek> PageAccess for T {
+    fn read_at(&mut self, image: &mut PageImage, offset: u64) -> io::Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.read_exact(image)
+    }
+
+    fn write_at(&mut self, image: &PageImage, offset: u64) -> io::Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.write_all(image)
+    }
+}
+
+/// Positioned access that never depends on the shared file cursor. On Windows a cloned
+/// handle shares one file object, so a snapshot read may move the cursor between a
+/// writer's seek and its write; positioned writes make that interleaving harmless.
+#[cfg(any(unix, windows))]
+struct Positioned<'file>(&'file File);
+
+#[cfg(any(unix, windows))]
+impl PageAccess for Positioned<'_> {
+    fn read_at(&mut self, image: &mut PageImage, offset: u64) -> io::Result<()> {
+        read_page_at(self.0, image, offset)
+    }
+
+    fn write_at(&mut self, image: &PageImage, offset: u64) -> io::Result<()> {
+        write_page_at(self.0, image, offset)
+    }
+}
+
+#[cfg(unix)]
+fn write_page_at(file: &File, buffer: &PageImage, offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buffer, offset)
+}
+
+#[cfg(windows)]
+fn write_page_at(file: &File, buffer: &PageImage, offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    write_all_positioned(buffer, offset, |remaining, position| {
+        file.seek_write(remaining, position)
+    })
+}
+
+#[cfg(windows)]
+fn write_all_positioned(
+    mut buffer: &[u8],
+    mut offset: u64,
+    mut write: impl FnMut(&[u8], u64) -> io::Result<usize>,
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        match write(buffer, offset) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => {
+                buffer = &buffer[count..];
                 offset = offset
                     .checked_add(count as u64)
                     .ok_or(io::ErrorKind::InvalidInput)?;
@@ -416,7 +500,7 @@ impl PageFileState {
     #[cfg(test)]
     fn read(
         &self,
-        file: &mut (impl Read + Seek),
+        file: &mut impl PageAccess,
         id: PageId,
         generation: PageGeneration,
     ) -> Result<Vec<u8>, FilePageError> {
@@ -426,26 +510,15 @@ impl PageFileState {
 
     fn read_image(
         &self,
-        file: &mut (impl Read + Seek),
+        file: &mut impl PageAccess,
         id: PageId,
-    ) -> Result<PageImage, FilePageError> {
-        self.read_image_with(id, |image, offset| {
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(image)
-        })
-    }
-
-    fn read_image_with(
-        &self,
-        id: PageId,
-        read: impl FnOnce(&mut PageImage, u64) -> io::Result<()>,
     ) -> Result<PageImage, FilePageError> {
         self.ensure_open()?;
         if id.get() > self.page_count {
             return Err(Error::PageNotFound(id).into());
         }
         let mut image = [0; PAGE_SIZE];
-        match read(&mut image, page_offset(id)?) {
+        match file.read_at(&mut image, page_offset(id)?) {
             Ok(()) => Ok(image),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 Err(Error::Corruption("truncated page image").into())
@@ -456,7 +529,7 @@ impl PageFileState {
 
     fn write(
         &mut self,
-        file: &mut (impl Read + Write + Seek),
+        file: &mut impl PageAccess,
         id: PageId,
         generation: PageGeneration,
         payload: &[u8],
@@ -472,14 +545,13 @@ impl PageFileState {
 
     fn write_image(
         &mut self,
-        file: &mut (impl Write + Seek),
+        file: &mut impl PageAccess,
         id: PageId,
         image: &PageImage,
     ) -> Result<(), FilePageError> {
         self.ensure_open()?;
         let offset = self.write_offset(id)?;
-        file.seek(SeekFrom::Start(offset))?;
-        self.record_write_result(file.write_all(image))?;
+        self.record_write_result(file.write_at(image, offset))?;
         self.page_count = self.page_count.max(id.get());
         self.completed_writes = self.completed_writes.wrapping_add(1);
         Ok(())
@@ -636,6 +708,76 @@ pub(crate) mod tests {
         assert_eq!(store.page_count(), 2);
         assert_eq!(store.read(id(2), GEN).unwrap(), b"two");
         assert_eq!(store.read(id(1), GEN).unwrap(), b"updated");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn positioned_writer_retries_short_and_interrupted_writes() {
+        let mut calls = Vec::new();
+        write_all_positioned(&[1, 2, 3, 4, 5], 40, |chunk, offset| {
+            calls.push((offset, chunk.len()));
+            if calls.len() == 1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(chunk.len().min(2))
+        })
+        .unwrap();
+        assert_eq!(calls, [(40, 5), (40, 5), (42, 3), (44, 1)]);
+        assert_eq!(
+            write_all_positioned(&[1], 0, |_, _| Ok(0))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
+
+    /// Snapshot readers share the store's file object (on Windows, one file pointer).
+    /// Concurrent reads must never redirect a page write to another offset.
+    #[test]
+    fn snapshot_reads_never_redirect_concurrent_page_writes() {
+        const PAGES: u64 = 64;
+        const ROUNDS: u64 = 40;
+        let temp = TempFile::new();
+        let mut store = FilePageStore::create(&temp.path).unwrap();
+        for page in 1..=PAGES {
+            store.write(id(page), GEN, &page.to_le_bytes()).unwrap();
+        }
+        let snapshot = store.snapshot_file().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..3)
+            .map(|reader| {
+                let snapshot = store.snapshot_file().unwrap();
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut reads = 0u64;
+                    let mut page = reader + 1;
+                    while !stop.load(Ordering::Relaxed) {
+                        let image = snapshot.read_image(id(page)).unwrap();
+                        decode_page(&image, id(page), GEN).unwrap();
+                        page = page % PAGES + 1;
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        for round in 0..ROUNDS {
+            for page in 1..=PAGES {
+                let value = round * PAGES + page;
+                let image = encode_page(id(page), GEN, &value.to_le_bytes()).unwrap();
+                store.write_image(id(page), &image).unwrap();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let reads: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(reads > 0);
+        let last = (ROUNDS - 1) * PAGES;
+        for page in 1..=PAGES {
+            let image = snapshot.read_image(id(page)).unwrap();
+            let payload = decode_page(&image, id(page), GEN).unwrap().payload;
+            assert_eq!(payload, (last + page).to_le_bytes(), "page {page}");
+        }
+        assert_eq!(store.page_count(), PAGES);
     }
 
     #[test]
