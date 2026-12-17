@@ -8,7 +8,7 @@
 
 use pindb_types::{Error, PageId, Result};
 
-use crate::format::{PAGE_SIZE, PageImage, crc32c, decode_slot};
+use crate::format::{PAGE_SIZE, PageImage, crc32c, decode_slot, trusted_slot_state};
 
 const BATCH_MAGIC: &[u8; 4] = b"PNWB";
 const COMMIT_MAGIC: &[u8; 4] = b"PNWC";
@@ -101,6 +101,38 @@ pub fn encode_batch(metadata: BatchMetadata, frames: &[PageFrame<'_>]) -> Result
     }
     bytes.extend_from_slice(&commit_marker(&bytes));
     Ok(bytes)
+}
+
+/// Appends exactly the bytes [`encode_batch`] returns to `out`, without an intermediate
+/// buffer. The frames must be images this process staged: their layout and checksum hold by
+/// construction, so each is checked from its header ([`trusted_slot_state`]) rather than
+/// re-checksummed (debug builds still verify them in full). Nothing is appended on error.
+pub(crate) fn encode_staged_batch_into(
+    out: &mut Vec<u8>,
+    metadata: BatchMetadata,
+    frames: &[PageFrame<'_>],
+) -> Result<()> {
+    if frames.len() > MAX_BATCH_PAGES {
+        return Err(Error::LimitExceeded);
+    }
+    validate_metadata(metadata, frames.len())?;
+    let mut previous = None;
+    for frame in frames {
+        validate_frame_order(frame.id, previous)?;
+        trusted_slot_state(frame.image, frame.id)?;
+        previous = Some(frame.id);
+    }
+    out.try_reserve(batch_len(frames.len()))
+        .map_err(|_| Error::LimitExceeded)?;
+    let start = out.len();
+    out.extend_from_slice(&encode_batch_header(metadata, frames.len()));
+    for frame in frames {
+        out.extend_from_slice(&frame.id.get().to_le_bytes());
+        out.extend_from_slice(frame.image);
+    }
+    let marker = commit_marker(&out[start..]);
+    out.extend_from_slice(&marker);
+    Ok(())
 }
 
 fn encode_batch_header(metadata: BatchMetadata, count: usize) -> [u8; HEADER_SIZE] {
@@ -307,6 +339,42 @@ mod tests {
 
     fn id(value: u64) -> PageId {
         PageId::new(value).unwrap()
+    }
+
+    #[test]
+    fn staged_encoding_appends_exactly_the_full_record_or_nothing() {
+        let live = encode_page(id(2), PageGeneration::INITIAL, b"payload").unwrap();
+        let free = encode_free_slot(id(5), PageGeneration::new(4).unwrap()).unwrap();
+        let frames = [
+            PageFrame {
+                id: id(2),
+                image: &live,
+            },
+            PageFrame {
+                id: id(5),
+                image: &free,
+            },
+        ];
+        let mut out = b"earlier".to_vec();
+        encode_staged_batch_into(&mut out, METADATA, &frames).unwrap();
+        assert_eq!(&out[..7], b"earlier");
+        assert_eq!(out[7..], encode_batch(METADATA, &frames).unwrap()[..]);
+        // Out-of-order frames, a frame naming another page, and too many frames append
+        // nothing.
+        let length = out.len();
+        let reversed = [frames[1], frames[0]];
+        assert!(encode_staged_batch_into(&mut out, METADATA, &reversed).is_err());
+        let misnamed = [PageFrame {
+            id: id(3),
+            image: &live,
+        }];
+        assert!(encode_staged_batch_into(&mut out, METADATA, &misnamed).is_err());
+        let many = vec![frames[0]; MAX_BATCH_PAGES + 1];
+        assert!(matches!(
+            encode_staged_batch_into(&mut out, METADATA, &many),
+            Err(Error::LimitExceeded)
+        ));
+        assert_eq!(out.len(), length);
     }
 
     #[test]

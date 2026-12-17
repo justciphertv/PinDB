@@ -1141,14 +1141,26 @@ impl Node {
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(MAX_PAYLOAD_SIZE);
-        payload.push(if self.is_leaf() { LEAF } else { INTERIOR });
-        payload.push(0);
-        payload.extend_from_slice(&self.level.to_le_bytes());
-        payload.extend_from_slice(&self.root_entries.to_le_bytes());
-        payload.extend_from_slice(&encode_ref(self.link));
-        payload.extend_from_slice(self.area.as_bytes());
+        let mut payload = vec![0; self.encoded_len()];
+        self.encode_into(&mut payload);
         payload
+    }
+
+    /// The length of [`encode`](Self::encode)'s payload.
+    pub(crate) fn encoded_len(&self) -> usize {
+        NODE_HEADER_SIZE + self.area.as_bytes().len()
+    }
+
+    /// Writes the payload of [`encode`](Self::encode) into `out`, which must be exactly
+    /// [`encoded_len`](Self::encoded_len) bytes.
+    pub(crate) fn encode_into(&self, out: &mut [u8]) {
+        let (header, area) = out.split_at_mut(NODE_HEADER_SIZE);
+        header[0] = if self.is_leaf() { LEAF } else { INTERIOR };
+        header[1] = 0;
+        header[2..4].copy_from_slice(&self.level.to_le_bytes());
+        header[4..8].copy_from_slice(&self.root_entries.to_le_bytes());
+        header[8..].copy_from_slice(&encode_ref(self.link));
+        area.copy_from_slice(self.area.as_bytes());
     }
 
     pub(crate) fn is_leaf(&self) -> bool {

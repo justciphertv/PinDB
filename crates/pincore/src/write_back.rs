@@ -18,8 +18,8 @@
 //! and nothing is published.
 
 use std::{
-    cell::Cell,
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -138,6 +138,64 @@ pub(crate) trait StagedView: TreePager {
     /// Records the decoded node a staged page was just written from, for the cache to admit
     /// once the stage is published.
     fn record_node(&mut self, page: PageRef, node: Arc<Node>);
+    /// Writes `node` to `page`, with the checks of [`TreePager::write`]. `base_checked`
+    /// promises that this exact reference was read and validated from committed state (or
+    /// served by the staging cache, which holds only such nodes) during this stage, so a
+    /// pager may skip re-reading committed state to check it again.
+    fn write_node(
+        &mut self,
+        page: PageRef,
+        node: &Node,
+        base_checked: bool,
+    ) -> PagerResult<Self, ()> {
+        let _ = base_checked;
+        self.write(page, &node.encode())
+    }
+}
+
+/// Process-wide staging counters, for profiling: how often staging reads and rewrites pages.
+/// Relaxed atomics; readers take differences between snapshots.
+pub(crate) struct StageCounters {
+    pub(crate) base_reads: AtomicU64,
+    pub(crate) staged_reads: AtomicU64,
+    pub(crate) check_reads: AtomicU64,
+    pub(crate) checks_skipped: AtomicU64,
+    pub(crate) encoded_in_place: AtomicU64,
+}
+
+pub(crate) static STAGE_COUNTERS: StageCounters = StageCounters {
+    base_reads: AtomicU64::new(0),
+    staged_reads: AtomicU64::new(0),
+    check_reads: AtomicU64::new(0),
+    checks_skipped: AtomicU64::new(0),
+    encoded_in_place: AtomicU64::new(0),
+};
+
+/// A snapshot of the staging counters, cumulative since process start (profiling only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagingCounters {
+    /// Node reads of committed pages during staging (each reads, checksums and decodes).
+    pub base_reads: u64,
+    /// Node reads of pages the same stage had already staged.
+    pub staged_reads: u64,
+    /// Committed images re-read only to check a page reference before rewriting it.
+    pub check_reads: u64,
+    /// Rewrites of unstaged pages whose reference the stage had already validated.
+    pub checks_skipped: u64,
+    /// Staged images rewritten in their own buffer rather than a new one.
+    pub encoded_in_place: u64,
+}
+
+/// The current staging counters (profiling only).
+pub fn staging_counters() -> StagingCounters {
+    let c = &STAGE_COUNTERS;
+    StagingCounters {
+        base_reads: c.base_reads.load(Ordering::Relaxed),
+        staged_reads: c.staged_reads.load(Ordering::Relaxed),
+        check_reads: c.check_reads.load(Ordering::Relaxed),
+        checks_skipped: c.checks_skipped.load(Ordering::Relaxed),
+        encoded_in_place: c.encoded_in_place.load(Ordering::Relaxed),
+    }
 }
 
 type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
@@ -147,10 +205,17 @@ type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
 /// every test also reads pages the batch has already flushed to the stage.
 const FLUSH_PAGES: usize = if cfg!(test) { 3 } else { 1024 };
 
+/// At most this many validated committed references are remembered per batch (16 bytes
+/// each). Beyond it, rewrites fall back to re-reading committed state to check the page.
+const VALIDATED_LIMIT: usize = if cfg!(test) { 5 } else { 8 * FLUSH_PAGES };
+
 pub(crate) struct NodeBuffer<'pager, P: StagedView> {
     inner: &'pager mut P,
     /// Keyed by page identity and generation, so a reallocated slot never sees a stale node.
     dirty: BTreeMap<(u64, u64), (PageRef, Node)>,
+    /// Committed references this batch read and validated (or took from the staging cache),
+    /// so rewriting them need not check committed state again.
+    validated: RefCell<BTreeSet<(u64, u64)>>,
     stats: BufferStats,
     decoded: Cell<u64>,
     reused: Cell<u64>,
@@ -176,11 +241,21 @@ fn key(page: PageRef) -> (u64, u64) {
     (page.id().get(), page.generation().get())
 }
 
+impl<P: StagedView> NodeBuffer<'_, P> {
+    fn note_validated(&self, page: PageRef) {
+        let mut validated = self.validated.borrow_mut();
+        if validated.len() < VALIDATED_LIMIT {
+            validated.insert(key(page));
+        }
+    }
+}
+
 impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
     pub(crate) fn new(inner: &'pager mut P) -> Self {
         Self {
             inner,
             dirty: BTreeMap::new(),
+            validated: RefCell::new(BTreeSet::new()),
             stats: BufferStats::default(),
             decoded: Cell::new(0),
             reused: Cell::new(0),
@@ -189,8 +264,9 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
     }
 
     fn flush(&mut self) -> PagerResult<P, ()> {
-        while let Some((_, (page, node))) = self.dirty.pop_first() {
-            self.inner.write(page, &node.encode())?;
+        while let Some((key, (page, node))) = self.dirty.pop_first() {
+            let checked = self.validated.borrow().contains(&key);
+            self.inner.write_node(page, &node, checked)?;
             self.inner.record_node(page, Arc::new(node));
             self.stats.encoded += 1;
         }
@@ -225,11 +301,15 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
             .filter(|_| !self.inner.is_staged(page.id()));
         if let Some(node) = cache.and_then(|cache| cache.get(page)) {
             self.cached.set(self.cached.get() + 1);
+            self.note_validated(page);
             return Ok((*node).clone());
         }
         let node = read_node(self.inner, page)?;
         self.decoded.set(self.decoded.get() + 1);
         if let Some(cache) = cache {
+            // Only a committed page is admitted, so only then is the reference known to
+            // match committed state. A staged page's rewrite is checked against the stage.
+            self.note_validated(page);
             cache.admit(page, Arc::new(node.clone()));
         }
         Ok(node)

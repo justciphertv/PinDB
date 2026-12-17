@@ -18,7 +18,7 @@ use crate::{
     wal::{
         BatchMetadata, BatchRead, DecodedBatch, HEADER_SIZE as BATCH_HEADER_SIZE, MAX_BATCH_PAGES,
         PageFrame, WalIdentity, decode_batch, decode_batch_header, encode_batch,
-        validate_batch_header_prefix,
+        encode_staged_batch_into, validate_batch_header_prefix,
     },
     wal_delta::{self, Anchors},
 };
@@ -201,18 +201,19 @@ impl PreparedWalGroup {
             commit_sequence: position.commit_sequence,
             first_lsn: position.first_lsn,
         };
-        let full = encode_batch(metadata, pages)?;
-        let compact = self
-            .compact
-            .then(|| self.anchors.encode(&full, pages))
-            .flatten();
-        let bytes = compact.as_deref().unwrap_or(&full);
-        self.bytes
-            .try_reserve(bytes.len())
-            .map_err(|_| Error::LimitExceeded)?;
-        self.bytes.extend_from_slice(bytes);
-        if self.compact && compact.is_none() {
-            self.anchors.remember(pages.iter().copied());
+        // Group frames are always staged images, encoded straight into the group's buffer.
+        let start = self.bytes.len();
+        encode_staged_batch_into(&mut self.bytes, metadata, pages)?;
+        if self.compact {
+            match self.anchors.encode(&self.bytes[start..], pages) {
+                // The compact record is shorter than the full one it replaces, so the
+                // reserved capacity already holds it.
+                Some(compact) => {
+                    self.bytes.truncate(start);
+                    self.bytes.extend_from_slice(&compact);
+                }
+                None => self.anchors.remember(pages.iter().copied()),
+            }
         }
         self.frames = frames;
         self.last = Some((metadata, commit_lsn));

@@ -1,0 +1,7 @@
+layout,keys,commits,commit_us,staging_us,wal_append_us,wal_sync_us,journal_us,publication_us,wal_bytes_per_commit,base_reads,check_reads,checks_skipped,staged_reads,in_place
+scattered,128,20,6489,1428,2112,1802,713,759,993502,0.1,0.0,121.2,0.0,0.0
+scattered,512,20,25821,6468,7355,5868,1099,3222,3504752,4.8,0.0,412.1,1.7,1.6
+clustered,128,20,2818,483,1076,993,700,212,187032,0.2,0.0,15.7,4.5,4.5
+clustered,512,20,5487,1654,1645,1449,727,651,585962,1.6,0.0,47.2,16.4,15.5
+mixed,128,20,4330,779,1547,1389,708,415,540452,0.1,0.0,65.0,0.8,0.8
+mixed,512,20,12255,3333,3422,2706,760,1421,1910672,0.1,0.0,229.3,7.2,3.4

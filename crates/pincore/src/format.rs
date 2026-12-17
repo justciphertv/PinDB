@@ -42,21 +42,69 @@ fn encode_slot(
     kind: u8,
     payload: &[u8],
 ) -> Result<PageImage> {
-    if payload.len() > MAX_PAYLOAD_SIZE {
+    let mut image = [0; PAGE_SIZE];
+    fill_slot(&mut image, id, generation, kind, payload.len(), |out| {
+        out.copy_from_slice(payload)
+    })?;
+    Ok(image)
+}
+
+/// Writes a live page image in place, byte-for-byte equal to
+/// `encode_page(id, generation, payload)` when `fill` writes exactly the `length`-byte
+/// payload into the slice it is given. Whatever `image` held before is overwritten, padding
+/// included, so a staged buffer can be reused without a scratch image.
+pub(crate) fn write_page_with(
+    image: &mut PageImage,
+    id: PageId,
+    generation: PageGeneration,
+    length: usize,
+    fill: impl FnOnce(&mut [u8]),
+) -> Result<()> {
+    fill_slot(image, id, generation, DATA_PAGE, length, fill)
+}
+
+fn fill_slot(
+    image: &mut PageImage,
+    id: PageId,
+    generation: PageGeneration,
+    kind: u8,
+    length: usize,
+    fill: impl FnOnce(&mut [u8]),
+) -> Result<()> {
+    if length > MAX_PAYLOAD_SIZE {
         return Err(Error::LimitExceeded);
     }
-    let length = u32::try_from(payload.len()).map_err(|_| Error::LimitExceeded)?;
-    let mut image = [0; PAGE_SIZE];
+    let encoded_length = u32::try_from(length).map_err(|_| Error::LimitExceeded)?;
     image[..4].copy_from_slice(MAGIC);
     image[4..6].copy_from_slice(&VERSION.to_le_bytes());
     image[6] = kind;
+    image[7] = 0;
     image[8..16].copy_from_slice(&id.get().to_le_bytes());
     image[16..24].copy_from_slice(&generation.get().to_le_bytes());
-    image[24..CHECKSUM_OFFSET].copy_from_slice(&length.to_le_bytes());
-    image[HEADER_SIZE..HEADER_SIZE + payload.len()].copy_from_slice(payload);
-    let checksum = page_checksum(&image);
+    image[24..CHECKSUM_OFFSET].copy_from_slice(&encoded_length.to_le_bytes());
+    let (payload, padding) = image[HEADER_SIZE..].split_at_mut(length);
+    fill(payload);
+    padding.fill(0);
+    let checksum = page_checksum(image);
     image[CHECKSUM_OFFSET..HEADER_SIZE].copy_from_slice(&checksum.to_le_bytes());
-    Ok(image)
+    Ok(())
+}
+
+/// The allocation state of an image this process encoded itself (a staged image), read from
+/// its header alone: its generation, and whether it is live. Staged images never come from
+/// storage, so their checksum and layout hold by construction; debug builds still verify
+/// them in full.
+pub(crate) fn trusted_slot_state(image: &PageImage, id: PageId) -> Result<(PageGeneration, bool)> {
+    if u64::from_le_bytes(read_field(image, 8)?) != id.get() {
+        return Err(Error::Corruption("unexpected page identifier"));
+    }
+    debug_assert!(
+        decode_slot(image, id).is_ok(),
+        "staged image failed validation"
+    );
+    let generation = PageGeneration::new(u64::from_le_bytes(read_field(image, 16)?))
+        .ok_or(Error::Corruption("zero allocation generation"))?;
+    Ok((generation, image[6] == DATA_PAGE))
 }
 
 pub fn decode_page(
@@ -203,6 +251,35 @@ fn update_crc_portable(mut crc: u32, bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use pindb_types::PageId;
+
+    #[test]
+    fn in_place_write_matches_encode_over_any_previous_contents() {
+        let id = PageId::new(9).unwrap();
+        let generation = PageGeneration::new(3).unwrap();
+        let payload: Vec<u8> = (0..MAX_PAYLOAD_SIZE).map(|i| (i * 31 + 7) as u8).collect();
+        for length in [0, 1, 31, 32, 4096, MAX_PAYLOAD_SIZE - 1, MAX_PAYLOAD_SIZE] {
+            let expected = encode_page(id, generation, &payload[..length]).unwrap();
+            // A previous image of a different kind, generation and length, and a buffer of
+            // arbitrary bytes, are both fully overwritten.
+            let free = encode_free_slot(id, PageGeneration::new(8).unwrap()).unwrap();
+            let longer = encode_page(id, PageGeneration::new(2).unwrap(), &payload).unwrap();
+            for mut image in [free, longer, [0xa5; PAGE_SIZE]] {
+                write_page_with(&mut image, id, generation, length, |out| {
+                    out.copy_from_slice(&payload[..length])
+                })
+                .unwrap();
+                assert_eq!(image, expected);
+                assert_eq!(trusted_slot_state(&image, id).unwrap(), (generation, true));
+            }
+        }
+        let mut image = [0; PAGE_SIZE];
+        assert!(matches!(
+            write_page_with(&mut image, id, generation, MAX_PAYLOAD_SIZE + 1, |_| {}),
+            Err(Error::LimitExceeded)
+        ));
+        let free = encode_free_slot(id, generation).unwrap();
+        assert_eq!(trusted_slot_state(&free, id).unwrap(), (generation, false));
+    }
 
     #[test]
     fn runtime_crc_matches_portable_for_unaligned_incremental_input() {

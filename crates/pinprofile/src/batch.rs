@@ -4,8 +4,14 @@
 //! Durable commit cost by batch size and key layout (Phase 13). One writer commits batches of
 //! `K` new keys into a tree preloaded with `PINPROFILE_ROWS` (default 100000) keys of 80 bytes.
 //! `sequential` batches append after the largest key; `scattered` batches spread their keys over
-//! the whole key space, as secondary-index entries do. Each row: mean commit time, the
-//! persistence phases from the profiling channel, and WAL bytes per commit.
+//! the whole key space, as secondary-index entries do; `clustered` batches write runs of 16
+//! adjacent keys at random points; `mixed` batches alternate sequential and scattered keys.
+//! Each row: mean commit time, the persistence phases from the profiling channel, WAL bytes
+//! per commit, and per-commit staging page counters (committed-page reads, re-reads made only
+//! to check a reference before rewriting it, checks the stage could skip, staged reads, and
+//! staged images rewritten in place).
+//!
+//! `PINPROFILE_LAYOUTS` (comma list, default all four) selects layouts.
 //!
 //! `PINPROFILE_BATCHES` (comma list, default `1,16,128,512,2000`) and `PINPROFILE_COMMITS`
 //! (commits per configuration, default 20) shape the run.
@@ -13,7 +19,9 @@
 use std::{env, sync::mpsc, time::Instant};
 
 use pincore::{
+    StagingCounters,
     database::{CommitGroupSample, Database},
+    staging_counters,
     wal_tree::WalTree,
 };
 
@@ -31,10 +39,16 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
         Ok(list) => list.split(',').map(str::parse).collect::<Result<_, _>>()?,
         Err(_) => vec![1, 16, 128, 512, 2000],
     };
+    let layouts: Vec<String> = match env::var("PINPROFILE_LAYOUTS") {
+        Ok(list) => list.split(',').map(str::to_owned).collect(),
+        Err(_) => ["sequential", "scattered", "clustered", "mixed"]
+            .map(str::to_owned)
+            .to_vec(),
+    };
     println!(
-        "layout,keys,commits,commit_us,staging_us,wal_append_us,wal_sync_us,journal_us,publication_us,wal_bytes_per_commit"
+        "layout,keys,commits,commit_us,staging_us,wal_append_us,wal_sync_us,journal_us,publication_us,wal_bytes_per_commit,base_reads,check_reads,checks_skipped,staged_reads,in_place"
     );
-    for layout in ["sequential", "scattered"] {
+    for layout in layouts.iter().map(String::as_str) {
         for &k in &batches {
             let (tree_path, wal_path, start) = files(scratch, &format!("batch-{layout}-{k}"))?;
             let pages = max_pages(rows * 4);
@@ -57,17 +71,35 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
             let mut next = rows * 2;
             let mut stride_seed = 1u64;
             let mut total = 0.0;
+            let counters_before = staging_counters();
+            let mut random = || {
+                stride_seed = stride_seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                stride_seed >> 33
+            };
             for _ in 0..commits {
                 let mut tx = db.begin_write()?;
-                for _ in 0..k {
-                    let id = if layout == "sequential" {
-                        next += 1;
-                        next
-                    } else {
-                        stride_seed = stride_seed
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        ((stride_seed >> 33) % rows) * 2 + 1
+                let mut run_start = 0;
+                for i in 0..k {
+                    let id = match layout {
+                        "sequential" => {
+                            next += 1;
+                            next
+                        }
+                        "scattered" => (random() % rows) * 2 + 1,
+                        "clustered" => {
+                            if i % 16 == 0 {
+                                run_start = random() % rows.saturating_sub(16).max(1);
+                            }
+                            (run_start + i % 16) * 2 + 1
+                        }
+                        "mixed" if i % 2 == 0 => {
+                            next += 1;
+                            next
+                        }
+                        "mixed" => (random() % rows) * 2 + 1,
+                        other => return Err(format!("unknown layout {other}").into()),
                     };
                     tx.put(&key(id), &[9; 80])?;
                 }
@@ -75,6 +107,7 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                 tx.commit()?;
                 total += t0.elapsed().as_secs_f64();
             }
+            let counters = delta(counters_before, staging_counters());
             let groups: Vec<CommitGroupSample> = receive.try_iter().collect();
             let mean = |f: &dyn Fn(&CommitGroupSample) -> Option<std::time::Duration>| {
                 let v: Vec<f64> = groups
@@ -84,8 +117,9 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                     .collect();
                 v.iter().sum::<f64>() / v.len().max(1) as f64 * 1e6
             };
+            let per = |n: u64| n as f64 / commits as f64;
             println!(
-                "{layout},{k},{commits},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0}",
+                "{layout},{k},{commits},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.1},{:.1},{:.1},{:.1},{:.1}",
                 total / commits as f64 * 1e6,
                 mean(&|g| Some(g.persistence.staging)),
                 mean(&|g| g.persistence.wal_append),
@@ -93,9 +127,24 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                 mean(&|g| g.persistence.journal),
                 mean(&|g| g.persistence.publication),
                 wal_bytes(&wal_path).saturating_sub(wal_before) as f64 / commits as f64,
+                per(counters.base_reads),
+                per(counters.check_reads),
+                per(counters.checks_skipped),
+                per(counters.staged_reads),
+                per(counters.encoded_in_place),
             );
             db.shutdown()?;
         }
     }
     Ok(())
+}
+
+fn delta(before: StagingCounters, after: StagingCounters) -> StagingCounters {
+    StagingCounters {
+        base_reads: after.base_reads - before.base_reads,
+        staged_reads: after.staged_reads - before.staged_reads,
+        check_reads: after.check_reads - before.check_reads,
+        checks_skipped: after.checks_skipped - before.checks_skipped,
+        encoded_in_place: after.encoded_in_place - before.encoded_in_place,
+    }
 }

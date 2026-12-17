@@ -6,17 +6,26 @@
 //! The allocator works over either the file or a private set of pending page
 //! images. Both paths use the same free-slot and generation checks.
 
-use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 
 use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
     btree::Node,
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
-    format::{PageImage, decode_slot, encode_free_slot, encode_page},
+    format::{
+        PAGE_SIZE, PageImage, decode_slot, encode_free_slot, encode_page, trusted_slot_state,
+        write_page_with,
+    },
     pager::{PageRef, TreePager},
     wal::{MAX_BATCH_PAGES, PageFrame},
-    write_back::{STAGING_CACHE_PAGES, StagedView, StagingCache},
+    write_back::{STAGE_COUNTERS, STAGING_CACHE_PAGES, StagedView, StagingCache},
 };
 
 /// A bounded allocator whose free slots and generations survive reopening a
@@ -272,6 +281,19 @@ impl StagedView for StagedPager<'_> {
     fn record_node(&mut self, page: PageRef, node: Arc<Node>) {
         self.nodes.insert(page.id().get(), (page, node));
     }
+
+    fn write_node(
+        &mut self,
+        page: PageRef,
+        node: &Node,
+        base_checked: bool,
+    ) -> Result<(), FilePageError> {
+        self.nodes.remove(&page.id().get());
+        self.store
+            .write_node(page, base_checked, node.encoded_len(), |out| {
+                node.encode_into(out)
+            })
+    }
 }
 
 impl StagedPager<'_> {
@@ -384,7 +406,9 @@ impl TreePager for StagedPager<'_> {
 
     fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<(), Self::Error> {
         self.nodes.remove(&page.id().get());
-        SlotAllocator::write(&mut self.store, page, payload)
+        self.store.write_node(page, false, payload.len(), |out| {
+            out.copy_from_slice(payload)
+        })
     }
 
     fn free(&mut self, page: PageRef) -> Result<(), Self::Error> {
@@ -474,8 +498,14 @@ impl SlotImages for StagedImages<'_> {
     ) -> Result<T, FilePageError> {
         self.ensure_open()?;
         match self.images.binary_search_by_key(&page.id(), |(id, _)| *id) {
-            Ok(index) => Ok(decode(live_payload(&self.images[index].1, page)?)?),
-            Err(_) => self.base.read_with(page, decode),
+            Ok(index) => {
+                STAGE_COUNTERS.staged_reads.fetch_add(1, Relaxed);
+                Ok(decode(live_payload(&self.images[index].1, page)?)?)
+            }
+            Err(_) => {
+                STAGE_COUNTERS.base_reads.fetch_add(1, Relaxed);
+                self.base.read_with(page, decode)
+            }
         }
     }
 
@@ -503,6 +533,71 @@ impl SlotImages for StagedImages<'_> {
             }
         }
         self.page_count = self.page_count.max(id.get());
+        Ok(())
+    }
+}
+
+impl StagedImages<'_> {
+    /// Writes a live page from a payload filled in place, with the same checks and result as
+    /// `SlotAllocator::write` with that payload.
+    ///
+    /// A staged image is checked from its header ([`trusted_slot_state`]); the old image is
+    /// neither copied nor re-checksummed, and the new one is encoded into the staged buffer
+    /// when no fork shares it. An unstaged page is checked against committed state, unless
+    /// `base_checked` says the caller already read and validated exactly this reference from
+    /// committed state during the stage. Committed state does not change while a stage is
+    /// open, so that earlier check still holds.
+    fn write_node(
+        &mut self,
+        page: PageRef,
+        base_checked: bool,
+        length: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), FilePageError> {
+        self.ensure_open()?;
+        let id = page.id();
+        match self.images.binary_search_by_key(&id, |(id, _)| *id) {
+            Ok(index) => {
+                let current = &mut self.images[index].1;
+                let (generation, live) = trusted_slot_state(current, id)?;
+                match page.generation().cmp(&generation) {
+                    Ordering::Equal if live => {}
+                    Ordering::Equal => return Err(Error::PageNotFound(id).into()),
+                    Ordering::Less => return Err(Error::StalePage(id).into()),
+                    Ordering::Greater => {
+                        return Err(Error::Corruption("reference from a future generation").into());
+                    }
+                }
+                if let Some(image) = Arc::get_mut(current) {
+                    STAGE_COUNTERS.encoded_in_place.fetch_add(1, Relaxed);
+                    write_page_with(image, id, page.generation(), length, fill)?;
+                } else {
+                    let mut image = Arc::new([0; PAGE_SIZE]);
+                    let target = Arc::get_mut(&mut image).ok_or(Error::LimitExceeded)?;
+                    write_page_with(target, id, page.generation(), length, fill)?;
+                    *current = image;
+                }
+            }
+            Err(index) => {
+                if base_checked {
+                    STAGE_COUNTERS.checks_skipped.fetch_add(1, Relaxed);
+                } else {
+                    STAGE_COUNTERS.check_reads.fetch_add(1, Relaxed);
+                    live_payload(&self.base.read_image(id)?, page)?;
+                }
+                if self.images.len() == self.max_frames {
+                    return Err(Error::LimitExceeded.into());
+                }
+                self.images
+                    .try_reserve(1)
+                    .map_err(|_| Error::LimitExceeded)?;
+                let mut image = Arc::new([0; PAGE_SIZE]);
+                let target = Arc::get_mut(&mut image).ok_or(Error::LimitExceeded)?;
+                write_page_with(target, id, page.generation(), length, fill)?;
+                self.images.insert(index, (id, image));
+                self.page_count = self.page_count.max(id.get());
+            }
+        }
         Ok(())
     }
 }
@@ -642,6 +737,62 @@ mod tests {
         ));
         drop(stage);
         assert_eq!(pager.read(next).unwrap(), b"reused");
+    }
+
+    #[test]
+    fn staged_rewrites_keep_every_reference_check() {
+        let file = TempFile::new();
+        let mut pager = FilePager::create(&file.path, 6).unwrap();
+        let committed = pager.allocate(b"committed").unwrap();
+        let dropped = pager.allocate(b"dropped").unwrap();
+        pager.free(dropped).unwrap();
+        let reused = pager.allocate(b"reused").unwrap();
+        assert_eq!(reused.id(), dropped.id());
+
+        let mut stage = pager.stage(6).unwrap();
+        // Unstaged: a stale reference is caught by re-reading committed state.
+        assert!(matches!(
+            stage.write(dropped, b"x"),
+            Err(FilePageError::Storage(Error::StalePage(_)))
+        ));
+        let mut stage = pager.stage(6).unwrap();
+        // Staged: the stage's own header decides, for stale, freed and future references.
+        stage.write(reused, b"first").unwrap();
+        stage.write(reused, b"second, in place").unwrap();
+        assert_eq!(&*stage.read(reused).unwrap(), b"second, in place");
+        assert!(matches!(
+            stage.write(dropped, b"x"),
+            Err(FilePageError::Storage(Error::StalePage(_)))
+        ));
+        let mut stage = pager.stage(6).unwrap();
+        stage.write(committed, b"once").unwrap();
+        stage.free(committed).unwrap();
+        assert!(matches!(
+            stage.write(committed, b"after free"),
+            Err(FilePageError::Storage(Error::PageNotFound(_)))
+        ));
+        let mut stage = pager.stage(6).unwrap();
+        let fresh = stage.allocate(b"new").unwrap();
+        let future = PageRef::from_parts(fresh.id(), fresh.generation().checked_next().unwrap());
+        assert!(matches!(
+            stage.write(future, b"x"),
+            Err(FilePageError::Storage(Error::Corruption(_)))
+        ));
+        // A fork's shared image is replaced, never edited under the parent.
+        let mut stage = pager.stage(6).unwrap();
+        stage.write(committed, b"parent").unwrap();
+        let mut branch = stage.fork().unwrap();
+        branch.write(committed, b"branch").unwrap();
+        assert_eq!(&*stage.read(committed).unwrap(), b"parent");
+        assert_eq!(&*branch.read(committed).unwrap(), b"branch");
+        // Every staged image equals what the original encoder would have produced.
+        for frame in branch.frames().unwrap() {
+            let slot = decode_slot(frame.image, frame.id).unwrap();
+            let expected = encode_page(frame.id, slot.generation, slot.payload.unwrap()).unwrap();
+            assert_eq!(*frame.image, expected);
+        }
+        drop((stage, branch));
+        assert_eq!(pager.read(committed).unwrap(), b"committed");
     }
 
     #[test]
