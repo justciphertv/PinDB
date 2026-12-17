@@ -6,7 +6,13 @@
 //! script through SQLite and diffs the two result files. See `docs/SQL_DIALECT.md` (SQLite
 //! differential scope) for what the generator leaves out and why.
 //!
-//! Usage: `sqldiff --seed N --count M --out DIR --work DIR`
+//! Usage: `sqldiff --seed N --count M --out DIR --work DIR [--profile base|indexed]`
+//!
+//! The `indexed` profile adds secondary indexes (`CREATE INDEX IF NOT EXISTS`, including a
+//! composite one) and UNIQUE and CHECK constraints, so queries run through index access paths and
+//! writes through constraint checks. Foreign keys are left out: SQLite's DROP TABLE of a
+//! referenced parent differs from PinDB's (see `docs/SQL_DIALECT.md`). Because an index range
+//! returns rows in index order, run `sqldiff.py --unordered` on this profile.
 //!
 //! Output files: `DIR/seed-N.sql` (one statement per line, no trailing `;`) and
 //! `DIR/seed-N.pinsql.txt` (one line per statement, tab separated):
@@ -20,6 +26,7 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -102,7 +109,39 @@ const T3: Table = Table {
 };
 const TABLES: [&Table; 3] = [&T1, &T2, &T3];
 
+/// Set by `--profile indexed`.
+static INDEXED: AtomicBool = AtomicBool::new(false);
+
+fn indexed() -> bool {
+    INDEXED.load(Ordering::Relaxed)
+}
+
+/// Secondary indexes of the `indexed` profile, per table.
+fn index_sql(table: &Table) -> &'static [&'static str] {
+    match table.name {
+        "t1" => &[
+            "CREATE INDEX IF NOT EXISTS t1_v ON t1 (v)",
+            "CREATE INDEX IF NOT EXISTS t1_name_v ON t1 (name, v)",
+        ],
+        "t2" => &["CREATE INDEX IF NOT EXISTS t2_n ON t2 (n)"],
+        _ => &["CREATE INDEX IF NOT EXISTS t3_s ON t3 (s)"],
+    }
+}
+
 fn create_sql(table: &Table) -> String {
+    if indexed() {
+        return match table.name {
+            // v stays above -40 (CHECK); name is UNIQUE (NULLs repeat freely).
+            "t1" => "CREATE TABLE IF NOT EXISTS t1 (id BIGINT, v BIGINT CHECK (v > -40), \
+                     name TEXT UNIQUE, PRIMARY KEY (id))"
+                .to_owned(),
+            "t2" => "CREATE TABLE IF NOT EXISTS t2 (a BIGINT, b BIGINT, n BIGINT, c TEXT, \
+                     PRIMARY KEY (a, b), CHECK (n IS NULL OR n <> 13))"
+                .to_owned(),
+            _ => "CREATE TABLE IF NOT EXISTS t3 (k BIGINT, s TEXT NOT NULL DEFAULT 'x', PRIMARY KEY (k))"
+                .to_owned(),
+        };
+    }
     match table.name {
         "t1" => "CREATE TABLE IF NOT EXISTS t1 (id BIGINT, v BIGINT, name TEXT, PRIMARY KEY (id))"
             .to_owned(),
@@ -351,7 +390,9 @@ fn select(rng: &mut Rng) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let limit = if rng.chance(25) {
+    // Without ORDER BY, an index range returns index order, so the indexed profile compares
+    // rows as a multiset and generates no LIMIT (which would pick an order-dependent subset).
+    let limit = if !indexed() && rng.chance(25) {
         let limit = rng.range(0, 12);
         if rng.chance(50) {
             format!(" LIMIT {limit} OFFSET {}", rng.range(0, 5))
@@ -370,6 +411,9 @@ fn select(rng: &mut Rng) -> String {
 
 fn ddl(rng: &mut Rng) -> String {
     let table = *rng.pick(&TABLES);
+    if indexed() && rng.chance(30) {
+        return (*rng.pick(index_sql(table))).to_owned();
+    }
     match rng.range(0, 9) {
         0..=5 => create_sql(table),
         6..=8 => format!("DROP TABLE IF EXISTS {}", table.name),
@@ -393,6 +437,11 @@ fn statement(rng: &mut Rng) -> String {
 fn script(seed: u64, count: usize) -> Vec<String> {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut lines: Vec<String> = TABLES.iter().map(|table| create_sql(table)).collect();
+    if indexed() {
+        for table in TABLES {
+            lines.extend(index_sql(table).iter().map(|sql| (*sql).to_owned()));
+        }
+    }
     while lines.len() < count {
         if rng.chance(25) {
             lines.push(statement(&mut rng));
@@ -425,7 +474,11 @@ fn render(value: &Value) -> String {
 /// The error class both sides must agree on.
 fn error_class(error: &pinsql::Error) -> &'static str {
     match error.engine_error() {
-        Some(pincore::relational::Error::DuplicateKey) => "constraint",
+        Some(
+            pincore::relational::Error::DuplicateKey
+            | pincore::relational::Error::UniqueViolation(_)
+            | pincore::relational::Error::CheckViolation(_),
+        ) => "constraint",
         _ => match error.kind() {
             ErrorKind::UnknownTable => "no_table",
             // NOT NULL violations are raised as `Semantic` errors whose message says so.
@@ -501,6 +554,11 @@ fn arguments() -> BenchResult<(u64, usize, PathBuf, PathBuf)> {
             "--count" => count = Some(value.parse()?),
             "--out" => out = Some(PathBuf::from(value)),
             "--work" => work = Some(PathBuf::from(value)),
+            "--profile" => match value.as_str() {
+                "base" => {}
+                "indexed" => INDEXED.store(true, Ordering::Relaxed),
+                other => return Err(format!("unknown profile {other}").into()),
+            },
             other => return Err(format!("unknown argument {other}").into()),
         }
     }

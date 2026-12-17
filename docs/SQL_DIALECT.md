@@ -206,6 +206,22 @@ What is generated:
 - `BEGIN`, `COMMIT` and `ROLLBACK`, mostly around blocks of statements.
 - Literal parameters only, with no `?` or `$N`.
 
+`--profile indexed` (Phase 13) uses the same generator with secondary indexes and constraints:
+
+- `t1 (id, v BIGINT CHECK (v > -40), name TEXT UNIQUE)`, `t2 (a, b, n, c, CHECK (n IS NULL OR
+  n <> 13))`, `t3` unchanged.
+- `CREATE INDEX IF NOT EXISTS` on `t1 (v)`, `t1 (name, v)` (composite), `t2 (n)` and `t3 (s)`,
+  issued after each table is created and at random inside transactions.
+- No `LIMIT`/`OFFSET`, and `sqldiff.py --unordered` compares SELECT rows as a multiset, because an
+  index range returns index order while the harness orders SQLite's rows by primary key.
+- UNIQUE and CHECK violations join duplicate keys and NOT NULL in the `constraint` error class.
+- Foreign keys are excluded: SQLite's `DROP TABLE` of a referenced parent performs an implicit
+  DELETE, while PinDB rejects the drop. Foreign keys are compared against the typed API instead
+  (`pinsql/tests/constraints.rs`).
+
+Seeds 11-15 at 5,000 statements each: 25,000 statements, 0 mismatches against SQLite 3.40.1
+(`benchmarks/raw/sql-phase-13/differential/`).
+
 Harness adjustments on the SQLite side. None of them changes what the statement means:
 
 | Adjustment | Reason |

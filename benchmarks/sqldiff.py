@@ -53,7 +53,11 @@ def sqlite_results(lines):
     for number, sql in enumerate(lines, 1):
         word = sql.split(None, 1)[0].upper()
         try:
-            if word == "CREATE":
+            if sql.startswith("CREATE INDEX"):
+                conn.execute(sql)
+                out.append(f"{number}\tddl")
+                kinds["ddl"] += 1
+            elif word == "CREATE":
                 match = re.match(r"CREATE TABLE IF NOT EXISTS (\w+) \(", sql)
                 table = match.group(1)
                 keys = re.search(r"PRIMARY KEY \(([^)]*)\)", sql).group(1)
@@ -97,12 +101,25 @@ def sqlite_results(lines):
     return out, kinds
 
 
+def unordered(line):
+    """A select result line with its row fields sorted; other lines unchanged."""
+    fields = line.split("\t")
+    if len(fields) >= 3 and fields[1] == "select":
+        return "\t".join(fields[:3] + sorted(fields[3:]))
+    return line
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--script", required=True, help="SQL script, one statement per line")
     parser.add_argument("--pinsql", required=True, help="PinSQL result lines for the script")
     parser.add_argument("--sqlite-out", help="write SQLite's result lines here")
     parser.add_argument("--show", type=int, default=10, help="differences to print")
+    parser.add_argument(
+        "--unordered",
+        action="store_true",
+        help="compare SELECT rows as a multiset (for scripts whose queries use index order)",
+    )
     args = parser.parse_args()
 
     try:
@@ -129,6 +146,8 @@ def main():
         )
         return 1
     for index, (ours, theirs) in enumerate(zip(pinsql, sqlite_lines)):
+        if args.unordered:
+            ours, theirs = unordered(ours), unordered(theirs)
         if ours != theirs:
             differences.append((index + 1, lines[index], ours, theirs))
 
