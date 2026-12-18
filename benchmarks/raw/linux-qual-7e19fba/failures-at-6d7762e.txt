@@ -1,0 +1,42 @@
+== test-default
+test database::tests::commit_threshold_rotates_and_keeps_every_commit ... FAILED
+test database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits ... FAILED
+---- database::tests::commit_threshold_rotates_and_keeps_every_commit stdout ----
+thread 'database::tests::commit_threshold_rotates_and_keeps_every_commit' (2839) panicked at crates/pincore/src/database/tests.rs:1614:5:
+---- database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits stdout ----
+thread 'database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits' (2902) panicked at crates/pincore/src/database/tests.rs:1758:5:
+test result: FAILED. 270 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.69s
+== test-all
+test database::tests::commit_threshold_rotates_and_keeps_every_commit ... FAILED
+test database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits ... FAILED
+---- database::tests::commit_threshold_rotates_and_keeps_every_commit stdout ----
+thread 'database::tests::commit_threshold_rotates_and_keeps_every_commit' (5738) panicked at crates/pincore/src/database/tests.rs:1614:5:
+---- database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits stdout ----
+thread 'database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits' (5800) panicked at crates/pincore/src/database/tests.rs:1758:5:
+test result: FAILED. 270 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 43.92s
+== test-direct
+test database::tests::commit_threshold_rotates_and_keeps_every_commit ... FAILED
+---- database::tests::commit_threshold_rotates_and_keeps_every_commit stdout ----
+thread 'database::tests::commit_threshold_rotates_and_keeps_every_commit' (8646) panicked at crates/pincore/src/database/tests.rs:1614:5:
+test result: FAILED. 271 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.06s
+---- database::tests::commit_threshold_rotates_and_keeps_every_commit stdout ----
+
+thread 'database::tests::commit_threshold_rotates_and_keeps_every_commit' (2839) panicked at crates/pincore/src/database/tests.rs:1614:5:
+assertion `left == right` failed
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits stdout ----
+
+thread 'database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits' (2902) panicked at crates/pincore/src/database/tests.rs:1758:5:
+assertion `left == right` failed
+  left: (0, 0)
+ right: (0, 1)
+
+
+failures:
+    database::tests::commit_threshold_rotates_and_keeps_every_commit
+    database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits
+
+test result: FAILED. 270 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.69s

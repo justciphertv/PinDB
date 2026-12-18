@@ -1,0 +1,22 @@
+     20 test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 238 filtered out; 
+      3 test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      3 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      3 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+target,seconds,executions,execs_per_sec,corpus_seeds,unique_panics,hangs,alloc_failures,peak_case_bytes,seed
+sql_exec,900.00,219375495,243749.6,91,0,0,0,188483,20261217
+target,seconds,executions,execs_per_sec,corpus_seeds,unique_panics,hangs,alloc_failures,peak_case_bytes,seed
+page,60.00,53604418,893406.9,5,0,0,0,16384,20261218
+slotted,60.00,70227247,1170454.1,4,0,0,0,17711,20261218
+btree_node,60.00,32540574,542342.9,5,0,0,0,24456,20261218
+row,60.00,114716009,1911933.5,15,0,0,0,1544,20261218
+value,60.00,115711881,1928531.3,10,0,0,0,333,20261218
+primary_key,60.00,34773635,579560.6,3,0,0,0,2122,20261218
+catalog_table,60.00,135591940,2259865.6,5,0,0,0,2060,20261218
+wal_batch,60.00,20206875,336781.2,3,0,0,0,24704,20261218
+wal_compact,60.00,27147660,452461.0,3,0,0,0,17896,20261218
+wal_file,60.00,1152973,19216.2,3,0,0,0,59918,20261218
+sql_lex,60.00,35628136,593801.8,91,0,0,0,98361,20261218
+sql_parse,60.00,17907596,298459.9,91,0,0,0,155379,20261218
+sql_bind,60.00,17698208,294970.1,91,0,0,0,155379,20261218
+sql_plan,60.00,17986641,299777.3,91,0,0,0,155379,20261218
+sql_exec,60.00,14658985,244306.5,91,0,0,0,185271,20261218
