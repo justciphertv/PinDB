@@ -1,0 +1,28 @@
+workload,path,v1_us,v2_us,sqlite_us,v2_vs_v1_pct,v1_vs_sqlite_x,n
+composite_eq_range,pindb_prepared,5.84,5.76,5.22,-1.4,1.12,5/5/5
+composite_eq_range,pindb_visit_ref,5.18,5.22,nan,+0.8,nan,5/5/0
+insert_indexed,pindb_prepared,24.29,23.86,6.36,-1.8,3.82,5/5/5
+insert_plain,pindb_prepared,9.03,8.74,2.43,-3.2,3.72,5/5/5
+pk_point,pindb_prepared,4.52,4.47,4.18,-1.1,1.08,5/5/5
+pk_point,pindb_visit_ref,4.52,4.62,nan,+2.1,nan,5/5/0
+prefix_eq16,pindb_prepared,7.73,7.74,6.25,+0.1,1.24,5/5/5
+prefix_eq16,pindb_visit_ref,6.69,6.68,nan,-0.2,nan,5/5/0
+range1024,pindb_prepared,213.16,212.52,161.50,-0.3,1.32,5/5/5
+range1024,pindb_visit_ref,183.81,182.20,nan,-0.9,nan,5/5/0
+range32,pindb_prepared,10.34,10.26,8.33,-0.8,1.24,5/5/5
+range32,pindb_visit_ref,8.65,8.74,nan,+1.0,nan,5/5/0
+unique_point,pindb_prepared,9.73,9.87,4.97,+1.4,1.96,5/5/5
+unique_point,pindb_visit_ref,9.27,9.42,nan,+1.7,nan,5/5/0
+update_indexed,pindb_prepared,1815.06,1787.55,829.39,-1.5,2.19,5/5/5
+# sq footprint_bytes median=17055744 values=[17055744, 17055744, 17055744, 17055744, 17055744]
+# sq footprint_pages median=2082 values=[2082, 2082, 2082, 2082, 2082]
+# sq insert_indexed median=146879 values=[35, 293722, 35, 293722, 35, 293722, 35, 293722, 35, 293722]
+# sq insert_plain median=26705 values=[6, 53404, 6, 53404, 6, 53404, 6, 53404, 6, 53404]
+# v1 footprint_bytes median=50503680 values=[50503680, 50503680, 50503680, 50503680, 50503680]
+# v1 footprint_pages median=6165 values=[6165, 6165, 6165, 6165, 6165]
+# v1 insert_indexed median=387684 values=[831688, 9364, 764716, 9982, 831688, 9146, 764716, 10651, 831688, 9642]
+# v1 insert_plain median=59882 values=[112138, 3024, 112138, 3079, 112138, 3033, 112138, 7625, 112138, 3089]
+# v2 footprint_bytes median=50503680 values=[50503680, 50503680, 50503680, 50503680, 50503680]
+# v2 footprint_pages median=6165 values=[6165, 6165, 6165, 6165, 6165]
+# v2 insert_indexed median=217954 values=[396017, 9167, 396017, 8717, 432809, 9135, 396017, 9634, 396017, 39890]
+# v2 insert_plain median=45492 values=[51654, 3003, 51654, 2660, 51654, 2861, 51654, 2942, 51654, 39331]

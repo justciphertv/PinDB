@@ -181,6 +181,19 @@ static void print_median(const Result *r, uint64_t rows) {
 static const char COLUMNS[] = "(id INTEGER PRIMARY KEY, email TEXT NOT NULL, grp INTEGER NOT NULL,"
                               " score INTEGER NOT NULL, note TEXT NOT NULL)";
 
+// WAL frames appended by the most recent commit. Installing a WAL hook replaces SQLite's
+// automatic checkpoint, so the hook repeats it: a PASSIVE checkpoint at 1,000 frames, which is
+// what the default hook does.
+static int wal_frames_last = 0, wal_frames_commit = 0;
+
+static int frame_hook(void *arg, sqlite3 *db, const char *name, int pages) {
+    (void)arg;
+    wal_frames_commit = pages > wal_frames_last ? pages - wal_frames_last : pages;
+    wal_frames_last = pages;
+    if (pages >= 1000) (void)sqlite3_wal_checkpoint_v2(db, name, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+    return SQLITE_OK;
+}
+
 static sqlite3 *open_fixture(const char *path, uint64_t rows, unsigned cache_mib) {
     sqlite3 *db = NULL;
     expect(db, sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL),
@@ -188,6 +201,7 @@ static sqlite3 *open_fixture(const char *path, uint64_t rows, unsigned cache_mib
     execute(db, "PRAGMA page_size=8192");
     execute(db, "PRAGMA journal_mode=WAL");
     execute(db, "PRAGMA synchronous=FULL");
+    sqlite3_wal_hook(db, frame_hook, NULL);
     char sql[256];
     (void)snprintf(sql, sizeof sql, "PRAGMA cache_size=-%u", cache_mib * 1024u);
     execute(db, sql);
@@ -366,6 +380,7 @@ static void run_writes(sqlite3 *db, const Config *c) {
         char sql[96];
         (void)snprintf(sql, sizeof sql, "INSERT INTO %s VALUES(?1, ?2, ?3, ?4, ?5)", tables[t]);
         sqlite3_stmt *insert = prepare(db, sql);
+        uint64_t frames = 0, commits = 0;
         for (unsigned trial = 0; trial < c->trials; trial++) {
             for (unsigned b = 0; b < c->insert_batches; b++) {
                 const uint64_t started = now_ns();
@@ -384,9 +399,14 @@ static void run_writes(sqlite3 *db, const Config *c) {
                 }
                 execute(db, "COMMIT");
                 latencies[b] = (now_ns() - started) / INSERT_BATCH;
+                frames += (uint64_t)wal_frames_commit;
+                commits++;
             }
             record(names[t], trial, c->insert_batches, latencies);
         }
+        printf("# wal_frames_per_commit %s=%.1f wal_bytes_per_commit %s=%.0f\n", names[t],
+               (double)frames / (double)commits, names[t],
+               (double)frames * (24.0 + 8192.0) / (double)commits);
         sqlite3_finalize(insert);
     }
     free(latencies);
@@ -439,6 +459,13 @@ int main(int argc, char **argv) {
     printf("# rows=%" PRIu64 " trials=%u ops=%u update_ops=%u insert_batches=%ux%d\n", c.rows,
            c.trials, c.ops, c.update_ops, c.insert_batches, INSERT_BATCH);
     printf("# load_s=%.1f\n", (double)(now_ns() - load_started) / 1e9);
+    {
+        sqlite3_stmt *pages = prepare(db, "PRAGMA page_count");
+        expect(db, sqlite3_step(pages), SQLITE_ROW, "page_count");
+        printf("# footprint_pages=%lld footprint_bytes=%lld\n", sqlite3_column_int64(pages, 0),
+               sqlite3_column_int64(pages, 0) * 8192);
+        sqlite3_finalize(pages);
+    }
     fprintf(stderr, "trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns\n");
     run_reads(db, &c);
     printf("workload,path,rows,ops,ns_per_op,p50_ns,p99_ns\n");

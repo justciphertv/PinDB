@@ -1,0 +1,15 @@
+# sqlite-idxbench (SQLite counterpart of idxbench)
+# sqlite=3.55.0 journal_mode=wal synchronous=full page_size=8192 cache_mib=16
+# rows=100000 trials=2 ops=200 update_ops=5 insert_batches=5x500
+# load_s=1.3
+# footprint_pages=2082 footprint_bytes=17055744
+# plan pk_point: SEARCH items USING INTEGER PRIMARY KEY (rowid=?);
+# plan unique_point: SEARCH items USING INDEX by_email (email=?);
+# plan prefix_eq16: SEARCH items USING COVERING INDEX by_grp_score (grp=?);
+# plan composite_eq_range: SEARCH items USING COVERING INDEX by_grp_score (grp=? AND score<?);
+# plan range32: SEARCH items USING COVERING INDEX by_score (score>? AND score<?);
+# plan range1024: SEARCH items USING COVERING INDEX by_score (score>? AND score<?);
+# wal_frames_per_commit insert_indexed=35.6 wal_bytes_per_commit insert_indexed=292490
+# wal_frames_per_commit insert_plain=6.5 wal_bytes_per_commit insert_plain=53404
+insert_indexed,sqlite_prepared,100000,5,6277.6,6243,6906
+insert_plain,sqlite_prepared,100000,5,2455.2,2418,2989

@@ -57,3 +57,18 @@ Compression on the commit path was measured and rejected. The proposal is
 owner approval; it does not change the page format. Item 2 (compact record encoding) is now the
 larger indexed-insert lever: PinDB touches about three times as many pages as SQLite per
 indexed commit.
+
+## Phase 13.6C–D update (2026-12-18)
+
+- **WAL v2 (rule L) is implemented, opt-in** ([WAL_V2.md](../WAL_V2.md)). In the timed
+  `idxbench` insert it halves WAL bytes (765–832 → 396–433 KB per 500-row commit) and saves 1.8%
+  of the time, because WAL I/O is about 30% of that commit. Rule K stays research.
+- **Compact keys** ([research](COMPACT_INDEX_FORMAT.md), [proposed layout](COMPACT_INDEX_LAYOUT.md)):
+  −44% to −56% pages per indexed transaction in the prototype, still 1.45× SQLite. Awaiting
+  owner approval.
+- **New priority: leaf fill.** The measured footprint is 2.96× SQLite's. The compact-key
+  prototype showed the `RunEnd` split heuristic dropping fill to 54% once key prefixes shrink;
+  a split and merge policy that keeps leaves above ~85% is needed for any compact format.
+- **Per-key commit costs** (staging 5.8 ms, history capture 1.0 ms, publication 1.4 ms per
+  500-row indexed transaction) are the largest remaining insert costs and are independent of
+  the WAL format.

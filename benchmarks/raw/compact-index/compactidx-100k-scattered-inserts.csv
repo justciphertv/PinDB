@@ -1,0 +1,6 @@
+# compactidx rows=100000 batches=10x500 (real pincore B+ tree, memory pager)
+candidate,row_record,email_record,grp_score_record,score_record,bytes_per_row,leaf_pages,interior_pages,height,tree_pages,pages_per_txn_median,pages_per_txn_min,pages_per_txn_max,prefix_row,prefix_email,prefix_grp_score,prefix_score
+C0,86,42,41,32,201,3314,32,3,3346,573,561,578,16.0,17.9,24.4,17.0
+C1,79,34,32,24,169,2806,25,3,2831,456,447,460,9.0,9.9,15.5,9.0
+C2,74,29,15,14,132,2998,22,3,3020,318,312,320,4.3,9.9,6.1,4.3
+C3,74,27,15,14,130,2940,21,3,2961,308,305,312,4.3,9.9,6.1,4.3

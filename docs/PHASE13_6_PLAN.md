@@ -17,8 +17,8 @@ measurements. Definitive write qualification needs freed space or other authoriz
 |---|---|---|---|
 | A | Checkpoint lifecycle: automatic thresholds, shutdown checkpoint, stats, failure handling ([design](CHECKPOINT_ARCHITECTURE.md)) | WAL growth, startup after reuse | Done: `703a85b`, qualified on Windows and Linux. Writer pause per checkpoint remains (see A2) |
 | A2 | Background checkpointing ([proposal](research/BACKGROUND_CHECKPOINTING.md)) | commit p99 under checkpoints | Proposed |
-| B | Write amplification. The commit profile (`bfae131`) showed WAL append and sync at ~48% of a scattered commit and page encoding at 7%, so the stage now starts with the WAL: hybrid compact-image and byte-delta records ([research](research/HYBRID_WAL_ARCHITECTURE.md), [format](research/WAL_FORMAT_V2.md), [ADR 0014](adr/0014-hybrid-wal-direction.md)). Mutable slotted pages follow | plain and indexed inserts, staging, write amplification | Prototype measured; WAL v2 awaiting owner approval |
-| C | Compact rows, keys and index entries; versioned format behind a spec and owner approval. Now the main indexed-insert lever: PinDB touches 386 pages per 500-row indexed commit against SQLite's 125 | footprint, cache misses, write amplification, indexed inserts | Not started; should be approved together with B |
+| B | Write amplification. The commit profile (`bfae131`) showed WAL append and sync at ~48% of a scattered commit and page encoding at 7%, so the stage now starts with the WAL: hybrid compact-image and byte-delta records ([research](research/HYBRID_WAL_ARCHITECTURE.md), [format](research/WAL_FORMAT_V2.md), [ADR 0014](adr/0014-hybrid-wal-direction.md)). Mutable slotted pages follow | plain and indexed inserts, staging, write amplification | WAL v2 (rule L) implemented opt-in and qualified (`30162d4`, `c7e326c`; [WAL_V2.md](WAL_V2.md)): −48% WAL bytes, −1.8% indexed insert time. Mutable slotted pages not started |
+| C | Compact rows, keys and index entries; versioned format behind a spec and owner approval. Now the main indexed-insert lever: PinDB touches 386 pages per 500-row indexed commit against SQLite's 125 | footprint, cache misses, write amplification, indexed inserts | Research and prototype done ([research](research/COMPACT_INDEX_FORMAT.md), [proposed layout](research/COMPACT_INDEX_LAYOUT.md)): −44% to −56% pages per indexed transaction, still 1.45× SQLite. **Awaiting owner approval** of the key-format change; split policy and record framing are a separate page-format proposal |
 | D | Durable commit architecture: keep two-flush default; research a qualified replacement | single-writer and concurrent durable commits | Not started |
 | E | Non-covering lookups and range execution | index lookups, covering and owned ranges | Not started |
 | F | Fast clean open: persistent allocation metadata instead of full page scan, lazy validation | startup | Not started |
@@ -42,3 +42,15 @@ From existing profiles, not new measurements:
   removes them from clean opens while keeping validation before first use.
 
 Each stage follows the AGENTS.md workflow and ends with a qualified commit.
+
+## Phase 13.6C–D update (2026-12-18)
+
+- **WAL v2 is the wrong main lever for inserts.** In the timed `idxbench` insert, WAL write and
+  sync are about 30% of a commit; staging (5.8 ms), publication (1.4 ms), MVCC history capture
+  (1.0 ms) and statement execution (2.5 ms) dominate a 12 ms, 500-row transaction. Halving WAL
+  bytes saved 1.8%.
+- **The footprint gap is about 3×** (50.5 vs 17.1 MB), larger than the page-count gap. Entry
+  bytes explain part of it (201 vs ≈110 bytes per row); leaf fill explains the rest.
+- **Next, in order:** owner decision on the compact key format; a split and merge policy that
+  keeps leaves above ~85% full (also needed for compact keys, which exposed a split heuristic
+  that drops fill to 54%); per-key commit costs (staging, history capture, publication).

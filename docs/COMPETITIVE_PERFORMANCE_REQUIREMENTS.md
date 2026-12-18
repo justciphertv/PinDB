@@ -39,11 +39,13 @@ measured; the full matrix (10k–100M rows, 4 MiB–1 GiB) has not.
 | Mixed workloads | Faster | 2–3× | — | Not yet measured |
 | Startup | Faster | 2× | PinDB 36 ms at 100k rows; no SQLite figure | Not yet measured |
 | Memory consumption | Lower | 20–30% lower | — | Not yet measured |
-| Database footprint | Smaller | 10–20% smaller | — | Not yet measured |
-| Write amplification | Lower | 30–50% lower | WAL bytes per commit, 100k rows: 500-row indexed insert 3.17 vs 1.02 MB (386 vs 125 pages); 512 scattered keys 3.59 vs 3.84 MB. PinDB also rewrites each changed page in the tree after every commit ([prototype](research/HYBRID_WAL_ARCHITECTURE.md)) | Failed (provisional) |
+| Database footprint | Smaller | 10–20% smaller | `idxbench` fixture after loading 100k rows into `items` (3 indexes) and `plain`: tree file 50.5 MB (6,165 pages) vs 17.1 MB (2,082 pages), 2.96× larger ([raw](../benchmarks/raw/wal-v2/)) | Failed (provisional) |
+| Write amplification | Lower | 30–50% lower | WAL bytes per 500-row indexed commit, 100k rows: `walproto` workload 3.17 vs 1.02 MB (386 vs 125 pages, WAL v1); `idxbench` workload WAL v1 765–832 KB, **WAL v2 396–433 KB**, SQLite 3.55.0 294 KB (35.6 pages). PinDB also rewrites each changed page in the tree after every commit ([WAL v2](WAL_V2.md), [raw](../benchmarks/raw/wal-v2/)) | Failed (provisional) |
 
-**Gate status: not met.** 2 of 15 requirements are provisionally ahead, 7 are behind, 6 are
-unmeasured. Write amplification was first measured on 2026-12-18 with SQLite 3.40.1 (Python's
+**Gate status: not met.** 2 of 15 requirements are provisionally ahead, 8 are behind
+(footprint added on 2026-12-18), 5 are unmeasured. WAL v2 (opt-in, Phase 13.6C) cut indexed
+insert WAL bytes by 48% but changed no row of this table from Failed: its measured effect on
+time was −1.8% (indexed insert), −3.2% (plain insert) and −1.5% (durable update), provisional. Write amplification was first measured on 2026-12-18 with SQLite 3.40.1 (Python's
 bundled build; WAL framing is the same as 3.55.0) and the `pinprofile walproto` capture.
 
 ## Phase-level engineering targets

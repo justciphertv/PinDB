@@ -13,6 +13,7 @@ mod batch;
 mod cache_cfg;
 mod checkpoint;
 mod commit;
+mod compactidx;
 mod fixture;
 mod frontend;
 mod lookup;
@@ -63,6 +64,7 @@ fn main() -> BenchResult<()> {
         "workers" => workers::run(&scratch),
         "snapio" => snapio::run(&scratch),
         "walproto" => walproto::run(&scratch),
+        "compactidx" => compactidx::run(),
         "lookup" => lookup::run(&scratch),
         "projection" => projection::run(&scratch),
         "startup" => startup::run(&scratch),

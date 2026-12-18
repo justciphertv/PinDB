@@ -16,14 +16,14 @@ started.
 | Architecture overview | Done | `docs/README.md` Architecture, `pindb.md`, per-subsystem docs and ADRs | A one-page diagram for new readers |
 | Reproducible benchmark instructions | Done | `benchmarking.md`, raw evidence under `benchmarks/raw/` with scripts, matched SQLite harnesses | A single scripted "reproduce the headline table" entry point |
 | Known limitations | Partial | Phase reports and `PHASE13_5_REPORT.md` section 7 | One user-facing `LIMITATIONS.md`: SQL subset, transaction size limits, no automatic checkpoint, startup linear in file size, write gap versus SQLite |
-| Durability guarantees | Partial | `PHYSICAL_DURABILITY_TESTING.md`, `WAL_ARCHITECTURE.md`, crash-matrix and process-kill qualification | Physical power-loss qualification on target hardware; a plain statement of what an acknowledged commit guarantees and on which platforms; direct journal clearly labelled experimental |
-| Public API stability expectations | Missing | APIs changed between phases (for example `QueryResult::Select.columns` became `Arc<[ResultColumn]>`) | A stability policy: 0.x semver, what may change, deprecation practice, on-disk format compatibility promise |
+| Durability guarantees | Partial | `PHYSICAL_DURABILITY_TESTING.md`, `WAL_ARCHITECTURE.md`, `WAL_V2.md` (recovery failure matrix), crash-matrix and process-kill qualification for WAL v1 and v2 | Physical power-loss qualification on target hardware (v1 and v2); a plain statement of what an acknowledged commit guarantees and on which platforms; direct journal and WAL v2 clearly labelled opt-in |
+| Public API stability expectations | Missing | APIs changed between phases (for example `QueryResult::Select.columns` became `Arc<[ResultColumn]>`; Phase 13.6C added the public field `TransactionConfig::wal_format`) | A stability policy: 0.x semver, what may change, deprecation practice, on-disk format compatibility promise (now three WAL record kinds; a pending key-format proposal) |
 | MPL-2.0 licensing | Done | `LICENSE`, workspace `license = "MPL-2.0"`, SPDX headers in sources | Check third-party notices if any dependency is added |
 | Contribution guidelines | Partial | `pindb.md` §23 contributor rules | `CONTRIBUTING.md` at the root: build, test gate, benchmark rules, commit style, DCO/CLA decision |
 | Release notes | Missing | Phase reports and `OPTIMIZATION_LOG.md` | `CHANGELOG.md` with a first preview entry |
 | Security policy | Partial | README "Security" section | `SECURITY.md` with supported versions and a contact |
 | CI | Partial | `.github/workflows/ci.yml` for Linux, macOS, Windows | Confirm the macOS runtime job runs (native macOS runtime qualification has not been done); add the SQLite differential and a short fuzz smoke |
-| Repository instructions | Missing | — | `AGENTS.md` was referenced by the Phase 13.5 directive but does not exist in the repository |
+| Repository instructions | Done | `AGENTS.md` (Phase 13.6) | Keep current |
 
 ## Preview gate
 
@@ -31,3 +31,10 @@ A developer preview should not be tagged until at least: the quickstart example 
 all three platforms, `LIMITATIONS.md`, `CHANGELOG.md`, `CONTRIBUTING.md` and the API stability
 policy exist, and the durability statement says plainly that physical power-loss qualification
 is outstanding (or reports its result).
+
+## Phase 13.6C–D update (2026-12-18)
+
+- WAL v2 is opt-in and documented with a compatibility and migration guide (`WAL_V2.md`).
+  Historical v1 fixtures written by the pre-v2 build are checked by `wal_v1_fixtures.rs`.
+- A preview release is still blocked by the competitive gate: 8 of 15 requirements are behind
+  SQLite, including footprint (about 3× larger) and both insert workloads.

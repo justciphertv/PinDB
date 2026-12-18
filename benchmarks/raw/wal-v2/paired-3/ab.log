@@ -1,0 +1,7 @@
+round 1 wal 1 start free=13G
+round 1 wal 2 start free=13G
+round 2 wal 2 start free=13G
+round 2 wal 1 start free=13G
+round 3 wal 1 start free=13G
+round 3 wal 2 start free=13G
+ABDONE

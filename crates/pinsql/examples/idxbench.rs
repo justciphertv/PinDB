@@ -710,6 +710,8 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
         config.cache_mib
     );
     println!("# load_s={:.1}", started.elapsed().as_secs_f64());
+    let tree = fs::metadata(scratch.join("db").join("tree"))?.len();
+    println!("# footprint_pages={} footprint_bytes={tree}", tree / 8192);
     {
         let mut s = Session::new(&db);
         for read in reads(config) {
