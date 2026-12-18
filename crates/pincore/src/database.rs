@@ -32,6 +32,7 @@ use crate::{
     wal_tree::{
         MAX_GROUP_COMMITS, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError, WalWriteBatch,
     },
+    wal_v2::WalFormat,
 };
 
 mod pins;
@@ -54,6 +55,9 @@ pub struct TransactionConfig {
     pub max_write_keys: usize,
     /// When the commit worker checkpoints on its own, and whether shutdown does.
     pub checkpoint: CheckpointPolicy,
+    /// The WAL record format later commits are written in. [`WalFormat::V1`] by default;
+    /// [`WalFormat::V2`] is opt-in and unreadable by builds that predate it.
+    pub wal_format: WalFormat,
 }
 
 /// Automatic checkpoint and WAL rotation thresholds.
@@ -134,6 +138,7 @@ impl Default for TransactionConfig {
             max_write_bytes: 1024 * 1024,
             max_write_keys: 4096,
             checkpoint: CheckpointPolicy::default(),
+            wal_format: WalFormat::V1,
         }
     }
 }
@@ -382,6 +387,7 @@ impl Database {
         window: Duration,
     ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
+        tree.set_wal_format(config.wal_format)?;
         if window > Duration::from_micros(250) {
             return Err(DatabaseError::InvalidCommitWindow);
         }
@@ -584,6 +590,9 @@ fn validate_config(config: TransactionConfig) -> Result<(), DatabaseError> {
     }
     if config.checkpoint.wal_bytes == Some(0) || config.checkpoint.commits == Some(0) {
         return Err(DatabaseError::InvalidCheckpointPolicy);
+    }
+    if config.wal_format.validate().is_err() {
+        return Err(DatabaseError::TransactionLimit);
     }
     Ok(())
 }

@@ -44,6 +44,7 @@ use crate::{
     wal_file::{
         FILE_HEADER_SIZE, WalFile, WalFileError, WalPosition, WalStart, encode_generation_header,
     },
+    wal_v2::{self, WalFormat},
 };
 
 /// Every fuzz target, by the name the harness and tests use.
@@ -58,6 +59,7 @@ pub const TARGETS: &[(&str, fn(&[u8]))] = &[
     ("catalog_table", catalog_table),
     ("wal_batch", wal_batch),
     ("wal_compact", wal_compact),
+    ("wal_v2", wal_v2),
     ("wal_file", wal_file),
 ];
 
@@ -142,6 +144,11 @@ pub fn wal_compact(data: &[u8]) {
     run_wal_compact(data);
 }
 
+/// Runs WAL v2 header, prefix and batch expansion against a seeded anchor.
+pub fn wal_v2(data: &[u8]) {
+    run_wal_v2(data);
+}
+
 /// Opens the bytes as a WAL file and as a recovery journal in a temp dir.
 pub fn wal_file(data: &[u8]) {
     run_wal_file(data);
@@ -161,6 +168,7 @@ pub fn accepts(target: &str, data: &[u8]) -> Option<bool> {
         "catalog_table" => run_catalog_table(data),
         "wal_batch" => run_wal_batch(data),
         "wal_compact" => run_wal_compact(data),
+        "wal_v2" => run_wal_v2(data),
         "wal_file" => run_wal_file(data),
         _ => return None,
     })
@@ -179,6 +187,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "catalog_table" => catalog_seeds(),
         "wal_batch" => wal_batch_seeds(),
         "wal_compact" => wal_compact_seeds(),
+        "wal_v2" => wal_v2_seeds(),
         "wal_file" => wal_file_seeds(),
         _ => Vec::new(),
     }
@@ -947,6 +956,75 @@ fn run_wal_compact(data: &[u8]) -> bool {
     true
 }
 
+/// v2 anchors holding the base image, as after a first v2 batch at sequence 1.
+fn v2_base_anchors() -> wal_v2::Anchors {
+    let mut anchors = wal_v2::Anchors::default();
+    let base = base_image();
+    let mut view = anchors.writer(wal_v2::DEFAULT_ANCHOR_PAGES);
+    let mut record = Vec::new();
+    wal_v2::encode_staged_into(
+        &mut record,
+        BatchMetadata {
+            transaction_id: 1,
+            commit_sequence: 1,
+            first_lsn: 2,
+            ..COMPACT
+        },
+        &[PageFrame {
+            id: page_id(BASE_PAGE),
+            image: &base,
+        }],
+        &mut view,
+    )
+    .expect("base v2 batch encodes");
+    anchors.commit(view);
+    anchors
+}
+
+fn run_wal_v2(data: &[u8]) -> bool {
+    let mut anchors = v2_base_anchors();
+    let selector = byte(data, 0);
+    let mut bytes = data.to_vec();
+    if selector & 2 != 0 && bytes.len() >= wal_v2::HEADER_SIZE {
+        let checksum = crc32c(&bytes[..68]);
+        bytes[68..72].copy_from_slice(&checksum.to_le_bytes());
+    }
+    let _ = wal_v2::validate_prefix(&bytes, WAL_IDENTITY, COMPACT_FIRST_LSN, COMPACT_SEQUENCE);
+    let Some(prefix) = bytes.first_chunk::<{ wal_v2::HEADER_SIZE }>() else {
+        return false;
+    };
+    let Ok((metadata, count, total)) = wal_v2::decode_header(prefix, WAL_IDENTITY) else {
+        return false;
+    };
+    if bytes.len() < total {
+        return false;
+    }
+    if selector & 2 != 0 {
+        let checksum = crc32c(&bytes[..total - 4]);
+        bytes[total - 4..total].copy_from_slice(&checksum.to_le_bytes());
+    }
+    let Ok(full) = wal_v2::expand(&bytes[..total], metadata, count, &mut anchors) else {
+        return false;
+    };
+    match decode_batch(&full, metadata.identity) {
+        Ok(BatchRead::Complete(batch)) => {
+            assert_eq!(batch.metadata(), metadata, "v2 expansion changed metadata");
+            assert_eq!(
+                batch.encoded_len(),
+                full.len(),
+                "v2 expansion has trailing bytes"
+            );
+            assert_eq!(
+                batch.frames().len(),
+                count,
+                "v2 expansion changed the frame count"
+            );
+        }
+        other => panic!("expanded v2 record is not a complete batch: {other:?}"),
+    }
+    true
+}
+
 /// Deletes its files when dropped, including on panic.
 struct Cleanup(Vec<PathBuf>);
 
@@ -1276,6 +1354,39 @@ fn wal_compact_seeds() -> Vec<Vec<u8>> {
     seeds
 }
 
+fn wal_v2_seeds() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    for offset in [0usize, 9, 17] {
+        let anchors = v2_base_anchors();
+        let mut payload = BASE_PAYLOAD.to_vec();
+        payload[offset] = b'#';
+        let revised = encode_page(page_id(BASE_PAGE), PageGeneration::INITIAL, &payload)
+            .expect("seed payload fits");
+        let other = encode_page(page_id(BASE_PAGE + 1), PageGeneration::INITIAL, &payload)
+            .expect("seed payload fits");
+        let mut view = anchors.writer(wal_v2::DEFAULT_ANCHOR_PAGES);
+        let mut record = Vec::new();
+        wal_v2::encode_staged_into(
+            &mut record,
+            COMPACT,
+            &[
+                PageFrame {
+                    id: page_id(BASE_PAGE),
+                    image: &revised,
+                },
+                PageFrame {
+                    id: page_id(BASE_PAGE + 1),
+                    image: &other,
+                },
+            ],
+            &mut view,
+        )
+        .expect("seed v2 batch encodes");
+        seeds.push(record);
+    }
+    seeds
+}
+
 fn wal_file_seeds() -> Vec<Vec<u8>> {
     let dir = scratch_dir("seed");
     let mut seeds = Vec::new();
@@ -1336,6 +1447,33 @@ fn wal_file_seeds() -> Vec<Vec<u8>> {
         .expect("seed append");
     }
     seeds.push(fs::read(&delta).expect("seed WAL readable"));
+
+    // A WAL v2 generation: an anchoring image, then a delta against it.
+    let v2 = dir.join("v2.pnwl");
+    {
+        let mut wal = WalFile::create(&v2, WAL_START).expect("seed WAL creates");
+        wal.set_format(WalFormat::V2_DEFAULT).expect("v2 format");
+        let base = base_image();
+        let mut revised_payload = BASE_PAYLOAD.to_vec();
+        revised_payload[7] = b'%';
+        let revised = encode_page(
+            page_id(BASE_PAGE),
+            PageGeneration::INITIAL,
+            &revised_payload,
+        )
+        .expect("seed fits");
+        for (transaction, image) in [(1, &base), (2, &revised)] {
+            wal.append(
+                transaction,
+                &[PageFrame {
+                    id: page_id(BASE_PAGE),
+                    image,
+                }],
+            )
+            .expect("seed append");
+        }
+    }
+    seeds.push(fs::read(&v2).expect("seed WAL readable"));
 
     let journal = dir.join("journal.pnwr");
     {

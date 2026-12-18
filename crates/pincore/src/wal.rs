@@ -254,7 +254,7 @@ pub(crate) fn decode_batch_header(
     Ok((metadata, batch_len(count)))
 }
 
-fn validate_metadata(metadata: BatchMetadata, count: usize) -> Result<()> {
+pub(crate) fn validate_metadata(metadata: BatchMetadata, count: usize) -> Result<()> {
     if count == 0 || count > MAX_BATCH_PAGES {
         return Err(Error::Corruption("invalid WAL page count"));
     }
@@ -291,6 +291,19 @@ fn validate_frame_order(id: PageId, previous: Option<PageId>) -> Result<()> {
         return Err(Error::Corruption(
             "WAL page IDs must be strictly increasing",
         ));
+    }
+    Ok(())
+}
+
+/// Validates frames exactly as [`encode_batch`] does, without encoding them.
+pub(crate) fn validate_frames(metadata: BatchMetadata, frames: &[PageFrame<'_>]) -> Result<()> {
+    if frames.len() > MAX_BATCH_PAGES {
+        return Err(Error::LimitExceeded);
+    }
+    validate_metadata(metadata, frames.len())?;
+    let mut previous = None;
+    for &frame in frames {
+        validate_frame(frame, &mut previous)?;
     }
     Ok(())
 }

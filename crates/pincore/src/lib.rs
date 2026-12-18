@@ -20,5 +20,6 @@ mod wal_delta;
 pub mod wal_file;
 pub mod wal_queue;
 pub mod wal_tree;
+pub mod wal_v2;
 mod write_back;
 pub use write_back::{StagingCounters, staging_counters};

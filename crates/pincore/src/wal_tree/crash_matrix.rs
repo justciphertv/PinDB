@@ -26,6 +26,8 @@ const CAPACITY: usize = 12;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
+mod v2;
+
 struct Files {
     tree: TempFile,
     wal: TempFile,
@@ -706,6 +708,21 @@ fn commit_group_enforces_batch_count_and_skips_empty_groups() {
 
 #[test]
 fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
+    relational_catalog_and_rows_recover_at_wal_and_publication_cuts_case(
+        crate::wal_v2::WalFormat::V1,
+    );
+}
+
+#[test]
+fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts_wal_v2() {
+    relational_catalog_and_rows_recover_at_wal_and_publication_cuts_case(
+        crate::wal_v2::WalFormat::V2_DEFAULT,
+    );
+}
+
+fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts_case(
+    format: crate::wal_v2::WalFormat,
+) {
     use crate::{
         database::TransactionConfig,
         relational::{
@@ -721,6 +738,7 @@ fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
     // The cuts below need the committed batches to stay in the WAL after shutdown.
     let config = TransactionConfig {
         checkpoint: crate::database::CheckpointPolicy::MANUAL,
+        wal_format: format,
         ..TransactionConfig::default()
     };
     let db =
@@ -818,7 +836,11 @@ fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
         db.shutdown().unwrap();
     };
     let appended = after.wal.len() - before.wal.len();
-    for cut in [1, 64, PAGE_SIZE, appended - 1] {
+    for cut in [1, 64, PAGE_SIZE, appended - 1]
+        .into_iter()
+        .chain((1..appended).step_by(appended / 24 + 1))
+        .filter(|&cut| cut < appended)
+    {
         target.restore(&Images {
             wal: after.wal[..before.wal.len() + cut].to_vec(),
             ..before.clone()
@@ -849,6 +871,19 @@ fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
 
 #[test]
 fn indexes_and_constraints_recover_at_wal_journal_and_tree_cuts() {
+    indexes_and_constraints_recover_at_wal_journal_and_tree_cuts_case(crate::wal_v2::WalFormat::V1);
+}
+
+#[test]
+fn indexes_and_constraints_recover_at_wal_journal_and_tree_cuts_wal_v2() {
+    indexes_and_constraints_recover_at_wal_journal_and_tree_cuts_case(
+        crate::wal_v2::WalFormat::V2_DEFAULT,
+    );
+}
+
+fn indexes_and_constraints_recover_at_wal_journal_and_tree_cuts_case(
+    format: crate::wal_v2::WalFormat,
+) {
     use crate::{
         database::TransactionConfig,
         relational::{
@@ -862,6 +897,7 @@ fn indexes_and_constraints_recover_at_wal_journal_and_tree_cuts() {
     // The cuts below need the committed batches to stay in the WAL after shutdown.
     let config = TransactionConfig {
         checkpoint: crate::database::CheckpointPolicy::MANUAL,
+        wal_format: format,
         ..TransactionConfig::default()
     };
     let open = |files: &Files, repair: bool| {
@@ -1018,7 +1054,11 @@ fn indexes_and_constraints_recover_at_wal_journal_and_tree_cuts() {
 
     assert_state(open(&source, false), true);
     let appended = after.wal.len() - before.wal.len();
-    for cut in [1, 64, PAGE_SIZE, appended / 2, appended - 1] {
+    for cut in [1, 64, PAGE_SIZE, appended / 2, appended - 1]
+        .into_iter()
+        .chain((1..appended).step_by(appended / 24 + 1))
+        .filter(|&cut| cut < appended)
+    {
         target.restore(&Images {
             wal: after.wal[..before.wal.len() + cut].to_vec(),
             ..before.clone()
@@ -1050,6 +1090,19 @@ fn indexes_and_constraints_recover_at_wal_journal_and_tree_cuts() {
 
 #[test]
 fn interrupted_relational_bootstrap_completes_at_every_wal_cut() {
+    interrupted_relational_bootstrap_completes_at_every_wal_cut_case(crate::wal_v2::WalFormat::V1);
+}
+
+#[test]
+fn interrupted_relational_bootstrap_completes_at_every_wal_cut_wal_v2() {
+    interrupted_relational_bootstrap_completes_at_every_wal_cut_case(
+        crate::wal_v2::WalFormat::V2_DEFAULT,
+    );
+}
+
+fn interrupted_relational_bootstrap_completes_at_every_wal_cut_case(
+    format: crate::wal_v2::WalFormat,
+) {
     use crate::{
         database::TransactionConfig,
         relational::{Column, DataType, RelationalDatabase, TableDefinition, Value, ValueRef},
@@ -1063,6 +1116,7 @@ fn interrupted_relational_bootstrap_completes_at_every_wal_cut() {
     // The cuts below need the committed batches to stay in the WAL after shutdown.
     let config = TransactionConfig {
         checkpoint: crate::database::CheckpointPolicy::MANUAL,
+        wal_format: format,
         ..TransactionConfig::default()
     };
     let db =

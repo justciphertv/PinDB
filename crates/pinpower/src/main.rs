@@ -8,11 +8,12 @@
 //! ```text
 //! pinpower init         --db DIR
 //! pinpower run          --db DIR (--ledger FILE | --ledger-tcp HOST:PORT) [--writers N]
-//!                       [--seconds S] [--allow-same-device] [--checkpoint-mib M]
+//!                       [--seconds S] [--allow-same-device] [--checkpoint-mib M] [--wal v1|v2]
 //! pinpower verify       --db DIR --ledger FILE [--cycles K]
 //! pinpower ledger-server --listen ADDR --ledger FILE
 //! pinpower kill-cycles  --db DIR --ledger FILE [--cycles N] [--writers N]
 //!                       [--min-ms MS] [--max-ms MS] [--seed S] [--checkpoint-mib M]
+//!                       [--wal v1|v2]
 //! ```
 //!
 //! Output is `key=value` lines ending in `verdict=PASS` or `verdict=FAIL`; the process exits
@@ -78,6 +79,10 @@ impl Args {
 
     fn has(&self, name: &str) -> bool {
         self.0.contains_key(name)
+    }
+
+    fn value(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
     }
 }
 
@@ -168,7 +173,7 @@ fn run(args: &Args) -> Fallible<bool> {
         .has("checkpoint-mib")
         .then(|| args.num("checkpoint-mib", 64))
         .transpose()?;
-    let db = workload::open_with(&dir, checkpoint_mib)?;
+    let db = workload::open_with(&dir, checkpoint_mib, wal_format(args)?)?;
     let deadline = (seconds > 0.0).then(|| Instant::now() + Duration::from_secs_f64(seconds));
     let stop = AtomicBool::new(false);
     println!("run=start journal={JOURNAL} writers={writers}");
@@ -181,6 +186,15 @@ fn run(args: &Args) -> Fallible<bool> {
         stats.commits, stats.retries, checkpoints.automatic, checkpoints.failures
     );
     Ok(true)
+}
+
+/// `--wal v1` (the default) or `--wal v2`.
+fn wal_format(args: &Args) -> Fallible<pincore::wal_v2::WalFormat> {
+    match args.value("wal") {
+        None | Some("v1") => Ok(pincore::wal_v2::WalFormat::V1),
+        Some("v2") => Ok(pincore::wal_v2::WalFormat::V2_DEFAULT),
+        Some(other) => Err(format!("--wal must be v1 or v2, not {other}").into()),
+    }
 }
 
 fn verify_cmd(args: &Args) -> Fallible<bool> {
@@ -229,6 +243,9 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         ]);
         if let Some(mib) = checkpoint_mib {
             command.args(["--checkpoint-mib", &mib.to_string()]);
+        }
+        if let Some(format) = args.value("wal") {
+            command.args(["--wal", format]);
         }
         let mut child = command
             .arg("--db")

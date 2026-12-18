@@ -17,12 +17,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use pincore::database::{CheckpointPolicy, TransactionConfig};
 use pincore::relational::{
     Column, DataType, Error, IndexDefinition, RelationalDatabase, TableDefinition, Value, ValueRef,
 };
 use pincore::wal::WalIdentity;
 use pincore::wal_file::{WalPosition, WalStart};
+use pincore::{
+    database::{CheckpointPolicy, TransactionConfig},
+    wal_v2::WalFormat,
+};
 
 use crate::Fallible;
 use crate::ledger::Sink;
@@ -115,14 +118,22 @@ pub fn create(dir: &Path) -> Fallible<()> {
 }
 
 pub fn open(dir: &Path) -> Result<RelationalDatabase, Error> {
-    open_with(dir, None)
+    open_with(dir, None, WalFormat::V1)
 }
 
 /// Opens with an automatic checkpoint every `checkpoint_mib` MiB of WAL, so a short run
 /// rotates the WAL often and a kill can land inside an automatic checkpoint or rotation.
-/// `None` keeps the default policy.
-pub fn open_with(dir: &Path, checkpoint_mib: Option<u64>) -> Result<RelationalDatabase, Error> {
-    let mut config = TransactionConfig::default();
+/// `None` keeps the default policy. `wal_format` selects the record format later commits use;
+/// recovery reads every format.
+pub fn open_with(
+    dir: &Path,
+    checkpoint_mib: Option<u64>,
+    wal_format: WalFormat,
+) -> Result<RelationalDatabase, Error> {
+    let mut config = TransactionConfig {
+        wal_format,
+        ..TransactionConfig::default()
+    };
     if let Some(mib) = checkpoint_mib {
         config.checkpoint = CheckpointPolicy {
             wal_bytes: Some(mib << 20),

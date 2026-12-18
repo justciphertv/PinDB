@@ -1,8 +1,8 @@
 # WAL format v2 proposal: compact images and anchored byte deltas
 
-Status: **proposal, not implemented, awaiting owner approval.** The production engine writes
-and reads WAL revision 1 (`PNWB`), and optionally the experimental `PNWD` records of
-[ADR 0005](../adr/0005-replay-anchored-wal-deltas.md). Evidence and rationale:
+Status: **superseded by the implementation in [../WAL_V2.md](../WAL_V2.md)** (approved for
+rule L, Phase 13.6C). This page is kept as the original proposal; `WAL_V2.md` lists where the
+implementation deviates from it. Evidence and rationale:
 [HYBRID_WAL_ARCHITECTURE.md](HYBRID_WAL_ARCHITECTURE.md).
 
 ## Scope

@@ -1816,6 +1816,21 @@ fn recovered(main: &TempFile, wal: &TempFile, start: WalStart, expected: &[(Vec<
 
 #[test]
 fn disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits() {
+    disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits_case(
+        crate::wal_v2::WalFormat::V1,
+    );
+}
+
+#[test]
+fn disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits_wal_v2() {
+    disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits_case(
+        crate::wal_v2::WalFormat::V2_DEFAULT,
+    );
+}
+
+fn disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits_case(
+    format: crate::wal_v2::WalFormat,
+) {
     use crate::wal_tree::CheckpointFault;
     for fault in CheckpointFault::ALL {
         let (main, wal, start) = files();
@@ -1825,7 +1840,14 @@ fn disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits() {
         });
         let mut tree = WalTree::create(&main.path, &wal.path, 4096, start).unwrap();
         tree.fault = Some(fault);
-        let db = Database::from_tree(tree, config).unwrap();
+        let db = Database::from_tree(
+            tree,
+            TransactionConfig {
+                wal_format: format,
+                ..config
+            },
+        )
+        .unwrap();
         for i in 0..4u8 {
             put(&db, &[b'k', i], b"old");
         }
@@ -1876,6 +1898,19 @@ fn disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits() {
 
 #[test]
 fn repeated_recovery_after_interrupted_automatic_checkpoints() {
+    repeated_recovery_after_interrupted_automatic_checkpoints_case(crate::wal_v2::WalFormat::V1);
+}
+
+#[test]
+fn repeated_recovery_after_interrupted_automatic_checkpoints_wal_v2() {
+    repeated_recovery_after_interrupted_automatic_checkpoints_case(
+        crate::wal_v2::WalFormat::V2_DEFAULT,
+    );
+}
+
+fn repeated_recovery_after_interrupted_automatic_checkpoints_case(
+    format: crate::wal_v2::WalFormat,
+) {
     use crate::wal_tree::CheckpointFault;
     let (main, wal, start) = files();
     let config = policy(CheckpointPolicy {
@@ -1890,7 +1925,14 @@ fn repeated_recovery_after_interrupted_automatic_checkpoints() {
             WalTree::open(&main.path, &wal.path, 4096, start).unwrap()
         };
         tree.fault = Some(*fault);
-        let db = Database::from_tree(tree, config).unwrap();
+        let db = Database::from_tree(
+            tree,
+            TransactionConfig {
+                wal_format: format,
+                ..config
+            },
+        )
+        .unwrap();
         for j in 0..3u8 {
             // The first write of each later cycle replaces a key the previous cycle wrote.
             let key = if j == 0 && cycle > 0 {
@@ -1912,13 +1954,29 @@ fn repeated_recovery_after_interrupted_automatic_checkpoints() {
 
 #[test]
 fn disk_full_at_each_shutdown_checkpoint_step_recovers() {
+    disk_full_at_each_shutdown_checkpoint_step_recovers_case(crate::wal_v2::WalFormat::V1);
+}
+
+#[test]
+fn disk_full_at_each_shutdown_checkpoint_step_recovers_wal_v2() {
+    disk_full_at_each_shutdown_checkpoint_step_recovers_case(crate::wal_v2::WalFormat::V2_DEFAULT);
+}
+
+fn disk_full_at_each_shutdown_checkpoint_step_recovers_case(format: crate::wal_v2::WalFormat) {
     use crate::wal_tree::CheckpointFault;
     for fault in CheckpointFault::ALL {
         let (main, wal, start) = files();
         let config = TransactionConfig::default();
         let mut tree = WalTree::create(&main.path, &wal.path, 4096, start).unwrap();
         tree.fault = Some(fault);
-        let db = Database::from_tree(tree, config).unwrap();
+        let db = Database::from_tree(
+            tree,
+            TransactionConfig {
+                wal_format: format,
+                ..config
+            },
+        )
+        .unwrap();
         for i in 0..5u8 {
             put(&db, &[b's', i], &[i; 500]);
         }

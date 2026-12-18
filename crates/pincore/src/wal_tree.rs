@@ -32,6 +32,7 @@ use crate::{
         PreparedWalGroup, TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
         encode_generation_header,
     },
+    wal_v2::WalFormat,
     write_back::{NodeBuffer, STAGE_COUNTERS, timed},
 };
 
@@ -673,6 +674,18 @@ impl WalTree {
 
     pub fn buffer_pool_stats(&self) -> BufferPoolStats {
         self.read_cache.details()
+    }
+
+    /// Selects the WAL record format for later commits; see [`WalFormat`]. Recovery reads
+    /// every format, so switching never affects what is already logged.
+    pub fn set_wal_format(&mut self, format: WalFormat) -> Result<(), WalTreeError> {
+        self.pager.ensure_open()?;
+        self.wal.set_format(format)?;
+        Ok(())
+    }
+
+    pub fn wal_format(&self) -> WalFormat {
+        self.wal.format()
     }
 
     /// Enables experimental, anchored delta records for eligible future commits.
