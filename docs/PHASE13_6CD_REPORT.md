@@ -29,13 +29,13 @@ What was built ([specification](WAL_V2.md)):
 
 | Check | Windows (`c7e326c`, clean worktree) | Linux (boxd, `c7e326c`) |
 |---|---|---|
-| fmt, Clippy `-D warnings` | clean | see §5 |
-| Tests default / all-features / direct journal | 681 / 682 / 682 passed, 0 failed | see §5 |
-| Doctests | 6 passed | see §5 |
+| fmt, Clippy `-D warnings` | clean | clean |
+| Tests default / all-features / direct journal | 681 / 682 / 682 passed, 0 failed | 678 / 678 / 678 passed, 0 failed |
+| Doctests | 6 passed | 6 passed |
 | v2 codec tests (7), v2 crash images (6), `_wal_v2` relational, index, constraint and checkpoint-fault variants (6) | pass | stress, 20 rounds |
 | Historical fixtures written by `9f2e8fe` (v1, v1 + `PNWD`) | open, recover, continue in v2 | 3 rounds |
-| `wal_v2` decoder fuzz target | regression seeds and mutations pass | 300 s campaign |
-| `pinpower kill-cycles --wal v2` | 40 cycles, PASS, index consistent | 40 cycles |
+| `wal_v2` decoder fuzz target | regression seeds and mutations pass | 83.9M executions in 300 s, 0 panics or hangs |
+| `pinpower kill-cycles --wal v2` | 40 cycles, PASS, index consistent | 40 cycles, PASS (121,949 acknowledged commits) |
 
 The recovery failure matrix is in [WAL_V2.md](WAL_V2.md#recovery-failure-matrix).
 
@@ -116,7 +116,12 @@ Configurations 3 and 4 are not summed from estimates.
 
 ## 5. Linux qualification
 
-Filled in from `benchmarks/raw/linux-qual-c7e326c/` when the boxd run completes.
+All checks passed at `c7e326c` ([raw](../benchmarks/raw/linux-qual-c7e326c/)): 678 tests in
+each configuration and 6 doctests, 20 stress rounds of the checkpoint, crash-matrix and WAL v2
+tests, `sql_exec` fuzzing (202.1M executions), all 17 targets, a dedicated `wal_v2` campaign
+(83.9M executions) with no panics, hangs or allocation failures, and 40 v2 kill cycles. The VM
+was stopped afterwards. `2561ece` adds only the prototype, harness output and documents; its
+Windows gate passed (681 / 682 / 682) and it was not rerun on Linux.
 
 ## 6. Remaining correctness questions
 

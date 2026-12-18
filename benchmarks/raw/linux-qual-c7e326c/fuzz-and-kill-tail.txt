@@ -1,0 +1,26 @@
+target,seconds,executions,execs_per_sec,corpus_seeds,unique_panics,hangs,alloc_failures,peak_case_bytes,seed
+sql_exec,900.00,202139490,224599.4,91,0,0,0,197157,20261219
+target,seconds,executions,execs_per_sec,corpus_seeds,unique_panics,hangs,alloc_failures,peak_case_bytes,seed
+page,56.25,47643219,846990.5,5,0,0,0,16384,20261220
+slotted,56.25,65079667,1156971.9,4,0,0,0,17492,20261220
+btree_node,56.25,32570451,579030.2,5,0,0,0,24456,20261220
+row,56.25,110587185,1965994.4,15,0,0,0,1376,20261220
+value,56.25,109592132,1948304.5,10,0,0,0,357,20261220
+primary_key,56.25,32888969,584692.8,3,0,0,0,2122,20261220
+catalog_table,56.25,125577333,2232485.9,5,0,0,0,2114,20261220
+wal_batch,56.25,14665870,260726.6,3,0,0,0,24704,20261220
+wal_compact,56.25,24120785,428813.9,3,0,0,0,17882,20261220
+wal_v2,56.25,16811446,298870.1,3,0,0,0,58462,20261220
+wal_file,56.25,1154148,20518.2,4,0,0,0,59809,20261220
+sql_lex,56.25,34593181,614989.8,91,0,0,0,98360,20261220
+sql_parse,56.25,16037200,285105.8,91,0,0,0,166912,20261220
+sql_bind,56.25,15079072,268072.4,91,0,0,0,166912,20261220
+sql_plan,56.25,16136962,286879.3,91,0,0,0,166912,20261220
+sql_exec,56.25,13914732,247372.7,91,0,0,0,172299,20261220
+target,seconds,executions,execs_per_sec,corpus_seeds,unique_panics,hangs,alloc_failures,peak_case_bytes,seed
+wal_v2,300.00,83948345,279827.8,3,0,0,0,58551,20261221
+cycle=37 kill_after_ms=1566 early_exit=false acked_total=111263 storage.open=strict-ok recovery.rows=111269 recovery.unacknowledged_but_durable=6 recovery.index_entries=111269
+cycle=38 kill_after_ms=1693 early_exit=false acked_total=114336 storage.open=strict-ok recovery.rows=114341 recovery.unacknowledged_but_durable=5 recovery.index_entries=114341
+cycle=39 kill_after_ms=2541 early_exit=false acked_total=119095 storage.open=strict-ok recovery.rows=119100 recovery.unacknowledged_but_durable=5 recovery.index_entries=119100
+cycle=40 kill_after_ms=1660 early_exit=false acked_total=121949 storage.open=strict-ok recovery.rows=121956 recovery.unacknowledged_but_durable=7 recovery.index_entries=121956
+verdict=PASS
