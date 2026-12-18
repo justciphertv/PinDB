@@ -718,7 +718,11 @@ fn relational_catalog_and_rows_recover_at_wal_and_publication_cuts() {
     let empty = Files::new();
     drop(empty.create());
     let empty = empty.capture();
-    let config = TransactionConfig::default();
+    // The cuts below need the committed batches to stay in the WAL after shutdown.
+    let config = TransactionConfig {
+        checkpoint: crate::database::CheckpointPolicy::MANUAL,
+        ..TransactionConfig::default()
+    };
     let db =
         RelationalDatabase::create(&source.tree.path, &source.wal.path, CAPACITY, START, config)
             .unwrap();
@@ -855,7 +859,11 @@ fn indexes_and_constraints_recover_at_wal_journal_and_tree_cuts() {
 
     let source = Files::new();
     let target = Files::new();
-    let config = TransactionConfig::default();
+    // The cuts below need the committed batches to stay in the WAL after shutdown.
+    let config = TransactionConfig {
+        checkpoint: crate::database::CheckpointPolicy::MANUAL,
+        ..TransactionConfig::default()
+    };
     let open = |files: &Files, repair: bool| {
         if repair {
             RelationalDatabase::open_repairing_tail(
@@ -1052,7 +1060,11 @@ fn interrupted_relational_bootstrap_completes_at_every_wal_cut() {
     let empty = Files::new();
     drop(empty.create());
     let empty = empty.capture();
-    let config = TransactionConfig::default();
+    // The cuts below need the committed batches to stay in the WAL after shutdown.
+    let config = TransactionConfig {
+        checkpoint: crate::database::CheckpointPolicy::MANUAL,
+        ..TransactionConfig::default()
+    };
     let db =
         RelationalDatabase::create(&source.tree.path, &source.wal.path, CAPACITY, START, config)
             .unwrap();

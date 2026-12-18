@@ -291,7 +291,18 @@ fn retained_wal_recovers_torn_tree_with_catalog_and_cross_table_writes() {
     use std::io::{Seek, SeekFrom, Write};
 
     let (tree, wal, start) = files();
-    let db = database(&tree, &wal, start);
+    // The torn tree is repaired from the WAL, so shutdown must not checkpoint it away.
+    let db = RelationalDatabase::create(
+        &tree.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig {
+            checkpoint: crate::database::CheckpointPolicy::MANUAL,
+            ..TransactionConfig::default()
+        },
+    )
+    .unwrap();
     setup(&db);
     let mut tx = db.begin_write().unwrap();
     tx.rename_table("app", "items", "renamed").unwrap();

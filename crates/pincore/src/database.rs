@@ -52,6 +52,67 @@ pub struct TransactionConfig {
     pub max_history_bytes: usize,
     pub max_write_bytes: usize,
     pub max_write_keys: usize,
+    /// When the commit worker checkpoints on its own, and whether shutdown does.
+    pub checkpoint: CheckpointPolicy,
+}
+
+/// Automatic checkpoint and WAL rotation thresholds.
+///
+/// After each commit group the worker compares the WAL bytes and commits accumulated since
+/// the last checkpoint with these thresholds. When either is reached it rotates the WAL
+/// (which checkpoints first) or, for a tree without an alternate WAL, only checkpoints.
+/// Maintenance runs on the commit worker between groups, so it never overlaps a commit and
+/// later writers wait for it: that wait is the backpressure that bounds WAL growth. Readers
+/// keep running, because snapshots read the in-memory version history and the tree file.
+///
+/// A failed automatic checkpoint reports nothing to the commit that triggered it (that
+/// commit is already durable). It closes the database like a failed manual checkpoint, so
+/// every later call returns [`DatabaseError::Closed`] until the files are reopened, and it is
+/// counted in [`CheckpointStats::failures`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckpointPolicy {
+    /// WAL bytes appended since the last checkpoint that trigger one. `None` disables.
+    pub wal_bytes: Option<u64>,
+    /// Committed transactions since the last checkpoint that trigger one. `None` disables.
+    pub commits: Option<u64>,
+    /// Whether [`Database::shutdown`] checkpoints (and rotates) before joining the worker.
+    pub on_shutdown: bool,
+}
+
+impl CheckpointPolicy {
+    /// No automatic or shutdown checkpoints: the behaviour before Phase 13.6.
+    pub const MANUAL: Self = Self {
+        wal_bytes: None,
+        commits: None,
+        on_shutdown: false,
+    };
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            wal_bytes: Some(64 * 1024 * 1024),
+            commits: None,
+            on_shutdown: true,
+        }
+    }
+}
+
+/// Checkpoint activity of the commit worker since the database was opened.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CheckpointStats {
+    /// Checkpoints started by [`CheckpointPolicy`] thresholds.
+    pub automatic: u64,
+    /// Explicit `checkpoint` and `rotate_wal` calls that completed.
+    pub manual: u64,
+    /// Automatic or manual checkpoints that failed and closed the database.
+    pub failures: u64,
+    /// WAL bytes appended since the last checkpoint, as of the last commit group.
+    pub wal_bytes_since: u64,
+    /// Bytes in the active WAL generation, as of the last commit group or checkpoint.
+    pub wal_bytes: u64,
+    /// Commits since the last checkpoint.
+    pub commits_since: u64,
 }
 
 impl Default for TransactionConfig {
@@ -63,6 +124,7 @@ impl Default for TransactionConfig {
             max_history_bytes: 64 * 1024 * 1024,
             max_write_bytes: 1024 * 1024,
             max_write_keys: 4096,
+            checkpoint: CheckpointPolicy::default(),
         }
     }
 }
@@ -83,6 +145,8 @@ pub enum DatabaseError {
     ReservedKey,
     QueueFull,
     InvalidCommitWindow,
+    /// A [`CheckpointPolicy`] threshold was zero.
+    InvalidCheckpointPolicy,
     Closed,
     InUse,
     /// Reopen is required. The operation may already be durable.
@@ -100,6 +164,7 @@ impl fmt::Display for DatabaseError {
             Self::WriteLimit => f.write_str("transaction write-set or range-result limit reached"),
             Self::ReservedKey => f.write_str("key is reserved for the relational catalog or rows"),
             Self::QueueFull => f.write_str("transaction queue is full"),
+            Self::InvalidCheckpointPolicy => f.write_str("checkpoint thresholds must be nonzero"),
             Self::InvalidCommitWindow => {
                 f.write_str("commit coalescing window exceeds 250 microseconds")
             }
@@ -158,6 +223,7 @@ pub struct TransactionStats {
     /// Loads that fell back to reading storage under the history lock.
     pub locked_page_loads: u64,
     pub buffer_pool: BufferPoolStats,
+    pub checkpoint: CheckpointStats,
 }
 
 /// Worker timings for one drained group. Samples may be dropped if the
@@ -200,6 +266,23 @@ struct Shared {
 }
 
 impl Shared {
+    /// Sends one maintenance command and waits for its reply, blocking on a full queue.
+    fn request(
+        &self,
+        command: impl FnOnce(SyncSender<Result<(), DatabaseError>>) -> Command,
+    ) -> Result<(), DatabaseError> {
+        let (reply, receive) = sync_channel(1);
+        self.commands
+            .as_ref()
+            .ok_or(DatabaseError::Closed)?
+            .send(command(reply))
+            .map_err(|_| DatabaseError::Closed)?;
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+        receive.recv().map_err(|_| DatabaseError::Closed)?
+    }
+
     fn close_commands(&mut self) {
         drop(self.commands.take());
         if let Some(worker) = &self.worker {
@@ -304,10 +387,13 @@ impl Database {
             unlocked_loads: AtomicU64::new(0),
             load_retries: AtomicU64::new(0),
             locked_loads: AtomicU64::new(0),
+            checkpoints: CheckpointCounters::default(),
             load_gates: std::array::from_fn(|_| Mutex::new(())),
             failed: AtomicBool::new(false),
             #[cfg(test)]
             publication_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fail_checkpoint: AtomicBool::new(false),
             #[cfg(test)]
             load_hook: std::sync::Mutex::new(None),
             pins: Pins::new(config.max_active_transactions, sequence, pages),
@@ -334,6 +420,7 @@ impl Database {
                     &worker_read,
                     pending,
                     config.max_history_bytes,
+                    config.checkpoint,
                     samples,
                     window,
                 )
@@ -429,6 +516,7 @@ impl Database {
             page_load_retries: self.shared.read.load_retries.load(Ordering::Relaxed),
             locked_page_loads: self.shared.read.locked_loads.load(Ordering::Relaxed),
             buffer_pool: state.cache.details(),
+            checkpoint: self.shared.read.checkpoints.snapshot(),
         })
     }
 
@@ -438,13 +526,25 @@ impl Database {
     }
 
     /// Waits for the writer and releases the files when this is the sole handle.
+    ///
+    /// With [`CheckpointPolicy::on_shutdown`] the worker first checkpoints and rotates the WAL
+    /// (or only checkpoints, without an alternate WAL), so the next open replays nothing. A
+    /// failed final checkpoint is returned after the worker has been joined; every commit
+    /// acknowledged before shutdown stays durable in the WAL either way.
     pub fn shutdown(self) -> Result<(), DatabaseError> {
         let mut shared = Arc::try_unwrap(self.shared).map_err(|_| DatabaseError::InUse)?;
+        let final_checkpoint = if shared.config.checkpoint.on_shutdown
+            && !shared.read.failed.load(Ordering::Acquire)
+        {
+            shared.request(Command::Final)
+        } else {
+            Ok(())
+        };
         shared.close_commands();
         if let Some(worker) = shared.worker.take() {
             worker.join().map_err(|_| DatabaseError::Closed)?;
         }
-        Ok(())
+        final_checkpoint
     }
 
     fn send(&self, command: Command) -> Result<(), DatabaseError> {
@@ -473,6 +573,9 @@ fn validate_config(config: TransactionConfig) -> Result<(), DatabaseError> {
     {
         return Err(DatabaseError::TransactionLimit);
     }
+    if config.checkpoint.wal_bytes == Some(0) || config.checkpoint.commits == Some(0) {
+        return Err(DatabaseError::InvalidCheckpointPolicy);
+    }
     Ok(())
 }
 
@@ -483,12 +586,16 @@ struct ReadState {
     unlocked_loads: AtomicU64,
     load_retries: AtomicU64,
     locked_loads: AtomicU64,
+    checkpoints: CheckpointCounters,
     /// Serializes concurrent misses on the same page so one of them reads storage. Always
     /// taken before, never while holding, the history lock.
     load_gates: [Mutex<()>; LOAD_GATES],
     failed: AtomicBool,
     #[cfg(test)]
     publication_hook: std::sync::Mutex<Option<PublicationHook>>,
+    /// Makes the next automatic or shutdown checkpoint fail before touching any file.
+    #[cfg(test)]
+    fail_checkpoint: AtomicBool,
     /// Runs after each unlocked snapshot read, before its publication count is rechecked.
     #[cfg(test)]
     load_hook: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -1369,6 +1476,98 @@ enum Command {
     Write(WriteRequest),
     Checkpoint(SyncSender<Result<Option<WalCheckpoint>, DatabaseError>>),
     Rotate(SyncSender<Result<Option<WalStart>, DatabaseError>>),
+    /// Shutdown's checkpoint; the last command before the queue closes.
+    Final(SyncSender<Result<(), DatabaseError>>),
+}
+
+/// Checkpoint counters shared between the commit worker and [`Database::stats`].
+#[derive(Default)]
+struct CheckpointCounters {
+    automatic: AtomicU64,
+    manual: AtomicU64,
+    failures: AtomicU64,
+    wal_bytes_since: AtomicU64,
+    wal_bytes: AtomicU64,
+    commits_since: AtomicU64,
+}
+
+impl CheckpointCounters {
+    fn snapshot(&self) -> CheckpointStats {
+        CheckpointStats {
+            automatic: self.automatic.load(Ordering::Relaxed),
+            manual: self.manual.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+            wal_bytes_since: self.wal_bytes_since.load(Ordering::Relaxed),
+            wal_bytes: self.wal_bytes.load(Ordering::Relaxed),
+            commits_since: self.commits_since.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The worker's view of work since the last checkpoint.
+struct CheckpointTracker {
+    policy: CheckpointPolicy,
+    /// WAL end offset right after the last checkpoint (or open).
+    mark: u64,
+    commits: u64,
+}
+
+impl CheckpointTracker {
+    fn new(policy: CheckpointPolicy, tree: &WalTree) -> Self {
+        Self {
+            policy,
+            mark: tree.wal_bytes(),
+            commits: 0,
+        }
+    }
+
+    fn bytes_since(&self, tree: &WalTree) -> u64 {
+        tree.wal_bytes().saturating_sub(self.mark)
+    }
+
+    fn due(&self, tree: &WalTree) -> bool {
+        self.policy
+            .wal_bytes
+            .is_some_and(|limit| self.bytes_since(tree) >= limit)
+            || self
+                .policy
+                .commits
+                .is_some_and(|limit| self.commits >= limit)
+    }
+
+    fn publish(&self, tree: &WalTree, counters: &CheckpointCounters) {
+        counters
+            .wal_bytes_since
+            .store(self.bytes_since(tree), Ordering::Relaxed);
+        counters
+            .wal_bytes
+            .store(tree.wal_bytes(), Ordering::Relaxed);
+        counters
+            .commits_since
+            .store(self.commits, Ordering::Relaxed);
+    }
+
+    /// Restarts the counts after a successful checkpoint or rotation.
+    fn reset(&mut self, tree: &WalTree, counters: &CheckpointCounters) {
+        self.mark = tree.wal_bytes();
+        self.commits = 0;
+        self.publish(tree, counters);
+    }
+}
+
+/// Rotates when the tree has an alternate WAL, otherwise only checkpoints.
+fn checkpoint_or_rotate(read: &ReadState, tree: &mut WalTree) -> Result<(), WalTreeError> {
+    #[cfg(test)]
+    if read.fail_checkpoint.swap(false, Ordering::AcqRel) {
+        return Err(FilePageError::Io(std::io::Error::other("injected checkpoint failure")).into());
+    }
+    #[cfg(not(test))]
+    let _ = read;
+    if tree.rotation_available() {
+        tree.rotate_wal().map(drop)
+    } else {
+        tree.checkpoint().map(drop)
+    }
 }
 
 fn coordinate(
@@ -1376,10 +1575,14 @@ fn coordinate(
     read: &ReadState,
     pending: Receiver<Command>,
     history_limit: usize,
+    policy: CheckpointPolicy,
     samples: Option<SyncSender<CommitGroupSample>>,
     window: Duration,
 ) {
     let mut barrier = None;
+    let counters = &read.checkpoints;
+    let mut tracker = CheckpointTracker::new(policy, &tree);
+    tracker.publish(&tree, counters);
     loop {
         match barrier.take().or_else(|| next_command(&pending)) {
             Some(Command::Write(first)) => {
@@ -1406,6 +1609,9 @@ fn coordinate(
                             let WriteRequest {
                                 snapshot, reply, ..
                             } = request;
+                            if outcome.is_ok() {
+                                tracker.commits += 1;
+                            }
                             release_snapshot(snapshot, sample.as_mut());
                             let _ = reply.send(outcome);
                         }
@@ -1431,6 +1637,9 @@ fn coordinate(
                             )
                             .map_err(|NotPersisted(error)| error)
                             .and_then(|mut result| result.pop().expect("single outcome"));
+                            if outcome.is_ok() {
+                                tracker.commits += 1;
+                            }
                             release_snapshot(request.snapshot, sample.as_mut());
                             let _ = request.reply.send(outcome);
                         }
@@ -1442,14 +1651,59 @@ fn coordinate(
                     sample.service = started.elapsed();
                     let _ = samples.try_send(sample);
                 }
+                tracker.publish(&tree, counters);
+                // Never start maintenance ahead of a queued command (maintenance or a write
+                // that already closed the drain). The next group re-checks the thresholds.
+                if barrier.is_none() && !read.failed.load(Ordering::Acquire) && tracker.due(&tree) {
+                    match maintenance(read, || checkpoint_or_rotate(read, &mut tree)) {
+                        Ok(()) => {
+                            counters.automatic.fetch_add(1, Ordering::Relaxed);
+                            tracker.reset(&tree, counters);
+                        }
+                        Err(_) => {
+                            counters.failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
             Some(Command::Checkpoint(reply)) => {
-                let _ = reply.send(maintenance(read, || tree.checkpoint()));
+                let result = maintenance(read, || tree.checkpoint());
+                record_manual(&result, &mut tracker, &tree, counters);
+                let _ = reply.send(result);
             }
             Some(Command::Rotate(reply)) => {
-                let _ = reply.send(maintenance(read, || tree.rotate_wal()));
+                let result = maintenance(read, || tree.rotate_wal());
+                record_manual(&result, &mut tracker, &tree, counters);
+                let _ = reply.send(result);
+            }
+            Some(Command::Final(reply)) => {
+                let result = if read.failed.load(Ordering::Acquire) {
+                    Err(DatabaseError::Closed)
+                } else {
+                    maintenance(read, || checkpoint_or_rotate(read, &mut tree))
+                };
+                record_manual(&result, &mut tracker, &tree, counters);
+                let _ = reply.send(result);
             }
             None => return,
+        }
+    }
+}
+
+fn record_manual<T>(
+    result: &Result<T, DatabaseError>,
+    tracker: &mut CheckpointTracker,
+    tree: &WalTree,
+    counters: &CheckpointCounters,
+) {
+    match result {
+        Ok(_) => {
+            counters.manual.fetch_add(1, Ordering::Relaxed);
+            tracker.reset(tree, counters);
+        }
+        Err(DatabaseError::Closed) => {}
+        Err(_) => {
+            counters.failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

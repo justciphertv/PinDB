@@ -18,11 +18,13 @@ Worker shutdown adds no durability step to an acknowledged commit. A checkpoint 
 is still a FIFO maintenance command. A snapshot opened before either operation retains its
 historical view.
 
-`shutdown()` does not checkpoint, and PinDB never checkpoints on its own. Until the application
-calls `checkpoint()`, committed batches stay in the WAL, the WAL keeps growing across sessions,
-and every open replays them (Phase 13.5: about 0.5–1 ms per 50-update batch on NVMe; a 1M-row
-open/close cycle took 2.7 s after 1,000 uncheckpointed commits instead of about 0.4 s). Call
-`checkpoint()` before `shutdown()` when reopen time matters. Every open also scans every page
+Since Phase 13.6A the commit worker checkpoints and rotates the WAL on its own once 64 MiB of
+WAL has accumulated since the last checkpoint, and `shutdown()` checkpoints before joining, so a
+reopen after a graceful shutdown replays nothing. `TransactionConfig::checkpoint` changes the
+thresholds; `CheckpointPolicy::MANUAL` restores the earlier behaviour, in which committed
+batches stay in the WAL until the application calls `checkpoint()` and every open replays them
+(Phase 13.5: about 0.5–1 ms per 50-update batch on NVMe). See
+[CHECKPOINT_ARCHITECTURE.md](CHECKPOINT_ARCHITECTURE.md). Every open still scans every page
 slot and validates the whole tree, so a clean open grows linearly with the file (373 ms at 1M
 rows, 3.4 s at 10M on Windows NVMe). [Startup profile](../benchmarks/raw/startup-memory/)
 

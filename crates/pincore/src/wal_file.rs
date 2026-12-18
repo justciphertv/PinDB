@@ -376,6 +376,11 @@ impl WalFile {
         Ok(())
     }
 
+    /// Bytes used by the active WAL generation, including its header.
+    pub(crate) fn end(&self) -> u64 {
+        self.state.end
+    }
+
     pub(crate) fn last_checkpoint(&self) -> Option<WalCheckpoint> {
         self.state.checkpoint.map(|(checkpoint, _)| checkpoint)
     }

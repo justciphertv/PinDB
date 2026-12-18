@@ -321,7 +321,8 @@ fn compact_wal_recovers_torn_root_without_snapshot_history() {
     let (main, wal, start) = files();
     let mut tree = WalTree::create(&main.path, &wal.path, 64, start).unwrap();
     tree.enable_wal_deltas().unwrap();
-    let db = Database::from_tree(tree, TransactionConfig::default()).unwrap();
+    // This test repairs the tree from the WAL, so shutdown must not checkpoint it away.
+    let db = Database::from_tree(tree, policy(CheckpointPolicy::MANUAL)).unwrap();
     let old = db.begin_read().unwrap();
     for byte in [1, 2, 3, 4] {
         let mut edit = db.begin_write().unwrap();
@@ -1548,4 +1549,239 @@ fn concurrent_missing_readers_see_whole_commits_while_the_writer_publishes() {
     });
     let stats = db.stats().unwrap();
     assert!(stats.unlocked_page_loads > 0);
+}
+
+fn policy(policy: CheckpointPolicy) -> TransactionConfig {
+    TransactionConfig {
+        checkpoint: policy,
+        ..TransactionConfig::default()
+    }
+}
+
+fn put(db: &Database, key: &[u8], value: &[u8]) {
+    let mut edit = db.begin_write().unwrap();
+    edit.put(key, value).unwrap();
+    edit.commit().unwrap();
+}
+
+/// Stops the worker and releases the files without the shutdown checkpoint, like a process
+/// that ends after its last acknowledged commit.
+fn crash(db: Database) {
+    let mut shared = Arc::try_unwrap(db.shared).ok().expect("sole handle");
+    shared.close_commands();
+    shared.worker.take().unwrap().join().unwrap();
+}
+
+fn replayed_batches(main: &TempFile, wal: &TempFile, start: WalStart) -> u64 {
+    let tree = WalTree::open(&main.path, &wal.path, 4096, start).unwrap();
+    tree.open_timings().unwrap().replayed_batches
+}
+
+#[test]
+fn zero_checkpoint_thresholds_are_rejected() {
+    for bad in [
+        CheckpointPolicy {
+            wal_bytes: Some(0),
+            ..CheckpointPolicy::MANUAL
+        },
+        CheckpointPolicy {
+            commits: Some(0),
+            ..CheckpointPolicy::MANUAL
+        },
+    ] {
+        let (main, wal, start) = files();
+        assert!(matches!(
+            Database::create(&main.path, &wal.path, 64, start, policy(bad)),
+            Err(DatabaseError::InvalidCheckpointPolicy)
+        ));
+    }
+}
+
+#[test]
+fn commit_threshold_rotates_and_keeps_every_commit() {
+    let (main, wal, start) = files();
+    let config = policy(CheckpointPolicy {
+        commits: Some(5),
+        ..CheckpointPolicy::MANUAL
+    });
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    for i in 0..12u32 {
+        put(&db, &i.to_be_bytes(), &[i as u8; 32]);
+    }
+    let stats = db.stats().unwrap().checkpoint;
+    assert_eq!(stats.automatic, 2);
+    assert_eq!(stats.failures, 0);
+    assert_eq!(stats.commits_since, 2);
+    // No shutdown checkpoint: the last two commits exist only in the rotated WAL.
+    crash(db);
+    assert_eq!(replayed_batches(&main, &wal, start), 2);
+    let reopened = Database::open(&main.path, &wal.path, 4096, start, config).unwrap();
+    let reader = reopened.begin_read().unwrap();
+    for i in 0..12u32 {
+        assert_eq!(
+            reader.get(&i.to_be_bytes()).unwrap().unwrap(),
+            [i as u8; 32]
+        );
+    }
+}
+
+#[test]
+fn byte_threshold_bounds_wal_growth_under_sustained_writes() {
+    let (main, wal, start) = files();
+    let limit = 256 * 1024;
+    let config = policy(CheckpointPolicy {
+        wal_bytes: Some(limit),
+        ..CheckpointPolicy::MANUAL
+    });
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    let mut largest = 0;
+    for i in 0..600u32 {
+        put(&db, &(i % 97).to_be_bytes(), &[i as u8; 900]);
+        largest = largest.max(db.stats().unwrap().checkpoint.wal_bytes);
+    }
+    let stats = db.stats().unwrap().checkpoint;
+    assert!(stats.automatic >= 2, "{stats:?}");
+    // One commit group past the threshold is the most the active generation can hold.
+    assert!(
+        largest < limit + 64 * 1024,
+        "largest WAL {largest} for limit {limit}"
+    );
+    let on_disk = std::fs::metadata(&wal.path).unwrap().len()
+        + std::fs::metadata(wal.path.with_file_name("pages.pin.alternate"))
+            .unwrap()
+            .len();
+    assert!(on_disk < 2 * (limit + 64 * 1024), "{on_disk}");
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_checkpoint_leaves_nothing_to_replay() {
+    for (on_shutdown, expected) in [(true, 0), (false, 7)] {
+        let (main, wal, start) = files();
+        let config = policy(CheckpointPolicy {
+            on_shutdown,
+            ..CheckpointPolicy::MANUAL
+        });
+        let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+        for i in 0..7u8 {
+            put(&db, &[b'k', i], &[i; 16]);
+        }
+        db.shutdown().unwrap();
+        assert_eq!(replayed_batches(&main, &wal, start), expected);
+        // Repeated open/write/close cycles never accumulate replay work.
+        for cycle in 0..3u8 {
+            let db = Database::open(&main.path, &wal.path, 4096, start, config).unwrap();
+            put(&db, &[b'k', 100 + cycle], b"cycle");
+            assert_eq!(
+                db.begin_read().unwrap().get(&[b'k', 3]).unwrap().unwrap(),
+                [3; 16]
+            );
+            db.shutdown().unwrap();
+        }
+        let replayed = replayed_batches(&main, &wal, start);
+        assert_eq!(replayed, if on_shutdown { 0 } else { 10 });
+    }
+}
+
+#[test]
+fn automatic_rotation_keeps_long_lived_snapshots_consistent() {
+    let (main, wal, start) = files();
+    let config = policy(CheckpointPolicy {
+        commits: Some(3),
+        ..CheckpointPolicy::MANUAL
+    });
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    for i in 0..40u8 {
+        put(&db, &[b'k', i], b"v0");
+    }
+    let old = db.begin_read().unwrap();
+    std::thread::scope(|scope| {
+        for writer in 0..4u8 {
+            let db = &db;
+            scope.spawn(move || {
+                for round in 0..25u8 {
+                    let mut edit = db.begin_write().unwrap();
+                    edit.put(&[b'k', writer * 10 + round % 10], &[round; 64])
+                        .unwrap();
+                    let _ = edit.commit();
+                }
+            });
+        }
+        // Readers keep scanning the old snapshot while the worker rotates.
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..20 {
+                    let mut cursor = old.scan(Unbounded, Unbounded).unwrap();
+                    let mut seen = 0;
+                    while let Some((_, value)) = cursor.next_entry().unwrap() {
+                        assert_eq!(value, b"v0");
+                        seen += 1;
+                    }
+                    assert_eq!(seen, 40);
+                }
+            });
+        }
+    });
+    let stats = db.stats().unwrap().checkpoint;
+    assert!(stats.automatic > 5, "{stats:?}");
+    drop(old);
+    let latest: Vec<_> = {
+        let reader = db.begin_read().unwrap();
+        (0..40u8).map(|k| reader.get(&[b'k', k]).unwrap()).collect()
+    };
+    crash(db);
+    let reopened = Database::open(&main.path, &wal.path, 4096, start, config).unwrap();
+    let reader = reopened.begin_read().unwrap();
+    for (k, value) in latest.iter().enumerate() {
+        assert_eq!(&reader.get(&[b'k', k as u8]).unwrap(), value);
+    }
+}
+
+#[test]
+fn failed_automatic_checkpoint_closes_without_losing_acknowledged_commits() {
+    let (main, wal, start) = files();
+    let config = policy(CheckpointPolicy {
+        commits: Some(4),
+        ..CheckpointPolicy::MANUAL
+    });
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    for i in 0..3u8 {
+        put(&db, &[b'k', i], b"before");
+    }
+    db.shared
+        .read
+        .fail_checkpoint
+        .store(true, Ordering::Release);
+    // The fourth commit is acknowledged; the checkpoint it triggers then fails.
+    put(&db, &[b'k', 3], b"trigger");
+    let stats = db.stats().unwrap().checkpoint;
+    assert_eq!((stats.automatic, stats.failures), (0, 1));
+    assert!(matches!(db.begin_write(), Err(DatabaseError::Closed)));
+    // Shutdown skips the final checkpoint of a closed database and still joins.
+    db.shutdown().unwrap();
+    let reopened = Database::open(&main.path, &wal.path, 4096, start, config).unwrap();
+    let reader = reopened.begin_read().unwrap();
+    for i in 0..3u8 {
+        assert_eq!(reader.get(&[b'k', i]).unwrap().unwrap(), b"before");
+    }
+    assert_eq!(reader.get(&[b'k', 3]).unwrap().unwrap(), b"trigger");
+}
+
+#[test]
+fn failed_shutdown_checkpoint_is_reported_and_recovers() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    put(&db, b"k", b"durable");
+    db.shared
+        .read
+        .fail_checkpoint
+        .store(true, Ordering::Release);
+    assert!(matches!(db.shutdown(), Err(DatabaseError::Storage(_))));
+    assert_eq!(replayed_batches(&main, &wal, start), 1);
+    let reopened = Database::open(&main.path, &wal.path, 4096, start, config).unwrap();
+    assert_eq!(
+        reopened.begin_read().unwrap().get(b"k").unwrap().unwrap(),
+        b"durable"
+    );
 }

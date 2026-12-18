@@ -667,6 +667,17 @@ impl WalTree {
         Ok(self.tree.validate(&self.pager)?)
     }
 
+    /// Bytes used by the active WAL generation. Rotation resets it to the header size.
+    pub fn wal_bytes(&self) -> u64 {
+        self.wal.end()
+    }
+
+    /// Whether [`WalTree::rotate_wal`] can retire the active generation. Trees bound with the
+    /// legacy single-WAL binding can only checkpoint.
+    pub fn rotation_available(&self) -> bool {
+        self.standby.is_some()
+    }
+
     /// Syncs the tree and records the latest published commit as a recovery point.
     pub fn checkpoint(&mut self) -> Result<Option<WalCheckpoint>, WalTreeError> {
         // Main-file sync comes first. A complete checkpoint found after an
