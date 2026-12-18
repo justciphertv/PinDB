@@ -33,6 +33,7 @@ name = "pinprofile"
 version = "0.1.0"
 dependencies = [
  "pincore",
+ "pindb-types",
  "pinsql",
 ]
 

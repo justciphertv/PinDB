@@ -13,5 +13,8 @@ description = "Profiling harness for PinDB execution stages and query memory"
 pincore = { path = "../pincore" }
 pinsql = { path = "../pinsql" }
 
+[dev-dependencies]
+pindb-types = { path = "../pindb-types" }
+
 [lints.rust]
 unsafe_code = "deny"

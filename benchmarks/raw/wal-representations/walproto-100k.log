@@ -1,0 +1,11 @@
+# seq512 done in 11.4s
+# scat128 done in 13.6s
+# scat512 done in 19.0s
+# clus512 done in 13.3s
+# upd_small done in 18.4s
+# upd_large done in 15.1s
+# del512 done in 18.2s
+# entropy512 done in 19.3s
+# varlen512 done in 19.5s
+# sql_indexed done in 87.5s
+# sql_plain done in 40.2s

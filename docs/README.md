@@ -231,6 +231,7 @@ PinDB is in active development. The storage and native relational APIs are avail
 | [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Physical durability testing](PHYSICAL_DURABILITY_TESTING.md) | Phase 12 results, Phase 13 readiness, and the power-loss qualification procedure. |
 | [Phase 13 report](PHASE13_REPORT.md) · [Phase 13.5 report](PHASE13_5_REPORT.md) · [Phase 14 proposal](PHASE14_PROPOSAL.md) | Indexes and constraints; storage hardening, qualification and the Phase 14 readiness decision; the next phase's plan. |
 | [Developer preview checklist](DEVELOPER_PREVIEW_CHECKLIST.md) · [Storage roadmap](research/STORAGE_ROADMAP.md) | What a public preview still needs; deferred storage work. |
+| [Hybrid WAL research](research/HYBRID_WAL_ARCHITECTURE.md) · [WAL v2 proposal](research/WAL_FORMAT_V2.md) · [Background checkpointing](research/BACKGROUND_CHECKPOINTING.md) · [ADR 0014](adr/0014-hybrid-wal-direction.md) | Phase 13.6B write-amplification prototype and proposals, awaiting owner approval; not implemented. |
 | [Development roadmap](pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
 | [Security disclosure](#security) | How to report a suspected vulnerability privately. |
 

@@ -15,9 +15,10 @@ measurements. Definitive write qualification needs freed space or other authoriz
 
 | Stage | Work | Main gate items | Status |
 |---|---|---|---|
-| A | Checkpoint lifecycle: automatic thresholds, shutdown checkpoint, stats, failure handling ([design](CHECKPOINT_ARCHITECTURE.md)) | WAL growth, startup after reuse | In progress: implemented and tested, not yet gated |
-| B | Mutable slotted pages: edit staged pages in place, encode and checksum once per page ([research](research/MUTABLE_SLOTTED_PAGES.md)) | plain and indexed inserts, staging | Not started |
-| C | Compact rows, keys and index entries; versioned format behind a spec and owner approval | footprint, cache misses, write amplification | Not started |
+| A | Checkpoint lifecycle: automatic thresholds, shutdown checkpoint, stats, failure handling ([design](CHECKPOINT_ARCHITECTURE.md)) | WAL growth, startup after reuse | Done: `703a85b`, qualified on Windows and Linux. Writer pause per checkpoint remains (see A2) |
+| A2 | Background checkpointing ([proposal](research/BACKGROUND_CHECKPOINTING.md)) | commit p99 under checkpoints | Proposed |
+| B | Write amplification. The commit profile (`bfae131`) showed WAL append and sync at ~48% of a scattered commit and page encoding at 7%, so the stage now starts with the WAL: hybrid compact-image and byte-delta records ([research](research/HYBRID_WAL_ARCHITECTURE.md), [format](research/WAL_FORMAT_V2.md), [ADR 0014](adr/0014-hybrid-wal-direction.md)). Mutable slotted pages follow | plain and indexed inserts, staging, write amplification | Prototype measured; WAL v2 awaiting owner approval |
+| C | Compact rows, keys and index entries; versioned format behind a spec and owner approval. Now the main indexed-insert lever: PinDB touches 386 pages per 500-row indexed commit against SQLite's 125 | footprint, cache misses, write amplification, indexed inserts | Not started; should be approved together with B |
 | D | Durable commit architecture: keep two-flush default; research a qualified replacement | single-writer and concurrent durable commits | Not started |
 | E | Non-covering lookups and range execution | index lookups, covering and owned ranges | Not started |
 | F | Fast clean open: persistent allocation metadata instead of full page scan, lazy validation | startup | Not started |
@@ -29,9 +30,10 @@ measurements. Definitive write qualification needs freed space or other authoriz
 
 From existing profiles, not new measurements:
 
-- **Inserts (3.7–3.8×):** staging is bound by encoding and checksumming about 580 changed pages
-  per scattered 512-key commit. In-place page edits were estimated at 15–17 µs per indexed
-  insert; the rest needs denser records (Stage C), which is a format change.
+- **Inserts (3.7–3.8×):** the 500-row indexed commit touches 386 pages (SQLite 125) and logs
+  each as a full 8 KiB image. The WAL prototype cuts its WAL bytes by 78–93% when pages are
+  revisited within a generation, which is estimated to save 6–7 µs of the 25 µs per row; the
+  page count itself needs denser index entries (Stage C).
 - **Durable updates (2.1×):** the second flush is the cost. No design that keeps lost-tail
   detection with one flush is known (Phase 12H); Stage D starts from that result.
 - **Non-covering lookups (2×):** buffer-pool misses (about 10 µs each on Windows). Density

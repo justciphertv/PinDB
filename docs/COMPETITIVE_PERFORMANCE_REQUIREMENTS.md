@@ -40,10 +40,11 @@ measured; the full matrix (10k–100M rows, 4 MiB–1 GiB) has not.
 | Startup | Faster | 2× | PinDB 36 ms at 100k rows; no SQLite figure | Not yet measured |
 | Memory consumption | Lower | 20–30% lower | — | Not yet measured |
 | Database footprint | Smaller | 10–20% smaller | — | Not yet measured |
-| Write amplification | Lower | 30–50% lower | — | Not yet measured |
+| Write amplification | Lower | 30–50% lower | WAL bytes per commit, 100k rows: 500-row indexed insert 3.17 vs 1.02 MB (386 vs 125 pages); 512 scattered keys 3.59 vs 3.84 MB. PinDB also rewrites each changed page in the tree after every commit ([prototype](research/HYBRID_WAL_ARCHITECTURE.md)) | Failed (provisional) |
 
-**Gate status: not met.** 2 of 15 requirements are provisionally ahead, 6 are behind, 7 are
-unmeasured.
+**Gate status: not met.** 2 of 15 requirements are provisionally ahead, 7 are behind, 6 are
+unmeasured. Write amplification was first measured on 2026-12-18 with SQLite 3.40.1 (Python's
+bundled build; WAL framing is the same as 3.55.0) and the `pinprofile walproto` capture.
 
 ## Phase-level engineering targets
 
@@ -52,6 +53,7 @@ measurements, not against these numbers alone.
 
 | Workload | Minimum | Stretch |
 |---|---:|---:|
+| WAL bytes, 512 scattered keys | ≤700 KB | ≤350 KB |
 | 512 scattered-key staging | ≤3 ms | ≤2 ms |
 | 2,000 sequential-key staging | ≤1.5 ms | ≤0.75 ms |
 | Plain insert per row | ≤2.4 µs | ≤1.5 µs |

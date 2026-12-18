@@ -1,0 +1,10 @@
+# seq512 done in 114.0s
+# scat128 done in 177.8s
+# scat512 done in 105.4s
+# clus512 done in 156.8s
+# upd_small done in 151.9s
+# upd_large done in 89.7s
+# del512 done in 92.8s
+# entropy512 done in 93.9s
+# varlen512 done in 95.7s
+Error: Error { kind: Engine, message: "storage resource limit exceeded", span: None, source: Some(Storage(Storage(Page(Storage(LimitExceeded))))) }

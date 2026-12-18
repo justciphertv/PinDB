@@ -22,6 +22,7 @@ mod results;
 mod rows;
 mod snapio;
 mod startup;
+mod walproto;
 mod workers;
 
 use std::{
@@ -61,6 +62,7 @@ fn main() -> BenchResult<()> {
         "checkpoint" => checkpoint::run(&scratch),
         "workers" => workers::run(&scratch),
         "snapio" => snapio::run(&scratch),
+        "walproto" => walproto::run(&scratch),
         "lookup" => lookup::run(&scratch),
         "projection" => projection::run(&scratch),
         "startup" => startup::run(&scratch),

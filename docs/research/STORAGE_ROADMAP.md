@@ -44,3 +44,16 @@ Estimates are engineering estimates from the measured cost breakdowns, not promi
 
 TOON or any replacement of JSON-related functionality, external storage engines, and any
 single-flush default.
+
+## Phase 13.6B update (2026-12-18)
+
+Items 6 and 7 now have measurements ([hybrid WAL research](HYBRID_WAL_ARCHITECTURE.md)). The
+zero-gap elision estimate above (<10%) was for scattered frames only; eliding the slotted
+area's free gap saves 8–40% per commit across the measured workloads. Log-anchored byte deltas
+save 78–93% when pages are revisited within a WAL generation and about 52% for scattered
+writes to a 1M-row tree; checkpoint-anchored deltas save 92–99% on scattered writes but need deferred write-back.
+Compression on the commit path was measured and rejected. The proposal is
+[WAL_FORMAT_V2.md](WAL_FORMAT_V2.md) ([ADR 0014](../adr/0014-hybrid-wal-direction.md)), awaiting
+owner approval; it does not change the page format. Item 2 (compact record encoding) is now the
+larger indexed-insert lever: PinDB touches about three times as many pages as SQLite per
+indexed commit.
