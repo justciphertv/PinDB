@@ -28,7 +28,7 @@
 //! only). Every read checks every returned row inside the timed loop.
 //!
 //! Usage: `idxbench [--rows N] [--trials T] [--ops N] [--update-ops N] [--insert-batches N]
-//! [--cache-mib N]` (buffer pool size, default 16).
+//! [--cache-mib N] [--wal 1|2]` (buffer pool size, default 16; WAL record revision, default 1).
 //! Output as in `sqlbench`: a `#` header (including the `EXPLAIN` of each read), then
 //! `workload,path,rows,ops,ns_per_op,p50_ns,p99_ns` medians on stdout and per-trial rows on
 //! stderr. The work directory comes from `PINBENCH_WORK_DIR`.
@@ -44,8 +44,63 @@ use pincore::{
     relational::{RelationalDatabase, Value, ValueRef},
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
+    wal_v2::WalFormat,
 };
 use pinsql::{PreparedStatement, QueryResult, Session};
+use std::sync::{
+    Mutex, OnceLock,
+    mpsc::{Receiver, sync_channel},
+};
+
+use pincore::{
+    database::{CommitGroupSample, Database},
+    wal_tree::WalTree,
+};
+
+static SAMPLES: OnceLock<Mutex<Receiver<CommitGroupSample>>> = OnceLock::new();
+
+/// Drains queued commit samples; with `keep`, returns them.
+fn drain_samples(keep: bool) -> Vec<CommitGroupSample> {
+    let Some(receiver) = SAMPLES.get() else {
+        return Vec::new();
+    };
+    let receiver = receiver.lock().expect("sample lock");
+    let mut out = Vec::new();
+    while let Ok(sample) = receiver.try_recv() {
+        if keep {
+            out.push(sample);
+        }
+    }
+    out
+}
+
+/// Median phase times of the sampled commits, in microseconds.
+fn print_samples(workload: &str, samples: &[CommitGroupSample]) {
+    if samples.is_empty() {
+        return;
+    }
+    let median = |f: &dyn Fn(&CommitGroupSample) -> std::time::Duration| {
+        let mut values: Vec<u128> = samples.iter().map(|s| f(s).as_micros()).collect();
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    let zero = std::time::Duration::ZERO;
+    println!(
+        "# commit_phases {workload} n={} service_us={} reservation_us={} capture_us={} staging_us={} wal_append_us={} wal_sync_us={} journal_us={} publication_us={} gate_us={} visibility_us={} pin_release_us={}",
+        samples.len(),
+        median(&|s| s.service),
+        median(&|s| s.history_reservation),
+        median(&|s| s.history_capture),
+        median(&|s| s.persistence.staging),
+        median(&|s| s.persistence.wal_append.unwrap_or(zero)),
+        median(&|s| s.persistence.wal_sync.unwrap_or(zero)),
+        median(&|s| s.persistence.journal.unwrap_or(zero)),
+        median(&|s| s.persistence.publication.unwrap_or(zero)),
+        median(&|s| s.publication_gate_wait),
+        median(&|s| s.visibility),
+        median(&|s| s.pin_release),
+    );
+}
 
 type BenchResult<T> = Result<T, Box<dyn Error>>;
 
@@ -61,6 +116,7 @@ struct Config {
     update_ops: usize,
     insert_batches: usize,
     cache_mib: usize,
+    wal: u64,
 }
 
 fn parse_args() -> BenchResult<Config> {
@@ -71,6 +127,7 @@ fn parse_args() -> BenchResult<Config> {
         update_ops: 200,
         insert_batches: 5,
         cache_mib: DEFAULT_CACHE_MIB,
+        wal: 1,
     };
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -85,6 +142,7 @@ fn parse_args() -> BenchResult<Config> {
             "--update-ops" => config.update_ops = value.try_into()?,
             "--insert-batches" => config.insert_batches = value.try_into()?,
             "--cache-mib" => config.cache_mib = value.try_into()?,
+            "--wal" if matches!(value, 1 | 2) => config.wal = value,
             _ => return Err(format!("unknown flag {flag}").into()),
         }
     }
@@ -313,7 +371,12 @@ fn check(mut got: Vec<(u64, u64)>, expect: &[(u64, u64)]) -> BenchResult<()> {
     }
 }
 
-fn database(dir: &PathBuf, rows: u64, cache_mib: usize) -> BenchResult<RelationalDatabase> {
+fn database(
+    dir: &PathBuf,
+    rows: u64,
+    cache_mib: usize,
+    wal: u64,
+) -> BenchResult<RelationalDatabase> {
     fs::create_dir(dir)?;
     let start = WalStart {
         identity: WalIdentity {
@@ -330,16 +393,28 @@ fn database(dir: &PathBuf, rows: u64, cache_mib: usize) -> BenchResult<Relationa
             memory_budget_bytes: cache_mib << 20,
             ..BufferPoolConfig::default()
         },
+        wal_format: if wal == 2 {
+            WalFormat::V2_DEFAULT
+        } else {
+            WalFormat::V1
+        },
         ..TransactionConfig::default()
     };
     let max_pages = usize::try_from(rows / 4 + 4096)?;
-    Ok(RelationalDatabase::create(
-        dir.join("tree"),
-        dir.join("wal"),
-        max_pages,
-        start,
-        config,
-    )?)
+    let db =
+        RelationalDatabase::create(dir.join("tree"), dir.join("wal"), max_pages, start, config)?;
+    if env::var_os("PINBENCH_COMMIT_SAMPLES").is_none() {
+        return Ok(db);
+    }
+    // Reopen with the coordinator's per-group phase samples attached.
+    db.shutdown()?;
+    let tree = WalTree::open(dir.join("tree"), dir.join("wal"), max_pages, start)?;
+    let (sender, receiver) = sync_channel(1 << 16);
+    SAMPLES
+        .set(Mutex::new(receiver))
+        .map_err(|_| "commit samples already attached")?;
+    let storage = Database::from_tree_profiled(tree, config, sender)?;
+    Ok(RelationalDatabase::from_storage(storage, start, config)?)
 }
 
 const COLUMNS: &str = "(id BIGINT PRIMARY KEY, email TEXT NOT NULL, grp BIGINT NOT NULL, \
@@ -497,9 +572,15 @@ fn run_writes(
             "insert_{}",
             if table == "items" { "indexed" } else { "plain" }
         );
+        let (wal_before, commits) = (db.stats()?.checkpoint.wal_bytes_appended, 0_u64);
+        let mut commits = commits;
+        let mut commit_ns = Vec::new();
+        let staging_before = pincore::staging_counters();
+        drain_samples(false);
         for trial in 0..config.trials {
             let mut per_row = Vec::with_capacity(config.insert_batches);
             for _ in 0..config.insert_batches {
+                commits += 1;
                 let started = Instant::now();
                 s.execute("BEGIN", &[])?;
                 for _ in 0..INSERT_BATCH {
@@ -514,7 +595,9 @@ fn run_writes(
                     ];
                     s.execute_prepared(&mut insert, &params)?;
                 }
+                let committing = Instant::now();
                 s.execute("COMMIT", &[])?;
+                commit_ns.push(u64::try_from(committing.elapsed().as_nanos())?);
                 per_row.push(u64::try_from(started.elapsed().as_nanos())? / INSERT_BATCH);
             }
             record(
@@ -526,6 +609,33 @@ fn run_writes(
                 summarize(&mut per_row),
             );
         }
+        // WAL bytes per durable insert transaction (checkpoint records are 64 bytes each).
+        let logged = db.stats()?.checkpoint.wal_bytes_appended - wal_before;
+        println!(
+            "# wal_bytes_per_commit {workload}={}",
+            logged / commits.max(1)
+        );
+        // Staging phases per commit; zero unless built with `pincore/staging-profile`.
+        let (now, then) = (pincore::staging_counters(), staging_before);
+        let per = |a: u64, b: u64| (a - b) / commits.max(1);
+        println!(
+            "# staging_per_commit {workload} stage_us={} read_us={} flush_us={} alloc_us={} frames_us={} prepare_us={} base_reads={} allocations={} node_copies={}",
+            per(now.stage_ns, then.stage_ns) / 1000,
+            per(now.read_ns, then.read_ns) / 1000,
+            per(now.flush_ns, then.flush_ns) / 1000,
+            per(now.alloc_ns, then.alloc_ns) / 1000,
+            per(now.frames_ns, then.frames_ns) / 1000,
+            per(now.prepare_ns, then.prepare_ns) / 1000,
+            per(now.base_reads, then.base_reads),
+            per(now.allocations, then.allocations),
+            per(now.node_copies, then.node_copies),
+        );
+        print_samples(&workload, &drain_samples(true));
+        commit_ns.sort_unstable();
+        println!(
+            "# commit_us_median {workload}={}",
+            commit_ns.get(commit_ns.len() / 2).copied().unwrap_or(0) / 1000
+        );
     }
     // The writes are checked by reading back the last updated row and the last inserted id.
     let QueryResult::Select { rows, .. } = s.execute(
@@ -579,11 +689,17 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
         groups: config.rows / 16,
     };
     let started = Instant::now();
-    let db = database(&scratch.join("db"), config.rows, config.cache_mib)?;
+    let db = database(
+        &scratch.join("db"),
+        config.rows,
+        config.cache_mib,
+        config.wal,
+    )?;
     load(&db, &fx)?;
     println!("# idxbench (PinSQL Phase 13)");
     println!("# commit={}", git_commit());
     println!("# os={} arch={}", env::consts::OS, env::consts::ARCH);
+    println!("# wal_revision={}", config.wal);
     println!(
         "# rows={} trials={} ops={} update_ops={} insert_batches={}x{INSERT_BATCH} cache_mib={}",
         config.rows,

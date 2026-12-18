@@ -90,6 +90,17 @@ impl RelationalDatabase {
         )
     }
 
+    /// Wraps a storage database the caller opened itself (for example with
+    /// [`Database::from_tree_profiled`]), after the same catalog checks as [`Self::open`].
+    /// `config` must be the configuration `storage` was started with.
+    pub fn from_storage(
+        storage: Database,
+        start: WalStart,
+        config: TransactionConfig,
+    ) -> Result<Self> {
+        Self::initialize(storage, start, config, Self::verify)
+    }
+
     /// Opens after repairing a provably unacknowledged WAL tail.
     pub fn open_repairing_tail(
         tree: impl AsRef<Path>,
