@@ -163,6 +163,14 @@ pub(crate) struct StageCounters {
     pub(crate) encoded_in_place: AtomicU64,
     pub(crate) node_copies: AtomicU64,
     pub(crate) node_moves: AtomicU64,
+    pub(crate) stage_ns: AtomicU64,
+    pub(crate) read_ns: AtomicU64,
+    pub(crate) flush_ns: AtomicU64,
+    pub(crate) alloc_ns: AtomicU64,
+    pub(crate) fork_ns: AtomicU64,
+    pub(crate) frames_ns: AtomicU64,
+    pub(crate) prepare_ns: AtomicU64,
+    pub(crate) allocations: AtomicU64,
 }
 
 pub(crate) static STAGE_COUNTERS: StageCounters = StageCounters {
@@ -173,6 +181,14 @@ pub(crate) static STAGE_COUNTERS: StageCounters = StageCounters {
     encoded_in_place: AtomicU64::new(0),
     node_copies: AtomicU64::new(0),
     node_moves: AtomicU64::new(0),
+    stage_ns: AtomicU64::new(0),
+    read_ns: AtomicU64::new(0),
+    flush_ns: AtomicU64::new(0),
+    alloc_ns: AtomicU64::new(0),
+    fork_ns: AtomicU64::new(0),
+    frames_ns: AtomicU64::new(0),
+    prepare_ns: AtomicU64::new(0),
+    allocations: AtomicU64::new(0),
 };
 
 /// A snapshot of the staging counters, cumulative since process start (profiling only).
@@ -192,6 +208,22 @@ pub struct StagingCounters {
     pub node_copies: u64,
     /// Decoded nodes taken for modification without a copy.
     pub node_moves: u64,
+    /// Time staging batches through the B+ tree, including reads and encodes (ns). Zero unless pincore is built with `staging-profile`.
+    pub stage_ns: u64,
+    /// Time reading, checksumming and decoding committed pages during staging (ns). Zero unless pincore is built with `staging-profile`.
+    pub read_ns: u64,
+    /// Time encoding and checksumming changed nodes into staged images (ns). Zero unless pincore is built with `staging-profile`.
+    pub flush_ns: u64,
+    /// Time allocating and encoding new pages (splits) (ns). Zero unless pincore is built with `staging-profile`.
+    pub alloc_ns: u64,
+    /// Time forking the stage per transaction of a group (ns). Zero unless pincore is built with `staging-profile`.
+    pub fork_ns: u64,
+    /// Time collecting changed frames and serializing them into the WAL group (ns). Zero unless pincore is built with `staging-profile`.
+    pub frames_ns: u64,
+    /// Time preparing the stage for publication (ns). Zero unless pincore is built with `staging-profile`.
+    pub prepare_ns: u64,
+    /// Pages allocated during staging (splits and new roots). Zero unless pincore is built with `staging-profile`.
+    pub allocations: u64,
 }
 
 /// The current staging counters (profiling only).
@@ -205,7 +237,32 @@ pub fn staging_counters() -> StagingCounters {
         encoded_in_place: c.encoded_in_place.load(Ordering::Relaxed),
         node_copies: c.node_copies.load(Ordering::Relaxed),
         node_moves: c.node_moves.load(Ordering::Relaxed),
+        stage_ns: c.stage_ns.load(Ordering::Relaxed),
+        read_ns: c.read_ns.load(Ordering::Relaxed),
+        flush_ns: c.flush_ns.load(Ordering::Relaxed),
+        alloc_ns: c.alloc_ns.load(Ordering::Relaxed),
+        fork_ns: c.fork_ns.load(Ordering::Relaxed),
+        frames_ns: c.frames_ns.load(Ordering::Relaxed),
+        prepare_ns: c.prepare_ns.load(Ordering::Relaxed),
+        allocations: c.allocations.load(Ordering::Relaxed),
     }
+}
+
+/// Runs `work`, adding its duration to `slot` when built with `staging-profile`.
+#[cfg(feature = "staging-profile")]
+pub(crate) fn timed<T>(slot: &AtomicU64, work: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let result = work();
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    slot.fetch_add(nanos, Ordering::Relaxed);
+    result
+}
+
+/// Runs `work` (staging timers are compiled out).
+#[cfg(not(feature = "staging-profile"))]
+#[inline(always)]
+pub(crate) fn timed<T>(_slot: &AtomicU64, work: impl FnOnce() -> T) -> T {
+    work()
 }
 
 type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
@@ -276,7 +333,9 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
     fn flush(&mut self) -> PagerResult<P, ()> {
         while let Some((key, (page, node))) = self.dirty.pop_first() {
             let checked = self.validated.borrow().contains(&key);
-            self.inner.write_node(page, &node, checked)?;
+            timed(&STAGE_COUNTERS.flush_ns, || {
+                self.inner.write_node(page, &node, checked)
+            })?;
             self.inner.record_node(page, node);
             self.stats.encoded += 1;
         }
@@ -314,7 +373,9 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
             self.note_validated(page);
             return Ok(node);
         }
-        let node = Arc::new(read_node(self.inner, page)?);
+        let node = Arc::new(timed(&STAGE_COUNTERS.read_ns, || {
+            read_node(self.inner, page)
+        })?);
         self.decoded.set(self.decoded.get() + 1);
         if let Some(cache) = cache {
             // Only a committed page is admitted, so only then is the reference known to
@@ -352,7 +413,11 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
     fn allocate(&mut self, node: Node) -> PagerResult<P, PageRef> {
         // Allocation is rare (splits) and must reserve a slot now.
         self.stats.encoded += 1;
-        self.inner.allocate(&node.encode())
+        #[cfg(feature = "staging-profile")]
+        STAGE_COUNTERS.allocations.fetch_add(1, Ordering::Relaxed);
+        timed(&STAGE_COUNTERS.alloc_ns, || {
+            self.inner.allocate(&node.encode())
+        })
     }
 
     fn free(&mut self, page: PageRef) -> PagerResult<P, ()> {

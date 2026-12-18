@@ -32,7 +32,7 @@ use crate::{
         PreparedWalGroup, TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
         encode_generation_header,
     },
-    write_back::NodeBuffer,
+    write_back::{NodeBuffer, STAGE_COUNTERS, timed},
 };
 
 const BINDING_ID: u64 = 1;
@@ -1030,9 +1030,13 @@ impl WalTree {
             check_transaction_id(batch.transaction_id)?;
             // Keep the preceding view so the WAL gets this transaction's
             // after-images, while subsequent transactions see the entire stage.
-            let mut next = stage.fork()?;
-            results.push(stage_batch(self.tree, &mut next, batch.mutations)?);
-            let frames: Vec<_> = next.changed_frames_from(&stage).collect();
+            let mut next = timed(&STAGE_COUNTERS.fork_ns, || stage.fork())?;
+            results.push(timed(&STAGE_COUNTERS.stage_ns, || {
+                stage_batch(self.tree, &mut next, batch.mutations)
+            })?);
+            let frames: Vec<_> = timed(&STAGE_COUNTERS.frames_ns, || {
+                next.changed_frames_from(&stage).collect()
+            });
             let sequence = if frames.is_empty() {
                 None
             } else {
@@ -1043,11 +1047,12 @@ impl WalTree {
             } else {
                 batch.transaction_id
             };
-            group.push(id, &frames)?;
+            timed(&STAGE_COUNTERS.frames_ns, || group.push(id, &frames))?;
             report(sequence);
             stage = next;
         }
-        Ok((group, stage.prepare()?, results))
+        let prepared = timed(&STAGE_COUNTERS.prepare_ns, || stage.prepare())?;
+        Ok((group, prepared, results))
     }
 
     pub(crate) fn shared_read_parts(

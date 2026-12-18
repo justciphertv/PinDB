@@ -12,6 +12,8 @@ publish = false
 windows-direct-journal = []
 fuzzing = []
 force-portable-crc32c = []
+# Accumulates commit-staging phase timings in `staging_counters` (profiling builds only).
+staging-profile = []
 
 [dependencies]
 pindb-types = { path = "../pindb-types" }

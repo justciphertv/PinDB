@@ -11,6 +11,12 @@
 //! to check a reference before rewriting it, checks the stage could skip, staged reads, and
 //! staged images rewritten in place).
 //!
+//! With `--features pincore/staging-profile`, the staging phases per commit (µs) follow:
+//! B+ tree staging (`stage_us`) split into committed-page reads and decodes, node encodes
+//! with checksums, page allocations and the remaining tree logic (`tree_us`); then stage
+//! forks, WAL frame collection and serialization, and stage preparation. Without the feature
+//! these columns are zero.
+//!
 //! `PINPROFILE_LAYOUTS` (comma list, default all four) selects layouts.
 //!
 //! `PINPROFILE_BATCHES` (comma list, default `1,16,128,512,2000`) and `PINPROFILE_COMMITS`
@@ -46,7 +52,7 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
             .to_vec(),
     };
     println!(
-        "layout,keys,commits,commit_us,staging_us,wal_append_us,wal_sync_us,journal_us,publication_us,wal_bytes_per_commit,base_reads,check_reads,checks_skipped,staged_reads,in_place,node_copies,node_moves"
+        "layout,keys,commits,commit_us,staging_us,wal_append_us,wal_sync_us,journal_us,publication_us,wal_bytes_per_commit,base_reads,check_reads,checks_skipped,staged_reads,in_place,node_copies,node_moves,stage_us,read_us,flush_us,alloc_us,tree_us,fork_us,frames_us,prepare_us,allocations"
     );
     for layout in layouts.iter().map(String::as_str) {
         for &k in &batches {
@@ -118,8 +124,9 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                 v.iter().sum::<f64>() / v.len().max(1) as f64 * 1e6
             };
             let per = |n: u64| n as f64 / commits as f64;
+            let us = |nanos: u64| nanos as f64 / commits as f64 / 1e3;
             println!(
-                "{layout},{k},{commits},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}",
+                "{layout},{k},{commits},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.1}",
                 total / commits as f64 * 1e6,
                 mean(&|g| Some(g.persistence.staging)),
                 mean(&|g| g.persistence.wal_append),
@@ -134,6 +141,17 @@ pub fn run(scratch: &std::path::Path) -> BenchResult<()> {
                 per(counters.encoded_in_place),
                 per(counters.node_copies),
                 per(counters.node_moves),
+                us(counters.stage_ns),
+                us(counters.read_ns),
+                us(counters.flush_ns),
+                us(counters.alloc_ns),
+                us(counters
+                    .stage_ns
+                    .saturating_sub(counters.read_ns + counters.flush_ns + counters.alloc_ns)),
+                us(counters.fork_ns),
+                us(counters.frames_ns),
+                us(counters.prepare_ns),
+                per(counters.allocations),
             );
             db.shutdown()?;
         }
@@ -150,5 +168,13 @@ fn delta(before: StagingCounters, after: StagingCounters) -> StagingCounters {
         encoded_in_place: after.encoded_in_place - before.encoded_in_place,
         node_copies: after.node_copies - before.node_copies,
         node_moves: after.node_moves - before.node_moves,
+        stage_ns: after.stage_ns - before.stage_ns,
+        read_ns: after.read_ns - before.read_ns,
+        flush_ns: after.flush_ns - before.flush_ns,
+        alloc_ns: after.alloc_ns - before.alloc_ns,
+        fork_ns: after.fork_ns - before.fork_ns,
+        frames_ns: after.frames_ns - before.frames_ns,
+        prepare_ns: after.prepare_ns - before.prepare_ns,
+        allocations: after.allocations - before.allocations,
     }
 }
