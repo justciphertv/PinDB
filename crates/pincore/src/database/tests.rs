@@ -1572,6 +1572,18 @@ fn crash(db: Database) {
     shared.worker.take().unwrap().join().unwrap();
 }
 
+/// Waits for the worker's checkpoint counters, which it updates after replying to a commit.
+fn settled(db: &Database, done: impl Fn(&CheckpointStats) -> bool) -> CheckpointStats {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let stats = db.stats().unwrap().checkpoint;
+        if done(&stats) || std::time::Instant::now() > deadline {
+            return stats;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 fn replayed_batches(main: &TempFile, wal: &TempFile, start: WalStart) -> u64 {
     let tree = WalTree::open(&main.path, &wal.path, 4096, start).unwrap();
     tree.open_timings().unwrap().replayed_batches
@@ -1608,7 +1620,9 @@ fn commit_threshold_rotates_and_keeps_every_commit() {
     for i in 0..12u32 {
         put(&db, &i.to_be_bytes(), &[i as u8; 32]);
     }
-    let stats = db.stats().unwrap().checkpoint;
+    let stats = settled(&db, |stats| {
+        stats.automatic == 2 && stats.commits_since == 2
+    });
     assert_eq!(stats.automatic, 2);
     assert_eq!(stats.failures, 0);
     assert_eq!(stats.commits_since, 2);
@@ -1754,7 +1768,7 @@ fn failed_automatic_checkpoint_closes_without_losing_acknowledged_commits() {
         .store(true, Ordering::Release);
     // The fourth commit is acknowledged; the checkpoint it triggers then fails.
     put(&db, &[b'k', 3], b"trigger");
-    let stats = db.stats().unwrap().checkpoint;
+    let stats = settled(&db, |stats| stats.failures == 1);
     assert_eq!((stats.automatic, stats.failures), (0, 1));
     assert!(matches!(db.begin_write(), Err(DatabaseError::Closed)));
     // Shutdown skips the final checkpoint of a closed database and still joins.

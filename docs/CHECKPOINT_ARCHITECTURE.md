@@ -34,6 +34,8 @@ command is already waiting behind the group, it rotates (or only checkpoints wit
 alternate WAL) and resets the counts. Explicit `checkpoint()`/`rotate_wal()` calls reset them
 too. `Database::stats().checkpoint` reports automatic and manual counts, failures, WAL bytes
 since the last checkpoint, the active generation's size and commits since the last checkpoint.
+The worker updates these after replying to a commit group and after the checkpoint it triggers,
+so a read made right after a commit returns can trail it.
 
 ## Guarantees
 

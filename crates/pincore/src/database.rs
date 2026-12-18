@@ -99,6 +99,9 @@ impl Default for CheckpointPolicy {
 }
 
 /// Checkpoint activity of the commit worker since the database was opened.
+///
+/// The worker updates these after replying to a commit group and after any checkpoint that
+/// group triggered, so a read made right after a commit returns can trail that commit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CheckpointStats {
     /// Checkpoints started by [`CheckpointPolicy`] thresholds.
