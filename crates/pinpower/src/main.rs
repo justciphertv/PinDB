@@ -8,11 +8,11 @@
 //! ```text
 //! pinpower init         --db DIR
 //! pinpower run          --db DIR (--ledger FILE | --ledger-tcp HOST:PORT) [--writers N]
-//!                       [--seconds S] [--allow-same-device]
+//!                       [--seconds S] [--allow-same-device] [--checkpoint-mib M]
 //! pinpower verify       --db DIR --ledger FILE [--cycles K]
 //! pinpower ledger-server --listen ADDR --ledger FILE
 //! pinpower kill-cycles  --db DIR --ledger FILE [--cycles N] [--writers N]
-//!                       [--min-ms MS] [--max-ms MS] [--seed S]
+//!                       [--min-ms MS] [--max-ms MS] [--seed S] [--checkpoint-mib M]
 //! ```
 //!
 //! Output is `key=value` lines ending in `verdict=PASS` or `verdict=FAIL`; the process exits
@@ -164,15 +164,21 @@ fn run(args: &Args) -> Fallible<bool> {
         }
         ledger::Sink::file(&path)?
     };
-    let db = workload::open(&dir)?;
+    let checkpoint_mib = args
+        .has("checkpoint-mib")
+        .then(|| args.num("checkpoint-mib", 64))
+        .transpose()?;
+    let db = workload::open_with(&dir, checkpoint_mib)?;
     let deadline = (seconds > 0.0).then(|| Instant::now() + Duration::from_secs_f64(seconds));
     let stop = AtomicBool::new(false);
     println!("run=start journal={JOURNAL} writers={writers}");
     let stats = workload::run(&db, &sink, writers, deadline, &stop)?;
+    // Read before shutdown, whose own checkpoint would otherwise be included.
+    let checkpoints = db.stats()?.checkpoint;
     db.shutdown()?;
     println!(
-        "run=done commits={} retries={}",
-        stats.commits, stats.retries
+        "run=done commits={} retries={} automatic_checkpoints={} checkpoint_failures={}",
+        stats.commits, stats.retries, checkpoints.automatic, checkpoints.failures
     );
     Ok(true)
 }
@@ -200,6 +206,10 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
     let min_ms: u64 = args.num("min-ms", 200)?;
     let max_ms: u64 = args.num("max-ms", 1500)?.max(min_ms + 1);
     let mut state: u64 = args.num("seed", 0x5eed_u64)? | 1;
+    let checkpoint_mib: Option<u64> = args
+        .has("checkpoint-mib")
+        .then(|| args.num("checkpoint-mib", 64))
+        .transpose()?;
     if !workload::tree_path(&dir).exists() {
         workload::create(&dir)?;
     }
@@ -210,13 +220,17 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         state ^= state >> 7;
         state ^= state << 17;
         let delay = min_ms + state % (max_ms - min_ms);
-        let mut child = Command::new(&exe)
-            .args([
-                "run",
-                "--allow-same-device",
-                "--writers",
-                &writers.to_string(),
-            ])
+        let mut command = Command::new(&exe);
+        command.args([
+            "run",
+            "--allow-same-device",
+            "--writers",
+            &writers.to_string(),
+        ]);
+        if let Some(mib) = checkpoint_mib {
+            command.args(["--checkpoint-mib", &mib.to_string()]);
+        }
+        let mut child = command
             .arg("--db")
             .arg(&dir)
             .arg("--ledger")

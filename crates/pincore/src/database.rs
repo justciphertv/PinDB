@@ -116,6 +116,12 @@ pub struct CheckpointStats {
     pub wal_bytes: u64,
     /// Commits since the last checkpoint.
     pub commits_since: u64,
+    /// WAL bytes appended since open, across checkpoints and generations.
+    pub wal_bytes_appended: u64,
+    /// Total time the worker spent in automatic checkpoints, in microseconds.
+    pub automatic_micros: u64,
+    /// Longest single checkpoint (automatic, manual or shutdown), in microseconds.
+    pub max_micros: u64,
 }
 
 impl Default for TransactionConfig {
@@ -1492,9 +1498,20 @@ struct CheckpointCounters {
     wal_bytes_since: AtomicU64,
     wal_bytes: AtomicU64,
     commits_since: AtomicU64,
+    wal_bytes_appended: AtomicU64,
+    automatic_micros: AtomicU64,
+    max_micros: AtomicU64,
 }
 
 impl CheckpointCounters {
+    fn record_duration(&self, started: Instant, automatic: bool) {
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if automatic {
+            self.automatic_micros.fetch_add(micros, Ordering::Relaxed);
+        }
+        self.max_micros.fetch_max(micros, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> CheckpointStats {
         CheckpointStats {
             automatic: self.automatic.load(Ordering::Relaxed),
@@ -1503,6 +1520,9 @@ impl CheckpointCounters {
             wal_bytes_since: self.wal_bytes_since.load(Ordering::Relaxed),
             wal_bytes: self.wal_bytes.load(Ordering::Relaxed),
             commits_since: self.commits_since.load(Ordering::Relaxed),
+            wal_bytes_appended: self.wal_bytes_appended.load(Ordering::Relaxed),
+            automatic_micros: self.automatic_micros.load(Ordering::Relaxed),
+            max_micros: self.max_micros.load(Ordering::Relaxed),
         }
     }
 }
@@ -1513,6 +1533,10 @@ struct CheckpointTracker {
     /// WAL end offset right after the last checkpoint (or open).
     mark: u64,
     commits: u64,
+    /// WAL bytes appended before the last reset.
+    appended: u64,
+    /// Bytes since the mark, captured just before a checkpoint changes the WAL.
+    pending: u64,
 }
 
 impl CheckpointTracker {
@@ -1521,11 +1545,18 @@ impl CheckpointTracker {
             policy,
             mark: tree.wal_bytes(),
             commits: 0,
+            appended: 0,
+            pending: 0,
         }
     }
 
     fn bytes_since(&self, tree: &WalTree) -> u64 {
         tree.wal_bytes().saturating_sub(self.mark)
+    }
+
+    /// Captures the bytes since the mark before a checkpoint or rotation resets the WAL.
+    fn note(&mut self, tree: &WalTree) {
+        self.pending = self.bytes_since(tree);
     }
 
     fn due(&self, tree: &WalTree) -> bool {
@@ -1548,10 +1579,16 @@ impl CheckpointTracker {
         counters
             .commits_since
             .store(self.commits, Ordering::Relaxed);
+        counters.wal_bytes_appended.store(
+            self.appended.saturating_add(self.bytes_since(tree)),
+            Ordering::Relaxed,
+        );
     }
 
     /// Restarts the counts after a successful checkpoint or rotation.
     fn reset(&mut self, tree: &WalTree, counters: &CheckpointCounters) {
+        self.appended = self.appended.saturating_add(self.pending);
+        self.pending = 0;
         self.mark = tree.wal_bytes();
         self.commits = 0;
         self.publish(tree, counters);
@@ -1658,7 +1695,11 @@ fn coordinate(
                 // Never start maintenance ahead of a queued command (maintenance or a write
                 // that already closed the drain). The next group re-checks the thresholds.
                 if barrier.is_none() && !read.failed.load(Ordering::Acquire) && tracker.due(&tree) {
-                    match maintenance(read, || checkpoint_or_rotate(read, &mut tree)) {
+                    tracker.note(&tree);
+                    let began = Instant::now();
+                    let result = maintenance(read, || checkpoint_or_rotate(read, &mut tree));
+                    counters.record_duration(began, true);
+                    match result {
                         Ok(()) => {
                             counters.automatic.fetch_add(1, Ordering::Relaxed);
                             tracker.reset(&tree, counters);
@@ -1670,12 +1711,18 @@ fn coordinate(
                 }
             }
             Some(Command::Checkpoint(reply)) => {
+                tracker.note(&tree);
+                let began = Instant::now();
                 let result = maintenance(read, || tree.checkpoint());
+                counters.record_duration(began, false);
                 record_manual(&result, &mut tracker, &tree, counters);
                 let _ = reply.send(result);
             }
             Some(Command::Rotate(reply)) => {
+                tracker.note(&tree);
+                let began = Instant::now();
                 let result = maintenance(read, || tree.rotate_wal());
+                counters.record_duration(began, false);
                 record_manual(&result, &mut tracker, &tree, counters);
                 let _ = reply.send(result);
             }
@@ -1683,7 +1730,11 @@ fn coordinate(
                 let result = if read.failed.load(Ordering::Acquire) {
                     Err(DatabaseError::Closed)
                 } else {
-                    maintenance(read, || checkpoint_or_rotate(read, &mut tree))
+                    tracker.note(&tree);
+                    let began = Instant::now();
+                    let result = maintenance(read, || checkpoint_or_rotate(read, &mut tree));
+                    counters.record_duration(began, false);
+                    result
                 };
                 record_manual(&result, &mut tracker, &tree, counters);
                 let _ = reply.send(result);

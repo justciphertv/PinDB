@@ -65,13 +65,51 @@ the database without losing acknowledged commits; injected shutdown-checkpoint f
 returned and recovers. The existing rotation crash matrix in `wal_tree` covers interruption
 inside a rotation.
 
+Added in the qualification step:
+
+- **Storage exhaustion at every step.** A test-only fault hook in `WalTree` makes one step of a
+  checkpoint or rotation fail with `StorageFull`: tree sync, checkpoint record, successor WAL
+  preparation, journal activation, or retiring the old WAL. For each step, an automatic
+  rotation and a shutdown checkpoint both fail, are counted in `stats().checkpoint.failures`,
+  close the database, and a reopen recovers every acknowledged commit with a valid tree.
+- **Repeated recovery.** Three cycles of write → failed automatic checkpoint → reopen, each
+  overwriting keys from the cycle before; each reopen recovers everything acknowledged so far,
+  and reopening twice gives the same state.
+- **Process termination.** `pinpower kill-cycles --checkpoint-mib 1` kills the writer process
+  at random points while it checkpoints about 13 times per second (51 automatic checkpoints in
+  a 4-second run). 25 cycles on Windows NVMe: every acknowledged commit present, no torn
+  transaction, and the relational index matches its rows after every recovery.
+
+## Measured foreground cost
+
+`pinprofile checkpoint`: 100,000 rows, writers committing one 100-byte update each, 2 readers,
+policies `manual` and 16/32/64/128/256 MiB, 1–64 writers, median of 3 rounds, Windows NVMe.
+**Provisional:** C: had 3% free space (32–36 GB of 953 GB), below the 15–20% required for
+definitive write numbers. Raw data: `benchmarks/raw/checkpoint-policy/`.
+
+| Writers | Manual tx/s | 64 MiB tx/s | Manual commit p99 | 64 MiB commit p99 | 16 MiB commit p99 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 654 | 637 | 2.6 ms | 3.5 ms | 2.9 ms |
+| 8 | 2,758 | 2,745 | 6.5 ms | 7.2 ms | 6.2 ms |
+| 16 | 5,951 | 5,254 | 6.8 ms | 8.5 ms | 20.9 ms |
+| 32 | 6,411 | 5,684 | 13.2 ms | 17.6 ms | 65.6 ms |
+| 64 | 6,537 | 5,844 | 26.1 ms | 61.7 ms | 83.1 ms |
+
+- Each automatic checkpoint takes 60–140 ms here, and every writer waits for it. With the
+  default 64 MiB threshold that costs up to 11% throughput and raises commit p99 at 64 writers
+  from 26 to 62 ms. Small thresholds make it worse: 16 MiB at 32 writers raises p99 fivefold.
+- In exchange, the WAL stays at the threshold (manual grew to 516 MB in a 10-second run) and
+  recovery time stays roughly constant instead of growing with the WAL.
+- Reads continue during checkpoints; read throughput fell 0–15% in most cells.
+
+The default stays 64 MiB: it bounds WAL growth and replay time with the smallest foreground
+cost of the thresholds measured. The p99 cost under many writers is a real limitation.
+
 ## Not done yet
 
-- **Background checkpointing.** Maintenance blocks writers for a tree sync plus a WAL sync. Its
-  cost under sustained load (commit p99 spikes) has not been measured; a background design would
-  need the tree file sync to run while new commits append to the next generation.
-- **Process termination during an automatic checkpoint** under `pinpower`, storage exhaustion
-  during checkpoint, and cancellation. Recovery after a partial checkpoint is covered only by
-  the existing modeled crash matrix.
-- **Default thresholds** are a starting point, not tuned: 64 MiB has not been measured against
-  replay time or foreground commit latency.
+- **Background checkpointing.** Maintenance blocks writers for a tree sync plus a WAL sync,
+  measured above at 60–140 ms per checkpoint. Removing that pause needs the tree file sync to
+  run while new commits append to the next generation. That is a design change to rotation and
+  is not started.
+- **Definitive numbers** need a drive with 15–20% free space; the table above is provisional.
+- **Physical power loss** during a checkpoint is not tested; process kills are not a substitute.

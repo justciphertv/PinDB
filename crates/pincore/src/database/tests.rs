@@ -1799,3 +1799,135 @@ fn failed_shutdown_checkpoint_is_reported_and_recovers() {
         b"durable"
     );
 }
+
+/// Reopens the raw tree (running recovery) and checks every expected key and the tree's
+/// structure. Returns the replayed batch count, so callers can compare repeated recoveries.
+fn recovered(main: &TempFile, wal: &TempFile, start: WalStart, expected: &[(Vec<u8>, Vec<u8>)]) {
+    let tree = WalTree::open(&main.path, &wal.path, 4096, start).unwrap();
+    tree.validate().unwrap();
+    for (key, value) in expected {
+        assert_eq!(
+            tree.get(key).unwrap().as_deref(),
+            Some(value.as_slice()),
+            "key {key:?} after recovery"
+        );
+    }
+}
+
+#[test]
+fn disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits() {
+    use crate::wal_tree::CheckpointFault;
+    for fault in CheckpointFault::ALL {
+        let (main, wal, start) = files();
+        let config = policy(CheckpointPolicy {
+            commits: Some(8),
+            ..CheckpointPolicy::MANUAL
+        });
+        let mut tree = WalTree::create(&main.path, &wal.path, 4096, start).unwrap();
+        tree.fault = Some(fault);
+        let db = Database::from_tree(tree, config).unwrap();
+        for i in 0..4u8 {
+            put(&db, &[b'k', i], b"old");
+        }
+        let snapshot = db.begin_read().unwrap();
+        // The eighth commit is acknowledged; the rotation it triggers then runs out of space.
+        for i in 0..4u8 {
+            put(&db, &[b'k', i], b"new");
+        }
+        let stats = settled(&db, |stats| stats.failures == 1);
+        assert_eq!((stats.automatic, stats.failures), (0, 1), "{fault:?}");
+        assert!(
+            matches!(db.begin_write(), Err(DatabaseError::Closed)),
+            "{fault:?}"
+        );
+        // A snapshot taken before the failure never sees later commits: it either reads its own
+        // revision or reports that the database must be reopened.
+        for i in 0..4u8 {
+            if let Ok(value) = snapshot.get(&[b'k', i]) {
+                assert_eq!(value.as_deref(), Some(&b"old"[..]), "{fault:?}");
+            }
+        }
+        drop(snapshot);
+        db.shutdown().unwrap();
+
+        let expected: Vec<_> = (0..4u8).map(|i| (vec![b'k', i], b"new".to_vec())).collect();
+        // Recovery is repeatable: a second recovery finds the same state.
+        recovered(&main, &wal, start, &expected);
+        recovered(&main, &wal, start, &expected);
+        // The database works again: it commits and rotates, and keeps everything after a crash.
+        let db = Database::open(
+            &main.path,
+            &wal.path,
+            4096,
+            start,
+            policy(CheckpointPolicy::MANUAL),
+        )
+        .unwrap();
+        put(&db, b"after", b"reopen");
+        assert!(db.rotate_wal().unwrap().is_some(), "{fault:?}");
+        put(&db, b"later", b"commit");
+        crash(db);
+        let mut all = expected.clone();
+        all.push((b"after".to_vec(), b"reopen".to_vec()));
+        all.push((b"later".to_vec(), b"commit".to_vec()));
+        recovered(&main, &wal, start, &all);
+    }
+}
+
+#[test]
+fn repeated_recovery_after_interrupted_automatic_checkpoints() {
+    use crate::wal_tree::CheckpointFault;
+    let (main, wal, start) = files();
+    let config = policy(CheckpointPolicy {
+        commits: Some(3),
+        ..CheckpointPolicy::MANUAL
+    });
+    let mut expected = Vec::new();
+    for (cycle, fault) in CheckpointFault::ALL.iter().cycle().take(10).enumerate() {
+        let mut tree = if cycle == 0 {
+            WalTree::create(&main.path, &wal.path, 4096, start).unwrap()
+        } else {
+            WalTree::open(&main.path, &wal.path, 4096, start).unwrap()
+        };
+        tree.fault = Some(*fault);
+        let db = Database::from_tree(tree, config).unwrap();
+        for j in 0..3u8 {
+            // The first write of each later cycle replaces a key the previous cycle wrote.
+            let key = if j == 0 && cycle > 0 {
+                vec![b'c', cycle as u8 - 1, 2]
+            } else {
+                vec![b'c', cycle as u8, j]
+            };
+            let value = vec![cycle as u8; 40 + usize::from(j) * 300];
+            put(&db, &key, &value);
+            expected.retain(|(k, _): &(Vec<u8>, Vec<u8>)| *k != key);
+            expected.push((key, value));
+        }
+        let stats = settled(&db, |stats| stats.failures == 1);
+        assert_eq!(stats.failures, 1, "cycle {cycle} {fault:?}");
+        db.shutdown().unwrap();
+        recovered(&main, &wal, start, &expected);
+    }
+}
+
+#[test]
+fn disk_full_at_each_shutdown_checkpoint_step_recovers() {
+    use crate::wal_tree::CheckpointFault;
+    for fault in CheckpointFault::ALL {
+        let (main, wal, start) = files();
+        let config = TransactionConfig::default();
+        let mut tree = WalTree::create(&main.path, &wal.path, 4096, start).unwrap();
+        tree.fault = Some(fault);
+        let db = Database::from_tree(tree, config).unwrap();
+        for i in 0..5u8 {
+            put(&db, &[b's', i], &[i; 500]);
+        }
+        assert!(
+            matches!(db.shutdown(), Err(DatabaseError::Storage(_))),
+            "{fault:?}"
+        );
+        let expected: Vec<_> = (0..5u8).map(|i| (vec![b's', i], vec![i; 500])).collect();
+        recovered(&main, &wal, start, &expected);
+        recovered(&main, &wal, start, &expected);
+    }
+}

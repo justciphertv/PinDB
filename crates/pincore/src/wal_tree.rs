@@ -178,6 +178,43 @@ pub struct WalTree {
     journal: RecoveryJournal,
     standby: Option<File>,
     open_timings: Option<WalTreeOpenTimings>,
+    /// Test-only: the next checkpoint or rotation fails with "storage full" at this step.
+    #[cfg(test)]
+    pub(crate) fault: Option<CheckpointFault>,
+}
+
+/// A step of [`WalTree::checkpoint`] or [`WalTree::rotate_wal`] at which a test injects an
+/// out-of-space error. Each injection fires once, after every earlier step has completed and
+/// with the same cleanup the real failure at that step performs.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CheckpointFault {
+    /// The tree file sync, before anything is recorded in the WAL.
+    TreeSync,
+    /// The WAL checkpoint record, after the tree sync.
+    CheckpointRecord,
+    /// Preparing the successor WAL generation, after the checkpoint.
+    SuccessorPrepare,
+    /// Selecting the successor in the recovery journal.
+    JournalActivate,
+    /// Clearing the retired generation, after the switch.
+    Retire,
+}
+
+#[cfg(test)]
+impl CheckpointFault {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::TreeSync,
+        Self::CheckpointRecord,
+        Self::SuccessorPrepare,
+        Self::JournalActivate,
+        Self::Retire,
+    ];
+}
+
+#[cfg(test)]
+fn storage_full() -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, "injected: storage full")
 }
 
 /// Where the time of [`WalTree::open`] went, for startup profiling. Every phase runs on every
@@ -364,6 +401,8 @@ impl WalTree {
             journal,
             standby,
             open_timings: None,
+            #[cfg(test)]
+            fault: None,
         })
     }
 
@@ -556,6 +595,8 @@ impl WalTree {
             journal,
             standby,
             open_timings: Some(timings),
+            #[cfg(test)]
+            fault: None,
         })
     }
 
@@ -667,6 +708,16 @@ impl WalTree {
         Ok(self.tree.validate(&self.pager)?)
     }
 
+    #[cfg(test)]
+    fn take_fault(&mut self, step: CheckpointFault) -> bool {
+        if self.fault == Some(step) {
+            self.fault = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Bytes used by the active WAL generation. Rotation resets it to the header size.
     pub fn wal_bytes(&self) -> u64 {
         self.wal.end()
@@ -680,10 +731,24 @@ impl WalTree {
 
     /// Syncs the tree and records the latest published commit as a recovery point.
     pub fn checkpoint(&mut self) -> Result<Option<WalCheckpoint>, WalTreeError> {
+        #[cfg(test)]
+        if self.take_fault(CheckpointFault::TreeSync) {
+            return Err(FilePageError::Io(storage_full()).into());
+        }
         // Main-file sync comes first. A complete checkpoint found after an
         // uncertain WAL sync can still describe pages already on disk.
         self.pager.sync()?;
-        match self.wal.checkpoint(self.pager.physical_slots()) {
+        #[cfg(test)]
+        let injected = self
+            .take_fault(CheckpointFault::CheckpointRecord)
+            .then(|| WalFileError::CheckpointUnknown(storage_full()));
+        #[cfg(not(test))]
+        let injected: Option<WalFileError> = None;
+        let outcome = match injected {
+            Some(error) => Err(error),
+            None => self.wal.checkpoint(self.pager.physical_slots()),
+        };
+        match outcome {
             Ok(checkpoint) => Ok(checkpoint),
             Err(error) => {
                 if matches!(
@@ -738,15 +803,29 @@ impl WalTree {
             position,
         };
 
+        #[cfg(test)]
+        if self.take_fault(CheckpointFault::SuccessorPrepare) {
+            return Err(WalFileError::Io(storage_full()).into());
+        }
+        #[cfg(test)]
+        let injected = self
+            .take_fault(CheckpointFault::JournalActivate)
+            .then(|| FilePageError::Io(storage_full()));
+        #[cfg(not(test))]
+        let injected: Option<FilePageError> = None;
         let standby = self
             .standby
             .as_mut()
             .expect("rotation requires the alternate WAL lock");
         WalFile::prepare_successor(standby, start)?;
-        if let Err(error) = self.journal.activate(ActiveGeneration {
-            start,
-            base_slots: checkpoint.page_count,
-        }) {
+        let activated = match injected {
+            Some(error) => Err(error),
+            None => self.journal.activate(ActiveGeneration {
+                start,
+                base_slots: checkpoint.page_count,
+            }),
+        };
+        if let Err(error) = activated {
             // The new selection could be present after an uncertain sync.
             // Retain both generations until reopen validates the journal.
             self.pager.require_reopen();
@@ -758,11 +837,21 @@ impl WalTree {
     }
 
     fn retire_standby(&mut self) -> Result<(), WalTreeError> {
+        #[cfg(test)]
+        let injected = self
+            .take_fault(CheckpointFault::Retire)
+            .then(|| WalFileError::Io(storage_full()));
+        #[cfg(not(test))]
+        let injected: Option<WalFileError> = None;
         let standby = self
             .standby
             .as_ref()
             .expect("rotation holds both WAL locks");
-        if let Err(error) = WalFile::retire(standby) {
+        let retired = match injected {
+            Some(error) => Err(error),
+            None => WalFile::retire(standby),
+        };
+        if let Err(error) = retired {
             self.pager.require_reopen();
             return Err(error.into());
         }

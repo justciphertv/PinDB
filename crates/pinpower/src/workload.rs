@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use pincore::database::TransactionConfig;
+use pincore::database::{CheckpointPolicy, TransactionConfig};
 use pincore::relational::{
-    Column, DataType, Error, RelationalDatabase, TableDefinition, Value, ValueRef,
+    Column, DataType, Error, IndexDefinition, RelationalDatabase, TableDefinition, Value, ValueRef,
 };
 use pincore::wal::WalIdentity;
 use pincore::wal_file::{WalPosition, WalStart};
@@ -95,6 +95,8 @@ pub fn create(dir: &Path) -> Fallible<()> {
             vec![0, 1],
         )?,
     )?;
+    // A secondary index on `a`, so recovery also checks that index entries match their rows.
+    tx.create_index("public", "txlog", "txlog_a", IndexDefinition::new(vec![2]))?;
     tx.create_table(
         "public",
         "heads",
@@ -113,13 +115,21 @@ pub fn create(dir: &Path) -> Fallible<()> {
 }
 
 pub fn open(dir: &Path) -> Result<RelationalDatabase, Error> {
-    RelationalDatabase::open(
-        tree_path(dir),
-        wal_path(dir),
-        MAX_PAGES,
-        start(),
-        TransactionConfig::default(),
-    )
+    open_with(dir, None)
+}
+
+/// Opens with an automatic checkpoint every `checkpoint_mib` MiB of WAL, so a short run
+/// rotates the WAL often and a kill can land inside an automatic checkpoint or rotation.
+/// `None` keeps the default policy.
+pub fn open_with(dir: &Path, checkpoint_mib: Option<u64>) -> Result<RelationalDatabase, Error> {
+    let mut config = TransactionConfig::default();
+    if let Some(mib) = checkpoint_mib {
+        config.checkpoint = CheckpointPolicy {
+            wal_bytes: Some(mib << 20),
+            ..config.checkpoint
+        };
+    }
+    RelationalDatabase::open(tree_path(dir), wal_path(dir), MAX_PAGES, start(), config)
 }
 
 /// The writer's committed head `(last_seq, total)`, or `(0, 0)` before its first commit.

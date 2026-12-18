@@ -4,13 +4,14 @@
 //! Profiling harness for PinDB. Not a benchmark of record: the counting allocator adds a few
 //! nanoseconds per allocation, so compare its numbers with each other, not with `sqlbench`.
 //!
-//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile batch`, `pinprofile commit`, `pinprofile workers`, `pinprofile snapio`, `pinprofile lookup`, `pinprofile projection` or `pinprofile startup`. The work directory must come from `PINBENCH_WORK_DIR`; each run
+//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile batch`, `pinprofile commit`, `pinprofile checkpoint`, `pinprofile workers`, `pinprofile snapio`, `pinprofile lookup`, `pinprofile projection` or `pinprofile startup`. The work directory must come from `PINBENCH_WORK_DIR`; each run
 //! creates and removes its own subdirectory there.
 
 mod alloc;
 mod barrier;
 mod batch;
 mod cache_cfg;
+mod checkpoint;
 mod commit;
 mod fixture;
 mod frontend;
@@ -57,6 +58,7 @@ fn main() -> BenchResult<()> {
         "barrier" => barrier::run(&scratch),
         "batch" => batch::run(&scratch),
         "commit" => commit::run(&scratch),
+        "checkpoint" => checkpoint::run(&scratch),
         "workers" => workers::run(&scratch),
         "snapio" => snapio::run(&scratch),
         "lookup" => lookup::run(&scratch),

@@ -135,6 +135,16 @@ fn relational(
     report.note(format!(
         "{label}.rows={rows} {label}.unacknowledged_but_durable={in_flight}"
     ));
+    let read = db.begin_read()?;
+    let txlog = read.open_table("public", "txlog")?;
+    let check = txlog.verify_indexes()?;
+    if check.missing + check.mismatched + check.unexpected != 0 {
+        report.fail(format!(
+            "{label}: txlog index disagrees with rows (missing {}, mismatched {}, unexpected {})",
+            check.missing, check.mismatched, check.unexpected
+        ));
+    }
+    report.note(format!("{label}.index_entries={}", check.entries));
     Ok(())
 }
 
