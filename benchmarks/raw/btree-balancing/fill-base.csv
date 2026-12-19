@@ -1,0 +1,7 @@
+workload,rows,batch,entries,height,leaf_pages,interior_pages,leaf_fill,interior_fill
+sequential,200000,500,200000,3,629,5,0.900,0.479
+random,200000,500,200000,3,842,5,0.672,0.642
+clustered,200000,500,200000,3,884,5,0.640,0.674
+interleaved,200000,500,200000,3,1800,13,0.552,0.528
+varlen,200000,500,200000,3,4210,25,0.673,0.642
+churn,200000,500,47128,2,195,1,0.684,0.740

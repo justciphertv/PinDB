@@ -1,0 +1,2 @@
+workload,rows,batch,entries,height,leaf_pages,interior_pages,leaf_fill,interior_fill,nonroot_interior_fill,inserts,deletes,splits_per_1k_inserts,three_way_per_1k_inserts,redistributions_per_1k_inserts,moved_records,merges_per_1k_deletes,merges_declined,wal_bytes,wal_bytes_per_insert,commit_ms
+churn,200000,500,47128,3,231,3,0.577,0.292,0.437,200000,152872,1.92,1.24,4.97,112764,2.61,28854,1117309176,5586.5,11151.0

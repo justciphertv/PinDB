@@ -71,6 +71,32 @@ pub struct TreeStats {
     pub leaf_pages: usize,
     pub interior_pages: usize,
     pub entries: usize,
+    /// Record and slot bytes held by leaves; with `leaf_pages` this gives leaf fill.
+    pub leaf_bytes: usize,
+    /// Record and slot bytes held by interior nodes.
+    pub interior_bytes: usize,
+    /// Record and slot bytes held by the root node.
+    pub root_bytes: usize,
+}
+
+impl TreeStats {
+    /// Average fraction of leaf record capacity in use.
+    pub fn leaf_fill(&self) -> f64 {
+        self.leaf_bytes as f64 / (self.leaf_pages.max(1) * NODE_CAPACITY) as f64
+    }
+
+    /// Average fraction of interior record capacity in use.
+    pub fn interior_fill(&self) -> f64 {
+        self.interior_bytes as f64 / (self.interior_pages.max(1) * NODE_CAPACITY) as f64
+    }
+
+    /// Interior fill without the root, whose fill depends only on how many children the
+    /// level below happens to have. `None` when the root is the only interior node.
+    pub fn nonroot_interior_fill(&self) -> Option<f64> {
+        let pages = self.interior_pages.checked_sub(1).filter(|&n| n > 0)?;
+        let bytes = self.interior_bytes.saturating_sub(self.root_bytes);
+        Some(bytes as f64 / (pages * NODE_CAPACITY) as f64)
+    }
 }
 
 /// A handle to a tree whose root page never moves.
@@ -211,6 +237,13 @@ impl BTree {
             Err(slot) => (slot, None),
         };
         let record = leaf_record(key, value);
+        // The batch's previous insert is the record just before this one: keys are arriving
+        // in order (staging applies a transaction's writes sorted).
+        let adjacent = previous.is_none()
+            && slot > 0
+            && store
+                .previous_insert()
+                .is_some_and(|last| last == record_key(leaf.record(slot - 1)));
         let root = path.first().map_or(&*leaf, |(_, root)| &**root);
         let entries = self
             .entry_count(store, root)?
@@ -229,6 +262,7 @@ impl BTree {
         match stored {
             Ok(()) => {
                 store.put(page, leaf)?;
+                store.note_insert(key, adjacent);
                 self.write_root_count(store, &mut path, root_count_changed, entries)?;
                 return Ok(previous);
             }
@@ -241,12 +275,17 @@ impl BTree {
             return Err(Error::LimitExceeded.into());
         }
         let mut records: Vec<_> = leaf.area.iter().collect();
+        // A long run of adjacent inserts is a table or index appended to in key order, even
+        // with other namespaces after it in the leaf. Short runs (clustered writes) are not.
+        let sequential = adjacent && store.run_length() >= SEQUENTIAL_RUN;
         let hint = if previous.is_some() {
             Split::Balanced
         } else if slot == records.len() {
             // Past the leaf's last key: the right edge of the tree, or the end of a run whose
             // successors live in the next leaf.
             Split::Append
+        } else if sequential {
+            Split::After(slot + 1)
         } else if run_end(&records, slot, key) {
             // The new key ends a run of related keys (in the shared tree, a table or index
             // appended to in key order with other namespaces after it). Keep the run's page full.
@@ -259,7 +298,28 @@ impl BTree {
         } else {
             records.insert(slot, &record);
         }
-        let mut split = self.split(store, page, &leaf, &records, entries, hint)?;
+        // A random insert first tries to move records into a sibling with room, which keeps
+        // random-insert leaves well above the half-full pages a split leaves behind.
+        let rebalanced = if hint == Split::Balanced && page != self.root {
+            redistribute(
+                store, &mut path, self.root, key, page, &leaf, &records, entries,
+            )?
+        } else {
+            Rebalanced::No
+        };
+        let mut split = match rebalanced {
+            Rebalanced::Done => {
+                store.note_insert(key, adjacent);
+                self.write_root_count(store, &mut path, root_count_changed, entries)?;
+                return Ok(previous);
+            }
+            Rebalanced::Third(separator, right) => Some((separator, right)),
+            Rebalanced::No => {
+                BALANCE.splits.fetch_add(1, AtomicOrdering::Relaxed);
+                self.split(store, page, &leaf, &records, entries, hint)?
+            }
+        };
+        let run = matches!(hint, Split::Append | Split::After(_));
         while let Some((separator, right)) = split {
             let (page, parent) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
             let mut parent = store.own(page, parent);
@@ -278,12 +338,23 @@ impl BTree {
                 }
                 Err(Error::PageFull) => {
                     let mut records: Vec<_> = parent.area.iter().collect();
+                    // Separators of an appended run arrive at the end of the node, or just
+                    // after the previous separator of the run: keep interiors full too.
+                    let hint = if slot == records.len() {
+                        Split::Append
+                    } else if run {
+                        Split::After(slot + 1)
+                    } else {
+                        Split::Balanced
+                    };
                     records.insert(slot, &record);
-                    split = self.split(store, page, &parent, &records, entries, Split::Balanced)?;
+                    BALANCE.splits.fetch_add(1, AtomicOrdering::Relaxed);
+                    split = self.split(store, page, &parent, &records, entries, hint)?;
                 }
                 Err(error) => return Err(error.into()),
             }
         }
+        store.note_insert(key, adjacent);
         self.write_root_count(store, &mut path, root_count_changed, entries)?;
         Ok(previous)
     }
@@ -488,6 +559,9 @@ impl BTree {
                 leaf_pages: 0,
                 interior_pages: 0,
                 entries: 0,
+                leaf_bytes: 0,
+                interior_bytes: 0,
+                root_bytes: NODE_CAPACITY - root.area.free_space(),
             },
         };
         validation.subtree(self.root, &root, None, None)?;
@@ -1161,10 +1235,12 @@ impl<P: TreePager> Validation<'_, P> {
         if node.is_leaf() {
             self.stats.leaf_pages += 1;
             self.stats.entries += node.area.len();
+            self.stats.leaf_bytes += NODE_CAPACITY - node.area.free_space();
             self.leaves.push((page, node.link));
             return Ok(());
         }
         self.stats.interior_pages += 1;
+        self.stats.interior_bytes += NODE_CAPACITY - node.area.free_space();
         let mut child = node.leftmost()?;
         let mut child_lower = lower;
         for slot in 0..=node.area.len() {
@@ -1363,6 +1439,20 @@ pub(crate) trait NodeStore {
     fn free_pages(&self) -> usize;
     /// Writes any buffered nodes and returns the pager, for whole-tree inspection.
     fn settle(&mut self) -> PagerResult<Self::Pager, &Self::Pager>;
+    /// The key of the previous successful insert through this store, if it remembers one.
+    /// Only a split-placement hint: any answer keeps the tree correct.
+    fn previous_insert(&self) -> Option<&[u8]> {
+        None
+    }
+    /// Records a successful insert of `key`; `adjacent` when it landed right after the
+    /// previous insert, which extends [`NodeStore::run_length`].
+    fn note_insert(&mut self, key: &[u8], adjacent: bool) {
+        let _ = (key, adjacent);
+    }
+    /// Consecutive adjacent inserts so far in this store.
+    fn run_length(&self) -> usize {
+        0
+    }
 }
 
 /// Takes a shared node for modification: moved out when this is the only reference, copied
@@ -1433,6 +1523,267 @@ impl DeleteEdits {
         }
         Ok(())
     }
+}
+
+/// Leaves whose combined use is above this share of two pages split instead of
+/// redistributing: moving records then frees too little to be worth a sibling rewrite.
+const REDISTRIBUTE_LIMIT: usize = NODE_CAPACITY * 2 * 15 / 16;
+
+/// Structural change counters, cumulative since process start (profiling only).
+struct BalanceCounters {
+    splits: AtomicU64,
+    three_way: AtomicU64,
+    redistributions: AtomicU64,
+    moved_records: AtomicU64,
+    merges: AtomicU64,
+}
+
+static BALANCE: BalanceCounters = BalanceCounters {
+    splits: AtomicU64::new(0),
+    three_way: AtomicU64::new(0),
+    redistributions: AtomicU64::new(0),
+    moved_records: AtomicU64::new(0),
+    merges: AtomicU64::new(0),
+};
+
+/// A snapshot of the B+ tree balancing counters (profiling only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BalanceStats {
+    /// Two-way node splits (leaf and interior, including root splits).
+    pub splits: u64,
+    /// Leaf pairs re-spread across three pages instead of splitting one leaf.
+    pub three_way: u64,
+    /// Overflowing leaves resolved by moving records into a sibling.
+    pub redistributions: u64,
+    /// Records moved between siblings by redistribution and three-way splits.
+    pub moved_records: u64,
+    /// Sibling merges.
+    pub merges: u64,
+}
+
+/// The current balancing counters (profiling only).
+pub fn balance_stats() -> BalanceStats {
+    let c = &BALANCE;
+    BalanceStats {
+        splits: c.splits.load(AtomicOrdering::Relaxed),
+        three_way: c.three_way.load(AtomicOrdering::Relaxed),
+        redistributions: c.redistributions.load(AtomicOrdering::Relaxed),
+        moved_records: c.moved_records.load(AtomicOrdering::Relaxed),
+        merges: c.merges.load(AtomicOrdering::Relaxed),
+    }
+}
+
+/// How an overflowing leaf was resolved without a plain split.
+enum Rebalanced {
+    /// Neither redistribution nor a three-way split applied; split the leaf.
+    No,
+    /// Records moved into a sibling; nothing more to do.
+    Done,
+    /// The leaf and a sibling now span three pages. The parent on top of the path already
+    /// has its old separator rewritten; this separator and right child must be inserted.
+    Third(Vec<u8>, PageRef),
+}
+
+/// Splits `records` into three runs of about equal size, each fitting a page.
+fn three_cuts(records: &[&[u8]]) -> Option<(usize, usize)> {
+    let cost = |record: &&[u8]| record.len() + SLOT_SIZE;
+    let mut prefix = Vec::with_capacity(records.len() + 1);
+    prefix.push(0);
+    for record in records {
+        prefix.push(prefix.last().copied().unwrap_or(0) + cost(record));
+    }
+    let total = *prefix.last()?;
+    let at_least = |target: usize| prefix.partition_point(|&sum| sum < target);
+    let mut best: Option<((usize, usize), usize)> = None;
+    let first = at_least(total / 3);
+    for a in first.saturating_sub(1)..=first + 1 {
+        if a == 0 || a + 2 > records.len() {
+            continue;
+        }
+        let second = at_least(prefix[a] + (total - prefix[a]) / 2);
+        for b in second.saturating_sub(1)..=second + 1 {
+            if b <= a || b >= records.len() {
+                continue;
+            }
+            let parts = [prefix[a], prefix[b] - prefix[a], total - prefix[b]];
+            if parts.iter().any(|&part| part > NODE_CAPACITY) {
+                continue;
+            }
+            let largest = parts.into_iter().max().unwrap_or(0);
+            if best.is_none_or(|(_, worst)| largest < worst) {
+                best = Some(((a, b), largest));
+            }
+        }
+    }
+    best.map(|(cuts, _)| cuts)
+}
+
+/// Moves records between an overflowing leaf and its right or left sibling (same parent) so
+/// that both fit, evening their use, and rewrites the separator between them. `records` is
+/// the leaf's records with the new one in place. Returns `false`, changing nothing, when no
+/// sibling has enough room or the parent cannot hold the new separator.
+#[allow(clippy::too_many_arguments)]
+fn redistribute<S: NodeStore>(
+    store: &mut S,
+    path: &mut Vec<(PageRef, Arc<Node>)>,
+    root: PageRef,
+    key: &[u8],
+    page: PageRef,
+    leaf: &Node,
+    records: &[&[u8]],
+    entries: u32,
+) -> PagerResult<S::Pager, Rebalanced> {
+    let Some((parent_page, parent)) = path.last() else {
+        return Ok(Rebalanced::No);
+    };
+    let (parent_page, parent) = (*parent_page, Arc::clone(parent));
+    let index = parent.child_index(key);
+    if parent.child_at(index)? != page {
+        return Err(Error::Corruption("parent does not reference child").into());
+    }
+    let cost = |record: &&[u8]| record.len() + SLOT_SIZE;
+    let total: usize = records.iter().map(cost).sum();
+    // Right sibling first: an insert into a leaf splits toward the right anyway.
+    let candidates = [
+        (index < parent.area.len()).then_some((index, true)),
+        index.checked_sub(1).map(|separator| (separator, false)),
+    ];
+    let mut full_pair = None;
+    for (separator, right) in candidates.into_iter().flatten() {
+        let sibling_page = parent.child_at(if right { separator + 1 } else { separator })?;
+        let sibling = store.node(sibling_page)?;
+        if !sibling.is_leaf() || sibling.root_entries != 0 {
+            return Err(Error::Corruption("leaf sibling is not a leaf").into());
+        }
+        let used = NODE_CAPACITY - sibling.area.free_space();
+        if total + used > REDISTRIBUTE_LIMIT {
+            full_pair.get_or_insert((separator, right, sibling_page, sibling));
+            continue;
+        }
+        // Keep `records[..keep]` (moving the rest right) or move `records[..keep]` left;
+        // choose the boundary that evens the two pages.
+        let mut best: Option<(usize, usize)> = None;
+        let mut prefix = 0;
+        for keep in 1..records.len() {
+            prefix += cost(&records[keep - 1]);
+            let (stays, moves) = if right {
+                (prefix, total - prefix)
+            } else {
+                (total - prefix, prefix)
+            };
+            if stays > NODE_CAPACITY || used + moves > NODE_CAPACITY {
+                continue;
+            }
+            let imbalance = stays.abs_diff(used + moves);
+            if best.is_none_or(|(_, worst)| imbalance < worst) {
+                best = Some((keep, imbalance));
+            }
+        }
+        let Some((keep, _)) = best else {
+            continue;
+        };
+        let new_separator = record_key(records[keep]);
+        let (right_child, left_node, right_node) = if right {
+            let mut moved: Vec<&[u8]> = records[keep..].to_vec();
+            moved.extend(sibling.area.iter());
+            (
+                sibling_page,
+                Node::with_records(leaf.level, leaf.link, &records[..keep])?,
+                Node::with_records(sibling.level, sibling.link, &moved)?,
+            )
+        } else {
+            let mut joined: Vec<&[u8]> = sibling.area.iter().collect();
+            joined.extend_from_slice(&records[..keep]);
+            (
+                page,
+                Node::with_records(sibling.level, sibling.link, &joined)?,
+                Node::with_records(leaf.level, leaf.link, &records[keep..])?,
+            )
+        };
+        let separator_record = interior_record(new_separator, right_child);
+        // `SlottedPage::update` fits a record no longer than its free space plus the old one.
+        if separator_record.len() > parent.area.free_space() + parent.record(separator).len() {
+            continue;
+        }
+        drop(sibling);
+        path.pop();
+        // Take the parent through the store (moving a buffered one) to change its separator.
+        let mut parent_node = store.own(parent_page, parent);
+        parent_node.area.update(separator, &separator_record)?;
+        if parent_page == root {
+            parent_node.root_entries = entries;
+        }
+        let (left_page, right_page) = if right {
+            (page, sibling_page)
+        } else {
+            (sibling_page, page)
+        };
+        BALANCE
+            .redistributions
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        let moved = if right { records.len() - keep } else { keep };
+        BALANCE
+            .moved_records
+            .fetch_add(moved as u64, AtomicOrdering::Relaxed);
+        store.put(left_page, left_node)?;
+        store.put(right_page, right_node)?;
+        store.put(parent_page, parent_node)?;
+        return Ok(Rebalanced::Done);
+    }
+    // Both candidate pairs are too full to share: spread the leaf and a full sibling over
+    // three pages (each about two thirds full) instead of leaving two half-full ones.
+    let Some((separator, right, sibling_page, sibling)) = full_pair else {
+        return Ok(Rebalanced::No);
+    };
+    let (lower_page, lower_link, upper_page) = if right {
+        (page, leaf.link, sibling_page)
+    } else {
+        (sibling_page, sibling.link, page)
+    };
+    if lower_link != Some(upper_page) {
+        return Err(Error::Corruption("leaf sibling link disagrees with parent").into());
+    }
+    let (upper_link, mut all) = if right {
+        (sibling.link, records.to_vec())
+    } else {
+        (leaf.link, sibling.area.iter().collect::<Vec<_>>())
+    };
+    if right {
+        all.extend(sibling.area.iter());
+    } else {
+        all.extend_from_slice(records);
+    }
+    let Some((a, b)) = three_cuts(&all) else {
+        return Ok(Rebalanced::No);
+    };
+    let middle_key = record_key(all[a]).to_vec();
+    let upper_key = record_key(all[b]).to_vec();
+    let rewritten = interior_record(&middle_key, upper_page);
+    if rewritten.len() > parent.area.free_space() + parent.record(separator).len() {
+        return Ok(Rebalanced::No);
+    }
+    let middle = store.allocate(Node::with_records(
+        leaf.level,
+        Some(upper_page),
+        &all[a..b],
+    )?)?;
+    let lower = Node::with_records(leaf.level, Some(middle), &all[..a])?;
+    let upper = Node::with_records(leaf.level, upper_link, &all[b..])?;
+    drop(sibling);
+    path.pop();
+    let mut parent_node = store.own(parent_page, parent);
+    // The old separator now bounds the middle page; the upper page's separator follows it.
+    parent_node
+        .area
+        .update(separator, &interior_record(&middle_key, middle))?;
+    store.put(lower_page, lower)?;
+    store.put(upper_page, upper)?;
+    path.push((parent_page, Arc::new(parent_node)));
+    BALANCE.three_way.fetch_add(1, AtomicOrdering::Relaxed);
+    BALANCE
+        .moved_records
+        .fetch_add((b - a) as u64, AtomicOrdering::Relaxed);
+    Ok(Rebalanced::Third(upper_key, upper_page))
 }
 
 /// Tries the right sibling, then the left. A merge consumes the right page
@@ -1507,6 +1858,7 @@ fn plan_merge<S: NodeStore>(
             continue;
         };
 
+        BALANCE.merges.fetch_add(1, AtomicOrdering::Relaxed);
         parent.area.delete(separator)?;
         let unary = parent.area.is_empty();
         if unary && path.is_empty() {
@@ -1638,6 +1990,9 @@ fn read_child<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
     Ok(child)
 }
 
+/// Adjacent inserts in a row after which a split treats the keys as an appended run.
+const SEQUENTIAL_RUN: usize = 32;
+
 /// How a full leaf should split.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Split {
@@ -1648,6 +2003,10 @@ enum Split {
     /// An insert that ends a run of related keys: split right after it (this record index), or
     /// right before it when that does not fit, if the left leaf stays at least 7/8 full.
     RunEnd(usize),
+    /// A sequential insert (it follows the batch's previous insert) inside a node: split right
+    /// after it, or right before it when that does not fit, whatever the fill. The run's next
+    /// inserts then land at the end of the left node, which appends pack to about 90%.
+    After(usize),
 }
 
 /// Whether inserting `key` at `slot` of `records` (before the insert) ends a run: it shares a
@@ -1693,6 +2052,11 @@ fn split_point(records: &[&[u8]], interior: bool, hint: Split) -> Result<usize> 
             if let Split::RunEnd(after) = hint
                 && (middle == after || middle + 1 == after)
                 && left >= NODE_CAPACITY * 7 / 8
+            {
+                dense = Some(middle);
+            }
+            if let Split::After(after) = hint
+                && (middle == after || middle + 1 == after)
             {
                 dense = Some(middle);
             }
@@ -2011,6 +2375,54 @@ mod tests {
     }
 
     #[test]
+    fn redistribution_and_three_way_splits_keep_random_leaves_full_and_correct() {
+        // Random inserts of mixed sizes (and replacements that grow or shrink records), then
+        // random deletes, against a model. Every leaf link and separator is checked by
+        // `validate` after each phase.
+        let mut pager = MemoryPager::new(4096).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let mut model = std::collections::BTreeMap::new();
+        let mut state = 0x5eed_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..30_000 {
+            let id = next() % 20_000;
+            let key = id.to_be_bytes().to_vec();
+            let value = vec![(id % 251) as u8; (next() % 120) as usize];
+            tree.insert(&mut pager, &key, &value).unwrap();
+            model.insert(key, value);
+        }
+        let stats = tree.validate(&pager).unwrap();
+        assert_eq!(stats.entries, model.len());
+        // Two-way splits alone leave random-insert leaves about 68% full.
+        assert!(stats.leaf_fill() > 0.72, "{stats:?}");
+        for (key, value) in &model {
+            assert_eq!(
+                tree.get(&pager, key).unwrap().as_deref(),
+                Some(value.as_slice())
+            );
+        }
+        let doomed: Vec<_> = model.keys().filter(|_| next() % 3 != 0).cloned().collect();
+        for key in &doomed {
+            assert!(tree.delete(&mut pager, key).unwrap().is_some());
+            model.remove(key);
+        }
+        let stats = tree.validate(&pager).unwrap();
+        assert_eq!(stats.entries, model.len());
+        let scanned: Vec<_> = tree
+            .range(&pager, Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let expected: Vec<_> = model.into_iter().collect();
+        assert_eq!(scanned, expected);
+    }
+
+    #[test]
     fn empty_tree_reads_nothing_and_validates() {
         let mut pager = MemoryPager::new(4).unwrap();
         let tree = BTree::create(&mut pager).unwrap();
@@ -2023,7 +2435,10 @@ mod tests {
                 height: 1,
                 leaf_pages: 1,
                 interior_pages: 0,
-                entries: 0
+                entries: 0,
+                leaf_bytes: 0,
+                interior_bytes: 0,
+                root_bytes: 0,
             }
         );
         assert_eq!(BTree::open(tree.root()), tree);

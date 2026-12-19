@@ -14,6 +14,7 @@ mod cache_cfg;
 mod checkpoint;
 mod commit;
 mod compactidx;
+mod fill;
 mod fixture;
 mod frontend;
 mod lookup;
@@ -59,6 +60,7 @@ fn main() -> BenchResult<()> {
         "results" => results::run(&scratch),
         "barrier" => barrier::run(&scratch),
         "batch" => batch::run(&scratch),
+        "fill" => fill::run(&scratch),
         "commit" => commit::run(&scratch),
         "checkpoint" => checkpoint::run(&scratch),
         "workers" => workers::run(&scratch),

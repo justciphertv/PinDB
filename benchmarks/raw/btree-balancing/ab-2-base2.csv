@@ -1,0 +1,7 @@
+workload,rows,batch,entries,height,leaf_pages,interior_pages,leaf_fill,interior_fill,nonroot_interior_fill,inserts,deletes,splits_per_1k_inserts,three_way_per_1k_inserts,redistributions_per_1k_inserts,moved_records,merges_per_1k_deletes,merges_declined,wal_bytes,wal_bytes_per_insert,commit_ms
+sequential,100000,500,100000,3,315,3,0.898,0.399,0.597,100000,0,0.00,0.00,0.00,0,0.00,0,6106928,61.1,937.3
+random,100000,500,100000,3,416,3,0.680,0.528,0.789,100000,0,0.00,0.00,0.00,0,0.00,0,279814728,2798.1,2344.2
+clustered,100000,500,100000,3,446,3,0.634,0.566,0.847,100000,0,0.00,0.00,0.00,0,0.00,0,50936328,509.4,986.7
+interleaved,100000,500,100000,3,900,6,0.552,0.571,0.683,100000,0,0.00,0.00,0.00,0,0.00,0,15668128,156.7,963.8
+varlen,100000,500,100000,3,2113,13,0.671,0.620,0.668,100000,0,0.00,0.00,0.00,0,0.00,0,592890728,5928.9,4356.3
+churn,100000,500,23506,2,95,1,0.700,0.359,na,100000,76494,0.00,0.00,0.00,0,0.00,0,326319960,3263.2,4532.7

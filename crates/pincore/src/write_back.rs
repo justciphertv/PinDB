@@ -287,6 +287,10 @@ pub(crate) struct NodeBuffer<'pager, P: StagedView> {
     decoded: Cell<u64>,
     reused: Cell<u64>,
     cached: Cell<u64>,
+    /// The batch's previous inserted key, a split-placement hint for sequential runs.
+    last_insert: Option<Vec<u8>>,
+    /// Consecutive adjacent inserts ending at `last_insert`.
+    run: usize,
 }
 
 /// Counters for one batch, used by tests and profiling.
@@ -327,6 +331,8 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
             decoded: Cell::new(0),
             reused: Cell::new(0),
             cached: Cell::new(0),
+            last_insert: None,
+            run: 0,
         }
     }
 
@@ -356,6 +362,21 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
 
 impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
     type Pager = P;
+
+    fn previous_insert(&self) -> Option<&[u8]> {
+        self.last_insert.as_deref()
+    }
+
+    fn note_insert(&mut self, key: &[u8], adjacent: bool) {
+        let last = self.last_insert.get_or_insert_with(Vec::new);
+        last.clear();
+        last.extend_from_slice(key);
+        self.run = if adjacent { self.run + 1 } else { 0 };
+    }
+
+    fn run_length(&self) -> usize {
+        self.run
+    }
 
     fn node(&self, page: PageRef) -> PagerResult<P, Arc<Node>> {
         if let Some((_, node)) = self.dirty.get(&key(page)) {
