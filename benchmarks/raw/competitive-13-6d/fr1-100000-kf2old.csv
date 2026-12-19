@@ -1,0 +1,42 @@
+# idxbench (PinSQL Phase 13)
+# commit=unknown
+# os=windows arch=x86_64
+# wal_revision=1
+# key_format=2
+# rows=100000 trials=3 ops=5000 update_ops=50 insert_batches=3x500 cache_mib=16
+# load_s=3.2
+# footprint_pages=4803 footprint_bytes=39346176
+# plan pk_point: Project [id, score]
+# plan pk_point:   Scan public.items PointLookup [id: $1]
+# plan unique_point: Project [id, score]
+# plan unique_point:   Scan public.items UniqueIndex by_email [email: $1]
+# plan prefix_eq16: Project [id, score]
+# plan prefix_eq16:   Scan public.items Index by_grp_score [grp: $1] covering
+# plan composite_eq_range: Project [id, score]
+# plan composite_eq_range:   Scan public.items Index by_grp_score [grp: $1] score<$2 covering
+# plan range32: Project [id, score]
+# plan range32:   Scan public.items Index by_score [] score>=$1 score<$2 covering
+# plan range1024: Project [id, score]
+# plan range1024:   Scan public.items Index by_score [] score>=$1 score<$2 covering
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+# wal_bytes_per_commit insert_indexed=426472
+# staging_per_commit insert_indexed stage_us=0 read_us=0 flush_us=0 alloc_us=0 frames_us=0 prepare_us=0 base_reads=15 allocations=0 node_copies=38
+# commit_us_median insert_indexed=7420
+# wal_bytes_per_commit insert_plain=101205
+# staging_per_commit insert_plain stage_us=0 read_us=0 flush_us=0 alloc_us=0 frames_us=0 prepare_us=0 base_reads=0 allocations=0 node_copies=3
+# commit_us_median insert_plain=3131
+pk_point,pindb_prepared,100000,5000,3681.1,1800,17500
+pk_point,pindb_visit_ref,100000,5000,3805.1,2200,18300
+unique_point,pindb_prepared,100000,5000,7727.5,3900,29800
+unique_point,pindb_visit_ref,100000,5000,7029.7,3600,26300
+prefix_eq16,pindb_prepared,100000,5000,7767.9,6800,23900
+prefix_eq16,pindb_visit_ref,100000,5000,6834.3,5900,22600
+composite_eq_range,pindb_prepared,100000,5000,5558.9,4700,21700
+composite_eq_range,pindb_visit_ref,100000,5000,4991.5,4100,20800
+range32,pindb_prepared,100000,5000,10855.7,9900,29700
+range32,pindb_visit_ref,100000,5000,8940.9,8200,27000
+range1024,pindb_prepared,100000,500,241090.2,233400,327300
+range1024,pindb_visit_ref,100000,500,208881.4,204000,264100
+update_indexed,pindb_prepared,100000,50,1864622.0,1786100,2493100
+insert_indexed,pindb_prepared,100000,3,20545.7,21125,21249
+insert_plain,pindb_prepared,100000,3,8895.3,8565,9314

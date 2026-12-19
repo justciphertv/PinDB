@@ -41,7 +41,7 @@ use std::{
 use pincore::{
     btree::BufferPoolConfig,
     database::TransactionConfig,
-    relational::{RelationalDatabase, Value, ValueRef},
+    relational::{KeyFormat, RelationalDatabase, Value, ValueRef},
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
     wal_v2::WalFormat,
@@ -117,6 +117,7 @@ struct Config {
     insert_batches: usize,
     cache_mib: usize,
     wal: u64,
+    key_format: u64,
 }
 
 fn parse_args() -> BenchResult<Config> {
@@ -128,6 +129,7 @@ fn parse_args() -> BenchResult<Config> {
         insert_batches: 5,
         cache_mib: DEFAULT_CACHE_MIB,
         wal: 1,
+        key_format: 1,
     };
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -143,6 +145,7 @@ fn parse_args() -> BenchResult<Config> {
             "--insert-batches" => config.insert_batches = value.try_into()?,
             "--cache-mib" => config.cache_mib = value.try_into()?,
             "--wal" if matches!(value, 1 | 2) => config.wal = value,
+            "--key-format" if matches!(value, 1 | 2) => config.key_format = value,
             _ => return Err(format!("unknown flag {flag}").into()),
         }
     }
@@ -376,6 +379,7 @@ fn database(
     rows: u64,
     cache_mib: usize,
     wal: u64,
+    key_format: u64,
 ) -> BenchResult<RelationalDatabase> {
     fs::create_dir(dir)?;
     let start = WalStart {
@@ -401,8 +405,19 @@ fn database(
         ..TransactionConfig::default()
     };
     let max_pages = usize::try_from(rows / 4 + 4096)?;
-    let db =
-        RelationalDatabase::create(dir.join("tree"), dir.join("wal"), max_pages, start, config)?;
+    let format = if key_format == 2 {
+        KeyFormat::V2
+    } else {
+        KeyFormat::V1
+    };
+    let db = RelationalDatabase::create_with_key_format(
+        dir.join("tree"),
+        dir.join("wal"),
+        max_pages,
+        start,
+        config,
+        format,
+    )?;
     if env::var_os("PINBENCH_COMMIT_SAMPLES").is_none() {
         return Ok(db);
     }
@@ -694,12 +709,14 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
         config.rows,
         config.cache_mib,
         config.wal,
+        config.key_format,
     )?;
     load(&db, &fx)?;
     println!("# idxbench (PinSQL Phase 13)");
     println!("# commit={}", git_commit());
     println!("# os={} arch={}", env::consts::OS, env::consts::ARCH);
     println!("# wal_revision={}", config.wal);
+    println!("# key_format={}", config.key_format);
     println!(
         "# rows={} trials={} ops={} update_ops={} insert_batches={}x{INSERT_BATCH} cache_mib={}",
         config.rows,

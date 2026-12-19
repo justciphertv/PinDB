@@ -14,6 +14,7 @@ mod cache_cfg;
 mod checkpoint;
 mod commit;
 mod compactidx;
+mod density;
 mod fill;
 mod fixture;
 mod frontend;
@@ -62,6 +63,7 @@ fn main() -> BenchResult<()> {
         "batch" => batch::run(&scratch),
         "fill" => fill::run(&scratch),
         "commit" => commit::run(&scratch),
+        "density" => density::run(&scratch),
         "checkpoint" => checkpoint::run(&scratch),
         "workers" => workers::run(&scratch),
         "snapio" => snapio::run(&scratch),
