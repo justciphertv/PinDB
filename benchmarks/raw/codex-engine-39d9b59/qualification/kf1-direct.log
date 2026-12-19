@@ -1,0 +1,837 @@
+   Compiling pincore v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pincore)
+   Compiling pinsql v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinsql)
+   Compiling pinprofile v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinprofile)
+   Compiling pinpower v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinpower)
+   Compiling pinfuzz v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinfuzz)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 16s
+     Running unittests src\lib.rs (D:/pindb-build/codex-engine/target\debug\deps\pincore-461b4da6a4dbb869.exe)
+
+running 310 tests
+test btree::miss_cost::miss_cost_breakdown ... ignored, timing harness, not a correctness test
+test btree::tests::borrowing_defers_when_the_replacement_separator_overflows ... ok
+test btree::tests::empty_tree_reads_nothing_and_validates ... ok
+test btree::tests::concurrent_buffer_pool_misses_share_one_page_read ... ok
+test btree::tests::delete_with_a_corrupt_sibling_leaves_the_record_intact ... ok
+test btree::tests::leaf_merge_accounts_for_every_byte_and_slot ... ok
+test btree::tests::enforces_documented_key_and_value_limits ... ok
+test btree::tests::chunked_key_comparison_matches_byte_order ... ok
+test btree::tests::insert_upserts_and_delete_returns_previous_values ... ok
+test btree::tests::buffer_pool_respects_capacity_and_preserves_a_pinned_page ... ok
+test btree::tests::file_tree_mutation_errors_invalidate_only_after_a_write ... ok
+test btree::tests::last_delete_reclaims_preexisting_empty_leaves ... ok
+test btree::tests::deleting_a_nonfinal_entry_skips_unrelated_leaves ... ok
+test btree::tests::file_tree_rejects_allocated_pages_outside_the_tree ... ok
+test btree::tests::file_tree_rejects_impossible_height_before_descending ... ok
+test btree::tests::root_split_uses_reclaimed_slots ... ok
+test btree::tests::interior_root_counts_inserts_replacements_and_deletes ... ok
+test btree::tests::file_tree_readers_share_the_cursor_safely ... ok
+test database::tests::borrowed_point_can_reenter_writer_without_invalidating_its_bytes ... ok
+test btree::tests::full_interior_sibling_can_lend_in_either_direction ... ok
+test btree::tests::pager_exhaustion_fails_before_modifying_the_tree ... ok
+test database::tests::check_keys_already_in_the_overlay_are_charged_bytes_once ... ok
+test database::tests::check_keys_already_in_the_overlay_are_counted_once ... ok
+test database::tests::coalescing_stops_at_the_first_maintenance_barrier ... ok
+test database::tests::bounded_history_rejects_before_wal_and_releases_after_last_old_reader ... ok
+test database::tests::coalescing_rejects_windows_above_the_configured_ceiling ... ok
+test database::tests::commit_profile_is_bounded_and_preserves_durable_and_noop_outcomes ... ok
+test database::tests::concurrent_admission_enforces_the_exact_configured_limit ... ok
+test database::tests::dependency_checks_preserve_group_order_without_claiming_the_dependency_key ... ok
+test btree::tests::cache_collision_keeps_the_root_resident ... ok
+test btree::tests::corrupt_nodes_are_reported_not_trusted ... ok
+test database::tests::compact_wal_recovers_torn_root_without_snapshot_history ... ok
+test database::tests::commit_threshold_rotates_and_keeps_every_commit ... ok
+test database::tests::durable_publication_failure_is_unknown_and_recovers_without_versions ... ok
+test database::tests::failed_automatic_checkpoint_closes_without_losing_acknowledged_commits ... ok
+test database::tests::failed_shutdown_checkpoint_is_reported_and_recovers ... ok
+test btree::tests::range_scans_honor_inclusive_exclusive_and_inverted_bounds ... ok
+test database::tests::first_committer_wins_even_through_aba_but_disjoint_writes_can_skew ... ok
+test database::tests::nested_savepoints_restore_exactly_what_an_overlay_copy_would ... ok
+test database::tests::old_snapshot_in_another_shard_blocks_reclamation ... ok
+test database::tests::oversized_reservation_pauses_only_new_snapshots_without_external_pins ... ok
+test database::tests::post_wal_group_failure_reports_every_member_unknown_without_retry ... ok
+test database::tests::range_checks_detect_later_commits_inside_the_range_only ... ok
+test btree::tests::scans_stay_correct_across_emptied_leaves ... ok
+test btree::tests::streaming_scan_validates_rows_without_admitting_cold_siblings ... ok
+test database::tests::raw_guard_refuses_only_the_metadata_key_on_non_relational_databases ... ok
+test database::tests::disk_full_at_each_shutdown_checkpoint_step_recovers ... ok
+test database::tests::raw_writes_cannot_forge_a_row_key ... ok
+test btree::tests::file_tree_reopens_and_reuses_pages_after_deletion ... ok
+test database::tests::relational_ddl_and_dml_work_through_the_guarded_storage ... ok
+test database::tests::disk_full_at_each_shutdown_checkpoint_step_recovers_wal_v2 ... ok
+test database::tests::automatic_rotation_keeps_long_lived_snapshots_consistent ... ok
+test database::tests::savepoint_cost_does_not_grow_with_the_overlay ... ok
+test database::tests::reserved_keys_are_rejected_on_every_raw_write_method ... ok
+test database::tests::reserved_guard_covers_exactly_the_catalog_and_row_tags ... ok
+test database::tests::savepoint_rollback_and_ordered_overlay_keep_private_writes ... ok
+test database::tests::short_snapshot_registration_and_release_do_not_take_the_history_gate ... ok
+test database::tests::snapshot_during_durable_group_observes_only_whole_publications ... ok
+test database::tests::readers_and_writer_overlap_without_torn_visibility ... ok
+test database::tests::randomized_snapshots_match_reference_maps_while_writer_changes_keys ... ok
+test database::tests::snapshots_isolate_updates_and_checkpoints ... ok
+test database::tests::zero_checkpoint_thresholds_are_rejected ... ok
+test file_pager::tests::exhausted_slots_are_retired_across_reopen ... ok
+test file_pager::tests::fork_shares_unchanged_images_and_isolates_writes ... ok
+test file_pager::tests::freed_slots_and_new_generations_survive_reopen ... ok
+test file_pager::tests::read_with_checks_generation_in_file_and_private_stage ... ok
+test database::tests::disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits ... ok
+test file_pager::tests::reopen_rejects_bad_images_and_capacity_below_physical_slots ... ok
+test file_pager::tests::reopening_rebuilds_free_slots_in_identifier_order ... ok
+test file_pager::tests::stage_limit_invalidates_partial_tree_mutations ... ok
+test file_pager::tests::stage_reuses_freed_slots_with_one_final_frame_per_id ... ok
+test file_pager::tests::staged_rewrites_keep_every_reference_check ... ok
+test file_pager::tests::staged_root_split_reads_its_updates_and_leaves_the_file_unchanged ... ok
+test file_pages::tests::failed_append_does_not_publish_a_page_and_requires_reopen ... ok
+test file_pager::tests::staged_tree_drain_exports_tombstones_accepted_by_the_wal ... ok
+test file_pages::tests::file_is_exclusively_locked_and_pages_reopen_at_stable_offsets ... ok
+test file_pages::tests::positioned_reader_retries_short_and_interrupted_reads ... ok
+test file_pages::tests::positioned_writer_retries_short_and_interrupted_writes ... ok
+test file_pages::tests::reopening_detects_a_torn_overwrite_even_when_length_is_aligned ... ok
+test file_pages::tests::short_and_interrupted_transfers_are_retried_and_sync_errors_stop_access ... ok
+test file_pages::tests::lock_excludes_a_separate_process ... ok
+test database::tests::disk_full_at_each_automatic_rotation_step_keeps_acknowledged_commits_wal_v2 ... ok
+test btree::tests::splits_leaves_and_interiors_and_grows_the_root_in_place ... ok
+test format::tests::crc32c_matches_standard_check_value ... ok
+test format::tests::decoder_rejects_bad_lengths_and_stale_identity ... ok
+test file_pages::tests::truncated_files_and_checksum_failures_are_reported ... ok
+test format::tests::decoder_rejects_corrupt_header_payload_and_padding ... ok
+test format::tests::free_slots_require_empty_payload_and_a_nonzero_generation ... ok
+test database::tests::repeated_recovery_after_interrupted_automatic_checkpoints ... ok
+test format::tests::page_handles_empty_and_full_payloads ... ok
+test format::tests::in_place_write_matches_encode_over_any_previous_contents ... ok
+test format::tests::page_round_trips_with_pinned_geometry ... ok
+test database::tests::shutdown_checkpoint_leaves_nothing_to_replay ... ok
+test pager::tests::capacity_counts_live_pages_so_reuse_keeps_the_pager_bounded ... ok
+test format::tests::crc32c_matches_bitwise_reference_across_chunks_and_split_updates ... ok
+test pager::tests::exhausted_slot_is_retired_without_blocking_other_allocations ... ok
+test pager::tests::failed_allocation_keeps_the_free_list_intact ... ok
+test pager::tests::failures_preserve_existing_pages_and_available_slots ... ok
+test pager::tests::freed_pages_reject_access_and_double_free ... ok
+test pager::tests::freed_slots_are_reused_last_in_first_out_with_a_new_generation ... ok
+test pager::tests::writes_and_frees_reject_a_corrupt_page ... ok
+test pager::tests::pager_allocates_reads_and_rewrites_pages_independently ... ok
+test pager::tests::rejects_missing_pages_and_impossible_reservations ... ok
+test pager::tests::stale_references_never_reach_reused_pages ... ok
+test format::tests::runtime_crc_matches_portable_for_unaligned_incremental_input ... ok
+test recovery_boundary::tests::boundary_is_empty_initially_and_survives_reopen ... ok
+test recovery_boundary::tests::valid_slots_with_conflicting_generations_are_rejected ... ok
+test recovery_boundary::tests::direct_journal_can_reopen_and_uses_existing_slot_layout ... ok
+test recovery_boundary::tests::interrupted_update_preserves_the_preceding_boundary ... ok
+test relational::constraint_integration::check_expressions_round_trip_and_reject_corruption ... ok
+test recovery_boundary::tests::recorded_boundary_rejects_an_older_valid_wal_prefix ... ok
+test relational::constraint_integration::check_constraints_reject_false_and_accept_null ... ok
+test database::tests::repeated_recovery_after_interrupted_automatic_checkpoints_wal_v2 ... ok
+test relational::constraint_integration::foreign_keys_enforce_both_sides ... ok
+test relational::constraint_integration::constraints_survive_reopen_and_definitions_are_validated ... ok
+test relational::constraint_integration::savepoint_rollback_discards_constraint_dependencies ... ok
+test relational::constraint_integration::concurrent_parent_delete_and_child_insert_cannot_both_commit ... ok
+test relational::index::tests::corrupt_entries_are_rejected ... ok
+test relational::index::tests::bounds_select_exactly_the_matching_entries ... ok
+test relational::index::tests::definitions_reject_floats_repeats_and_bad_counts ... ok
+test relational::index::tests::components_decode_to_the_encoded_values_or_report_escapes ... ok
+test relational::index::tests::unique_entries_omit_the_primary_key_unless_a_component_is_null ... ok
+test relational::constraint_integration::unique_constraints_are_indexes_that_cannot_be_dropped ... ok
+test relational::index::tests_v2::compact_entries_are_smaller_and_corruption_is_rejected ... ok
+test relational::constraint_integration::self_references_and_composite_keys ... ok
+test relational::index::tests_v2::components_round_trip_and_recover_the_primary_key ... ok
+test relational::index::tests_v2::bounds_select_exactly_the_matching_entries ... ok
+test relational::index::tests_v2::varints_order_round_trip_and_reject_non_canonical_forms ... ok
+test database::tests::unlocked_load_discards_an_image_published_during_the_read ... ok
+test relational::index::tests::encoded_order_matches_relational_order_for_every_type_and_composite ... ok
+test relational::index_integration::concurrent_inserts_of_one_unique_value_commit_at_most_once ... ok
+test database::tests::old_cursor_remains_structurally_valid_through_contraction_reuse_and_rotation ... ok
+test relational::index_integration::drop_table_retires_its_indexes_and_names ... ok
+test database::tests::byte_threshold_bounds_wal_growth_under_sustained_writes ... ok
+test relational::index_integration::index_definitions_are_validated ... ok
+test relational::index_integration::both_key_formats_persist_and_answer_scans_identically ... ok
+test relational::index_integration::index_ddl_conflicts_with_stale_writers_and_concurrent_row_changes ... ok
+test relational::index_integration::rollback_and_savepoints_discard_index_changes ... ok
+test relational::index_integration::unique_indexes_reject_duplicates_but_allow_nulls_and_same_row_rewrites ... ok
+test database::tests::unlocked_load_survives_freed_and_reused_slots_during_the_read ... ok
+test relational::integration::composite_keys_preserve_tuple_order_and_namespace_boundaries ... ok
+test relational::index_integration::indexes_persist_across_reopen_and_drops_keep_old_snapshots_readable ... ok
+test relational::index_integration::failed_bounded_build_removes_the_index_and_duplicates_are_reported ... ok
+test relational::integration::catalog_bootstrap_reopens_and_does_not_reinitialize_raw_storage ... ok
+test relational::integration::concurrent_ddl_and_dml_preserve_historical_schema ... ok
+test relational::integration::catalog_identity_disagreeing_with_the_wal_reports_corrupt_identity ... ok
+test relational::integration::dml_committed_ahead_of_ddl_is_allowed_by_the_documented_order ... ok
+test relational::integration::ddl_and_dml_on_one_table_share_the_exact_write_key_limit ... ok
+test relational::index_integration::writes_maintain_indexes_and_scans_match_filters ... ok
+test relational::integration::concurrent_ddl_on_one_table_first_committer_wins ... ok
+test relational::integration::inline_i64_lookup_matches_prepared_keys_at_signed_boundaries ... ok
+test relational::integration::retained_wal_recovers_torn_tree_with_catalog_and_cross_table_writes ... ok
+test relational::integration::raw_api_cannot_overwrite_catalog_records ... ok
+test relational::integration::damaged_catalog_records_are_reported_on_open ... ok
+test relational::integration::open_completing_bootstrap_refuses_a_non_empty_raw_database_and_writes_nothing ... ok
+test relational::integration::open_completing_bootstrap_completes_an_empty_raw_database_as_an_interrupted_create ... ok
+test relational::integration::randomized_relational_transactions_match_ordered_reference_model ... ok
+test relational::integration::savepoints_and_failed_batches_leave_no_partial_changes ... ok
+test relational::integration::stale_upsert_update_and_delete_conflict_with_concurrent_ddl ... ok
+test relational::integration::row_conflicts_are_granular_and_catalog_conflicts_are_atomic ... ok
+test relational::integration::single_row_insert_of_an_existing_key_is_duplicate_and_keeps_the_row ... ok
+
+running 1 test
+test relational::integration::update_moving_onto_an_occupied_key_is_rejected_and_changes_nothing ... ok
+test relational::integration::update_of_a_missing_row_is_not_found_and_inserts_nothing ... ok
+test relational::integration::wal_identity_mismatch_is_rejected_by_storage_before_the_catalog ... ok
+test relational::integration::unknown_table_descriptor_format_is_unsupported_on_open ... ok
+test relational::integration::unknown_stored_row_format_is_unsupported_on_read ... ok
+test relational::integration::tls_database_is_destroyed_during_process_exit ... ok
+test file_pages::tests::snapshot_reads_never_redirect_concurrent_page_writes ... ok
+test relational::tests::composite_key_elides_only_the_fixed_prefix ... ok
+test relational::tests::cached_descriptor_with_different_bytes_is_never_returned ... ok
+test relational::migrate::tests::empty_database_migrates ... ok
+test relational::tests::descriptor_cache_total_is_bounded_and_poisoning_is_a_miss ... ok
+test relational::tests::every_fixed_width_key_type_is_elided_and_rebuilt ... ok
+test relational::tests::hand_built_format_one_row_decodes_with_eligible_layout ... ok
+test relational::tests::elided_int64_key_saves_eight_bytes_and_round_trips ... ok
+test relational::tests::descriptors_are_shared_within_and_across_unchanged_snapshots ... ok
+test relational::tests::layouts_without_eligible_columns_emit_legacy_bytes ... ok
+test relational::tests::malformed_rows_and_native_values ... ok
+test relational::tests::packed_boolean_key_rejects_invalid_key_byte ... ok
+test relational::tests::packed_rows_follow_schema_evolution ... ok
+test relational::tests::packed_row_rejects_short_keys_and_null_elided_columns ... ok
+test relational::tests::descriptor_versions_per_table_are_bounded ... ok
+test relational::tests::historical_snapshots_keep_their_own_descriptor ... ok
+test relational::constraint_integration::randomized_concurrent_writers_preserve_constraints ... ok
+test relational::tests::poisoned_database_cache_falls_back_to_decoding ... ok
+test relational::tests::prefix_bounds_reject_invalid_tuples ... ok
+test relational::tests::prefix_scans_match_brute_force_on_int_text_keys ... ok
+test relational::tests::successor_handles_trailing_ff_and_the_namespace_floor ... ok
+test relational::tests::type_and_row_contract ... ok
+test relational::tests::unknown_row_format_bytes_are_unsupported_for_every_layout ... ok
+test database::tests::unlocked_load_falls_back_to_a_locked_read_under_continuous_publication ... ok
+test relational::tests::unknown_table_descriptor_format_is_unsupported ... ok
+test slotted::tests::compaction_preserves_order_and_scrubs_free_space ... ok
+test relational::tests::prefix_scans_distinguish_text_values_sharing_bytes ... ok
+test slotted::tests::decoder_rejects_corrupt_headers_and_directories ... ok
+test slotted::tests::decoder_rejects_every_single_bit_flip_in_header_and_directory ... ok
+test slotted::tests::delete_creates_fragments_that_insert_reclaims_by_compaction ... ok
+test relational::tests::recreated_table_gets_a_new_descriptor_and_old_snapshots_keep_theirs ... ok
+test slotted::tests::insert_get_and_encoded_layout ... ok
+test slotted::tests::new_area_has_pinned_empty_layout ... ok
+test slotted::tests::records_that_do_not_fit_leave_the_page_unchanged ... ok
+test slotted::tests::update_in_place_shrinks_and_relocates_growth ... ok
+test relational::tests::remembered_table_names_follow_rename_drop_and_older_snapshots ... ok
+test wal::tests::committed_batched_images_round_trip_and_leave_following_bytes ... ok
+test wal::tests::commit_marker_rejects_a_different_valid_image_for_the_same_slot ... ok
+test wal::tests::encoder_rejects_invalid_order_identity_and_lsn_range ... ok
+test relational::tests::write_overlay_range_prefixes_see_uncommitted_changes ... ok
+test wal::tests::invalid_complete_records_are_corruption ... ok
+test wal::tests::malformed_complete_headers_and_frames_fail_even_at_the_tail ... ok
+test wal::tests::staged_encoding_appends_exactly_the_full_record_or_nothing ... ok
+test relational::tests::write_ddl_edits_an_owned_copy_of_a_shared_descriptor ... ok
+test wal_delta::tests::compact_frame_rejects_missing_wrong_and_malformed_anchors ... ok
+test wal_file::tests::failed_sync_leaves_an_unknown_commit_and_blocks_the_writer ... ok
+test wal_file::tests::final_representable_commit_reopens_with_exhausted_position ... ok
+test wal::tests::every_proper_prefix_of_a_valid_batch_is_incomplete ... ok
+test wal_file::tests::append_and_reopen_preserve_the_next_commit_position ... ok
+test wal_file::tests::partial_append_poisoning_keeps_the_untrusted_tail ... ok
+test wal_file::tests::ambiguous_checkpoint_sync_and_all_partial_records_fail_closed ... ok
+test slotted::tests::random_operations_match_a_vector_model ... ok
+test wal_queue::tests::lone_request_completes_before_shutdown ... ok
+test relational::index_integration::bounded_build_survives_concurrent_writers_and_publishes_a_consistent_index ... ok
+test wal_file::tests::reopen_rejects_wrong_start_incomplete_tail_and_valid_out_of_order_batch ... ok
+test wal_queue::tests::ambiguous_group_stops_queue_and_leaves_queued_work_unattempted ... ok
+test wal_queue::tests::profiled_queue_cap_preserves_order_and_reports_each_drain ... ok
+test wal_queue::tests::poisoned_admission_refuses_new_work_and_still_shuts_down ... ok
+test wal_queue::tests::profiled_group_records_three_persistence_phases_and_skips_noops ... ok
+test wal_queue::tests::queue_is_bounded_and_drains_accepted_requests_in_order ... ok
+test wal_queue::tests::queue_retries_only_individual_requests_after_group_staging_rejection ... ok
+test wal_tree::crash_matrix::commit_group_enforces_batch_count_and_skips_empty_groups ... ok
+test wal_tree::crash_matrix::commit_group_discards_all_staged_changes_on_error ... ok
+test wal_tree::crash_matrix::compact_wal_group_keeps_individual_commit_positions ... ok
+test wal_tree::crash_matrix::commit_group_retains_individual_records_and_detects_suffix_loss ... ok
+test relational::migrate::tests::verification_detects_a_changed_copy ... ok
+test wal_tree::crash_matrix::anchored_deltas_recover_torn_tree_and_reset_at_checkpoint ... ok
+test wal_tree::crash_matrix::interrupted_relational_bootstrap_completes_at_every_wal_cut_wal_v2 ... ok
+test wal_file::tests::inspect_accepts_valid_prefixes_and_rejects_known_header_corruption ... ok
+test wal_tree::crash_matrix::lost_journal_write_keeps_acknowledged_commit_but_narrows_tail_detection ... ok
+test wal_tree::crash_matrix::compact_wal_survives_interrupted_checkpoint_and_rotation ... ok
+test relational::index::tests_v2::encoded_order_matches_relational_order_unique_and_not ... ok
+test wal_tree::crash_matrix::v2::damaged_acknowledged_v2_records_fail_closed ... ok
+test wal_tree::crash_matrix::recovery_replays_all_acknowledged_changes_from_only_the_checkpointed_tree ... ok
+test wal_tree::crash_matrix::v2::relational_databases_configured_for_v2_write_revision_two ... ok
+test wal_tree::crash_matrix::v2::mixed_generations_rotate_back_to_revision_one_for_downgrade ... ok
+test wal_tree::crash_matrix::rotation_survives_torn_headers_selectors_and_retirement_in_both_directions ... ok
+test wal_tree::crash_matrix::indexes_and_constraints_recover_at_wal_journal_and_tree_cuts ... ok
+test wal_tree::tests::ambiguous_wal_error_never_publishes_main_pages ... ok
+test wal_tree::tests::batch_sync_profile_reports_published_commits_and_resets_for_no_op ... ok
+test wal_tree::crash_matrix::indexes_and_constraints_recover_at_wal_journal_and_tree_cuts_wal_v2 ... ok
+test wal_tree::tests::borrowed_reads_follow_publication_and_snapshot_visibility ... ok
+test wal_tree::tests::checkpoint_skips_covered_batches_and_replays_later_commits ... ok
+test wal_tree::tests::empty_successor_requires_every_slot_of_its_checkpointed_base ... ok
+test wal_tree::tests::committed_splits_and_reclaims_reopen_after_clean_close ... ok
+test wal_tree::tests::failed_staging_leaves_the_log_and_tree_usable ... ok
+test wal_tree::tests::entire_wal_is_preflighted_before_repairing_a_torn_root ... ok
+test wal_tree::tests::identical_upsert_does_not_advance_commit_sequence ... ok
+test wal_tree::crash_matrix::relational_catalog_and_rows_recover_at_wal_and_publication_cuts ... ok
+test wal_tree::tests::journal_update_failure_defers_publication_to_recovery ... ok
+test wal_tree::crash_matrix::relational_catalog_and_rows_recover_at_wal_and_publication_cuts_wal_v2 ... ok
+test wal_tree::tests::mismatched_file_pairs_are_rejected_without_touching_main ... ok
+test wal_tree::tests::interruption_at_either_side_of_rotation_reopens_the_selected_wal ... ok
+test wal_tree::tests::missing_journal_and_old_bindings_fail_without_modifying_main ... ok
+test wal_tree::tests::one_wal_trees_can_continue_writing ... ok
+test relational::integration::cloned_handles_and_transactions_release_the_database_in_varied_orders ... ok
+test wal_tree::tests::read_snapshot_respects_entry_limit_and_refuses_a_poisoned_tree ... ok
+test wal_tree::tests::publication_error_reports_the_logged_commit_and_stops_reads ... ok
+test wal_tree::tests::recovery_rejects_a_checkpoint_with_an_incorrect_extent ... ok
+test wal_tree::tests::recovery_rejects_a_tree_missing_checkpointed_slots ... ok
+test wal_tree::tests::read_snapshot_survives_later_commits_page_reuse_and_rotation ... ok
+test wal_tree::tests::recovery_rejects_unbound_files_and_unlogged_partial_tails ... ok
+test wal_tree::tests::repair_keeps_the_log_when_the_tree_extent_cannot_be_recovered ... ok
+test wal_tree::tests::repair_refuses_an_incomplete_acknowledged_commit ... ok
+test wal_tree::tests::savepoint_cannot_nest_and_discards_a_panicking_callback ... ok
+test wal_tree::tests::retry_rotation_finishes_interrupted_retirement_without_another_commit ... ok
+test wal_tree::tests::savepoint_discards_a_split_and_keeps_released_changes_in_one_commit ... ok
+test wal_tree::tests::rotation_reclaims_the_retired_log_and_preserves_the_tree ... ok
+test wal_tree::tests::ordered_inserts_pack_leaves_and_keep_recovery_compatible ... ok
+test wal_tree::tests::replay_repairs_a_torn_append_and_is_repeatable ... ok
+test wal_tree::tests::snapshot_revision_keeps_final_commit_readable_when_sequence_is_exhausted ... ok
+test wal_tree::tests::snapshot_revision_rejects_another_database_and_respects_recovery_required ... ok
+test wal_tree::tests::savepoint_discards_reuse_and_poison_from_a_failed_branch ... ok
+test wal_tree::tests::snapshot_revision_survives_no_op_checkpoint_rotation_and_reopen ... ok
+test wal_tree::tests::write_batch_without_page_changes_does_not_advance_the_wal ... ok
+test wal_tree::tests::tree_open_rejects_rollback_to_an_older_complete_log ... ok
+test wal_tree::tests::tail_repair_keeps_complete_batches_beyond_the_journal ... ok
+test wal_tree::crash_matrix::interrupted_relational_bootstrap_completes_at_every_wal_cut ... ok
+test wal_tree::tests::write_batch_commits_in_order_and_replays_a_split_as_one_commit ... ok
+test wal_tree::tests::write_batch_discards_a_staged_split_when_a_later_operation_fails ... ok
+test wal_tree::tests::write_transaction_can_read_staged_changes_before_committing ... ok
+test wal_v2::tests::headers_reject_old_readers_and_bad_fields ... ok
+test wal_tree::tests::write_transaction_cannot_commit_after_a_caught_mutation_error ... ok
+test wal_v2::tests::deltas_rebuild_repeated_updates_and_stay_smaller ... ok
+test wal_v2::tests::anchor_budget_is_exact_and_untracked_pages_stay_images ... ok
+test wal_v2::tests::generation_change_free_pages_and_growth_force_images ... ok
+test wal_v2::tests::writer_views_do_not_leak_until_committed ... ok
+test wal_v2::tests::missing_wrong_and_damaged_bases_are_corruption ... ok
+test wal_tree::tests::write_transaction_rollback_discards_staged_changes ... ok
+test relational::migrate::tests::failures_leave_the_source_untouched_and_the_destination_marked ... ok
+test relational::migrate::tests::migration_preserves_content_and_constraints_in_both_directions ... ok
+test wal_tree::crash_matrix::v2::v2_survives_interrupted_checkpoint_rotation_and_group_chains ... ok
+test wal_tree::crash_matrix::acknowledged_commits_survive_torn_split_reclaim_and_reuse ... ok
+test wal_v2::tests::randomized_sequences_match_revision_one ... ok
+test database::tests::reservation_reclaims_all_eligible_history_before_rejecting ... ok
+test write_back::tests::failed_batches_leave_tree_and_cache_consistent ... ok
+test write_back::tests::grouped_batches_see_earlier_staged_pages ... ok
+test wal_tree::crash_matrix::v2::v2_recovery_matches_revision_one_byte_for_byte ... ok
+test database::tests::concurrent_missing_readers_see_whole_commits_while_the_writer_publishes ... ok
+test write_back::tests::buffered_batches_match_unbuffered_commits_and_the_model ... ok
+test btree::tests::runs_inside_the_tree_pack_leaves_like_appends_at_the_right_edge ... ok
+test btree::tests::redistribution_and_three_way_splits_keep_random_leaves_full_and_correct has been running for over 60 seconds
+test btree::tests::redistribution_and_three_way_splits_keep_random_leaves_full_and_correct ... ok
+test wal_tree::crash_matrix::v2::v2_batch_recovers_at_every_wal_cut_torn_journal_and_torn_tree has been running for over 60 seconds
+test wal_tree::crash_matrix::v2::v2_batch_recovers_at_every_wal_cut_torn_journal_and_torn_tree ... ok
+
+test result: ok. 309 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 101.16s
+
+     Running tests\btree_model.rs (D:/pindb-build/codex-engine/target\debug\deps\btree_model-48423dd7486b1932.exe)
+
+running 5 tests
+test repeated_deep_deletion_reclaims_pages_under_a_fixed_budget ... ok
+test random_operations_match_btreemap_seed_3 ... ok
+test random_operations_match_btreemap_seed_1 ... ok
+test random_operations_match_btreemap_seed_2 ... ok
+test ascending_and_descending_loads_then_full_deletion ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.01s
+
+     Running tests\decoder_corruption.rs (D:/pindb-build/codex-engine/target\debug\deps\decoder_corruption-a6af787c48b73ca6.exe)
+
+running 13 tests
+test value ... ok
+test target_table_is_complete_and_named_uniquely ... ok
+test catalog_table ... ok
+test row ... ok
+test slotted ... ok
+test primary_key ... ok
+test compact_key ... ok
+test page ... ok
+test btree_node ... ok
+test wal_batch ... ok
+test wal_compact ... ok
+test wal_v2 ... ok
+test wal_file ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.72s
+
+     Running tests\wal_v1_fixtures.rs (D:/pindb-build/codex-engine/target\debug\deps\wal_v1_fixtures-150292d82590fc27.exe)
+
+running 2 tests
+test v1_fixtures_are_unchanged ... ok
+test v1_fixtures_recover_and_continue_with_wal_v2 ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running unittests examples\pinbench.rs (D:/pindb-build/codex-engine/target\debug\examples\pinbench-3794d57b47098b3c.exe)
+
+running 3 tests
+test tests::percentile_uses_nearest_rank ... ok
+test tests::seeded_workload_has_half_misses_and_fixed_width_scans ... ok
+test tests::write_workload_updates_distinct_existing_keys ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (D:/pindb-build/codex-engine/target\debug\deps\pindb_types-a47ef930e3a6e0dd.exe)
+
+running 2 tests
+test tests::generations_advance_until_exhausted ... ok
+test tests::page_ids_reject_zero_and_map_to_dense_indices ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (D:/pindb-build/codex-engine/target\debug\deps\pinfuzz-8d24cb38192e22b1.exe)
+
+running 5 tests
+test alloc::tests::oversized_requests_are_refused_and_reported ... ok
+test watchdog_tests::watchdog_deadline_follows_the_case_after_rollover ... ok
+test watchdog_tests::watchdog_reports_and_owns_an_active_overdue_case ... ok
+test watchdog_tests::watchdog_leaves_completed_cases_for_the_runner ... ok
+test sql::tests::saved_select_reaches_parameter_check_after_generation_rollover ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src\main.rs (D:/pindb-build/codex-engine/target\debug\deps\pinpower-4bf4ab397a344831.exe)
+
+running 2 tests
+test ledger::tests::marks_take_the_highest_sequence_and_ignore_a_torn_tail ... ok
+test ledger::tests::malformed_or_inconsistent_ledgers_are_rejected ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\main.rs (D:/pindb-build/codex-engine/target\debug\deps\pinprofile-d398748fb1245621.exe)
+
+running 9 tests
+test compactproto::row3::tests::corruption_is_rejected ... ok
+test compactproto::row3::tests::varints_are_canonical ... ok
+test walproto::tests::deltas_across_a_generation_change_are_refused ... ok
+test compactproto::row3::tests::rows_round_trip_with_and_without_offsets_and_nulls ... ok
+test walproto::tests::deltas_reject_a_wrong_or_torn_base_and_every_truncation ... ok
+test walproto::tests::every_representation_replays_exactly_or_is_rejected ... ok
+test compactproto::leaf::tests::every_layout_round_trips_byte_for_byte_and_searches ... ok
+test compactproto::leaf::tests::corrupt_pages_are_rejected ... ok
+test compactproto::leaf::tests::sixteen_bit_offsets_cover_every_supported_page_size ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.35s
+
+     Running unittests src\lib.rs (D:/pindb-build/codex-engine/target\debug\deps\pinsql-9212926c6de8863a.exe)
+
+running 267 tests
+test binder::tests::create_table_needs_an_existing_schema ... ok
+test binder::tests::create_table_maps_types_and_nullability ... ok
+test binder::tests::create_table_defaults_are_constants_in_range ... ok
+test binder::tests::create_table_existing_without_if_not_exists_is_an_error ... ok
+test binder::tests::comparison_allows_integers_of_any_width ... ok
+test binder::tests::alias_names_the_output_column ... ok
+test binder::tests::bare_integer_projection_defaults_to_int64 ... ok
+test binder::tests::column_references_are_rejected_in_values ... ok
+test binder::tests::create_table_if_not_exists_records_the_existing_table ... ok
+test binder::tests::bare_null_projection_has_no_type ... ok
+test binder::tests::boolean_and_blob_literals_have_their_types ... ok
+test binder::tests::arithmetic_on_one_type_keeps_it ... ok
+test binder::tests::comparison_parameter_takes_the_column_type ... ok
+test binder::tests::concatenation_needs_two_text_or_two_blob ... ok
+test binder::tests::boolean_operators_need_boolean_operands ... ok
+test binder::tests::comparison_requires_compatible_types ... ok
+test binder::tests::create_table_rejects_duplicate_and_invalid_columns ... ok
+test binder::tests::create_table_rejects_bad_keys ... ok
+test binder::tests::delete_on_unknown_table_is_an_error ... ok
+test binder::tests::decimal_literals_are_floats_only ... ok
+test binder::tests::dependencies_list_each_table_once ... ok
+test binder::tests::drop_table_resolves_or_reports_missing ... ok
+test binder::tests::float_arithmetic_widens_real_to_double ... ok
+test binder::tests::float_widths_compare_after_widening ... ok
+test binder::tests::insert_arity_and_column_list_errors ... ok
+test binder::tests::insert_literal_null_into_not_null_or_key_is_an_error ... ok
+test binder::tests::insert_omitted_columns_take_defaults_or_null ... ok
+test binder::tests::insert_omitted_not_null_without_default_is_an_error ... ok
+test binder::tests::insert_parameters_follow_column_positions ... ok
+test binder::tests::insert_parameters_take_column_types ... ok
+test binder::tests::insert_rejects_column_default_from_another_type ... ok
+test binder::tests::insert_values_are_converted_to_column_types ... ok
+test binder::tests::insert_without_column_list_uses_table_order ... ok
+test binder::tests::integer_literal_becomes_a_float_only_when_exact ... ok
+test binder::tests::is_null_on_a_bare_parameter_is_uninferable ... ok
+test binder::tests::limit_and_offset_are_uint64 ... ok
+test binder::tests::literal_adapts_to_the_other_integer_type_or_fails ... ok
+test binder::tests::negation_is_checked_for_signed_and_float_types ... ok
+test binder::tests::negative_or_text_limit_is_rejected ... ok
+test binder::tests::null_comparison_needs_a_typed_side ... ok
+test binder::tests::parameter_in_arithmetic_takes_the_other_operand_type ... ok
+test binder::tests::parameter_in_select_list_is_typed_by_where ... ok
+test binder::tests::parameter_numbering_follows_the_dollar_index ... ok
+test binder::tests::parameter_slots_follow_the_statement_order ... ok
+test binder::tests::parameter_used_twice_must_agree ... ok
+test binder::tests::public_schema_is_the_default ... ok
+test binder::tests::qualifier_must_name_the_from_table ... ok
+test binder::tests::quoted_keyword_is_a_valid_name ... ok
+test binder::tests::quoted_identifiers_keep_their_bytes ... ok
+test binder::tests::integer_literal_boundaries_in_insert ... ok
+test binder::tests::select_binds_the_table_and_column_positions ... ok
+test binder::tests::signed_integers_widen_to_the_wider_type ... ok
+test binder::tests::stamp_changes_on_added_column ... ok
+test binder::tests::stamp_changes_on_drop_and_recreate ... ok
+test binder::tests::stamp_changes_on_rename ... ok
+test binder::tests::stamp_covers_nullability_and_defaults ... ok
+test binder::tests::stamp_is_stable_for_an_unchanged_table ... ok
+test binder::tests::table_level_primary_key_is_nullable_checked ... ok
+test binder::tests::star_expands_to_every_column_in_order ... ok
+test binder::tests::three_valued_nullability_is_tracked ... ok
+test binder::tests::transaction_statements_pass_through ... ok
+test binder::tests::unknown_column_points_at_the_column ... ok
+test binder::tests::unknown_table_and_schema_report_the_name ... ok
+test binder::tests::unquoted_identifiers_are_folded ... ok
+test binder::tests::uninferable_parameters_are_errors ... ok
+test binder::tests::unsigned_and_signed_or_float_do_not_mix ... ok
+test binder::tests::update_and_delete_where_must_be_boolean ... ok
+test binder::tests::update_checks_assignments ... ok
+test binder::tests::update_may_change_the_primary_key ... ok
+test binder::tests::update_parameters_take_column_types ... ok
+test binder::tests::where_must_be_boolean ... ok
+test binder::tests::where_null_is_allowed ... ok
+test exec::rows::tests::single_row_matches_pushed_row ... ok
+test exec::rows::tests::rows_index_iterate_and_round_trip ... ok
+test exec::rows::tests::wrong_width_is_rejected_without_change ... ok
+test exec::rows::tests::zero_width_rows_keep_their_count ... ok
+test exec::tests::and_or_not_follow_three_valued_logic ... ok
+test exec::tests::checked_addition_overflows_at_every_width ... ok
+test exec::tests::checked_subtraction_and_multiplication_overflow ... ok
+test exec::tests::column_reads_the_input_row ... ok
+test exec::tests::comparing_different_families_is_a_type_error ... ok
+test exec::tests::false_and_null_is_false_and_true_or_null_is_true ... ok
+test exec::tests::float_arithmetic_follows_ieee ... ok
+test exec::tests::in_range_arithmetic_at_the_bounds_succeeds ... ok
+test exec::tests::integer_division_by_zero_is_an_error_for_div_and_rem ... ok
+test exec::tests::integer_division_truncates_toward_zero_and_remainder_takes_dividend_sign ... ok
+test exec::tests::integers_of_different_widths_compare_by_value ... ok
+test exec::tests::is_null_and_is_not_null_never_yield_null ... ok
+test exec::tests::minimum_divided_by_minus_one_overflows ... ok
+test exec::tests::nan_compares_false_except_not_equal ... ok
+test exec::tests::negation_is_checked_and_widening_is_lossless ... ok
+test exec::tests::null_propagates_through_arithmetic_comparison_and_concat ... ok
+test exec::tests::parameters_are_converted_to_their_slot_type ... ok
+test exec::tests::passes_keeps_only_true ... ok
+test exec::tests::text_and_blob_concatenate ... ok
+test exec::tests::text_compares_by_bytes_and_blob_by_prefix_order ... ok
+test lexer::tests::blob_literals ... ok
+test lexer::tests::comments_and_trivia ... ok
+test lexer::tests::decimal_literals ... ok
+test lexer::tests::empty_and_whitespace_only_inputs ... ok
+test lexer::tests::identifiers_fold_to_lowercase_and_borrow_when_possible ... ok
+test lexer::tests::integer_literals ... ok
+test lexer::tests::every_reserved_word_round_trips_case_insensitively ... ok
+test lexer::tests::iterator_stops_after_an_error ... ok
+test lexer::tests::iterator_yields_tokens_before_a_limit_error ... ok
+test lexer::tests::keyword_boundary_is_whole_word ... ok
+test lexer::tests::lone_bang_and_pipe_are_invalid ... ok
+test exec::rows::tests::small_results_and_moved_chunks_bypass_the_cache ... ok
+test lexer::tests::non_ascii_is_allowed_only_in_literals_and_comments ... ok
+test lexer::tests::operators_and_punctuation ... ok
+test lexer::tests::parameters ... ok
+test lexer::tests::quoted_identifiers ... ok
+test lexer::tests::source_length_limit ... ok
+test lexer::tests::spans_are_exact ... ok
+test lexer::tests::string_literals ... ok
+test lexer::tests::token_count_limit ... ok
+test lexer::tests::random_bytes_never_panic ... ok
+test lexer::tests::tokenize_bytes_validates_utf8 ... ok
+test lexer::tests::value_helpers_return_empty_for_mismatched_tokens ... ok
+test parser::tests::begin_commit_forms ... ok
+test parser::tests::column_constraint_duplicates_are_errors ... ok
+test parser::tests::binary_spans_are_left_start_to_right_end ... ok
+test parser::tests::column_references_are_at_most_two_part ... ok
+test parser::tests::column_defaults_accept_signed_literals ... ok
+test parser::tests::comparison_operators_and_spellings ... ok
+test parser::tests::comparisons_are_non_associative ... ok
+test parser::tests::create_and_drop_index ... ok
+test parser::tests::concatenation_is_between_comparison_and_addition ... ok
+test parser::tests::create_table_element_errors ... ok
+test parser::tests::create_table_if_not_exists_and_schema_qualified_name ... ok
+test parser::tests::create_table_with_column_constraints ... ok
+test lexer::tests::random_inputs_produce_valid_spans ... ok
+test parser::tests::default_rejects_non_constants_and_double_signs ... ok
+test parser::tests::deep_error_after_nesting_drops_the_partial_tree_safely ... ok
+test parser::tests::delete_forms ... ok
+test parser::tests::drop_table_forms ... ok
+test parser::tests::drop_table_requires_a_table_name ... ok
+test parser::tests::empty_input_is_an_error_at_the_end ... ok
+test parser::tests::every_type_name_and_synonym_maps ... ok
+test parser::tests::explain_wraps_dml_only ... ok
+test parser::tests::expression_errors_are_syntax_errors ... ok
+test parser::tests::identifier_spans_include_quotes ... ok
+test parser::tests::expression_spans_cover_exactly_their_source ... ok
+test parser::tests::identifiers_fold_case_and_quoted_names_are_exact ... ok
+test parser::tests::insert_errors ... ok
+test parser::tests::insert_forms ... ok
+test parser::tests::is_is_followed_by_null_or_not_null ... ok
+test parser::tests::is_null_postfix_binds_at_comparison_level ... ok
+test parser::tests::keywords_are_not_column_names ... ok
+test parser::tests::key_rules_are_enforced ... ok
+test parser::tests::limit_and_offset_take_integers_or_parameters ... ok
+test parser::tests::list_limits_are_enforced ... ok
+test parser::tests::literal_forms ... ok
+test parser::tests::mixing_positional_and_numbered_parameters_is_an_error ... ok
+test parser::tests::multiplication_binds_tighter_than_addition ... ok
+test parser::tests::not_binds_looser_than_comparison ... ok
+test parser::tests::left_chain_length_limit_is_the_depth_limit ... ok
+test parser::tests::long_left_chains_keep_left_associativity ... ok
+test parser::tests::numbered_parameters_map_to_zero_based_indexes ... ok
+test parser::tests::numeric_boundaries ... ok
+test parser::tests::or_is_looser_than_and ... ok
+test parser::tests::parameters_are_numbered_per_statement_in_a_script ... ok
+test parser::tests::parameters_in_every_clause ... ok
+test parser::tests::parentheses_override_precedence ... ok
+test parser::tests::parenthesized_comparisons_compose ... ok
+test parser::tests::nesting_depth_boundary_is_exact ... ok
+test parser::tests::positional_parameters_number_left_to_right ... ok
+test parser::tests::postfix_and_nested_spans ... ok
+test parser::tests::reversed_decimal_pairs_are_rejected ... ok
+test parser::tests::rollback_forms ... ok
+test parser::tests::savepoint_and_release_forms ... ok
+test parser::tests::script_error_reports_the_bad_statement ... ok
+test parser::tests::script_requires_semicolons_between_statements ... ok
+test parser::tests::script_splits_statements_and_skips_empty_ones ... ok
+test parser::tests::script_without_statements_is_empty ... ok
+test parser::tests::select_items_and_aliases ... ok
+test parser::tests::select_where_limit_offset ... ok
+test parser::tests::select_requires_from_and_rejects_bad_lists ... ok
+test parser::tests::string_literals_unescape_and_span_lines ... ok
+test parser::tests::statement_spans_exclude_the_semicolon_and_comments ... ok
+test exec::rows::tests::cache_limits_and_disabling_hold ... ok
+test parser::tests::subtraction_and_division_are_left_associative ... ok
+test parser::tests::table_level_primary_key ... ok
+test parser::tests::parameter_limit_is_enforced ... ok
+test parser::tests::tokens_are_consumed_so_loops_terminate_on_repeated_separators ... ok
+test parser::tests::trailing_input_is_an_error ... ok
+test parser::tests::unary_operators_bind_tighter_than_multiplication ... ok
+test parser::tests::unknown_statements_are_syntax_errors ... ok
+test parser::tests::unsupported_column_types_and_constraints ... ok
+test parser::tests::unsupported_ddl_and_statements ... ok
+test parser::tests::unsupported_expressions ... ok
+test parser::tests::unsupported_query_clauses ... ok
+test parser::tests::update_errors ... ok
+test parser::tests::update_forms ... ok
+test parser::tests::varchar_without_length_is_accepted ... ok
+test plan::tests::a_mixed_width_value_is_not_a_key_bound ... ok
+test plan::tests::a_widened_value_with_a_column_reference_is_residual ... ok
+test plan::tests::comparisons_between_columns_are_residual ... ok
+test plan::tests::a_range_on_a_later_key_column_without_its_prefix_is_a_full_scan ... ok
+test plan::tests::comparisons_with_null_never_produce_a_bound ... ok
+test plan::tests::composite_point_lookup_uses_key_order_not_clause_order ... ok
+test plan::tests::constant_arithmetic_is_left_in_the_filter ... ok
+test exec::rows::tests::dropped_results_leave_at_most_four_empty_chunks ... ok
+test plan::tests::delete_uses_the_same_access_paths_and_keeps_its_residual ... ok
+test plan::tests::create_table_describes_columns_and_key ... ok
+test plan::tests::dml_and_ddl_plans_carry_the_table_stamp ... ok
+test plan::tests::drop_table_reports_whether_the_table_existed ... ok
+test plan::tests::insert_rows_are_in_table_order_with_defaults_filled ... ok
+test plan::tests::index_ranges_take_one_lower_and_one_upper_bound ... ok
+test plan::tests::each_range_operator_on_a_single_key ... ok
+test plan::tests::limit_and_offset_sit_above_the_projection ... ok
+test plan::tests::limit_parameter_is_planned_as_uint64 ... ok
+test plan::tests::index_choice_does_not_depend_on_creation_order ... ok
+test plan::tests::narrow_key_types_take_literal_bounds ... ok
+test plan::tests::non_key_predicates_scan_everything ... ok
+test plan::tests::parenthesized_and_nested_conjuncts_are_flattened ... ok
+test plan::tests::not_equal_on_a_key_is_not_a_bound ... ok
+test plan::tests::or_not_and_is_null_fall_back_to_a_full_scan ... ok
+test parser::tests::random_bytes_never_panic_and_spans_stay_in_bounds ... ok
+test plan::tests::plans_carry_dependencies_and_parameter_slots ... ok
+test plan::tests::longest_equality_prefix_wins_and_the_rest_is_residual ... ok
+test plan::tests::point_lookup_accepts_the_flipped_operand_order_and_a_parameter ... ok
+test plan::tests::point_lookup_on_a_single_key_with_a_literal ... ok
+test plan::tests::point_lookup_keeps_non_key_conjuncts_as_a_residual_filter ... ok
+test plan::tests::point_lookup_with_a_second_equality_on_a_key_column_keeps_it_as_residual ... ok
+test plan::tests::prefix_equality_on_a_composite_key ... ok
+test plan::tests::prefix_equality_with_a_non_key_predicate ... ok
+test plan::tests::projections_name_aliases_and_expressions ... ok
+test plan::tests::residual_predicates_keep_their_clause_order ... ok
+test plan::tests::range_on_the_key_column_after_an_equality_prefix ... ok
+test plan::tests::primary_key_paths_beat_equal_index_paths ... ok
+test plan::tests::transaction_control_passes_through ... ok
+test plan::tests::tightest_literal_bound_after_a_prefix_and_parameter_alternatives ... ok
+test plan::tests::unique_index_equality_is_a_single_row_lookup ... ok
+test plan::tests::update_uses_the_same_access_paths_and_keeps_its_residual ... ok
+test prepared::tests::a_plan_bound_to_one_catalog_is_never_run_on_another_without_rebinding ... ok
+test plan::tests::update_and_delete_read_through_indexes ... ok
+test prepared::tests::add_column_breaks_positional_insert ... ok
+test plan::tests::several_literal_bounds_on_one_column_use_the_tightest ... ok
+test prepared::tests::add_column_changes_select_star_shape ... ok
+test plan::tests::unusable_predicates_fall_back_to_a_full_scan ... ok
+test prepared::tests::add_column_keeps_explicit_select_list_plan ... ok
+test prepared::tests::create_table_if_not_exists_follows_existence ... ok
+test prepared::tests::create_table_without_if_not_exists_fails_once_the_name_exists ... ok
+test prepared::tests::drop_and_recreate_is_detected_by_object_id ... ok
+test prepared::tests::drop_if_exists_follows_existence ... ok
+test prepared::tests::drop_table_is_an_error_not_a_stale_plan ... ok
+test prepared::tests::invalidate_forces_a_rebind_that_reproduces_the_plan ... ok
+test prepared::tests::invalidate_with_a_failing_rebind_keeps_failing ... ok
+test prepared::tests::no_implicit_text_or_number_conversion ... ok
+test prepared::tests::null_allowed_only_where_the_slot_permits_it ... ok
+test prepared::tests::parameter_limit_is_enforced_at_prepare ... ok
+test prepared::tests::parameter_count_is_exact ... ok
+test prepared::tests::recreate_with_different_parameter_type_is_schema_changed ... ok
+test prepared::tests::rename_away_and_back ... ok
+test prepared::tests::reuse_with_different_values_and_parameter_slots ... ok
+test prepared::tests::transaction_control_has_no_dependencies ... ok
+test prepared::tests::text_and_blob_boundaries ... ok
+test prepared::tests::unchanged_catalog_is_unchanged ... ok
+test prepared::tests::integer_width_rules ... ok
+test prepared::tests::unbindable_and_malformed_sql_is_an_error_not_a_panic ... ok
+test prepared::tests::parse_happens_once_across_reuse_and_rebinding ... ok
+test parser::tests::random_token_soup_never_panics_and_spans_stay_in_bounds ... ok
+test exec::rows::tests::chunked_rows_span_chunks_in_order ... ok
+test parser::tests::deep_input_is_a_controlled_error_on_a_small_stack ... ok
+test plan::tests::access_path_plus_residual_selects_the_same_rows_as_the_predicate ... ok
+test plan::tests::index_access_path_plus_residual_selects_the_same_rows_as_the_predicate ... ok
+
+test result: ok. 267 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running tests\binder_storage.rs (D:/pindb-build/codex-engine/target\debug\deps\binder_storage-97dae29248031761.exe)
+
+running 2 tests
+test binds_against_read_and_write_snapshots ... ok
+test drop_and_recreate_changes_the_stamp ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+
+     Running tests\constraints.rs (D:/pindb-build/codex-engine/target\debug\deps\constraints-87b9ca6339b59dd2.exe)
+
+running 7 tests
+test constraint_index_backs_queries ... ok
+test constraint_syntax_and_contextual_words ... ok
+test defaults_and_not_null_through_sql_and_typed_api ... ok
+test engine_check_evaluation_matches_pinsql ... ok
+test constraints_are_enforced_by_sql_statements ... ok
+test concurrent_sql_sessions_cannot_orphan_children ... ok
+test sql_and_typed_api_enforce_identical_constraints ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.98s
+
+     Running tests\exec_storage.rs (D:/pindb-build/codex-engine/target\debug\deps\exec_storage-b3ec22ef7162021c.exe)
+
+running 42 tests
+test begin_commit_publishes_and_rollback_discards ... ok
+test create_and_drop_if_exists_do_nothing_when_the_table_state_already_matches ... ok
+test a_multi_row_insert_that_fails_midway_leaves_no_rows ... ok
+test arithmetic_and_concatenation_in_projections ... ok
+test dropping_a_session_rolls_back_its_open_transaction ... ok
+test autocommit_statements_are_visible_to_other_sessions_immediately ... ok
+test a_failing_statement_inside_a_transaction_undoes_only_itself ... ok
+test defaults_fill_omitted_columns_and_projection_names_columns ... ok
+test consecutive_shift_collides_and_leaves_the_table_unchanged ... ok
+test a_transaction_does_not_see_commits_made_after_it_began ... ok
+test ddl_inside_a_transaction_is_invisible_until_commit_and_rollback_undoes_it ... ok
+test composite_key_queries_return_expected_rows ... ok
+test every_access_path_returns_the_same_rows_as_a_full_scan ... ok
+test borrowed_visits_match_owned_results_in_and_out_of_transactions ... ok
+test borrowed_visits_enforce_the_row_budget_and_reject_non_select ... ok
+test crud_round_trip_with_affected_counts ... ok
+test halloween_update_moves_each_selected_row_exactly_once ... ok
+test limit_and_offset_edges ... ok
+test integer_parameters_of_another_width_convert_and_bad_values_are_refused ... ok
+test not_null_and_primary_key_are_enforced ... ok
+test prepared_statement_detects_a_changed_result_shape_outside_and_inside_a_transaction ... ok
+test owned_select_limit_does_not_evaluate_rows_past_the_limit ... ok
+test point_and_prefix_lookups_on_an_empty_table_and_missing_keys ... ok
+test prepared_statement_detects_a_dropped_table ... ok
+test savepoint_family_is_parsed_and_bound_but_not_executable ... ok
+test prepared_statement_outlives_session_and_reuses_plan_after_reopen ... ok
+test projected_point_lookup_matches_the_general_path ... ok
+test runtime_arithmetic_errors_surface_from_expressions ... ok
+test repeated_unprepared_binds_follow_schema_changes ... ok
+test transaction_control_state_errors ... ok
+test streaming_budget_checks_concatenation_and_the_combined_row ... ok
+test update_reads_the_old_row_for_every_assignment ... ok
+test streaming_range_preserves_projection_filter_limit_and_offset ... ok
+test streaming_stop_releases_the_snapshot_before_later_rows_are_evaluated ... ok
+test update_that_moves_primary_keys_and_refuses_collisions ... ok
+test owned_results_and_write_targets_respect_the_statement_budget ... ok
+test prepared_statement_cannot_access_a_different_database_with_matching_schema ... ok
+test write_write_conflict_between_sessions_fails_one_commit ... ok
+test transactional_streams_see_writes_and_respect_the_write_key_budget ... ok
+test wide_projections_match_stored_rows ... ok
+test prepared_statements_are_reused_across_parameter_values ... ok
+test shared_result_columns_are_reused_outlive_statements_and_stay_correct_concurrently ... ok
+
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.71s
+
+     Running tests\index_ddl.rs (D:/pindb-build/codex-engine/target\debug\deps\index_ddl-f795b5bf2ac2d1ce.exe)
+
+running 6 tests
+test invalid_index_definitions_are_rejected_before_execution ... ok
+test unique_build_over_duplicates_fails_and_leaves_no_index ... ok
+test index_ddl_follows_transaction_outcome ... ok
+test unique_index_is_enforced_and_allows_repeated_nulls ... ok
+test prepared_index_ddl_rechecks_existence_at_execution ... ok
+test create_and_drop_index_round_trip ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+
+     Running tests\index_query.rs (D:/pindb-build/codex-engine/target\debug\deps\index_query-76a72be9bb6c11fb.exe)
+
+running 13 tests
+test historical_snapshots_and_rolled_back_ddl_rebind_to_their_own_indexes ... ok
+test explain_shows_the_chosen_access_path ... ok
+test explain_rejects_what_it_cannot_explain ... ok
+test covering_scans_read_only_index_and_key_columns ... ok
+test insert_is_not_invalidated_by_index_ddl ... ok
+test index_reads_see_their_snapshot ... ok
+test unrelated_table_index_does_not_invalidate ... ok
+test explain_follows_index_changes_and_the_transaction ... ok
+test select_is_replanned_after_every_index_change ... ok
+test concurrent_index_ddl_replans_a_prepared_statement_between_executions ... ok
+test update_outcome_does_not_depend_on_the_access_path ... ok
+test index_backed_execution_matches_full_scans ... ok
+test parameter_bounds_pick_the_tightest_at_execution ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.01s
+
+     Running tests\prepared_storage.rs (D:/pindb-build/codex-engine/target\debug\deps\prepared_storage-806a7d0624eac2e6.exe)
+
+running 9 tests
+test read_and_write_adapters_agree_on_stamps ... ok
+test writer_sees_its_own_ddl_and_rollback_restores_the_committed_plan ... ok
+test parameters_are_checked_against_the_revalidated_slots ... ok
+test drop_and_recreate_is_detected_by_table_id ... ok
+test rename_is_unknown_under_the_old_name ... ok
+test dropped_table_is_unknown_in_new_snapshot_and_still_valid_in_old ... ok
+test select_star_shape_change_fails_only_in_the_snapshot_that_sees_it ... ok
+test snapshot_rule_old_snapshot_keeps_working_after_a_committed_change ... ok
+test statement_naming_a_new_column_fails_in_the_old_snapshot ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+
+     Running tests\result_cache.rs (D:/pindb-build/codex-engine/target\debug\deps\result_cache-56dca83d13630631.exe)
+
+running 1 test
+test result_chunk_cache_is_bounded_reused_and_released ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.09s
+
+     Running tests\sql_corruption.rs (D:/pindb-build/codex-engine/target\debug\deps\sql_corruption-30c9e7eb7a8c7917.exe)
+
+running 3 tests
+test every_valid_seed_parses ... ok
+test every_seed_is_safe_on_every_target ... ok
+test mutated_seeds_never_panic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running unittests examples\idxbench.rs (D:/pindb-build/codex-engine/target\debug\examples\idxbench-5628406a533a30b3.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples\sqlbench.rs (D:/pindb-build/codex-engine/target\debug\examples\sqlbench-e12d01396553aa22.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples\sqldiff.rs (D:/pindb-build/codex-engine/target\debug\examples\sqldiff-ee8083931fdf21a6.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

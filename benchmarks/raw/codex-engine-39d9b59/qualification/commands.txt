@@ -1,0 +1,31 @@
+fmt cargo fmt --all -- --check
+clippy cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+default cargo test --locked --workspace --all-targets --no-fail-fast
+kf1-direct cargo test --locked --workspace --all-targets --no-fail-fast --features pincore/fuzzing,pincore/force-portable-crc32c,pincore/windows-direct-journal,pincore/staging-profile,pinpower/windows-direct-journal
+kf2 cargo test --locked --workspace --all-targets --no-fail-fast --features pincore/test-key-format-2
+all-features cargo test --locked --workspace --all-targets --no-fail-fast --all-features
+doctests cargo test --locked --workspace --doc --no-fail-fast
+recovery cargo test --locked -p pincore --lib crash_matrix
+snapshots cargo test --locked -p pincore --lib unlocked_load
+differential-build cargo build --locked --release -p pinsql --example sqldiff
+sqldiff-base-1-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 1 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/base-1 --work D:/pindb-build/codex-engine/sqldiff/base-1/work --profile base
+sqldiff-base-1 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/base-1/seed-1.sql --pinsql D:/pindb-build/codex-engine/sqldiff/base-1/seed-1.pinsql.txt
+sqldiff-base-2-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 2 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/base-2 --work D:/pindb-build/codex-engine/sqldiff/base-2/work --profile base
+sqldiff-base-2 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/base-2/seed-2.sql --pinsql D:/pindb-build/codex-engine/sqldiff/base-2/seed-2.pinsql.txt
+sqldiff-base-3-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 3 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/base-3 --work D:/pindb-build/codex-engine/sqldiff/base-3/work --profile base
+sqldiff-base-3 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/base-3/seed-3.sql --pinsql D:/pindb-build/codex-engine/sqldiff/base-3/seed-3.pinsql.txt
+sqldiff-base-4-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 4 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/base-4 --work D:/pindb-build/codex-engine/sqldiff/base-4/work --profile base
+sqldiff-base-4 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/base-4/seed-4.sql --pinsql D:/pindb-build/codex-engine/sqldiff/base-4/seed-4.pinsql.txt
+sqldiff-base-5-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 5 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/base-5 --work D:/pindb-build/codex-engine/sqldiff/base-5/work --profile base
+sqldiff-base-5 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/base-5/seed-5.sql --pinsql D:/pindb-build/codex-engine/sqldiff/base-5/seed-5.pinsql.txt
+sqldiff-indexed-1-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 1 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/indexed-1 --work D:/pindb-build/codex-engine/sqldiff/indexed-1/work --profile indexed
+sqldiff-indexed-1 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/indexed-1/seed-1.sql --pinsql D:/pindb-build/codex-engine/sqldiff/indexed-1/seed-1.pinsql.txt --unordered
+sqldiff-indexed-2-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 2 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/indexed-2 --work D:/pindb-build/codex-engine/sqldiff/indexed-2/work --profile indexed
+sqldiff-indexed-2 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/indexed-2/seed-2.sql --pinsql D:/pindb-build/codex-engine/sqldiff/indexed-2/seed-2.pinsql.txt --unordered
+sqldiff-indexed-3-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 3 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/indexed-3 --work D:/pindb-build/codex-engine/sqldiff/indexed-3/work --profile indexed
+sqldiff-indexed-3 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/indexed-3/seed-3.sql --pinsql D:/pindb-build/codex-engine/sqldiff/indexed-3/seed-3.pinsql.txt --unordered
+sqldiff-indexed-4-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 4 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/indexed-4 --work D:/pindb-build/codex-engine/sqldiff/indexed-4/work --profile indexed
+sqldiff-indexed-4 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/indexed-4/seed-4.sql --pinsql D:/pindb-build/codex-engine/sqldiff/indexed-4/seed-4.pinsql.txt --unordered
+sqldiff-indexed-5-generate D:/pindb-build/codex-engine/target/release/examples/sqldiff.exe --seed 5 --count 3000 --out D:/pindb-build/codex-engine/sqldiff/indexed-5 --work D:/pindb-build/codex-engine/sqldiff/indexed-5/work --profile indexed
+sqldiff-indexed-5 python3 -I benchmarks/sqldiff.py --script D:/pindb-build/codex-engine/sqldiff/indexed-5/seed-5.sql --pinsql D:/pindb-build/codex-engine/sqldiff/indexed-5/seed-5.pinsql.txt --unordered
+sqlite-diff-reference python3 -I -c import sqlite3,sys; print(sys.version); print(sqlite3.sqlite_version)

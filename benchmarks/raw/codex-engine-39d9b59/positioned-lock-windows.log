@@ -1,0 +1,4 @@
+independent try_lock while owner locked: Err("WouldBlock")
+independent positioned read while owner locked: Err(Os { code: 33, kind: Uncategorized, message: "The process cannot access the file because another process has locked a portion of the file." })
+owner clone reads under lock; separate handle reads after unlock
+lock_check rc=0

@@ -1,0 +1,30 @@
+   Compiling pincore v0.1.0 (/home/boxd/codex-engine-39d9b59-20261219T214603Z/source/crates/pincore)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.71s
+     Running unittests src/lib.rs (target/debug/deps/pincore-6b0144a00d292483)
+
+running 22 tests
+test wal_tree::crash_matrix::commit_group_discards_all_staged_changes_on_error ... ok
+test wal_tree::crash_matrix::commit_group_enforces_batch_count_and_skips_empty_groups ... ok
+test wal_tree::crash_matrix::compact_wal_group_keeps_individual_commit_positions ... ok
+test wal_tree::crash_matrix::commit_group_retains_individual_records_and_detects_suffix_loss ... ok
+test wal_tree::crash_matrix::anchored_deltas_recover_torn_tree_and_reset_at_checkpoint ... ok
+test wal_tree::crash_matrix::compact_wal_survives_interrupted_checkpoint_and_rotation ... ok
+test wal_tree::crash_matrix::indexes_and_constraints_recover_at_wal_journal_and_tree_cuts_wal_v2 ... ok
+test wal_tree::crash_matrix::indexes_and_constraints_recover_at_wal_journal_and_tree_cuts ... ok
+test wal_tree::crash_matrix::lost_journal_write_keeps_acknowledged_commit_but_narrows_tail_detection ... ok
+test wal_tree::crash_matrix::interrupted_relational_bootstrap_completes_at_every_wal_cut_wal_v2 ... ok
+test wal_tree::crash_matrix::recovery_replays_all_acknowledged_changes_from_only_the_checkpointed_tree ... ok
+test wal_tree::crash_matrix::acknowledged_commits_survive_torn_split_reclaim_and_reuse ... ok
+test wal_tree::crash_matrix::rotation_survives_torn_headers_selectors_and_retirement_in_both_directions ... ok
+test wal_tree::crash_matrix::interrupted_relational_bootstrap_completes_at_every_wal_cut ... ok
+test wal_tree::crash_matrix::v2::mixed_generations_rotate_back_to_revision_one_for_downgrade ... ok
+test wal_tree::crash_matrix::relational_catalog_and_rows_recover_at_wal_and_publication_cuts ... ok
+test wal_tree::crash_matrix::v2::damaged_acknowledged_v2_records_fail_closed ... ok
+test wal_tree::crash_matrix::v2::relational_databases_configured_for_v2_write_revision_two ... ok
+test wal_tree::crash_matrix::relational_catalog_and_rows_recover_at_wal_and_publication_cuts_wal_v2 ... ok
+test wal_tree::crash_matrix::v2::v2_survives_interrupted_checkpoint_rotation_and_group_chains ... ok
+test wal_tree::crash_matrix::v2::v2_recovery_matches_revision_one_byte_for_byte ... ok
+test wal_tree::crash_matrix::v2::v2_batch_recovers_at_every_wal_cut_torn_journal_and_torn_tree ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 284 filtered out; finished in 26.39s
+

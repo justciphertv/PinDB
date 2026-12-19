@@ -1,0 +1,3 @@
+Filesystem      Size  Used Avail Use% Mounted on
+C:              953G  919G   35G  97% /c
+D:               11T  4.5T  6.5T  41% /d

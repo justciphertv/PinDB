@@ -1,0 +1,3 @@
+backend,workload,trial,seed,rows,value_bytes,operations,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,key_updates,keys_per_commit,wal_sync_total_ns,journal_sync_total_ns,tree_sync_total_ns,slowest_wal_sync_ns,slowest_journal_sync_ns,slowest_tree_sync_ns,p999_ns
+wal_borrowed,point_mixed,1,91731,1000000,64,20000,236708000,212400,440300,678000,1604500,,,,,,,,,1076300
+wal_borrowed,range_32,1,91731,1000000,64,2000,29568000,208500,620300,882800,1443300,,,,,,,,,1399500

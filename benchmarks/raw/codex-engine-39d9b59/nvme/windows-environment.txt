@@ -1,0 +1,33 @@
+2026-12-19T15:43:30-06:00
+39d9b59e447488be8a33ae32f2c92f34afd14cbe
+Filesystem      Size  Used Avail Use% Mounted on
+C:              953G  919G   35G  97% /c
+D:               11T  4.5T  6.5T  41% /d
+rustc 1.98.1 (48a229cea 2026-09-01)
+binary: rustc
+commit-hash: 48a229ceaefd4985c50990b14116b6d856af0985
+commit-date: 2026-09-01
+host: x86_64-pc-windows-gnu
+release: 1.98.1
+LLVM version: 22.1.8
+gcc.exe (x86_64-posix-seh-rev0, Built by MinGW-Builds project) 15.2.0
+Copyright (C) 2025 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+
+DriveLetter DiskNumber
+----------- ----------
+          C          2
+          D          5
+
+
+
+Number FriendlyName          BusType
+------ ------------          -------
+     2 INTEL SSDPEKNW010T8   NVMe   
+     5 ST12000D M0007-2GR116 USB    
+     4 WDC WD10 EURX-63UY4Y0 USB    
+     3 WD Elements 2621      USB    
+
+

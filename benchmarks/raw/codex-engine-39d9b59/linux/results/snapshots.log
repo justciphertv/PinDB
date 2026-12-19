@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running unittests src/lib.rs (target/debug/deps/pincore-6b0144a00d292483)
+
+running 3 tests
+test database::tests::unlocked_load_discards_an_image_published_during_the_read ... ok
+test database::tests::unlocked_load_survives_freed_and_reused_slots_during_the_read ... ok
+test database::tests::unlocked_load_falls_back_to_a_locked_read_under_continuous_publication ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 303 filtered out; finished in 0.10s
+

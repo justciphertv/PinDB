@@ -1,0 +1,13 @@
+NAME         STATUS   SIZE   SOURCE      SHARING  TTL  LABELS         URL                    
+pindb-linux  stopped  4x16G  standalone  private  -    project=pindb  pindb-linux.nyc.boxd.sh
+a5c0d04bea11a98ec6c483b8fb94111b630c5f719a048a750b2bb97c4d93c6c1 *D:/pindb-build/codex-engine/codex-engine-39d9b59-20261219T214603Z.tar.gz
+█ starting pindb-linux
+copied D:/pindb-build/codex-engine/codex-engine-39d9b59-20261219T214603Z.tar.gz → pindb-linux:/home/boxd/codex-engine-39d9b59-20261219T214603Z/source.tar.gz (4495286 bytes)
+copied benchmarks/raw/codex-engine-39d9b59/linux/remote-gate.sh → pindb-linux:/home/boxd/codex-engine-39d9b59-20261219T214603Z/gate.sh (1500 bytes)
+tarring pindb-linux:/home/boxd/codex-engine-39d9b59-20261219T214603Z/results...
+downloading...
+copied pindb-linux:/home/boxd/codex-engine-39d9b59-20261219T214603Z/results → benchmarks/raw/codex-engine-39d9b59/linux/ (245760 bytes, recursive)
+remote command rc=0
+█ stopped pindb-linux
+NAME         STATUS   SIZE   SOURCE      SHARING  TTL  LABELS         URL                    
+pindb-linux  stopped  4x16G  standalone  private  -    project=pindb  pindb-linux.nyc.boxd.sh

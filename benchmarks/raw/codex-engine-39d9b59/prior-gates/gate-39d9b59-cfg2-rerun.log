@@ -1,0 +1,132 @@
+
+running 310 tests
+i...................................................................................... 87/310
+..............................................................test btree::tests::redistribution_and_three_way_splits_keep_random_leaves_full_and_correct has been running for over 60 seconds
+test database::tests::byte_threshold_bounds_wal_growth_under_sustained_writes has been running for over 60 seconds
+........
+running 1 test
+................. 174/310
+.....................test database::tests::reservation_reclaims_all_eligible_history_before_rejecting has been running for over 60 seconds
+...........................................test relational::constraint_integration::randomized_concurrent_writers_preserve_constraints has been running for over 60 seconds
+...test relational::integration::cloned_handles_and_transactions_release_the_database_in_varied_orders has been running for over 60 seconds
+.......test relational::migrate::tests::migration_preserves_content_and_constraints_in_both_directions has been running for over 60 seconds
+.....test wal_tree::crash_matrix::acknowledged_commits_survive_torn_split_reclaim_and_reuse has been running for over 60 seconds
+...test wal_tree::crash_matrix::indexes_and_constraints_recover_at_wal_journal_and_tree_cuts has been running for over 60 seconds
+test wal_tree::crash_matrix::indexes_and_constraints_recover_at_wal_journal_and_tree_cuts_wal_v2 has been running for over 60 seconds
+test wal_tree::crash_matrix::interrupted_relational_bootstrap_completes_at_every_wal_cut has been running for over 60 seconds
+...test wal_tree::crash_matrix::relational_catalog_and_rows_recover_at_wal_and_publication_cuts has been running for over 60 seconds
+test wal_tree::crash_matrix::relational_catalog_and_rows_recover_at_wal_and_publication_cuts_wal_v2 has been running for over 60 seconds
+.. 261/310
+test wal_tree::crash_matrix::v2::v2_batch_recovers_at_every_wal_cut_torn_journal_and_torn_tree has been running for over 60 seconds
+test wal_tree::crash_matrix::v2::v2_recovery_matches_revision_one_byte_for_byte has been running for over 60 seconds
+test wal_tree::crash_matrix::v2::v2_survives_interrupted_checkpoint_rotation_and_group_chains has been running for over 60 seconds
+..........................................test write_back::tests::buffered_batches_match_unbuffered_commits_and_the_model has been running for over 60 seconds
+test write_back::tests::grouped_batches_see_earlier_staged_pages has been running for over 60 seconds
+.......
+test result: ok. 309 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2523.74s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.93s
+
+
+running 13 tests
+............test wal_file has been running for over 60 seconds
+.
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 499.55s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.99s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.78s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.49s
+
+
+running 267 tests
+....................................................................................... 87/267
+....................................................................................... 174/267
+....................................................................................... 261/267
+......
+test result: ok. 267 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.88s
+
+
+running 7 tests
+......test sql_and_typed_api_enforce_identical_constraints has been running for over 60 seconds
+.
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 93.58s
+
+
+running 42 tests
+..........................................
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 53.62s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.60s
+
+
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.72s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.20s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.31s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

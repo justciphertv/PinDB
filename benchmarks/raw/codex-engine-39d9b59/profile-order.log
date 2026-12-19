@@ -1,0 +1,42 @@
+2026-12-19T15:51:00-06:00 miss-cost cargo test --locked --release -p pincore --lib miss_cost -- --ignored --nocapture
+2026-12-19T15:51:22-06:00 miss-cost rc=0
+2026-12-19T15:51:22-06:00 lookup-1m env PINPROFILE_ROWS=1000000 PINPROFILE_CACHE_MIB=16 PINPROFILE_TRIALS=3 PINPROFILE_STAGE=sql_unique D:/pindb-build/codex-engine/target/release/pinprofile.exe lookup
+2026-12-19T15:52:48-06:00 lookup-1m rc=0
+2026-12-19T15:52:48-06:00 pinbench-build cargo build --locked --release -p pincore --example pinbench
+2026-12-19T15:52:55-06:00 pinbench-build rc=0
+2026-12-19T15:52:55-06:00 pool-w1-ab-direct D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 1
+2026-12-19T15:52:57-06:00 pool-w1-ab-direct rc=0
+2026-12-19T15:52:57-06:00 pool-w1-ab-associative D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 1 --cache-associative
+2026-12-19T15:53:00-06:00 pool-w1-ab-associative rc=0
+2026-12-19T15:53:00-06:00 pool-w1-ba-associative D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 1 --cache-associative
+2026-12-19T15:53:03-06:00 pool-w1-ba-associative rc=0
+2026-12-19T15:53:03-06:00 pool-w1-ba-direct D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 1
+2026-12-19T15:53:05-06:00 pool-w1-ba-direct rc=0
+2026-12-19T15:53:06-06:00 startup env PINPROFILE_SIZES=10000,1000000 PINPROFILE_TRIALS=3 PINPROFILE_DIRTY_COMMITS=20 D:/pindb-build/codex-engine/target/release/pinprofile.exe startup
+2026-12-19T15:53:27-06:00 startup rc=0
+2026-12-19T15:53:50-06:00 pinbench-build cargo build --locked --release -p pincore --example pinbench
+2026-12-19T15:53:50-06:00 pinbench-build rc=0
+2026-12-19T15:53:50-06:00 pool-w4-ab-direct D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 4
+2026-12-19T15:53:53-06:00 pool-w4-ab-direct rc=0
+2026-12-19T15:53:53-06:00 pool-w4-ab-associative D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 4 --cache-associative
+2026-12-19T15:53:55-06:00 pool-w4-ab-associative rc=0
+2026-12-19T15:53:56-06:00 pool-w4-ba-associative D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 4 --cache-associative
+2026-12-19T15:53:58-06:00 pool-w4-ba-associative rc=0
+2026-12-19T15:53:58-06:00 pool-w4-ba-direct D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 4
+2026-12-19T15:54:01-06:00 pool-w4-ba-direct rc=0
+2026-12-19T15:54:01-06:00 pool-w16-ab-direct D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 16
+2026-12-19T15:54:04-06:00 pool-w16-ab-direct rc=0
+2026-12-19T15:54:04-06:00 pool-w16-ab-associative D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 16 --cache-associative
+2026-12-19T15:54:06-06:00 pool-w16-ab-associative rc=0
+2026-12-19T15:54:07-06:00 pool-w16-ba-associative D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 16 --cache-associative
+2026-12-19T15:54:09-06:00 pool-w16-ba-associative rc=0
+2026-12-19T15:54:09-06:00 pool-w16-ba-direct D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 16
+2026-12-19T15:54:12-06:00 pool-w16-ba-direct rc=0
+2026-12-19T15:54:12-06:00 pool-w64-ab-direct D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 64
+2026-12-19T15:54:15-06:00 pool-w64-ab-direct rc=0
+2026-12-19T15:54:15-06:00 pool-w64-ab-associative D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 64 --cache-associative
+2026-12-19T15:54:17-06:00 pool-w64-ab-associative rc=0
+2026-12-19T15:54:17-06:00 pool-w64-ba-associative D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 64 --cache-associative
+2026-12-19T15:54:20-06:00 pool-w64-ba-associative rc=0
+2026-12-19T15:54:20-06:00 pool-w64-ba-direct D:/pindb-build/codex-engine/target/release/examples/pinbench.exe --wal --borrowed --reads-only --cold-engine-cache --rows 1000000 --trials 1 --seed-batch-rows 8192 --cache-mib 16 --readers 64
+2026-12-19T15:54:23-06:00 pool-w64-ba-direct rc=0

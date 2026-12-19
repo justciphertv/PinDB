@@ -1,0 +1,6 @@
+   Compiling pindb-types v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pindb-types)
+   Compiling pincore v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pincore)
+   Compiling pinsql v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinsql)
+    Finished `release` profile [optimized] target(s) in 18.01s
+   Compiling pinprofile v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinprofile)
+    Finished `release` profile [optimized] target(s) in 10.56s

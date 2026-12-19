@@ -1,0 +1,8 @@
+2026-12-19T15:39:53-06:00 start r1 pindb free_kib=6953416968
+2026-12-19T15:43:23-06:00 finish r1 pindb rc=127
+2026-12-19T15:43:23-06:00
+ABORTED: D: USB seed rate impractical; no timings accepted, fixture left intact.
+112M	/d/pindb-build/codex-engine/db/idxbench-45288-1797716393978763300/db/tree
+70M	/d/pindb-build/codex-engine/db/idxbench-45288-1797716393978763300/db/wal
+0	/d/pindb-build/codex-engine/db/idxbench-45288-1797716393978763300/db/wal.alternate
+24K	/d/pindb-build/codex-engine/db/idxbench-45288-1797716393978763300/db/wal.boundary

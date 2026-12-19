@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running unittests src\lib.rs (D:/pindb-build/codex-engine/target\debug\deps\pincore-4ec04918b7652d76.exe)
+
+running 3 tests
+test database::tests::unlocked_load_discards_an_image_published_during_the_read ... ok
+test database::tests::unlocked_load_survives_freed_and_reused_slots_during_the_read ... ok
+test database::tests::unlocked_load_falls_back_to_a_locked_read_under_continuous_publication ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 306 filtered out; finished in 0.13s
+

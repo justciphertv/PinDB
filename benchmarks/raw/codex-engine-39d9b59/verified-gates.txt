@@ -1,0 +1,32 @@
+windows
+  fmt: PASS rc=0 launches=0 summaries=0 passed=0 failed=0 ignored=0
+  clippy: PASS rc=0 launches=0 summaries=0 passed=0 failed=0 ignored=0
+  default: PASS rc=0 launches=21 summaries=21 passed=699 failed=0 ignored=1
+  kf1-direct: PASS rc=0 launches=21 summaries=21 passed=700 failed=0 ignored=1
+  kf2: PASS rc=0 launches=21 summaries=21 passed=699 failed=0 ignored=1
+  all-features: PASS rc=0 launches=21 summaries=21 passed=700 failed=0 ignored=1
+  doctests: PASS rc=0 launches=3 summaries=3 passed=6 failed=0 ignored=0
+  recovery: PASS rc=0 launches=1 summaries=1 passed=22 failed=0 ignored=0
+  snapshots: PASS rc=0 launches=1 summaries=1 passed=3 failed=0 ignored=0
+  sqldiff-base-1: PASS
+  sqldiff-base-2: PASS
+  sqldiff-base-3: PASS
+  sqldiff-base-4: PASS
+  sqldiff-base-5: PASS
+  sqldiff-indexed-1: PASS
+  sqldiff-indexed-2: PASS
+  sqldiff-indexed-3: PASS
+  sqldiff-indexed-4: PASS
+  sqldiff-indexed-5: PASS
+  complete successful script: True
+linux
+  fmt: PASS rc=0 launches=0 summaries=0 passed=0 failed=0 ignored=0
+  clippy: PASS rc=0 launches=0 summaries=0 passed=0 failed=0 ignored=0
+  default: PASS rc=0 launches=21 summaries=21 passed=696 failed=0 ignored=1
+  kf1-direct-feature: PASS rc=0 launches=21 summaries=21 passed=696 failed=0 ignored=1
+  kf2: PASS rc=0 launches=21 summaries=21 passed=696 failed=0 ignored=1
+  all-features: PASS rc=0 launches=21 summaries=21 passed=696 failed=0 ignored=1
+  doctests: PASS rc=0 launches=3 summaries=3 passed=6 failed=0 ignored=0
+  recovery: PASS rc=0 launches=1 summaries=1 passed=22 failed=0 ignored=0
+  snapshots: PASS rc=0 launches=1 summaries=1 passed=3 failed=0 ignored=0
+  complete successful script: True

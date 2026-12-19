@@ -1,0 +1,3 @@
+independent try_lock while owner locked: Err("WouldBlock")
+independent positioned read while owner locked: Ok(4)
+owner clone reads under lock; separate handle reads after unlock

@@ -1,0 +1,6 @@
+# tree_file_bytes=234561536 pages=28633
+# plan by_email: Text("Project [id, score]") | Text("  Scan public.items UniqueIndex by_email [email: 'x']")
+# plan by_score: Text("Project [id, note]") | Text("  Scan public.items Index by_score [] score>=1 score<2")
+# lookup rows=1000000 cache_mib=16 ops=10000 trials=3 capacity_pages=2017 resident=2017 leaf_loads=56484 internal_loads=8028
+stage,ns_per_op,p50_ns,allocs_per_op,alloc_bytes_per_op,pool_hits_per_op,pool_misses_per_op
+sql_unique,25637.5,24500,12.64,16583.6,11.13,1.88

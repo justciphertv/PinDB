@@ -1,0 +1,12 @@
+committed archive: 39d9b59e447488be8a33ae32f2c92f34afd14cbe
+environment rc=0
+fmt rc=0
+clippy rc=0
+default rc=0
+kf1-direct-feature rc=0
+kf2 rc=0
+all-features rc=0
+doctests rc=0
+recovery rc=0
+snapshots rc=0
+finished linux status=0

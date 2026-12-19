@@ -1,0 +1,10 @@
+environment bash -c uname -srmo; rustc -Vv; cargo -V; df -h .
+fmt cargo fmt --all -- --check
+clippy cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+default cargo test --locked --workspace --all-targets --no-fail-fast
+kf1-direct-feature cargo test --locked --workspace --all-targets --no-fail-fast --features pincore/fuzzing,pincore/force-portable-crc32c,pincore/windows-direct-journal,pincore/staging-profile,pinpower/windows-direct-journal
+kf2 cargo test --locked --workspace --all-targets --no-fail-fast --features pincore/test-key-format-2
+all-features cargo test --locked --workspace --all-targets --no-fail-fast --all-features
+doctests cargo test --locked --workspace --doc --no-fail-fast
+recovery cargo test --locked -p pincore --lib crash_matrix
+snapshots cargo test --locked -p pincore --lib unlocked_load

@@ -1,0 +1,12 @@
+NAME         STATUS   SIZE   SOURCE      SHARING  TTL  LABELS         URL                    
+pindb-linux  stopped  4x16G  standalone  private  -    project=pindb  pindb-linux.nyc.boxd.sh
+█ starting pindb-linux
+copied benchmarks/raw/codex-engine-39d9b59/positioned-probe.rs → pindb-linux:/home/boxd/codex-engine-io-20261219T215505Z/probe.rs (3726 bytes)
+copied benchmarks/raw/codex-engine-39d9b59/positioned-lock-check.rs → pindb-linux:/home/boxd/codex-engine-io-20261219T215505Z/lock-check.rs (1641 bytes)
+copied pindb-linux:/home/boxd/codex-engine-io-20261219T215505Z/env.txt → benchmarks/raw/codex-engine-39d9b59/linux/io-environment.txt (318 bytes)
+copied pindb-linux:/home/boxd/codex-engine-io-20261219T215505Z/probe.csv → benchmarks/raw/codex-engine-39d9b59/linux/positioned-linux.csv (1337 bytes)
+copied pindb-linux:/home/boxd/codex-engine-io-20261219T215505Z/lock.txt → benchmarks/raw/codex-engine-39d9b59/linux/positioned-lock-linux.log (178 bytes)
+probe rc=0
+█ stopped pindb-linux
+NAME         STATUS   SIZE   SOURCE      SHARING  TTL  LABELS         URL                    
+pindb-linux  stopped  4x16G  standalone  private  -    project=pindb  pindb-linux.nyc.boxd.sh

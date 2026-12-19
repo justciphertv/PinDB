@@ -1,0 +1,7 @@
+    Checking pindb-types v0.1.0 (/home/boxd/codex-engine-39d9b59-20261219T214603Z/source/crates/pindb-types)
+    Checking pincore v0.1.0 (/home/boxd/codex-engine-39d9b59-20261219T214603Z/source/crates/pincore)
+    Checking pinsql v0.1.0 (/home/boxd/codex-engine-39d9b59-20261219T214603Z/source/crates/pinsql)
+    Checking pinpower v0.1.0 (/home/boxd/codex-engine-39d9b59-20261219T214603Z/source/crates/pinpower)
+    Checking pinprofile v0.1.0 (/home/boxd/codex-engine-39d9b59-20261219T214603Z/source/crates/pinprofile)
+    Checking pinfuzz v0.1.0 (/home/boxd/codex-engine-39d9b59-20261219T214603Z/source/crates/pinfuzz)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.67s

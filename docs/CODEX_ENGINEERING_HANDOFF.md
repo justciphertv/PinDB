@@ -1,0 +1,21 @@
+# Opus handoff — independent engine investigation
+
+Worktree `D:/pindb-build/wt-codex-engine`, branch `codex/engine-optimization`, base `39d9b59e447488be8a33ae32f2c92f34afd14cbe`. Verified local main and live remote main at that SHA. Nothing pushed. Other worktrees, including `wt-hist`, `wt-dur`, `wt-rf3` and `wt-page2`, were read-only or untouched. No production change was retained. Do not merge or resume the reserved implementations from this branch.
+
+## Findings that change priorities
+
+1. **1M/16 MiB gap reproduced.** PinDB prepared PK 11.75–12.09 µs vs SQLite 3.55.0 9.57–9.75 µs; non-covering and covering range also lost in both orders. Both databases were on the same NVMe. The initial D: USB fixture setup was aborted, not silently discarded. C: was below the free-space threshold, so no results here qualify the release gate.
+2. **Windows synchronous sharing is measurable.** At 64 workers, the synthetic duplicate-file-object path gave 129k ops/s and 13.38 ms p99 vs 334k and 1.08 ms using separate opens. Linux did not exhibit that within-host collapse. Separate Windows opens failed the existing lock semantics in a focused regression probe, so this was rejected, not proposed as a workaround. Evaluate bounded Windows overlapped reads only with an explicit, tested locking/version contract.
+3. **Four-way admission is not a new default.** Same-budget matched direct/four-way KV tests reduced internal loads, but point gains were small or order-sensitive, and single-worker range throughput regressed. The existing optional setting remains as it was. No production change for Opus to cherry-pick.
+4. **Validation dominates clean open.** 1M clean open was 200.72 ms; slot scan 62.03 ms and tree validation 135.55 ms, against the 30 ms target. Evaluate bounded batching only after coordinating with Page Format 2; preserve full slot-generation, checksum, coverage and reachability validation. Do not enable lazy validation to hit a target.
+5. **Independent audit.** Keep both ordered persistence operations. Remaining high-priority work is a public-API barrier fault matrix and OS/physical loss qualification. Separate P2 point-result budget and maintenance scheduling findings, with unexecuted repros, are in the review. Do not confuse process termination with real power loss.
+
+## Qualification
+
+Both baseline matrices passed formatting, Clippy and all four workspace feature rows, with 21 test executables producing result summaries in every row. Windows recorded 699/700/699/700 passes; Linux recorded 696 per row (the Windows direct-journal feature has no direct-I/O effect on Linux). Both hosts passed six doctests, 22 targeted recovery tests and three unlocked-load tests. The ten differential runs had zero mismatches across 30,000 statements against Python's SQLite 3.50.4; the separate timed comparison used SQLite 3.55.0. See the [verified gate summary](../benchmarks/raw/codex-engine-39d9b59/verified-gates.txt) and full host logs. Earlier Windows DLL initialization failure and its separate rerun are preserved in `prior-gates/`. No physical power-loss qualification and no production candidate qualified for integration.
+
+## Resume map
+
+- [Engine review](research/CODEX_ENGINE_REVIEW.md) · [Buffer pool](research/BUFFER_POOL_OPTIMIZATION.md) · [Matched SQL](research/LARGE_DATABASE_READ_PERFORMANCE.md) · [Startup](research/STARTUP_OPTIMIZATION.md) · [Durability](research/DURABILITY_INDEPENDENT_REVIEW.md).
+- [Raw data, qualification logs and runners](../benchmarks/raw/codex-engine-39d9b59/). Windows build target and private scratch: `D:/pindb-build/codex-engine`; Windows NVMe fixtures were under the Zen profile scratch. The unused, aborted D: fixture was left intact. Linux qualification ran from a hash-verified Git archive in a new VM directory. The VM was stopped afterward.
+- Next sequence: improve the matched read harness to retain p95/p99.9 and run concurrent SQL without reseeding; instrument page-read/gate/decoder times and physical I/O separately; remeasure on a drive with adequate free space. Do not treat the synthetic read rates as SQL or the provisional Windows numbers as release qualification. Fix the P2 SQL result budget separately with exact-fit and miss parity, and benchmark its fast-path overhead.

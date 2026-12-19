@@ -1,0 +1,7 @@
+    Checking pindb-types v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pindb-types)
+    Checking pincore v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pincore)
+    Checking pinsql v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinsql)
+    Checking pinpower v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinpower)
+    Checking pinfuzz v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinfuzz)
+    Checking pinprofile v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pinprofile)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.10s

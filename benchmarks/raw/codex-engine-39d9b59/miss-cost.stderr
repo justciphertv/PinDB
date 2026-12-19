@@ -1,0 +1,4 @@
+   Compiling pincore v0.1.0 (D:\pindb-build\wt-codex-engine\crates\pincore)
+    Finished `release` profile [optimized] target(s) in 20.46s
+     Running unittests src\lib.rs (D:/pindb-build/codex-engine/target\release\deps\pincore-3c10bba4d7bc5aac.exe)
+pages=2 records_per_page=150 ns/page: read+crc+header=3182 crc_only=620 slotted_decode=1162 node_decode(incl slotted)=2268 read_node=5850
