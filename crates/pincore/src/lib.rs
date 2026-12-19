@@ -12,6 +12,7 @@ pub mod format;
 #[doc(hidden)]
 pub mod fuzzing;
 pub mod pager;
+pub mod profile;
 pub mod recovery_boundary;
 pub mod relational;
 pub mod slotted;

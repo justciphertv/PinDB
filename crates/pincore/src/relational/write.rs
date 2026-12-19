@@ -16,6 +16,7 @@ use super::{
     TableId, Value, ValueRef, key,
 };
 use crate::database::{CommitReceipt, TransactionConfig, WriteTransaction, Writes};
+use crate::profile::{self, Phase};
 
 enum WriteHandle<'a> {
     Owned(WriteTransaction),
@@ -823,8 +824,12 @@ impl WriteTable<'_> {
 
     fn encode(&self, values: &[ValueRef<'_>]) -> Result<(Vec<u8>, Vec<u8>)> {
         let layout = &self.table.layout;
-        let bytes = layout.encode(values)?;
+        let bytes = {
+            let _scope = profile::scope(Phase::RowEncode);
+            layout.encode(values)?
+        };
         let definition = layout.definition();
+        let _scope = profile::scope(Phase::KeyEncode);
         let key = key::encode(
             self.table.id,
             self.identity,
@@ -841,6 +846,7 @@ impl WriteTable<'_> {
     }
 
     fn has(&self, key: &[u8]) -> Result<bool> {
+        let _scope = profile::scope(Phase::DupCheck);
         Ok(self.tx.with_value(key, |_| ())?.is_some())
     }
 
@@ -856,6 +862,7 @@ impl WriteTable<'_> {
     /// Rejects a row that makes a CHECK constraint FALSE. `values` may omit trailing columns,
     /// which take their defaults.
     fn check_row(&self, values: &[ValueRef<'_>]) -> Result<()> {
+        let _scope = profile::scope(Phase::Constraint);
         let definition = self.table.layout.definition();
         for constraint in &self.table.constraints.checks {
             let column = |c: usize| match values.get(c) {
@@ -894,6 +901,7 @@ impl WriteTable<'_> {
         if self.table.constraints.foreign_keys.is_empty() {
             return Ok(());
         }
+        let _scope = profile::scope(Phase::Constraint);
         let layout = &self.table.layout;
         let definition = layout.definition();
         let old = old
@@ -1022,6 +1030,7 @@ impl WriteTable<'_> {
         if self.table.indexes.is_empty() {
             return Ok(());
         }
+        let _scope = profile::scope(Phase::IndexEntry);
         let layout = &self.table.layout;
         let definition = layout.definition();
         let old = old
@@ -1171,6 +1180,7 @@ impl WriteTable<'_> {
     }
 
     pub fn insert(&mut self, row: &[ValueRef<'_>]) -> Result<()> {
+        let _scope = profile::scope(Phase::Overlay);
         let (key, value) = self.encode(row)?;
         self.check_row(row)?;
         if self.has(&key)? {
@@ -1186,6 +1196,7 @@ impl WriteTable<'_> {
 
     /// Inserts or replaces the entire row at its primary key.
     pub fn upsert(&mut self, row: &[ValueRef<'_>]) -> Result<()> {
+        let _scope = profile::scope(Phase::Overlay);
         let (key, value) = self.encode(row)?;
         self.check_row(row)?;
         let mut writes = Writes::new();
@@ -1207,6 +1218,7 @@ impl WriteTable<'_> {
 
     /// Replaces an existing row and atomically moves it if its key changes.
     pub fn update(&mut self, old_key: &[ValueRef<'_>], row: &[ValueRef<'_>]) -> Result<()> {
+        let _scope = profile::scope(Phase::Overlay);
         let old_key = self.key(old_key)?.0;
         let (key, value) = self.encode(row)?;
         self.check_row(row)?;
@@ -1238,6 +1250,7 @@ impl WriteTable<'_> {
     }
 
     pub fn delete(&mut self, values: &[ValueRef<'_>]) -> Result<bool> {
+        let _scope = profile::scope(Phase::Overlay);
         let key = self.key(values)?.0;
         if !self.has(&key)? {
             return Ok(false);
@@ -1278,6 +1291,7 @@ impl WriteTable<'_> {
         rows: impl IntoIterator<Item = &'a [ValueRef<'a>]>,
         update: bool,
     ) -> Result<()> {
+        let _scope = profile::scope(Phase::Overlay);
         let mut writes = BTreeMap::new();
         let mut bytes = 0_usize;
         let rows: Vec<&[ValueRef<'_>]> = rows.into_iter().collect();

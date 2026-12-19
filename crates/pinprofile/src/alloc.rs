@@ -16,6 +16,20 @@ pub struct Counting;
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Allocation calls made by the current thread (const-initialized: no allocation, no drop).
+    static THREAD_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_thread_call() {
+    let _ = THREAD_CALLS.try_with(|calls| calls.set(calls.get() + 1));
+}
+
+/// Allocation calls made by the current thread since it started (counting must be on).
+pub fn thread_calls() -> u64 {
+    THREAD_CALLS.try_with(std::cell::Cell::get).unwrap_or(0)
+}
+
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Whether allocation calls, bytes and the peak are counted. Live bytes are always tracked.
@@ -63,6 +77,7 @@ unsafe impl GlobalAlloc for Counting {
         if COUNTING.load(Relaxed) {
             CALLS.fetch_add(1, Relaxed);
             BYTES.fetch_add(layout.size() as u64, Relaxed);
+            note_thread_call();
         }
         // SAFETY: forwarded unchanged; the caller upholds `alloc`'s contract.
         let ptr = unsafe { System.alloc(layout) };
@@ -82,6 +97,7 @@ unsafe impl GlobalAlloc for Counting {
         if COUNTING.load(Relaxed) {
             CALLS.fetch_add(1, Relaxed);
             BYTES.fetch_add(new_size as u64, Relaxed);
+            note_thread_call();
         }
         // SAFETY: forwarded unchanged; the caller upholds `realloc`'s contract.
         let new = unsafe { System.realloc(ptr, layout, new_size) };

@@ -24,6 +24,7 @@ use crate::{
         write_page_with,
     },
     pager::{PageRef, TreePager},
+    profile::{self, Counter, Phase},
     wal::{MAX_BATCH_PAGES, PageFrame},
     write_back::{STAGE_COUNTERS, STAGING_CACHE_PAGES, StagedView, StagingCache},
 };
@@ -183,11 +184,19 @@ impl FilePager {
     /// boundary. A checkpoint syncs these page images before recycling WAL.
     pub(crate) fn publish(&mut self, stage: PreparedStage) -> Result<(), FilePageError> {
         // Invalidate before writing: a failed write leaves no stale node behind.
-        self.staging_cache
-            .invalidate(stage.frames().map(|frame| frame.id));
+        {
+            let _scope = profile::scope(Phase::PubInvalidate);
+            self.staging_cache
+                .invalidate(stage.frames().map(|frame| frame.id));
+        }
+        let write_scope = profile::scope(Phase::PubTreeWrite);
         for frame in stage.frames() {
+            profile::count(Counter::TreeImagesWritten, 1);
+            profile::count(Counter::TreeBytesWritten, frame.image.len() as u64);
             self.store.write_image(frame.id, frame.image)?;
         }
+        drop(write_scope);
+        let _admit_scope = profile::scope(Phase::PubAdmit);
 
         // Keep the full-capacity allocation reserved by the file pager and
         // transfer the staged allocator's exact free-list order.

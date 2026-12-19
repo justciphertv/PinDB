@@ -25,6 +25,7 @@ use crate::{Error, ErrorKind, Limits, Result, Span};
 
 /// Parses exactly one statement, optionally followed by one `;`, then end of input.
 pub fn parse(sql: &str, limits: &Limits) -> Result<ParsedStatement> {
+    let _scope = pincore::profile::scope(pincore::profile::Phase::SqlParse);
     let mut parser = Parser::new(sql, limits)?;
     let parsed = parser.parsed_statement()?;
     parser.eat(TokenKind::Semicolon);

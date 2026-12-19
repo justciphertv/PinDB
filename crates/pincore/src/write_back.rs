@@ -31,6 +31,7 @@ use pindb_types::PageId;
 use crate::{
     btree::{Node, NodeStore, own_node, read_node},
     pager::{PageRef, TreePager},
+    profile::Phase,
 };
 
 /// Pages held by a [`StagingCache`]: 2,048 decoded nodes, about 16 MiB. Tests use a tiny
@@ -250,7 +251,8 @@ pub fn staging_counters() -> StagingCounters {
 
 /// Runs `work`, adding its duration to `slot` when built with `staging-profile`.
 #[cfg(feature = "staging-profile")]
-pub(crate) fn timed<T>(slot: &AtomicU64, work: impl FnOnce() -> T) -> T {
+pub(crate) fn timed<T>(slot: &AtomicU64, phase: Phase, work: impl FnOnce() -> T) -> T {
+    let _scope = crate::profile::scope(phase);
     let started = std::time::Instant::now();
     let result = work();
     let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -261,7 +263,7 @@ pub(crate) fn timed<T>(slot: &AtomicU64, work: impl FnOnce() -> T) -> T {
 /// Runs `work` (staging timers are compiled out).
 #[cfg(not(feature = "staging-profile"))]
 #[inline(always)]
-pub(crate) fn timed<T>(_slot: &AtomicU64, work: impl FnOnce() -> T) -> T {
+pub(crate) fn timed<T>(_slot: &AtomicU64, _phase: Phase, work: impl FnOnce() -> T) -> T {
     work()
 }
 
@@ -339,7 +341,7 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
     fn flush(&mut self) -> PagerResult<P, ()> {
         while let Some((key, (page, node))) = self.dirty.pop_first() {
             let checked = self.validated.borrow().contains(&key);
-            timed(&STAGE_COUNTERS.flush_ns, || {
+            timed(&STAGE_COUNTERS.flush_ns, Phase::EncodeCrc, || {
                 self.inner.write_node(page, &node, checked)
             })?;
             self.inner.record_node(page, node);
@@ -394,7 +396,7 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
             self.note_validated(page);
             return Ok(node);
         }
-        let node = Arc::new(timed(&STAGE_COUNTERS.read_ns, || {
+        let node = Arc::new(timed(&STAGE_COUNTERS.read_ns, Phase::BaseRead, || {
             read_node(self.inner, page)
         })?);
         self.decoded.set(self.decoded.get() + 1);
@@ -436,7 +438,7 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
         self.stats.encoded += 1;
         #[cfg(feature = "staging-profile")]
         STAGE_COUNTERS.allocations.fetch_add(1, Ordering::Relaxed);
-        timed(&STAGE_COUNTERS.alloc_ns, || {
+        timed(&STAGE_COUNTERS.alloc_ns, Phase::PageAlloc, || {
             self.inner.allocate(&node.encode())
         })
     }

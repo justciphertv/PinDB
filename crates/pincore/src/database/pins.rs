@@ -173,6 +173,19 @@ impl Pins {
         Ok(oldest)
     }
 
+    /// Every live snapshot sequence, with repeats (profiling only).
+    #[cfg(feature = "staging-profile")]
+    pub(super) fn sequences(&self) -> Result<Vec<u64>, FilePageError> {
+        let mut result = Vec::new();
+        for shard in self.lock_all()?.iter() {
+            for (&sequence, &count) in &shard.older_pins {
+                result.extend(std::iter::repeat_n(sequence, count));
+            }
+            result.extend(std::iter::repeat_n(shard.sequence, shard.current_pins));
+        }
+        Ok(result)
+    }
+
     pub(super) fn stats(&self) -> Result<ActivePins, FilePageError> {
         let mut result = ActivePins::default();
         for shard in self.lock_all()?.iter() {

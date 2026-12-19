@@ -89,6 +89,7 @@ pub(crate) fn write(
     params: &[Value],
     limits: &Limits,
 ) -> Result<QueryResult> {
+    let _scope = pincore::profile::scope(pincore::profile::Phase::SqlEval);
     let budget = limits.max_result_bytes;
     match root {
         PlanNode::CreateTable(create) => {

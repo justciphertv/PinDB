@@ -27,6 +27,7 @@ use crate::{
     file_pages::{FilePageError, SnapshotFile},
     format::{PAGE_SIZE, decode_page},
     pager::{PageRef, TreePager},
+    profile::{self, Counter, Phase},
     relational::{META, is_reserved_key},
     wal_file::{WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
@@ -1654,6 +1655,7 @@ fn coordinate(
                 });
                 match commit_group(&mut tree, read, &group, history_limit, sample.as_mut()) {
                     Ok(outcomes) => {
+                        let _tail = profile::scope(Phase::CommitTail);
                         for (request, outcome) in group.into_iter().zip(outcomes) {
                             let WriteRequest {
                                 snapshot, reply, ..
@@ -1925,11 +1927,15 @@ fn prepare_commit<'a>(
     sample: &mut Option<&mut CommitGroupSample>,
     clock: &mut Option<Instant>,
 ) -> Result<Prepared<'a>, DatabaseError> {
-    let selected = select_requests(read, group)?;
+    let selected = {
+        let _scope = profile::scope(Phase::CommitSelect);
+        select_requests(read, group)?
+    };
     let mut outcomes: Outcomes = group.iter().map(|_| Err(DatabaseError::Conflict)).collect();
     if selected.is_empty() {
         return Ok(Prepared::Done(outcomes));
     }
+    let batch_scope = profile::scope(Phase::CommitBatch);
     let borrowed: Vec<Vec<_>> = selected
         .iter()
         .map(|&index| {
@@ -1952,6 +1958,8 @@ fn prepare_commit<'a>(
         })
         .collect();
     let mut sequences = Vec::with_capacity(selected.len());
+    drop(batch_scope);
+    profile::count(Counter::Commits, 1);
     let (wal, stage, _) = tree.prepare_shared_group(&batches, |seq| sequences.push(seq))?;
     if let Some(sample) = sample {
         sample.persistence.staging = lap(clock);
@@ -1983,7 +1991,10 @@ fn prepare_commit<'a>(
         });
     let worst_case =
         key_charge.and_then(|keys| page_count.checked_mul(PAGE_CHARGE)?.checked_add(keys));
-    let reservation = HistoryReservation::new(read, worst_case, limit, group.len())?;
+    let reservation = {
+        let _scope = profile::scope(Phase::HistReserve);
+        HistoryReservation::new(read, worst_case, limit, group.len())?
+    };
     if let Some(sample) = sample {
         sample.history_reservation = lap(clock);
     }
@@ -1991,10 +2002,27 @@ fn prepare_commit<'a>(
     let mut before = Vec::new();
     let mut keys = Vec::new();
     let mut charge = 0usize;
+    profile::count(Counter::FramesStaged, page_count as u64);
+    let capture_scope = profile::scope(Phase::HistCapture);
+    #[cfg(feature = "staging-profile")]
+    let observers = other_snapshots(read, group);
     if reservation.retain {
         for frame in stage.frames() {
             if let Some((generation, node)) = tree.shared_before_node(frame.id)? {
                 charge += PAGE_CHARGE;
+                profile::count(Counter::HistoryCaptured, 1);
+                #[cfg(feature = "staging-profile")]
+                {
+                    let observable = note_version(frame.id.get(), end, &observers);
+                    profile::count(
+                        if observable {
+                            Counter::HistoryObservablePages
+                        } else {
+                            Counter::HistoryUnobservablePages
+                        },
+                        1,
+                    );
+                }
                 before.push((
                     frame.id,
                     RetainedNode {
@@ -2009,10 +2037,21 @@ fn prepare_commit<'a>(
                 for key in group[index].writes.keys() {
                     charge += KEY_CHARGE + key.len();
                     keys.push(Arc::<[u8]>::from(key.as_slice()));
+                    profile::count(Counter::HistoryKeys, 1);
                 }
             }
         }
+        #[cfg(feature = "staging-profile")]
+        profile::count(
+            if observers.is_empty() {
+                Counter::HistoryUnobservableCommits
+            } else {
+                Counter::HistoryObservableCommits
+            },
+            1,
+        );
     }
+    drop(capture_scope);
     Ok(Prepared::Persist(Box::new(PreparedGroup {
         selected,
         sequences,
@@ -2063,14 +2102,20 @@ fn persist_commit(
         #[cfg(test)]
         let fail = hook.is_some_and(|hook| (hook.before)());
         let mut gate_clock = sample.as_ref().map(|_| Instant::now());
-        let mut state = read.write()?;
+        let mut state = {
+            let _scope = profile::scope(Phase::PubGate);
+            read.write()?
+        };
         if let Some(sample) = &mut sample {
             sample.publication_gate_wait = lap(&mut gate_clock);
         }
         // Before any image is written: an unlocked snapshot load overlapping this section
         // sees a different count afterwards, even if the write fails part way.
         state.publications = state.publications.wrapping_add(1);
-        state.cache.invalidate(stage.frames().map(|frame| frame.id));
+        {
+            let _scope = profile::scope(Phase::PubInvalidate);
+            state.cache.invalidate(stage.frames().map(|frame| frame.id));
+        }
         let result = pager.publish(stage);
         if let Some(sample) = &mut sample {
             sample.persistence.publication = Some(lap(&mut gate_clock));
@@ -2088,6 +2133,7 @@ fn persist_commit(
             read.failed.store(true, Ordering::Release);
             return Err(error);
         }
+        let history_scope = profile::scope(Phase::PubHistory);
         for (id, image) in before {
             state.prior.insert((id, end), image);
             state.retired.push_back((end, Retired::Page(id)));
@@ -2099,6 +2145,8 @@ fn persist_commit(
         state.bytes += charge;
         state.pending_bytes = 0;
         state.sequence = end;
+        drop(history_scope);
+        let _pins_scope = profile::scope(Phase::PubPins);
         if let Err(error) = read.pins.publish(end, pager.allocated_pages()) {
             read.failed.store(true, Ordering::Release);
             return Err(error);
@@ -2146,6 +2194,30 @@ fn persist_commit(
         }
     }
     outcomes
+}
+
+/// Snapshot sequences pinned by anything other than this group's own writers (profiling only).
+#[cfg(feature = "staging-profile")]
+fn other_snapshots(read: &ReadState, group: &[WriteRequest]) -> Vec<u64> {
+    let mut all = read.pins.sequences().unwrap_or_default();
+    for request in group {
+        if let Some(at) = all.iter().position(|&s| s == request.snapshot.pin.sequence) {
+            all.swap_remove(at);
+        }
+    }
+    all
+}
+
+/// Records that `page` gets a new version at `end` and returns whether the replaced version
+/// could be read by any snapshot in `observers` (profiling only).
+#[cfg(feature = "staging-profile")]
+fn note_version(page: u64, end: u64, observers: &[u64]) -> bool {
+    use std::{collections::HashMap, sync::Mutex};
+    static CREATED: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    let mut guard = CREATED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let created = map.insert(page, end).unwrap_or(0);
+    observers.iter().any(|&s| s >= created && s < end)
 }
 
 fn lap(clock: &mut Option<Instant>) -> Duration {

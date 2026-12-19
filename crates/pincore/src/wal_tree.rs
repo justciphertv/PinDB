@@ -26,6 +26,7 @@ use crate::{
     file_pager::{FilePager, PreparedStage, StagedPager},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::{PageRef, TreePager},
+    profile::{self, Phase},
     recovery_boundary::{ActiveGeneration, RecoveryBoundary, RecoveryJournal},
     wal::{BatchMetadata, MAX_BATCH_PAGES, PageFrame},
     wal_file::{
@@ -1043,11 +1044,11 @@ impl WalTree {
             check_transaction_id(batch.transaction_id)?;
             // Keep the preceding view so the WAL gets this transaction's
             // after-images, while subsequent transactions see the entire stage.
-            let mut next = timed(&STAGE_COUNTERS.fork_ns, || stage.fork())?;
-            results.push(timed(&STAGE_COUNTERS.stage_ns, || {
+            let mut next = timed(&STAGE_COUNTERS.fork_ns, Phase::StageFork, || stage.fork())?;
+            results.push(timed(&STAGE_COUNTERS.stage_ns, Phase::TreeMutate, || {
                 stage_batch(self.tree, &mut next, batch.mutations)
             })?);
-            let frames: Vec<_> = timed(&STAGE_COUNTERS.frames_ns, || {
+            let frames: Vec<_> = timed(&STAGE_COUNTERS.frames_ns, Phase::FrameCollect, || {
                 next.changed_frames_from(&stage).collect()
             });
             let sequence = if frames.is_empty() {
@@ -1060,11 +1061,15 @@ impl WalTree {
             } else {
                 batch.transaction_id
             };
-            timed(&STAGE_COUNTERS.frames_ns, || group.push(id, &frames))?;
+            timed(&STAGE_COUNTERS.frames_ns, Phase::WalFrame, || {
+                group.push(id, &frames)
+            })?;
             report(sequence);
             stage = next;
         }
-        let prepared = timed(&STAGE_COUNTERS.prepare_ns, || stage.prepare())?;
+        let prepared = timed(&STAGE_COUNTERS.prepare_ns, Phase::StagePrepare, || {
+            stage.prepare()
+        })?;
         Ok((group, prepared, results))
     }
 
@@ -1104,15 +1109,22 @@ impl WalTree {
     ) -> Result<(), WalTreeError> {
         if let Some(timings) = timings {
             let start = Instant::now();
-            let appended = self
-                .wal
-                .append_group_with_sync(group, |file| timed_sync(file, &mut timings.wal_sync));
+            let appended = {
+                let _scope = profile::scope(Phase::WalWrite);
+                self.wal.append_group_with_sync(group, |file| {
+                    let _sync = profile::scope(Phase::WalSync);
+                    timed_sync(file, &mut timings.wal_sync)
+                })
+            };
             timings.wal_append = Some(start.elapsed());
             if let Some(commit) = self.require_append(appended)? {
                 self.publish_committed(
                     commit,
                     stage,
-                    |journal, boundary| journal.advance_profiled(boundary, &mut timings.journal),
+                    |journal, boundary| {
+                        let _scope = profile::scope(Phase::Journal);
+                        journal.advance_profiled(boundary, &mut timings.journal)
+                    },
                     publish,
                 )?;
             }

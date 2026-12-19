@@ -343,6 +343,7 @@ fn in_savepoint<T>(
     tx: &mut RelationalWrite<'static>,
     run: impl FnOnce(&mut RelationalWrite<'_>) -> Result<T>,
 ) -> Result<T> {
+    let _scope = pincore::profile::scope(pincore::profile::Phase::SqlSavepoint);
     let mut failure = None;
     let outcome = tx.with_savepoint(|inner| {
         run(inner).map_err(|error| {

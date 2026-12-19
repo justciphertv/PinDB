@@ -78,6 +78,7 @@ pub(crate) fn prepare_parsed(
     parsed: ParsedStatement,
     catalog: &mut dyn Catalog,
 ) -> Result<PreparedStatement> {
+    let _scope = pincore::profile::scope(pincore::profile::Phase::SqlBind);
     let compiled = compile(&parsed, catalog)?;
     Ok(PreparedStatement {
         parsed,
@@ -133,6 +134,7 @@ impl PreparedStatement {
     ///
     /// Call this after revalidation, so that the slots describe the catalog the statement runs on.
     pub fn check_parameters(&self, values: &[Value]) -> Result<()> {
+        let _scope = pincore::profile::scope(pincore::profile::Phase::SqlValidate);
         params::check(values, &self.plan.parameters, &self.parameter_nullable)
     }
 
@@ -192,6 +194,7 @@ impl PreparedStatement {
     /// Revalidates against `catalog` and returns the plan to execute. This is the only way an
     /// executor should obtain a plan. On error no plan is returned.
     pub fn validated_plan(&mut self, catalog: &mut dyn Catalog) -> Result<&LogicalPlan> {
+        let _scope = pincore::profile::scope(pincore::profile::Phase::SqlValidate);
         self.revalidate(catalog)?;
         Ok(&self.plan)
     }

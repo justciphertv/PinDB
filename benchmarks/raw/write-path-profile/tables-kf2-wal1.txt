@@ -1,0 +1,144 @@
+
+### native_indexed kf2 wal1: wall 24.80 us/row, allocs 33.1/row, WAL 373855 B/commit
+| constraint eval | 0.08 | 0.3% | 0.00 |
+| dup/unique probes | 1.10 | 4.4% | 0.02 |
+| row encode | 0.27 | 1.1% | 1.00 |
+| key+index entry gen | 0.86 | 3.5% | 6.00 |
+| overlay bookkeeping | 2.11 | 8.5% | 1.66 |
+| commit select+batch+fork+prep | 1.43 | 5.8% | 0.69 |
+| tree: descent | 1.21 | 4.9% | 4.08 |
+| tree: take node for edit | 0.70 | 2.8% | 0.05 |
+| tree: leaf slot edit + buffer put | 3.31 | 13.3% | 9.16 |
+| tree: split/redistribute/other + page reads/allocs | 4.75 | 19.2% | 4.47 |
+| encode+CRC | 0.17 | 0.7% | 0.07 |
+| WAL frame build | 0.16 | 0.6% | 0.00 |
+| history reserve+capture | 1.98 | 8.0% | 4.23 |
+| WAL write | 0.24 | 1.0% | 0.00 |
+| WAL sync | 2.54 | 10.2% | 0.00 |
+| journal | 1.50 | 6.0% | 0.00 |
+| pub: tree-file writes | 0.58 | 2.3% | 0.00 |
+| pub: pool/cache inval+admit | 0.04 | 0.2% | 0.00 |
+| pub: history+pins | 0.87 | 3.5% | 0.61 |
+| commit tail | 0.42 | 1.7% | 0.00 |
+| unattributed (timer overhead, API glue) | 0.50 | 2.0% | 1.02 |
+
+### sql_prepared_indexed kf2 wal1: wall 26.72 us/row, allocs 42.6/row, WAL 433305 B/commit
+| SQL validate+eval+savepoint | 2.35 | 8.8% | 5.01 |
+| constraint eval | 0.08 | 0.3% | 0.00 |
+| dup/unique probes | 1.14 | 4.2% | 0.02 |
+| row encode | 0.28 | 1.0% | 1.00 |
+| key+index entry gen | 0.86 | 3.2% | 6.00 |
+| overlay bookkeeping | 2.43 | 9.1% | 5.66 |
+| commit select+batch+fork+prep | 1.60 | 6.0% | 0.69 |
+| tree: descent | 1.22 | 4.6% | 4.04 |
+| tree: take node for edit | 0.73 | 2.7% | 0.07 |
+| tree: leaf slot edit + buffer put | 3.18 | 11.9% | 8.76 |
+| tree: split/redistribute/other + page reads/allocs | 3.75 | 14.0% | 4.34 |
+| encode+CRC | 0.22 | 0.8% | 0.09 |
+| WAL frame build | 0.20 | 0.7% | 0.00 |
+| history reserve+capture | 2.20 | 8.2% | 4.29 |
+| WAL write | 0.29 | 1.1% | 0.00 |
+| WAL sync | 2.73 | 10.2% | 0.00 |
+| journal | 1.38 | 5.2% | 0.00 |
+| pub: tree-file writes | 0.68 | 2.6% | 0.00 |
+| pub: pool/cache inval+admit | 0.05 | 0.2% | 0.00 |
+| pub: history+pins | 0.95 | 3.6% | 0.58 |
+| commit tail | 0.50 | 1.9% | 0.00 |
+| unattributed (timer overhead, API glue) | -0.10 | -0.4% | 2.02 |
+
+### sql_unprepared_indexed kf2 wal1: wall 32.27 us/row, allocs 65.5/row, WAL 449705 B/commit
+| SQL parse | 1.20 | 3.7% | 5.00 |
+| SQL bind/plan | 2.57 | 8.0% | 18.01 |
+| SQL validate+eval+savepoint | 2.26 | 7.0% | 5.00 |
+| constraint eval | 0.08 | 0.3% | 0.00 |
+| dup/unique probes | 1.17 | 3.6% | 0.02 |
+| row encode | 0.31 | 1.0% | 1.00 |
+| key+index entry gen | 0.90 | 2.8% | 6.00 |
+| overlay bookkeeping | 2.45 | 7.6% | 5.66 |
+| commit select+batch+fork+prep | 1.53 | 4.8% | 0.69 |
+| tree: descent | 1.23 | 3.8% | 4.04 |
+| tree: take node for edit | 0.72 | 2.2% | 0.08 |
+| tree: leaf slot edit + buffer put | 3.20 | 9.9% | 8.54 |
+| tree: split/redistribute/other + page reads/allocs | 3.46 | 10.7% | 4.31 |
+| encode+CRC | 0.22 | 0.7% | 0.09 |
+| WAL frame build | 0.20 | 0.6% | 0.00 |
+| history reserve+capture | 2.30 | 7.1% | 4.31 |
+| WAL write | 0.32 | 1.0% | 0.00 |
+| WAL sync | 2.81 | 8.7% | 0.00 |
+| journal | 1.53 | 4.7% | 0.00 |
+| pub: tree-file writes | 0.69 | 2.1% | 0.00 |
+| pub: pool/cache inval+admit | 0.06 | 0.2% | 0.00 |
+| pub: history+pins | 1.01 | 3.1% | 0.70 |
+| commit tail | 0.52 | 1.6% | 0.00 |
+| unattributed (timer overhead, API glue) | 1.52 | 4.7% | 2.02 |
+
+### sql_prepared_plain kf2 wal1: wall 11.49 us/row, allocs 17.8/row, WAL 67039 B/commit
+| SQL validate+eval+savepoint | 2.13 | 18.5% | 5.01 |
+| constraint eval | 0.08 | 0.7% | 0.00 |
+| dup/unique probes | 0.58 | 5.0% | 0.01 |
+| row encode | 0.27 | 2.4% | 1.00 |
+| key+index entry gen | 0.17 | 1.5% | 1.00 |
+| overlay bookkeeping | 1.15 | 10.0% | 3.17 |
+| commit select+batch+fork+prep | 0.42 | 3.7% | 0.18 |
+| tree: descent | 0.34 | 2.9% | 1.01 |
+| tree: take node for edit | 0.16 | 1.4% | 0.00 |
+| tree: leaf slot edit + buffer put | 0.48 | 4.2% | 1.99 |
+| tree: split/redistribute/other + page reads/allocs | 0.70 | 6.1% | 1.14 |
+| encode+CRC | 0.02 | 0.2% | 0.01 |
+| WAL frame build | 0.03 | 0.3% | 0.00 |
+| history reserve+capture | 0.22 | 1.9% | 1.05 |
+| WAL write | 0.08 | 0.7% | 0.00 |
+| WAL sync | 2.28 | 19.8% | 0.00 |
+| journal | 1.44 | 12.5% | 0.00 |
+| pub: tree-file writes | 0.15 | 1.3% | 0.00 |
+| pub: pool/cache inval+admit | 0.01 | 0.1% | 0.00 |
+| pub: history+pins | 0.29 | 2.5% | 0.18 |
+| commit tail | 0.19 | 1.6% | 0.00 |
+| unattributed (timer overhead, API glue) | 0.31 | 2.7% | 2.02 |
+
+### native_plain kf2 wal1: wall 8.81 us/row, allocs 10.8/row, WAL 68405 B/commit
+| constraint eval | 0.08 | 0.9% | 0.00 |
+| dup/unique probes | 0.55 | 6.3% | 0.01 |
+| row encode | 0.26 | 3.0% | 1.00 |
+| key+index entry gen | 0.17 | 1.9% | 1.00 |
+| overlay bookkeeping | 1.02 | 11.6% | 2.17 |
+| commit select+batch+fork+prep | 0.42 | 4.7% | 0.18 |
+| tree: descent | 0.32 | 3.7% | 1.03 |
+| tree: take node for edit | 0.15 | 1.7% | 0.00 |
+| tree: leaf slot edit + buffer put | 0.47 | 5.3% | 1.99 |
+| tree: split/redistribute/other + page reads/allocs | 0.71 | 8.0% | 1.18 |
+| encode+CRC | 0.02 | 0.3% | 0.01 |
+| WAL frame build | 0.03 | 0.3% | 0.00 |
+| history reserve+capture | 0.33 | 3.8% | 1.05 |
+| WAL write | 0.07 | 0.8% | 0.00 |
+| WAL sync | 1.89 | 21.4% | 0.00 |
+| journal | 1.47 | 16.7% | 0.00 |
+| pub: tree-file writes | 0.13 | 1.5% | 0.00 |
+| pub: pool/cache inval+admit | 0.01 | 0.1% | 0.00 |
+| pub: history+pins | 0.28 | 3.2% | 0.18 |
+| commit tail | 0.15 | 1.7% | 0.00 |
+| unattributed (timer overhead, API glue) | 0.27 | 3.1% | 1.02 |
+
+### update_indexed kf2 wal1: wall 1843.70 us/row, allocs 137.0/row, WAL 42083 B/commit
+| SQL validate+eval+savepoint | 38.01 | 2.1% | 18.00 |
+| constraint eval | 0.09 | 0.0% | 0.00 |
+| dup/unique probes | 0.72 | 0.0% | 0.00 |
+| row encode | 0.57 | 0.0% | 1.00 |
+| key+index entry gen | 2.21 | 0.1% | 10.00 |
+| overlay bookkeeping | 2.98 | 0.2% | 5.00 |
+| commit select+batch+fork+prep | 6.52 | 0.4% | 9.00 |
+| tree: descent | 4.03 | 0.2% | 6.69 |
+| tree: take node for edit | 3.35 | 0.2% | 2.02 |
+| tree: leaf slot edit + buffer put | 3.52 | 0.2% | 10.85 |
+| tree: split/redistribute/other + page reads/allocs | 65.74 | 3.6% | 23.66 |
+| encode+CRC | 7.05 | 0.4% | 7.02 |
+| WAL frame build | 6.07 | 0.3% | 1.00 |
+| history reserve+capture | 115.23 | 6.2% | 29.37 |
+| WAL write | 23.51 | 1.3% | 0.00 |
+| WAL sync | 762.20 | 41.3% | 0.00 |
+| journal | 692.98 | 37.6% | 0.00 |
+| pub: tree-file writes | 27.91 | 1.5% | 0.00 |
+| pub: pool/cache inval+admit | 3.96 | 0.2% | 0.00 |
+| pub: history+pins | 8.02 | 0.4% | 5.38 |
+| commit tail | 24.90 | 1.4% | 0.00 |
+| unattributed (timer overhead, API glue) | 44.16 | 2.4% | 8.02 |

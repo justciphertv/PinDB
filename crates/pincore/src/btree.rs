@@ -224,7 +224,10 @@ impl BTree {
         if key.len() > MAX_KEY_SIZE || value.len() > MAX_VALUE_SIZE {
             return Err(Error::LimitExceeded.into());
         }
-        let mut path = self.descend(store, Some(key))?;
+        let mut path = {
+            let _scope = crate::profile::scope(crate::profile::Phase::TreeDescend);
+            self.descend(store, Some(key))?
+        };
         let (page, leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let (slot, previous) = match leaf.search(key) {
             Ok(slot) => {
@@ -253,7 +256,10 @@ impl BTree {
             .first()
             .is_some_and(|(_, root)| root.root_entries != entries);
         // From here the leaf is rewritten (in place or by a split), so take it to modify.
+        let own_scope = crate::profile::scope(crate::profile::Phase::TreeOwn);
         let mut leaf = store.own(page, leaf);
+        drop(own_scope);
+        let edit_scope = crate::profile::scope(crate::profile::Phase::TreeEdit);
         let stored = if previous.is_some() {
             leaf.area.update(slot, &record)
         } else {
@@ -269,6 +275,7 @@ impl BTree {
             Err(Error::PageFull) => {}
             Err(error) => return Err(error.into()),
         }
+        drop(edit_scope);
 
         // Every level may split, and splitting the root takes two pages.
         if store.free_pages() < path.len() + 2 {
