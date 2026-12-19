@@ -1,0 +1,22 @@
+kill-cycles journal=buffered cycles=20 writers=8
+cycle=1 kill_after_ms=624 early_exit=false acked_total=734 storage.open=strict-ok recovery.rows=741 recovery.unacknowledged_but_durable=7 recovery.index_entries=741
+cycle=2 kill_after_ms=2750 early_exit=false acked_total=6304 storage.open=strict-ok recovery.rows=6310 recovery.unacknowledged_but_durable=6 recovery.index_entries=6310
+cycle=3 kill_after_ms=2953 early_exit=false acked_total=12462 storage.open=strict-ok recovery.rows=12466 recovery.unacknowledged_but_durable=4 recovery.index_entries=12466
+cycle=4 kill_after_ms=2824 early_exit=false acked_total=18403 storage.open=strict-ok recovery.rows=18410 recovery.unacknowledged_but_durable=7 recovery.index_entries=18410
+cycle=5 kill_after_ms=2069 early_exit=false acked_total=22717 storage.open=strict-ok recovery.rows=22723 recovery.unacknowledged_but_durable=6 recovery.index_entries=22723
+cycle=6 kill_after_ms=2099 early_exit=false acked_total=26905 storage.open=strict-ok recovery.rows=26911 recovery.unacknowledged_but_durable=6 recovery.index_entries=26911
+cycle=7 kill_after_ms=795 early_exit=false acked_total=28472 storage.open=strict-ok recovery.rows=28479 recovery.unacknowledged_but_durable=7 recovery.index_entries=28479
+cycle=8 kill_after_ms=1624 early_exit=false acked_total=31840 storage.open=strict-ok recovery.rows=31846 recovery.unacknowledged_but_durable=6 recovery.index_entries=31846
+cycle=9 kill_after_ms=2988 early_exit=false acked_total=38085 storage.open=strict-ok recovery.rows=38091 recovery.unacknowledged_but_durable=6 recovery.index_entries=38091
+cycle=10 kill_after_ms=1069 early_exit=false acked_total=40368 storage.open=strict-rejected (incomplete WAL record at byte 673892) storage.open=tail-repaired recovery.rows=40374 recovery.unacknowledged_but_durable=6 recovery.index_entries=40374
+cycle=11 kill_after_ms=1256 early_exit=false acked_total=42972 storage.open=strict-ok recovery.rows=42979 recovery.unacknowledged_but_durable=7 recovery.index_entries=42979
+cycle=12 kill_after_ms=802 early_exit=false acked_total=44587 storage.open=strict-ok recovery.rows=44588 recovery.unacknowledged_but_durable=1 recovery.index_entries=44588
+cycle=13 kill_after_ms=1554 early_exit=false acked_total=47222 storage.open=strict-ok recovery.rows=47228 recovery.unacknowledged_but_durable=6 recovery.index_entries=47228
+cycle=14 kill_after_ms=1674 early_exit=false acked_total=49655 storage.open=strict-ok recovery.rows=49661 recovery.unacknowledged_but_durable=6 recovery.index_entries=49661
+cycle=15 kill_after_ms=642 early_exit=false acked_total=49978 storage.open=strict-ok recovery.rows=49984 recovery.unacknowledged_but_durable=6 recovery.index_entries=49984
+cycle=16 kill_after_ms=833 early_exit=false acked_total=51608 storage.open=strict-ok recovery.rows=51613 recovery.unacknowledged_but_durable=5 recovery.index_entries=51613
+cycle=17 kill_after_ms=1426 early_exit=false acked_total=54582 storage.open=strict-ok recovery.rows=54588 recovery.unacknowledged_but_durable=6 recovery.index_entries=54588
+cycle=18 kill_after_ms=1982 early_exit=false acked_total=58556 storage.open=strict-ok recovery.rows=58563 recovery.unacknowledged_but_durable=7 recovery.index_entries=58563
+cycle=19 kill_after_ms=1945 early_exit=false acked_total=62437 storage.open=strict-ok recovery.rows=62442 recovery.unacknowledged_but_durable=5 recovery.index_entries=62442
+cycle=20 kill_after_ms=1648 early_exit=false acked_total=65771 storage.open=strict-ok recovery.rows=65777 recovery.unacknowledged_but_durable=6 recovery.index_entries=65777
+verdict=PASS

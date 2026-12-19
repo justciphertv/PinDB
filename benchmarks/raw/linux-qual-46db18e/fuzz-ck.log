@@ -1,0 +1,2 @@
+target,seconds,executions,execs_per_sec,corpus_seeds,unique_panics,hangs,alloc_failures,peak_case_bytes,seed
+compact_key,900.00,415387326,461541.5,352,0,0,0,2482,20261220

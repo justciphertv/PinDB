@@ -18,35 +18,37 @@ does not satisfy the gate. See also [AGENTS.md](../AGENTS.md).
 
 ## Release gate
 
-Status as of 2026-12-15, revision `dcc0dcf` (engine `e071b49`), from the Phase 13.5 SQLite
-3.55.0 comparison: 100,000 rows, 16 MiB cache, NVMe, Windows, 3 rotated rounds
-([raw](../benchmarks/raw/sqlite-3550-comparison/)). The C: drive had about 4% free space, so
-everything below is at best Provisional. Only one dataset size and one cache budget have been
-measured; the full matrix (10k–100M rows, 4 MiB–1 GiB) has not.
+Status as of 2026-12-19, Phase 13.6D (`1b48903`), from the matched `idxbench` comparison with
+SQLite 3.55.0: 100,000 rows, 16 MiB cache, NVMe, Windows, 3 rotated rounds, plus one round at
+1,000,000 rows ([raw](../benchmarks/raw/competitive-13-6d/)). PinDB figures are key format 2
+with the redesigned balancing, WAL v1 unless noted; both are opt-in except the balancing. The
+C: drive had about 3 GB free (99–100% full), so everything below is at best Provisional.
 
 | Metric | Minimum | Competitive | Measured (PinDB vs SQLite) | Status |
 |---|---|---|---|---|
-| Prepared point reads | Faster | 2–3× | 1.47 vs 4.17 µs (2.8×) | Provisional |
-| Unprepared SQL reads | Faster | 1.5–2× | 5.86 vs 7.10 µs (1.2×) | Provisional |
-| Range scans | Faster | 2× | prepared 32-row 9.33 vs 8.60 µs; streamed 5.97 vs 8.60 µs | Failed (owned results) |
-| Covering index scans | Faster | 2× | 32-row 10.8 vs 8.29 µs; 1,024-row 218 vs 167 µs | Failed |
-| Non-covering index lookups | Faster | 1.5–2× | 10.3 vs 5.29 µs | Failed |
-| Plain batch inserts | Faster | 2× | 8.85 vs 2.41 µs/row | Failed |
-| Indexed batch inserts | Faster | 2× | 25.0 vs 6.51 µs/row | Failed |
-| Single-writer durable transactions | Faster | 1.5× | 1.59 vs 0.76 ms (direct journal 0.93) | Failed |
+| Prepared point reads | Faster | 2–3× | 100k: 1.81 vs 4.20 µs (2.3×); **1M: 10.79 vs 9.73 µs** | Failed at 1M (provisional) |
+| Unprepared SQL reads | Faster | 1.5–2× | 5.86 vs 7.10 µs (Phase 13.5, not remeasured) | Provisional |
+| Range scans | Faster | 2× | prepared 32-row 9.33 vs 8.60 µs; streamed 5.97 vs 8.60 µs (Phase 13.5) | Failed (owned results) |
+| Covering index scans | Faster | 2× | 100k: 32-row 10.10 vs 8.22 µs, 1,024-row 235 vs 161 µs; 1M: 18.8 vs 8.3 µs | Failed |
+| Non-covering index lookups | Faster | 1.5–2× | 100k: **3.48 vs 5.10 µs**; 1M: 24.1 vs 15.9 µs | Failed at 1M (provisional) |
+| Plain batch inserts | Faster | 2× | 8.58 vs 2.42 µs/row (1M: 8.68 vs 2.73) | Failed |
+| Indexed batch inserts | Faster | 2× | 22.45 vs 6.35 µs/row; WAL v2 21.39 (1M: 23.1 vs 6.45) | Failed |
+| Single-writer durable transactions | Faster | 1.5× | indexed update 1.74 vs 0.83 ms; WAL v2 1.68 | Failed |
 | Concurrent durable transactions | Faster | 5–10× | SQLite harness is single-threaded | Not yet measured |
 | Concurrent readers | Faster | 2–4× | — | Not yet measured |
 | Mixed workloads | Faster | 2–3× | — | Not yet measured |
 | Startup | Faster | 2× | PinDB 36 ms at 100k rows; no SQLite figure | Not yet measured |
 | Memory consumption | Lower | 20–30% lower | — | Not yet measured |
-| Database footprint | Smaller | 10–20% smaller | `idxbench` fixture after loading 100k rows into `items` (3 indexes) and `plain`: tree file 50.5 MB (6,165 pages) vs 17.1 MB (2,082 pages), 2.96× larger ([raw](../benchmarks/raw/wal-v2/)) | Failed (provisional) |
-| Write amplification | Lower | 30–50% lower | WAL bytes per 500-row indexed commit, 100k rows: `walproto` workload 3.17 vs 1.02 MB (386 vs 125 pages, WAL v1); `idxbench` workload WAL v1 765–832 KB, **WAL v2 396–433 KB**, SQLite 3.55.0 294 KB (35.6 pages). PinDB also rewrites each changed page in the tree after every commit ([WAL v2](WAL_V2.md), [raw](../benchmarks/raw/wal-v2/)) | Failed (provisional) |
+| Database footprint | Smaller | 10–20% smaller | 24.5 vs 17.1 MB (1.44×), was 50.5 MB; 1M: 248.8 vs 174.0 MB ([density](STORAGE_DENSITY_REPORT.md)) | Failed (provisional) |
+| Write amplification | Lower | 30–50% lower | WAL bytes per 500-row indexed commit: WAL v1 335 KB, **WAL v2 208 KB** vs SQLite 291 KB (−29% with v2); plain insert v2 40 KB vs 53 KB. PinDB still rewrites each changed page in the tree after commit | Provisional pass with WAL v2 (opt-in) |
 
-**Gate status: not met.** 2 of 15 requirements are provisionally ahead, 8 are behind
-(footprint added on 2026-12-18), 5 are unmeasured. WAL v2 (opt-in, Phase 13.6C) cut indexed
-insert WAL bytes by 48% but changed no row of this table from Failed: its measured effect on
-time was −1.8% (indexed insert), −3.2% (plain insert) and −1.5% (durable update), provisional. Write amplification was first measured on 2026-12-18 with SQLite 3.40.1 (Python's
-bundled build; WAL framing is the same as 3.55.0) and the `pinprofile walproto` capture.
+**Gate status: not met.** 2 requirements are provisionally ahead (unprepared reads, from
+Phase 13.5, and write amplification, only with the opt-in WAL v2 and key format 2), 8 are
+behind, 5 are unmeasured. Phase 13.6D
+halved the footprint and won reads while the working set fits the cache (100k rows), but at
+1M rows every read workload loses: the file is 1.43× SQLite's and a PinDB page miss pays a file
+read, CRC and full node decode. Inserts and durable updates are unchanged in kind (3.5× and
+2.1× behind). History of earlier statuses: Phase 13.5 (`dcc0dcf`) and Phase 13.6C reports.
 
 ## Phase-level engineering targets
 
