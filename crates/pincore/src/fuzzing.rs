@@ -56,6 +56,7 @@ pub const TARGETS: &[(&str, fn(&[u8]))] = &[
     ("row", row),
     ("value", value),
     ("primary_key", primary_key),
+    ("compact_key", compact_key),
     ("catalog_table", catalog_table),
     ("wal_batch", wal_batch),
     ("wal_compact", wal_compact),
@@ -129,6 +130,11 @@ pub fn primary_key(data: &[u8]) {
     run_primary_key(data);
 }
 
+/// Runs the key format 2 index-entry and varint decoders and their canonical re-encoding.
+pub fn compact_key(data: &[u8]) {
+    crate::relational::index::fuzz::run(data);
+}
+
 /// Runs catalog table, identifier, and sequence decoders.
 pub fn catalog_table(data: &[u8]) {
     run_catalog_table(data);
@@ -165,6 +171,7 @@ pub fn accepts(target: &str, data: &[u8]) -> Option<bool> {
         "row" => run_row(data),
         "value" => run_value(data),
         "primary_key" => run_primary_key(data),
+        "compact_key" => crate::relational::index::fuzz::run(data),
         "catalog_table" => run_catalog_table(data),
         "wal_batch" => run_wal_batch(data),
         "wal_compact" => run_wal_compact(data),
@@ -184,6 +191,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "row" => row_seeds(),
         "value" => value_seeds(),
         "primary_key" => primary_key_seeds(),
+        "compact_key" => crate::relational::index::fuzz::seeds(),
         "catalog_table" => catalog_seeds(),
         "wal_batch" => wal_batch_seeds(),
         "wal_compact" => wal_compact_seeds(),

@@ -1,6 +1,7 @@
 # Proposed compact key and index-entry layout (database format 2)
 
-Status: **proposal for owner approval. Not implemented.** Evidence:
+Status: **Stage 1 approved (ADR 0015) and implemented as key format 2; the as-built
+specification is [../KEY_FORMAT_V2.md](../KEY_FORMAT_V2.md).** Original proposal follows. Evidence:
 [COMPACT_INDEX_FORMAT.md](COMPACT_INDEX_FORMAT.md). Integrating it changes the persistent key
 format, so tree pages written with it cannot be read by earlier builds.
 

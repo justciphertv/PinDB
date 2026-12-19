@@ -10,7 +10,6 @@ use super::catalog::{
 use super::check;
 use super::constraint::{ForeignKey, Reference, TableConstraints};
 use super::index::{self, Index, IndexDefinition, IndexId, IndexState, MAX_INDEXES};
-use super::key::NAMESPACE_LEN;
 use super::types::identifier;
 use super::{
     Column, Error, PrimaryKey, Result, RowLayout, RowRef, SchemaId, Table, TableDefinition,
@@ -112,10 +111,15 @@ impl RelationalWrite<'_> {
     fn allocate(&self) -> Result<(u64, Vec<u8>)> {
         let id = self
             .tx()
-            .with_value(META, |bytes| catalog::next_id(bytes, self.identity))?
+            .with_value(META, |bytes| {
+                catalog::next_id(bytes, self.identity, self.cache.key_format())
+            })?
             .ok_or(Error::Corrupt("catalog metadata missing"))??;
         let next = id.checked_add(1).ok_or(Error::IdExhausted)?;
-        Ok((id, catalog::meta(self.identity, next)))
+        Ok((
+            id,
+            catalog::meta(self.cache.key_format(), self.identity, next),
+        ))
     }
 
     pub fn create_schema(&mut self, name: &str) -> Result<()> {
@@ -196,7 +200,10 @@ impl RelationalWrite<'_> {
             .ok_or(Error::IdExhausted)?;
         let table_id = TableId(id);
         let mut writes = Writes::from([
-            (META.to_vec(), Some(catalog::meta(self.identity, next))),
+            (
+                META.to_vec(),
+                Some(catalog::meta(self.cache.key_format(), self.identity, next)),
+            ),
             (key, Some(id.to_le_bytes().to_vec())),
         ]);
         let mut indexes = Vec::with_capacity(count as usize);
@@ -312,7 +319,7 @@ impl RelationalWrite<'_> {
             name: name.to_owned(),
             indexes,
             constraints: Default::default(),
-            layout: RowLayout::new(definition),
+            layout: RowLayout::new(definition.with_key_format(self.cache.key_format())),
         };
         table.constraints.checks = checks;
         table.constraints.foreign_keys = keys;
@@ -386,7 +393,8 @@ impl RelationalWrite<'_> {
         column.missing()?;
         let mut extra = table.layout.definition().clone();
         extra.columns.push(column);
-        let definition = TableDefinition::new(extra.columns, extra.primary)?;
+        let definition = TableDefinition::new(extra.columns, extra.primary)?
+            .with_key_format(self.cache.key_format());
         let mut versions = table.layout.versions().to_vec();
         versions.push(definition.columns().len());
         table.layout = RowLayout::with_versions(definition, versions);
@@ -505,7 +513,7 @@ impl RelationalWrite<'_> {
             }
         }
         self.tx_mut()
-            .check_range(key::prefix(table_id), key::fence(table_id))?;
+            .check_range(table.row_prefix(), table.row_fence())?;
         Ok(id)
     }
 
@@ -565,8 +573,8 @@ impl RelationalWrite<'_> {
         after: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        let lower = after.map_or_else(|| Bound::Included(key::prefix(table.id)), Bound::Excluded);
-        let fence = key::fence(table.id);
+        let lower = after.map_or_else(|| Bound::Included(table.row_prefix()), Bound::Excluded);
+        let fence = table.row_fence();
         let rows = self
             .tx()
             .range(key::as_slice(&lower), Bound::Excluded(&fence), limit)?;
@@ -574,8 +582,12 @@ impl RelationalWrite<'_> {
         let mut writes = Writes::new();
         for (row_key, bytes) in &rows {
             let row = table.layout.decode(row_key, bytes)?;
-            let (key, value) =
-                index::entry(index, definition, |c| row.get(c), &row_key[NAMESPACE_LEN..])?;
+            let (key, value) = index::entry(
+                index,
+                definition,
+                |c| row.get(c),
+                &row_key[table.row_prefix_len()..],
+            )?;
             if !value.is_empty() {
                 let existing = match writes.get(&key) {
                     Some(staged) => staged.clone(),
@@ -709,8 +721,8 @@ impl RelationalWrite<'_> {
             None => return Err(Error::NotFound),
         }
         let entries = self.tx().range(
-            Bound::Included(&index::prefix(id)),
-            Bound::Excluded(&index::fence(id)),
+            Bound::Included(&index::prefix(self.cache.key_format(), id)),
+            Bound::Excluded(&index::fence(self.cache.key_format(), id)),
             limit,
         )?;
         let count = entries.len();
@@ -761,8 +773,8 @@ impl RelationalWrite<'_> {
             None => return Err(Error::NotFound),
         }
         let rows = self.tx().range(
-            Bound::Included(&key::prefix(id)),
-            Bound::Excluded(&key::fence(id)),
+            Bound::Included(&key::prefix(self.cache.key_format(), id)),
+            Bound::Excluded(&key::fence(self.cache.key_format(), id)),
             limit,
         )?;
         let count = rows.len();
@@ -1019,7 +1031,12 @@ impl WriteTable<'_> {
             let before = old
                 .as_ref()
                 .map(|(key, row)| {
-                    index::entry(index, definition, |c| row.get(c), &key[NAMESPACE_LEN..])
+                    index::entry(
+                        index,
+                        definition,
+                        |c| row.get(c),
+                        &key[self.table.row_prefix_len()..],
+                    )
                 })
                 .transpose()?;
             let after = new
@@ -1031,7 +1048,7 @@ impl WriteTable<'_> {
                             Some(value) => Ok(*value),
                             None => definition.columns()[c].missing(),
                         },
-                        &key[NAMESPACE_LEN..],
+                        &key[self.table.row_prefix_len()..],
                     )
                 })
                 .transpose()?;
@@ -1129,10 +1146,10 @@ impl WriteTable<'_> {
             .tx
             .range(key::as_slice(&lower), key::as_slice(&upper), limit)?;
         let mut rows = Vec::with_capacity(entries.len());
-        let mut row_key = key::prefix(self.table.id);
+        let mut row_key = self.table.row_prefix();
         for (entry, value) in &entries {
             let primary = index::primary(index, definition, entry, value)?;
-            row_key.truncate(NAMESPACE_LEN);
+            row_key.truncate(self.table.row_prefix_len());
             row_key.extend_from_slice(primary);
             let row = self
                 .tx

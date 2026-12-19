@@ -145,7 +145,7 @@ fn row(rng: &mut Rng, table: &TableDefinition, id: i64) -> Vec<Value> {
 
 fn primary(id: i64) -> Vec<u8> {
     let mut key = Vec::new();
-    key::encode_value(&mut key, ValueRef::Int64(id)).unwrap();
+    key::encode_value(KeyFormat::V1, &mut key, ValueRef::Int64(id)).unwrap();
     key
 }
 
@@ -393,7 +393,7 @@ fn definitions_reject_floats_repeats_and_bad_counts() {
 fn corrupt_entries_are_rejected() {
     let table = table();
     let index = index(vec![6], false);
-    let mut key = prefix(index.id).to_vec();
+    let mut key = prefix(KeyFormat::V1, index.id).to_vec();
     for bad in [&[0x02][..], &[0x01, b'a'], &[0x01, 0x00, 0x07]] {
         let mut k = key.clone();
         k.extend_from_slice(bad);
@@ -410,6 +410,6 @@ fn corrupt_entries_are_rejected() {
         super::primary(&index, &table, &key, &[]),
         Err(Error::Corrupt(_))
     ));
-    let other = prefix(IndexId(8)).to_vec();
+    let other = prefix(KeyFormat::V1, IndexId(8)).to_vec();
     assert!(Components::new(&index, &table, &other).is_err());
 }

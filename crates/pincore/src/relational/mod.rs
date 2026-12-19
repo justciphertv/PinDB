@@ -11,7 +11,7 @@ mod catalog;
 mod check;
 mod constraint;
 mod database;
-mod index;
+pub(crate) mod index;
 mod key;
 mod row;
 mod types;
@@ -29,7 +29,7 @@ pub use index::{
     Component, Components, Index, IndexDefinition, IndexId, IndexState, MAX_INDEX_COLUMNS,
     MAX_INDEXES,
 };
-pub use key::{PrimaryKey, TableId};
+pub use key::{KeyFormat, PrimaryKey, TableId};
 pub use row::{RowLayout, RowRef};
 pub use types::{Column, DataType, TableDefinition, Value, ValueRef};
 pub use write::{IndexPage, RelationalWrite, WriteTable};

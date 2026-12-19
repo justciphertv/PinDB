@@ -5,8 +5,9 @@ use std::{ops::Bound, path::Path, sync::Arc};
 
 use super::catalog::{self, DescriptorCache, META, NAME_TAG, PUBLIC, SCHEMA_TAG};
 use super::index::{self, Component, Components, Index, IndexDefinition, IndexId, IndexState};
-use super::key::NAMESPACE_LEN;
-use super::{Error, PrimaryKey, Result, RowRef, SchemaId, Table, TableId, Value, ValueRef, key};
+use super::{
+    Error, KeyFormat, PrimaryKey, Result, RowRef, SchemaId, Table, TableId, Value, ValueRef, key,
+};
 use crate::database::{
     Database, DatabaseError, ReadCursor, ReadTransaction, TransactionConfig, TransactionStats,
 };
@@ -30,9 +31,23 @@ impl RelationalDatabase {
         start: WalStart,
         config: TransactionConfig,
     ) -> Result<Self> {
+        Self::create_with_key_format(tree, wal, max_pages, start, config, KeyFormat::DEFAULT_NEW)
+    }
+
+    /// As [`Self::create`], recording `key_format` for every row key and index entry the
+    /// database will hold. A database's key format never changes; converting one is a
+    /// verified copy into a new database (see `docs/KEY_FORMAT_MIGRATION.md`).
+    pub fn create_with_key_format(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+        key_format: KeyFormat,
+    ) -> Result<Self> {
         let storage = Database::create(tree, wal, max_pages, start, config)?;
         Self::initialize(storage, start, config, |storage, identity| {
-            write_bootstrap(storage, identity)?;
+            write_bootstrap(storage, identity, key_format)?;
             storage.mark_relational();
             Ok(())
         })
@@ -68,7 +83,7 @@ impl RelationalDatabase {
                 }
             };
             if !has_meta {
-                write_bootstrap(storage, identity)?;
+                write_bootstrap(storage, identity, KeyFormat::DEFAULT_NEW)?;
                 storage.mark_relational();
             }
             Self::verify(storage, identity)
@@ -124,23 +139,40 @@ impl RelationalDatabase {
         initialize: impl FnOnce(&Database, [u8; 16]) -> Result<()>,
     ) -> Result<Self> {
         let identity = start.identity.database_id;
-        if let Err(error) = initialize(&storage, identity) {
-            // A failed open still releases its exclusive file lock before returning.
-            storage.shutdown()?;
-            return Err(error);
-        }
+        let format = initialize(&storage, identity).and_then(|()| {
+            storage
+                .begin_read()?
+                .with_value(META, catalog::meta_key_format)?
+                .ok_or(Error::RawDatabase)?
+        });
+        let key_format = match format {
+            Ok(format) => format,
+            Err(error) => {
+                // A failed open still releases its exclusive file lock before returning.
+                storage.shutdown()?;
+                return Err(error);
+            }
+        };
         Ok(Self {
             storage,
             identity,
             config,
-            cache: Arc::new(DescriptorCache::new()),
+            cache: Arc::new(DescriptorCache::new(key_format)),
         })
+    }
+
+    /// The key format recorded when the database was created.
+    pub fn key_format(&self) -> KeyFormat {
+        self.cache.key_format()
     }
 
     fn verify(storage: &Database, identity: [u8; 16]) -> Result<()> {
         let read = storage.begin_read()?;
-        read.with_value(META, |bytes| catalog::next_id(bytes, identity))?
-            .ok_or(Error::RawDatabase)??;
+        read.with_value(META, |bytes| {
+            let format = catalog::meta_key_format(bytes)?;
+            catalog::next_id(bytes, identity, format)
+        })?
+        .ok_or(Error::RawDatabase)??;
         match catalog::schema_id(&|k| Ok(read.get(k)?), PUBLIC) {
             Ok(SchemaId(1)) => Ok(()),
             Ok(_) | Err(Error::NotFound) => Err(Error::Corrupt("default schema")),
@@ -287,9 +319,9 @@ impl RelationalDatabase {
 
 /// Commits the META record and the `public` schema name in one transaction.
 /// Shared by `create` and `open_completing_bootstrap` so the two cannot drift.
-fn write_bootstrap(storage: &Database, identity: [u8; 16]) -> Result<()> {
+fn write_bootstrap(storage: &Database, identity: [u8; 16], format: KeyFormat) -> Result<()> {
     let mut bootstrap = storage.begin_write()?;
-    bootstrap.put_reserved(META, &catalog::meta(identity, 2))?;
+    bootstrap.put_reserved(META, &catalog::meta(format, identity, 2))?;
     bootstrap.put_reserved(
         &catalog::name_key(vec![SCHEMA_TAG], PUBLIC)?,
         &1_u64.to_le_bytes(),
@@ -424,7 +456,10 @@ impl ReadTable<'_> {
         if let ([position], [value @ ValueRef::Int64(number)]) = (definition.primary_key(), values)
         {
             definition.columns()[*position].validate_value(*value)?;
-            return self.with_encoded(&key::single_i64(self.table.id, *number), use_row);
+            return self.with_encoded(
+                &key::single_i64(self.table.key_format(), self.table.id, *number),
+                use_row,
+            );
         }
         self.with_key(&self.prepare_key(values)?, use_row)
     }
@@ -445,7 +480,14 @@ impl ReadTable<'_> {
         key: &PrimaryKey,
         use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
-        if key.1 != self.identity || key.0.get(1..9) != Some(&self.table.id.0.to_be_bytes()) {
+        if key.1 != self.identity
+            || !key::in_namespace(
+                self.table.key_format(),
+                key::ROW_TAG,
+                self.table.id.0,
+                &key.0,
+            )
+        {
             return Err(Error::InvalidDefinition(
                 "primary key belongs to another table",
             ));
@@ -476,15 +518,19 @@ impl ReadTable<'_> {
         let definition = self.table.layout.definition();
         let mut report = IndexCheck::default();
         let mut rows = self.transaction.scan(
-            Bound::Included(&key::prefix(self.table.id)),
-            Bound::Excluded(&key::fence(self.table.id)),
+            Bound::Included(&self.table.row_prefix()),
+            Bound::Excluded(&self.table.row_fence()),
         )?;
         while let Some((row_key, bytes)) = rows.next_entry()? {
             report.rows += 1;
             let row = self.table.layout.decode(row_key, bytes)?;
             for index in &self.table.indexes {
-                let (key, value) =
-                    index::entry(index, definition, |c| row.get(c), &row_key[NAMESPACE_LEN..])?;
+                let (key, value) = index::entry(
+                    index,
+                    definition,
+                    |c| row.get(c),
+                    &row_key[self.table.row_prefix_len()..],
+                )?;
                 match self
                     .transaction
                     .with_value(&key, |stored| stored == value)?
@@ -497,16 +543,16 @@ impl ReadTable<'_> {
             }
         }
         drop(rows);
-        let mut row_key = key::prefix(self.table.id).to_vec();
+        let mut row_key = self.table.row_prefix();
         for index in &self.table.indexes {
             let mut entries = self.transaction.scan(
-                Bound::Included(&index::prefix(index.id)),
-                Bound::Excluded(&index::fence(index.id)),
+                Bound::Included(&index::prefix(self.table.key_format(), index.id)),
+                Bound::Excluded(&index::fence(self.table.key_format(), index.id)),
             )?;
             while let Some((key, value)) = entries.next_entry()? {
                 report.entries += 1;
                 let primary = index::primary(index, definition, key, value)?;
-                row_key.truncate(NAMESPACE_LEN);
+                row_key.truncate(self.table.row_prefix_len());
                 row_key.extend_from_slice(primary);
                 let expected = self.transaction.with_value(&row_key, |bytes| {
                     let row = self.table.layout.decode(&row_key, bytes)?;
@@ -558,7 +604,7 @@ impl ReadTable<'_> {
             return Ok(None);
         };
         let mut row_key = Vec::with_capacity(32);
-        row_key.extend(key::prefix(self.table.id));
+        row_key.extend(self.table.row_prefix());
         Ok(Some(IndexCursor {
             cursor: self.transaction.scan_owned(key::as_slice(&lower), upper)?,
             table: &self.table,
@@ -685,7 +731,7 @@ impl IndexCursor<'_> {
         if let Some(done) = covered(state, &entry)? {
             return Ok(Some(done));
         }
-        self.row_key.truncate(NAMESPACE_LEN);
+        self.row_key.truncate(self.table.row_prefix_len());
         self.row_key.extend_from_slice(primary);
         let layout = &self.table.layout;
         let row_key = &self.row_key;
@@ -716,7 +762,7 @@ impl IndexCursor<'_> {
             index: self.index,
             table: self.table,
         };
-        self.row_key.truncate(NAMESPACE_LEN);
+        self.row_key.truncate(self.table.row_prefix_len());
         self.row_key.extend_from_slice(primary);
         let layout = &self.table.layout;
         let row_key = &self.row_key;

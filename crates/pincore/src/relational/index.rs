@@ -15,10 +15,14 @@
 //! key of a unique index entry whose components are all non-null; such an entry stores the
 //! suffix as its value instead, so two rows with the same indexed values write the same key
 //! and the second writer conflicts or fails the uniqueness check.
+//!
+//! This is key format 1. Key format 2 (`docs/KEY_FORMAT_V2.md`) writes the index id as an
+//! order-preserving varint, omits the tag of NOT NULL components, encodes wider integers as
+//! varints, and leaves the last text or blob component of a unique entry unterminated.
 
 use std::ops::Bound;
 
-use super::key::{self, NAMESPACE_LEN};
+use super::key::{self, KeyFormat, NAMESPACE_LEN};
 use super::{DataType, Error, Result, TableDefinition, ValueRef};
 use crate::btree::MAX_KEY_SIZE;
 
@@ -144,27 +148,62 @@ impl Index {
     }
 }
 
-pub(crate) fn prefix(id: IndexId) -> [u8; NAMESPACE_LEN] {
-    let mut bytes = [INDEX_TAG; NAMESPACE_LEN];
-    bytes[1..].copy_from_slice(&id.0.to_be_bytes());
+pub(crate) fn prefix(format: KeyFormat, id: IndexId) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(NAMESPACE_LEN + 16);
+    key::put_namespace(format, &mut bytes, INDEX_TAG, id.0);
     bytes
 }
 
 /// Exclusive end of every entry of the index.
-pub(crate) fn fence(id: IndexId) -> Vec<u8> {
-    id.0.checked_add(1).map_or_else(
-        || vec![INDEX_TAG + 1],
-        |next| prefix(IndexId(next)).to_vec(),
-    )
+pub(crate) fn fence(format: KeyFormat, id: IndexId) -> Vec<u8> {
+    key::namespace_fence(format, INDEX_TAG, id.0)
 }
 
-fn component(key: &mut Vec<u8>, value: ValueRef<'_>) -> Result<bool> {
+/// How one entry component is framed.
+#[derive(Clone, Copy)]
+struct Framing {
+    /// Carries the NULL / non-NULL tag. Format 2 omits it for NOT NULL columns.
+    tagged: bool,
+    /// Text and blob values end with 0x00 0x00. Format 2 omits the terminator of the last
+    /// component of a unique entry, whose end is the end of the key.
+    terminated: bool,
+}
+
+fn framing(index: &Index, table: &TableDefinition, ordinal: usize, null_before: bool) -> Framing {
+    let position = index.columns()[ordinal];
+    let column = &table.columns()[position];
+    match table.key_format() {
+        KeyFormat::V1 => Framing {
+            tagged: true,
+            terminated: true,
+        },
+        KeyFormat::V2 => Framing {
+            tagged: column.is_nullable(),
+            terminated: !(index.is_unique()
+                && !null_before
+                && ordinal + 1 == index.columns().len()
+                && matches!(column.data_type(), DataType::Text | DataType::Blob)),
+        },
+    }
+}
+
+fn component(
+    format: KeyFormat,
+    framing: Framing,
+    key: &mut Vec<u8>,
+    value: ValueRef<'_>,
+) -> Result<bool> {
     if matches!(value, ValueRef::Null) {
+        if !framing.tagged {
+            return Err(Error::NullRequired);
+        }
         key.push(NULL);
         return Ok(true);
     }
-    key.push(PRESENT);
-    key::encode_value(key, value)?;
+    if framing.tagged {
+        key.push(PRESENT);
+    }
+    key::encode_value_with(format, key, value, framing.terminated)?;
     Ok(false)
 }
 
@@ -176,13 +215,15 @@ pub(crate) fn entry<'a>(
     value: impl Fn(usize) -> Result<ValueRef<'a>>,
     primary: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    let format = table.key_format();
     let mut key = Vec::with_capacity(NAMESPACE_LEN + 16 + primary.len());
-    key.extend(prefix(index.id));
+    key::put_namespace(format, &mut key, INDEX_TAG, index.id.0);
     let mut null = false;
-    for &position in index.columns() {
+    for (ordinal, &position) in index.columns().iter().enumerate() {
         let value = value(position)?;
         table.columns()[position].validate_value(value)?;
-        null |= component(&mut key, value)?;
+        let framing = framing(index, table, ordinal, null);
+        null |= component(format, framing, &mut key, value)?;
     }
     let value = if index.is_unique() && !null {
         primary.to_vec()
@@ -225,20 +266,27 @@ pub struct Components<'a, 'k> {
     kinds: std::slice::Iter<'a, usize>,
     table: &'a TableDefinition,
     rest: &'k [u8],
-    /// Index components carry a NULL tag; primary-key components do not.
-    tagged: bool,
+    /// The index whose entry this is; `None` for a primary-key suffix, whose components
+    /// carry no NULL tag and are always terminated.
+    index: Option<&'a Index>,
+    ordinal: usize,
+    null: bool,
 }
 
 impl<'a, 'k> Components<'a, 'k> {
     pub(crate) fn new(index: &'a Index, table: &'a TableDefinition, key: &'k [u8]) -> Result<Self> {
-        if key.get(..NAMESPACE_LEN) != Some(&prefix(index.id)[..]) {
+        let format = table.key_format();
+        let len = key::namespace_len(format, index.id.0);
+        if key.get(..len) != Some(&prefix(format, index.id)[..]) {
             return Err(Error::Corrupt("index entry namespace"));
         }
         Ok(Self {
             kinds: index.columns().iter(),
             table,
-            rest: &key[NAMESPACE_LEN..],
-            tagged: true,
+            rest: &key[len..],
+            index: Some(index),
+            ordinal: 0,
+            null: false,
         })
     }
 
@@ -248,7 +296,9 @@ impl<'a, 'k> Components<'a, 'k> {
             kinds: table.primary_key().iter(),
             table,
             rest: suffix,
-            tagged: false,
+            index: None,
+            ordinal: 0,
+            null: false,
         }
     }
 
@@ -266,10 +316,25 @@ impl<'a, 'k> Components<'a, 'k> {
         Ok(value)
     }
 
-    fn variable(&mut self) -> Result<(&'k [u8], bool)> {
+    fn variable(&mut self, terminated: bool) -> Result<(&'k [u8], bool)> {
         let bytes = self.rest;
         let mut at = 0;
         let mut escaped = false;
+        if !terminated {
+            // The value runs to the end of the key; only 0x00 0xFF escapes may appear.
+            while at < bytes.len() {
+                match bytes.get(at..at + 2) {
+                    _ if bytes[at] != 0 => at += 1,
+                    Some([0, 0xff]) => {
+                        escaped = true;
+                        at += 2;
+                    }
+                    _ => return Err(Error::Corrupt("invalid index escape")),
+                }
+            }
+            self.rest = &[];
+            return Ok((bytes, escaped));
+        }
         loop {
             match bytes.get(at..at + 2) {
                 Some([0, 0]) => break,
@@ -286,9 +351,36 @@ impl<'a, 'k> Components<'a, 'k> {
         Ok((&bytes[..at], escaped))
     }
 
-    fn decode(&mut self, kind: DataType) -> Result<Component<'k>> {
+    fn decode(&mut self, kind: DataType, terminated: bool) -> Result<Component<'k>> {
         fn be<const N: usize>(bytes: &[u8]) -> [u8; N] {
             bytes.try_into().expect("width checked by take")
+        }
+        if self.table.key_format() == KeyFormat::V2 {
+            let signed = |this: &mut Self| -> Result<i64> {
+                let (value, rest) = key::take_svar(this.rest)?;
+                this.rest = rest;
+                Ok(value)
+            };
+            let narrow = |_| Error::Corrupt("index integer out of range");
+            match kind {
+                DataType::Int16 => {
+                    return Ok(Component::Value(ValueRef::Int16(
+                        i16::try_from(signed(self)?).map_err(narrow)?,
+                    )));
+                }
+                DataType::Int32 => {
+                    return Ok(Component::Value(ValueRef::Int32(
+                        i32::try_from(signed(self)?).map_err(narrow)?,
+                    )));
+                }
+                DataType::Int64 => return Ok(Component::Value(ValueRef::Int64(signed(self)?))),
+                DataType::UInt64 => {
+                    let (value, rest) = key::take_uvar(self.rest)?;
+                    self.rest = rest;
+                    return Ok(Component::Value(ValueRef::UInt64(value)));
+                }
+                _ => {}
+            }
         }
         Ok(Component::Value(match kind {
             DataType::Boolean => match self.take(1)? {
@@ -307,13 +399,13 @@ impl<'a, 'k> Components<'a, 'k> {
                 (u64::from_be_bytes(be(self.take(8)?)) ^ 0x8000_0000_0000_0000).cast_signed(),
             ),
             DataType::UInt64 => ValueRef::UInt64(u64::from_be_bytes(be(self.take(8)?))),
-            DataType::Text => match self.variable()? {
+            DataType::Text => match self.variable(terminated)? {
                 (_, true) => return Ok(Component::Escaped),
                 (bytes, false) => ValueRef::Text(
                     std::str::from_utf8(bytes).map_err(|_| Error::Corrupt("invalid UTF-8"))?,
                 ),
             },
-            DataType::Blob => match self.variable()? {
+            DataType::Blob => match self.variable(terminated)? {
                 (_, true) => return Ok(Component::Escaped),
                 (bytes, false) => ValueRef::Blob(bytes),
             },
@@ -330,12 +422,20 @@ impl<'k> Iterator for Components<'_, 'k> {
     fn next(&mut self) -> Option<Self::Item> {
         let &position = self.kinds.next()?;
         let kind = self.table.columns()[position].data_type();
-        if !self.tagged {
-            return Some(self.decode(kind));
+        let Some(index) = self.index else {
+            return Some(self.decode(kind, true));
+        };
+        let framing = framing(index, self.table, self.ordinal, self.null);
+        self.ordinal += 1;
+        if !framing.tagged {
+            return Some(self.decode(kind, framing.terminated));
         }
         Some(match self.take(1) {
-            Ok([NULL]) => Ok(Component::Null),
-            Ok([PRESENT]) => self.decode(kind),
+            Ok([NULL]) => {
+                self.null = true;
+                Ok(Component::Null)
+            }
+            Ok([PRESENT]) => self.decode(kind, framing.terminated),
             Ok(_) => Err(Error::Corrupt("invalid index null tag")),
             Err(error) => Err(error),
         })
@@ -399,33 +499,62 @@ pub(crate) fn bounds(
         table.columns()[position].validate_value(value)?;
         Ok(true)
     };
-    let mut base = prefix(index.id).to_vec();
-    for (&position, &value) in columns.iter().zip(equal) {
+    let format = table.key_format();
+    let floor = key::namespace_len(format, index.id.0);
+    let mut base = prefix(format, index.id);
+    for (ordinal, (&position, &value)) in columns.iter().zip(equal).enumerate() {
         if !check(position, value)? {
             return Ok(None);
         }
-        component(&mut base, value)?;
+        component(
+            format,
+            framing(index, table, ordinal, false),
+            &mut base,
+            value,
+        )?;
     }
-    let past = |bytes: Vec<u8>| key::successor(bytes).unwrap_or_else(|| fence(index.id));
+    // The smallest key after every key that starts with `bytes`. An unterminated last
+    // component is not self-delimiting, so its "every extension" is instead every longer
+    // value, and the bound past exactly `bytes` is `bytes` followed by 0x00.
+    let past =
+        |bytes: Vec<u8>| key::successor(bytes, floor).unwrap_or_else(|| fence(format, index.id));
+    let next_after = |mut bytes: Vec<u8>| {
+        bytes.push(0);
+        bytes
+    };
     if !ranged {
-        return Ok(Some((
-            Bound::Included(base.clone()),
-            Bound::Excluded(past(base)),
-        )));
+        let open = equal.len() == columns.len()
+            && !framing(index, table, columns.len() - 1, false).terminated;
+        let end = if open {
+            next_after(base.clone())
+        } else {
+            past(base.clone())
+        };
+        return Ok(Some((Bound::Included(base), Bound::Excluded(end))));
     }
     let next = columns[equal.len()];
+    let next_framing = framing(index, table, equal.len(), false);
+    let past_value = |key: Vec<u8>| {
+        if next_framing.terminated {
+            past(key)
+        } else {
+            next_after(key)
+        }
+    };
     let at = |value: ValueRef<'_>| -> Result<Option<Vec<u8>>> {
         if !check(next, value)? {
             return Ok(None);
         }
         let mut key = base.clone();
-        component(&mut key, value)?;
+        component(format, next_framing, &mut key, value)?;
         Ok(Some(key))
     };
     let lower = match lower {
         Bound::Unbounded => {
             let mut key = base.clone();
-            key.push(PRESENT);
+            if next_framing.tagged {
+                key.push(PRESENT);
+            }
             Bound::Included(key)
         }
         Bound::Included(value) => match at(value)? {
@@ -433,14 +562,14 @@ pub(crate) fn bounds(
             None => return Ok(None),
         },
         Bound::Excluded(value) => match at(value)? {
-            Some(key) => Bound::Included(past(key)),
+            Some(key) => Bound::Included(past_value(key)),
             None => return Ok(None),
         },
     };
     let upper = match upper {
         Bound::Unbounded => Bound::Excluded(past(base)),
         Bound::Included(value) => match at(value)? {
-            Some(key) => Bound::Excluded(past(key)),
+            Some(key) => Bound::Excluded(past_value(key)),
             None => return Ok(None),
         },
         Bound::Excluded(value) => match at(value)? {
@@ -451,5 +580,246 @@ pub(crate) fn bounds(
     Ok(Some((lower, upper)))
 }
 
+/// Fuzzing hooks for format-2 index entries: decode, validate framing, recover the primary
+/// key, and require any accepted entry to re-encode to exactly the same bytes.
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzz {
+    use super::*;
+    use crate::relational::{Column, Value};
+
+    /// The index id every fuzzed entry uses; its namespace is `0x21 02 01 2C`.
+    const INDEX: IndexId = IndexId(300);
+
+    /// Index shapes over [`table`], by column position: every keyable type nullable and
+    /// NOT NULL, and a mixed composite.
+    const SHAPES: [&[usize]; 16] = [
+        &[1],
+        &[2],
+        &[3],
+        &[4],
+        &[5],
+        &[6],
+        &[7],
+        &[8],
+        &[9],
+        &[10],
+        &[11],
+        &[12],
+        &[13],
+        &[14],
+        &[15],
+        &[14, 6, 11, 15],
+    ];
+
+    /// `id INT64` primary key, columns 1..=8 nullable and 9..=16 NOT NULL.
+    pub(crate) fn table() -> TableDefinition {
+        let kinds = [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::UInt64,
+            DataType::Boolean,
+            DataType::Text,
+            DataType::Blob,
+            DataType::Int64,
+        ];
+        let mut columns = vec![Column::new("id", DataType::Int64)];
+        for (n, kind) in kinds.into_iter().enumerate() {
+            columns.push(Column::new(format!("c{n}"), kind).nullable());
+        }
+        for (n, kind) in kinds.into_iter().enumerate() {
+            columns.push(Column::new(format!("n{n}"), kind));
+        }
+        TableDefinition::new(columns, vec![0])
+            .expect("fixture table is valid")
+            .with_key_format(KeyFormat::V2)
+    }
+
+    fn index(selector: u8) -> Index {
+        let shape = SHAPES[usize::from(selector >> 1) % SHAPES.len()];
+        Index {
+            id: INDEX,
+            name: "fuzz".into(),
+            definition: IndexDefinition {
+                columns: shape.to_vec(),
+                unique: selector & 1 != 0,
+            },
+            state: IndexState::Ready,
+            constraint: false,
+        }
+    }
+
+    /// Input: `selector | split | bytes`. The low bit of `selector` makes the index unique
+    /// and the next bits pick its shape. Unless bit 7 is set the namespace is prepended,
+    /// so mutations reach the components. `bytes[..split]` is the key, the rest its value.
+    pub(crate) fn run(data: &[u8]) -> bool {
+        let table = table();
+        let selector = data.first().copied().unwrap_or(0);
+        let split = usize::from(data.get(1).copied().unwrap_or(0));
+        let rest = data.get(2..).unwrap_or(&[]);
+        let (body, value) = rest.split_at(split.min(rest.len()));
+        let mut key = Vec::with_capacity(body.len() + 4);
+        if selector & 0x80 == 0 {
+            key.extend(prefix(KeyFormat::V2, INDEX));
+        }
+        key.extend_from_slice(body);
+        let index = index(selector);
+        varints(rest);
+        decode(&index, &table, &key, value)
+    }
+
+    fn decode(index: &Index, table: &TableDefinition, key: &[u8], value: &[u8]) -> bool {
+        let Ok(parts) =
+            Components::new(index, table, key).and_then(|parts| parts.collect::<Result<Vec<_>>>())
+        else {
+            return false;
+        };
+        let Ok(primary) = super::primary(index, table, key, value) else {
+            return false;
+        };
+        let mut row_key = Components::primary(table, primary);
+        let Some(Ok(Component::Value(ValueRef::Int64(id)))) = row_key.next() else {
+            return false;
+        };
+        if !row_key.rest().is_empty() {
+            return false;
+        }
+        let mut canonical = Vec::new();
+        key::encode_value(KeyFormat::V2, &mut canonical, ValueRef::Int64(id))
+            .expect("int64 encodes");
+        assert_eq!(canonical, primary, "primary key suffix is not canonical");
+        if parts.contains(&Component::Escaped) {
+            // The escaped bytes are only readable from the row; framing was validated.
+            return true;
+        }
+        let lookup = |column: usize| -> Result<ValueRef<'_>> {
+            let ordinal = index
+                .columns()
+                .iter()
+                .position(|&c| c == column)
+                .expect("entry asks only for indexed columns");
+            Ok(match parts[ordinal] {
+                Component::Value(value) => value,
+                _ => ValueRef::Null,
+            })
+        };
+        let (again, stored) =
+            entry(index, table, lookup, primary).expect("an accepted entry re-encodes");
+        assert_eq!(again, key, "index entry key is not canonical for {parts:?}");
+        assert_eq!(
+            stored, value,
+            "index entry value is not canonical for {parts:?}"
+        );
+        true
+    }
+
+    /// Accepted varints re-encode to the bytes they consumed, and byte order of two
+    /// accepted encodings equals value order.
+    fn varints(bytes: &[u8]) {
+        if let Ok((value, rest)) = key::take_uvar(bytes) {
+            let mut again = Vec::new();
+            key::put_uvar(&mut again, value);
+            assert_eq!(
+                again,
+                bytes[..bytes.len() - rest.len()],
+                "uvar is not canonical"
+            );
+            if let Ok((next, _)) = key::take_uvar(rest) {
+                let mut other = Vec::new();
+                key::put_uvar(&mut other, next);
+                assert_eq!(again.cmp(&other), value.cmp(&next), "uvar order");
+            }
+        }
+        if let Ok((value, rest)) = key::take_svar(bytes) {
+            let mut again = Vec::new();
+            key::put_svar(&mut again, value);
+            assert_eq!(
+                again,
+                bytes[..bytes.len() - rest.len()],
+                "svar is not canonical"
+            );
+            if let Ok((next, _)) = key::take_svar(rest) {
+                let mut other = Vec::new();
+                key::put_svar(&mut other, next);
+                assert_eq!(again.cmp(&other), value.cmp(&next), "svar order");
+            }
+        }
+    }
+
+    /// Valid entries for every shape, unique and not, including NULLs, empty and
+    /// zero-containing text and blobs, and integers at encoding-width boundaries.
+    pub(crate) fn seeds() -> Vec<Vec<u8>> {
+        let table = table();
+        let ints = [
+            0i64,
+            -1,
+            1,
+            127,
+            128,
+            -128,
+            -129,
+            255,
+            256,
+            i64::MIN,
+            i64::MAX,
+        ];
+        let texts: [&[u8]; 4] = [b"", b"a", b"ab\0c", b"\xff\0"];
+        let mut seeds = Vec::new();
+        for selector in 0..(SHAPES.len() as u8 * 2) {
+            let index = index(selector);
+            for (n, &int) in ints.iter().enumerate() {
+                let bytes = texts[n % texts.len()];
+                let row: Vec<Value> = table
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(position, column)| {
+                        if position == 0 {
+                            return Value::Int64(int);
+                        }
+                        if column.is_nullable() && n % 3 == 1 {
+                            return Value::Null;
+                        }
+                        match column.data_type() {
+                            DataType::Int8 => Value::Int8(int as i8),
+                            DataType::Int16 => Value::Int16(int as i16),
+                            DataType::Int32 => Value::Int32(int as i32),
+                            DataType::Int64 => Value::Int64(int),
+                            DataType::UInt64 => Value::UInt64(int.cast_unsigned()),
+                            DataType::Boolean => Value::Boolean(int & 1 != 0),
+                            DataType::Text => {
+                                let text: Vec<u8> = bytes.iter().map(|b| b & 0x7f).collect();
+                                Value::Text(String::from_utf8(text).expect("ascii"))
+                            }
+                            DataType::Blob => Value::Blob(bytes.to_vec()),
+                            _ => unreachable!("fixture has no float columns"),
+                        }
+                    })
+                    .collect();
+                let mut primary = Vec::new();
+                key::encode_value(KeyFormat::V2, &mut primary, ValueRef::Int64(int))
+                    .expect("int64 encodes");
+                let (key, value) = entry(&index, &table, |c| Ok(row[c].as_ref()), &primary)
+                    .expect("seed entry encodes");
+                let body = &key[namespace_len()..];
+                let Ok(split) = u8::try_from(body.len()) else {
+                    continue;
+                };
+                let mut seed = vec![selector, split];
+                seed.extend_from_slice(body);
+                seed.extend_from_slice(&value);
+                seeds.push(seed);
+            }
+        }
+        seeds
+    }
+
+    fn namespace_len() -> usize {
+        key::namespace_len(KeyFormat::V2, INDEX.0)
+    }
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v2;

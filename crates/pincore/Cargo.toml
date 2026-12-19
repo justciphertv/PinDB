@@ -9,6 +9,9 @@ repository.workspace = true
 publish = false
 
 [features]
+# Qualification only: databases created without an explicit key format use format 2, so
+# the whole relational and SQL suite runs against compact keys.
+test-key-format-2 = []
 windows-direct-journal = []
 fuzzing = []
 force-portable-crc32c = []

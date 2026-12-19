@@ -716,3 +716,120 @@ fn index_definitions_are_validated() {
     tx.commit().unwrap();
     db.shutdown().unwrap();
 }
+
+/// Both key formats in one build: each persists its format across reopen, enforces
+/// uniqueness, and answers the same scans with the same rows, so format 2 is covered even
+/// where `test-key-format-2` is off and format 1 where it is on.
+#[test]
+fn both_key_formats_persist_and_answer_scans_identically() {
+    let defaulted = files();
+    let db = create(&defaulted, TransactionConfig::default());
+    assert_eq!(db.key_format(), KeyFormat::DEFAULT_NEW);
+    db.shutdown().unwrap();
+
+    let ids = [
+        i64::MIN,
+        -129,
+        -128,
+        -1,
+        0,
+        1,
+        127,
+        128,
+        255,
+        256,
+        65_536,
+        i64::MAX,
+    ];
+    let emails = [
+        Some(""),
+        Some("a"),
+        Some("a\0"),
+        Some("a\0b"),
+        Some("ab"),
+        None,
+    ];
+    let mut answers = Vec::new();
+    for format in [KeyFormat::V1, KeyFormat::V2] {
+        let files = files();
+        let db = RelationalDatabase::create_with_key_format(
+            &files.tree.path,
+            &files.wal.path,
+            4096,
+            files.start,
+            TransactionConfig::default(),
+            format,
+        )
+        .unwrap();
+        assert_eq!(db.key_format(), format);
+        setup(&db);
+        let mut tx = db.begin_write().unwrap();
+        for (name, definition) in [
+            ("by_email", IndexDefinition::new(vec![1]).unique()),
+            ("by_status", IndexDefinition::new(vec![2])),
+            ("by_status_balance", IndexDefinition::new(vec![2, 3])),
+        ] {
+            tx.create_index("public", "accounts", name, definition)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        for (n, &id) in ids.iter().enumerate() {
+            let email = emails[n % emails.len()].map(|e| format!("{e}{}", n / emails.len()));
+            let status = ["", "a", "a\0", "b"][n % 4];
+            insert(&db, &row(id, email.as_deref(), status, id.wrapping_mul(3))).unwrap();
+        }
+        assert!(matches!(
+            insert(&db, &row(7, Some("a\u{0}b0"), "b", 0)),
+            Err(Error::UniqueViolation(name)) if name == "by_email"
+        ));
+        db.shutdown().unwrap();
+
+        let db = open(&files);
+        assert_eq!(db.key_format(), format);
+        assert_eq!(verify(&db).entries, 3 * ids.len() as u64);
+        let text = |s: &str| Value::Text(s.into());
+        let mut answer = Vec::new();
+        for status in ["", "a", "a\0", "b", "c"] {
+            answer.push(scan(
+                &db,
+                "by_status",
+                &[text(status)],
+                Unbounded,
+                Unbounded,
+            ));
+        }
+        answer.push(scan(
+            &db,
+            "by_email",
+            &[],
+            Included(text("a")),
+            Excluded(text("ab")),
+        ));
+        answer.push(scan(
+            &db,
+            "by_email",
+            &[text("a\0b0")],
+            Unbounded,
+            Unbounded,
+        ));
+        answer.push(scan(&db, "by_email", &[], Unbounded, Included(text(""))));
+        answer.push(scan(
+            &db,
+            "by_status_balance",
+            &[text("a")],
+            Excluded(Value::Int64(-3)),
+            Included(Value::Int64(i64::MAX)),
+        ));
+        answer.push(scan(
+            &db,
+            "by_status_balance",
+            &[],
+            Included(text("a")),
+            Unbounded,
+        ));
+        db.shutdown().unwrap();
+        answers.push(answer);
+    }
+    assert!(answers[0].iter().any(|rows| !rows.is_empty()));
+    assert_eq!(answers[0], answers[1], "formats disagree");
+}

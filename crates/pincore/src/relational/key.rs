@@ -4,9 +4,52 @@ use super::{Error, Result, TableDefinition, ValueRef};
 use crate::btree::MAX_KEY_SIZE;
 use std::ops::Bound;
 
-const ROW_TAG: u8 = 0x20;
-/// Table tag plus the big-endian table identifier.
+pub(crate) const ROW_TAG: u8 = 0x20;
+/// Table tag plus the big-endian table identifier, in key format 1.
 pub(crate) const NAMESPACE_LEN: usize = 9;
+
+/// The byte layout of row keys and index entries, fixed for a whole database.
+///
+/// Recorded in the catalog meta record. Format 2 ([`KEY_FORMAT_V2.md`]) uses varint object
+/// ids, drops the NULL tag of NOT NULL index components, encodes 16-, 32- and 64-bit
+/// integers as order-preserving varints and leaves the last text or blob component of a
+/// unique entry unterminated. Byte order equals value order in both formats.
+///
+/// [`KEY_FORMAT_V2.md`]: https://github.com/justciphertv/PinDB/blob/main/docs/KEY_FORMAT_V2.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeyFormat {
+    /// Fixed-width integers and 8-byte object ids. Readable by every build.
+    #[default]
+    V1,
+    /// Compact, schema-aware keys. Builds before this format reject the database.
+    V2,
+}
+
+impl KeyFormat {
+    /// The format `RelationalDatabase::create` records when none is named: format 1, or
+    /// format 2 under the qualification-only `test-key-format-2` feature.
+    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-key-format-2") {
+        Self::V2
+    } else {
+        Self::V1
+    };
+
+    /// The catalog meta version that records this key format.
+    pub fn version(self) -> u16 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+        }
+    }
+
+    pub(crate) fn from_version(version: u16) -> Result<Self> {
+        match version {
+            1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
+            other => Err(Error::UnsupportedFormat(other)),
+        }
+    }
+}
 
 /// A stable catalog object identifier, scoped to one database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -18,33 +61,177 @@ impl TableId {
     }
 }
 
-fn namespace(id: TableId) -> [u8; NAMESPACE_LEN] {
-    let mut bytes = [ROW_TAG; NAMESPACE_LEN];
-    bytes[1..].copy_from_slice(&id.0.to_be_bytes());
-    bytes
+/// Minimal big-endian width of `value` (0 for zero).
+fn width(value: u64) -> usize {
+    8 - (value.leading_zeros() / 8) as usize
 }
 
-pub(crate) fn prefix(id: TableId) -> Vec<u8> {
+/// Appends the order-preserving unsigned varint: a length byte then the minimal
+/// big-endian bytes.
+pub(crate) fn put_uvar(key: &mut Vec<u8>, value: u64) {
+    let n = width(value);
+    key.push(n as u8);
+    key.extend_from_slice(&value.to_be_bytes()[8 - n..]);
+}
+
+/// Appends the order-preserving signed varint: `0x80 + n` then the minimal bytes of a
+/// non-negative value, or `0x80 - n` then the low `n` two's-complement bytes of a negative
+/// value.
+pub(crate) fn put_svar(key: &mut Vec<u8>, value: i64) {
+    if value >= 0 {
+        let n = width(value.cast_unsigned());
+        key.push(0x80 + n as u8);
+        key.extend_from_slice(&value.to_be_bytes()[8 - n..]);
+    } else {
+        // Smallest n whose sign extension reproduces the value.
+        let bits = 64 - (!value).cast_unsigned().leading_zeros() as usize;
+        let n = (bits + 8) / 8;
+        key.push(0x80 - n as u8);
+        key.extend_from_slice(&value.to_be_bytes()[8 - n..]);
+    }
+}
+
+/// Decodes a canonical `put_uvar` encoding, returning the value and the bytes after it.
+pub(crate) fn take_uvar(bytes: &[u8]) -> Result<(u64, &[u8])> {
+    let (&n, rest) = bytes
+        .split_first()
+        .ok_or(Error::Corrupt("truncated varint"))?;
+    let n = usize::from(n);
+    if n > 8 {
+        return Err(Error::Corrupt("invalid varint length"));
+    }
+    let (body, rest) = rest
+        .split_at_checked(n)
+        .ok_or(Error::Corrupt("truncated varint"))?;
+    if body.first() == Some(&0) {
+        return Err(Error::Corrupt("non-canonical varint"));
+    }
+    let mut be = [0; 8];
+    be[8 - n..].copy_from_slice(body);
+    Ok((u64::from_be_bytes(be), rest))
+}
+
+/// Decodes a canonical `put_svar` encoding.
+pub(crate) fn take_svar(bytes: &[u8]) -> Result<(i64, &[u8])> {
+    let (&tag, rest) = bytes
+        .split_first()
+        .ok_or(Error::Corrupt("truncated varint"))?;
+    if !(0x78..=0x88).contains(&tag) {
+        return Err(Error::Corrupt("invalid varint length"));
+    }
+    let negative = tag < 0x80;
+    let n = usize::from(if negative { 0x80 - tag } else { tag - 0x80 });
+    let (body, rest) = rest
+        .split_at_checked(n)
+        .ok_or(Error::Corrupt("truncated varint"))?;
+    let mut be = if negative { [0xff; 8] } else { [0; 8] };
+    be[8 - n..].copy_from_slice(body);
+    let value = i64::from_be_bytes(be);
+    // Canonical: the value needs exactly n bytes and has the sign its tag claims.
+    let mut check = Vec::with_capacity(9);
+    put_svar(&mut check, value);
+    if check[0] != tag {
+        return Err(Error::Corrupt("non-canonical varint"));
+    }
+    Ok((value, rest))
+}
+
+/// Appends the namespace of object `id` under `tag`.
+pub(crate) fn put_namespace(format: KeyFormat, key: &mut Vec<u8>, tag: u8, id: u64) {
+    key.push(tag);
+    match format {
+        KeyFormat::V1 => key.extend(id.to_be_bytes()),
+        KeyFormat::V2 => put_uvar(key, id),
+    }
+}
+
+/// Whether `key` starts with the namespace of object `id` under `tag`, without allocating.
+pub(crate) fn in_namespace(format: KeyFormat, tag: u8, id: u64, key: &[u8]) -> bool {
+    let Some((&first, rest)) = key.split_first() else {
+        return false;
+    };
+    first == tag
+        && match format {
+            KeyFormat::V1 => rest.get(..8) == Some(&id.to_be_bytes()[..]),
+            KeyFormat::V2 => take_uvar(rest).is_ok_and(|(found, _)| found == id),
+        }
+}
+
+/// Length of the namespace of object `id`.
+pub(crate) fn namespace_len(format: KeyFormat, id: u64) -> usize {
+    match format {
+        KeyFormat::V1 => NAMESPACE_LEN,
+        KeyFormat::V2 => 2 + width(id),
+    }
+}
+
+/// Exclusive end of every key in the namespace of `id` under `tag`.
+pub(crate) fn namespace_fence(format: KeyFormat, tag: u8, id: u64) -> Vec<u8> {
+    id.checked_add(1).map_or_else(
+        || vec![tag + 1],
+        |next| {
+            let mut key = Vec::with_capacity(10);
+            put_namespace(format, &mut key, tag, next);
+            key
+        },
+    )
+}
+
+pub(crate) fn prefix(format: KeyFormat, id: TableId) -> Vec<u8> {
     let mut key = Vec::with_capacity(24);
-    key.extend(namespace(id));
+    put_namespace(format, &mut key, ROW_TAG, id.0);
     key
+}
+
+pub(crate) fn prefix_len(format: KeyFormat, id: TableId) -> usize {
+    namespace_len(format, id.0)
 }
 
 fn ordered_i64(value: i64) -> [u8; 8] {
     (value.cast_unsigned() ^ 0x8000_0000_0000_0000).to_be_bytes()
 }
 
-/// Encodes the same key as `encode` for a validated single INT64 column.
-pub(crate) fn single_i64(id: TableId, value: i64) -> [u8; 17] {
-    let mut bytes = [0; 17];
-    bytes[..NAMESPACE_LEN].copy_from_slice(&namespace(id));
-    bytes[9..].copy_from_slice(&ordered_i64(value));
-    bytes
+/// A short key held inline, for single-integer point lookups without allocation.
+pub(crate) struct ShortKey {
+    bytes: [u8; 24],
+    len: usize,
 }
 
-pub(crate) fn fence(id: TableId) -> Vec<u8> {
-    id.0.checked_add(1)
-        .map_or_else(|| vec![ROW_TAG + 1], |next| prefix(TableId(next)))
+impl std::ops::Deref for ShortKey {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// Encodes the same key as `encode` for a validated single INT64 column.
+pub(crate) fn single_i64(format: KeyFormat, id: TableId, value: i64) -> ShortKey {
+    let mut out = ShortKey {
+        bytes: [0; 24],
+        len: 0,
+    };
+    let mut put = |bytes: &[u8]| {
+        out.bytes[out.len..out.len + bytes.len()].copy_from_slice(bytes);
+        out.len += bytes.len();
+    };
+    put(&[ROW_TAG]);
+    match format {
+        KeyFormat::V1 => {
+            put(&id.0.to_be_bytes());
+            put(&ordered_i64(value));
+        }
+        KeyFormat::V2 => {
+            let mut tail = Vec::with_capacity(18);
+            put_uvar(&mut tail, id.0);
+            put_svar(&mut tail, value);
+            put(&tail);
+        }
+    }
+    out
+}
+
+pub(crate) fn fence(format: KeyFormat, id: TableId) -> Vec<u8> {
+    namespace_fence(format, ROW_TAG, id.0)
 }
 
 /// An encoded primary key reusable for lookups against its table descriptor.
@@ -80,7 +267,8 @@ fn encode_prefix<'a>(
     definition: &TableDefinition,
     values: impl IntoIterator<Item = Result<ValueRef<'a>>>,
 ) -> Result<(Vec<u8>, usize)> {
-    let mut key = prefix(id);
+    let format = definition.key_format();
+    let mut key = prefix(format, id);
     let mut values = values.into_iter();
     let mut count = 0;
     for &position in definition.primary_key() {
@@ -89,7 +277,7 @@ fn encode_prefix<'a>(
         };
         let value = value?;
         definition.columns()[position].validate_value(value)?;
-        encode_value(&mut key, value)?;
+        encode_value(format, &mut key, value)?;
         count += 1;
     }
     if values.next().is_some() {
@@ -102,17 +290,41 @@ fn encode_prefix<'a>(
 ///
 /// Fixed-width integers are big-endian with the sign bit flipped; booleans are one byte.
 /// Text and blobs escape each 0x00 byte as 0x00 0xFF and end with 0x00 0x00, so a shorter
-/// value sorts before every extension of it. Fails with `KeyTooLarge` past the key limit.
-pub(crate) fn encode_value(key: &mut Vec<u8>, value: ValueRef<'_>) -> Result<()> {
-    match value {
-        ValueRef::Boolean(n) => key.push(u8::from(n)),
-        ValueRef::Int8(n) => key.push(n.cast_unsigned() ^ 0x80),
-        ValueRef::Int16(n) => key.extend((n.cast_unsigned() ^ 0x8000).to_be_bytes()),
-        ValueRef::Int32(n) => key.extend((n.cast_unsigned() ^ 0x8000_0000).to_be_bytes()),
-        ValueRef::Int64(n) => key.extend(ordered_i64(n)),
-        ValueRef::UInt64(n) => key.extend(n.to_be_bytes()),
-        ValueRef::Text(s) => variable(key, s.as_bytes())?,
-        ValueRef::Blob(bytes) => variable(key, bytes)?,
+/// value sorts before every extension of it. Format 2 encodes 16-, 32- and 64-bit integers
+/// as order-preserving varints. Fails with `KeyTooLarge` past the key limit.
+pub(crate) fn encode_value(
+    format: KeyFormat,
+    key: &mut Vec<u8>,
+    value: ValueRef<'_>,
+) -> Result<()> {
+    encode_value_with(format, key, value, true)
+}
+
+/// As `encode_value`; `terminated: false` omits the 0x00 0x00 end of a text or blob, which
+/// only the last component of a format-2 unique entry may do.
+pub(crate) fn encode_value_with(
+    format: KeyFormat,
+    key: &mut Vec<u8>,
+    value: ValueRef<'_>,
+    terminated: bool,
+) -> Result<()> {
+    match (format, value) {
+        (_, ValueRef::Boolean(n)) => key.push(u8::from(n)),
+        (_, ValueRef::Int8(n)) => key.push(n.cast_unsigned() ^ 0x80),
+        (KeyFormat::V1, ValueRef::Int16(n)) => {
+            key.extend((n.cast_unsigned() ^ 0x8000).to_be_bytes());
+        }
+        (KeyFormat::V1, ValueRef::Int32(n)) => {
+            key.extend((n.cast_unsigned() ^ 0x8000_0000).to_be_bytes());
+        }
+        (KeyFormat::V1, ValueRef::Int64(n)) => key.extend(ordered_i64(n)),
+        (KeyFormat::V1, ValueRef::UInt64(n)) => key.extend(n.to_be_bytes()),
+        (KeyFormat::V2, ValueRef::Int16(n)) => put_svar(key, n.into()),
+        (KeyFormat::V2, ValueRef::Int32(n)) => put_svar(key, n.into()),
+        (KeyFormat::V2, ValueRef::Int64(n)) => put_svar(key, n),
+        (KeyFormat::V2, ValueRef::UInt64(n)) => put_uvar(key, n),
+        (_, ValueRef::Text(s)) => variable(key, s.as_bytes(), terminated)?,
+        (_, ValueRef::Blob(bytes)) => variable(key, bytes, terminated)?,
         _ => return Err(Error::TypeMismatch),
     }
     if key.len() > MAX_KEY_SIZE {
@@ -121,7 +333,7 @@ pub(crate) fn encode_value(key: &mut Vec<u8>, value: ValueRef<'_>) -> Result<()>
     Ok(())
 }
 
-fn variable(key: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+fn variable(key: &mut Vec<u8>, bytes: &[u8], terminated: bool) -> Result<()> {
     if bytes.len() > MAX_KEY_SIZE - key.len() {
         return Err(Error::KeyTooLarge);
     }
@@ -131,7 +343,9 @@ fn variable(key: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
             key.push(0xff);
         }
     }
-    key.extend([0, 0]);
+    if terminated {
+        key.extend([0, 0]);
+    }
     Ok(())
 }
 
@@ -154,11 +368,11 @@ fn encode_bound(
 /// Trailing 0xFF bytes cannot be incremented, so they are stripped first. Stripping never
 /// enters the table namespace: if every component byte is 0xFF, no successor exists below
 /// the table, and `None` is returned so the caller can use `fence`.
-pub(crate) fn successor(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
-    while bytes.len() > NAMESPACE_LEN && bytes.last() == Some(&0xff) {
+pub(crate) fn successor(mut bytes: Vec<u8>, floor: usize) -> Option<Vec<u8>> {
+    while bytes.len() > floor && bytes.last() == Some(&0xff) {
         bytes.pop();
     }
-    if bytes.len() == NAMESPACE_LEN {
+    if bytes.len() <= floor {
         return None;
     }
     *bytes.last_mut()? += 1;
@@ -166,8 +380,8 @@ pub(crate) fn successor(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// Exclusive end of every key that starts with the encoded prefix `bytes`.
-fn past_prefix(id: TableId, bytes: Vec<u8>) -> Vec<u8> {
-    successor(bytes).unwrap_or_else(|| fence(id))
+fn past_prefix(format: KeyFormat, id: TableId, bytes: Vec<u8>) -> Vec<u8> {
+    successor(bytes, prefix_len(format, id)).unwrap_or_else(|| fence(format, id))
 }
 
 /// Converts caller bounds into encoded key bounds for one table.
@@ -182,6 +396,7 @@ pub(crate) fn bounds(
     lower: KeyBound<'_>,
     upper: KeyBound<'_>,
 ) -> Result<(EncodedBound, EncodedBound)> {
+    let format = definition.key_format();
     let lower = match lower {
         Bound::Included(values) if !values.is_empty() => {
             Bound::Included(encode_bound(id, definition, values)?.0)
@@ -189,22 +404,22 @@ pub(crate) fn bounds(
         Bound::Excluded(values) if !values.is_empty() => {
             match encode_bound(id, definition, values)? {
                 (key, true) => Bound::Excluded(key),
-                (key, false) => Bound::Included(past_prefix(id, key)),
+                (key, false) => Bound::Included(past_prefix(format, id, key)),
             }
         }
-        _ => Bound::Included(prefix(id)),
+        _ => Bound::Included(prefix(format, id)),
     };
     let upper = match upper {
         Bound::Included(values) if !values.is_empty() => {
             match encode_bound(id, definition, values)? {
                 (key, true) => Bound::Included(key),
-                (key, false) => Bound::Excluded(past_prefix(id, key)),
+                (key, false) => Bound::Excluded(past_prefix(format, id, key)),
             }
         }
         Bound::Excluded(values) if !values.is_empty() => {
             Bound::Excluded(encode_bound(id, definition, values)?.0)
         }
-        _ => Bound::Excluded(fence(id)),
+        _ => Bound::Excluded(fence(format, id)),
     };
     Ok((lower, upper))
 }

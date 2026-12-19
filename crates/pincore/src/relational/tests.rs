@@ -395,13 +395,13 @@ fn unknown_table_descriptor_format_is_unsupported() {
         layout: RowLayout::new(items_definition()),
     };
     let valid = catalog::encode_table(&table).unwrap();
-    assert!(catalog::decode_table(&valid).is_ok());
+    assert!(catalog::decode_table(&valid, KeyFormat::V1).is_ok());
     for format in [0_u8, 3, 255] {
         let mut bytes = valid.clone();
         bytes[0] = format;
         assert!(
             matches!(
-                catalog::decode_table(&bytes),
+                catalog::decode_table(&bytes, KeyFormat::V1),
                 Err(Error::UnsupportedFormat(found)) if found == u16::from(format)
             ),
             "format {format}"
@@ -710,7 +710,7 @@ fn descriptor_cache_total_is_bounded_and_poisoning_is_a_miss() {
         constraints: Default::default(),
         layout: RowLayout::new(items_definition()),
     });
-    let cache = catalog::DescriptorCache::new();
+    let cache = catalog::DescriptorCache::new(KeyFormat::V1);
     for id in 2..2 + catalog::MAX_CACHED_DESCRIPTORS as u64 {
         cache.insert_for_test(id, &id.to_le_bytes(), Arc::clone(&table));
     }
@@ -981,22 +981,43 @@ fn scan_error(table: &ReadTable<'_>, lower: &[ValueRef<'_>], upper: &[ValueRef<'
 fn successor_handles_trailing_ff_and_the_namespace_floor() {
     let id = TableId(7);
     let with = |tail: &[u8]| {
-        let mut bytes = key::prefix(id);
+        let mut bytes = key::prefix(KeyFormat::V1, id);
         bytes.extend_from_slice(tail);
         bytes
     };
     assert_eq!(
-        key::successor(with(&[0x61, 0x00, 0x00])),
+        key::successor(
+            with(&[0x61, 0x00, 0x00]),
+            crate::relational::key::NAMESPACE_LEN
+        ),
         Some(with(&[0x61, 0x00, 0x01]))
     );
     assert_eq!(
-        key::successor(with(&[0x80, 0xff, 0xff])),
+        key::successor(
+            with(&[0x80, 0xff, 0xff]),
+            crate::relational::key::NAMESPACE_LEN
+        ),
         Some(with(&[0x81]))
     );
-    assert_eq!(key::successor(with(&[0xff, 0xff])), None);
-    assert_eq!(key::successor(with(&[0xff])), None);
-    assert_eq!(key::successor(key::prefix(id)), None);
-    assert_eq!(key::fence(id), key::prefix(TableId(8)));
+    assert_eq!(
+        key::successor(with(&[0xff, 0xff]), crate::relational::key::NAMESPACE_LEN),
+        None
+    );
+    assert_eq!(
+        key::successor(with(&[0xff]), crate::relational::key::NAMESPACE_LEN),
+        None
+    );
+    assert_eq!(
+        key::successor(
+            key::prefix(KeyFormat::V1, id),
+            crate::relational::key::NAMESPACE_LEN
+        ),
+        None
+    );
+    assert_eq!(
+        key::fence(KeyFormat::V1, id),
+        key::prefix(KeyFormat::V1, TableId(8))
+    );
 }
 
 #[test]

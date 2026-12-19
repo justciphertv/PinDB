@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use super::{Error, Result};
+use super::{Error, KeyFormat, Result};
 
 pub(crate) const MAX_COLUMNS: usize = 32;
 
@@ -275,10 +275,20 @@ impl Column {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TableDefinition {
     pub(crate) columns: Vec<Column>,
     pub(crate) primary: Vec<usize>,
+    /// The owning database's key format. Set by the catalog when the definition is stored
+    /// or loaded; a caller-built definition starts at format 1. Not part of the schema, so
+    /// equality ignores it.
+    pub(crate) key_format: KeyFormat,
+}
+
+impl PartialEq for TableDefinition {
+    fn eq(&self, other: &Self) -> bool {
+        self.columns == other.columns && self.primary == other.primary
+    }
 }
 
 impl TableDefinition {
@@ -316,7 +326,19 @@ impl TableDefinition {
                 ));
             }
         }
-        Ok(Self { columns, primary })
+        Ok(Self {
+            columns,
+            primary,
+            key_format: KeyFormat::V1,
+        })
+    }
+    /// The key format of the database this definition was loaded from.
+    pub fn key_format(&self) -> KeyFormat {
+        self.key_format
+    }
+    pub(crate) fn with_key_format(mut self, format: KeyFormat) -> Self {
+        self.key_format = format;
+        self
     }
     pub fn columns(&self) -> &[Column] {
         &self.columns

@@ -416,14 +416,18 @@ fn damaged_catalog_records_are_reported_on_open() {
     db.shutdown().unwrap();
     let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
     let mut tx = raw.begin_write().unwrap();
-    let mut marker = catalog::meta(start.identity.database_id, 5);
-    marker[4] = 2;
+    let mut marker = catalog::meta(
+        crate::relational::KeyFormat::V1,
+        start.identity.database_id,
+        5,
+    );
+    marker[4] = 3;
     tx.put_reserved(catalog::META, &marker).unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
     assert!(matches!(
         RelationalDatabase::open(&tree.path, &wal.path, 256, start, config),
-        Err(Error::UnsupportedFormat(2))
+        Err(Error::UnsupportedFormat(3))
     ));
 }
 
@@ -478,8 +482,14 @@ fn composite_keys_preserve_tuple_order_and_namespace_boundaries() {
             keys[0].as_bytes().cmp(keys[1].as_bytes())
         );
     }
-    assert!(keys.last().unwrap().as_bytes() < key::fence(TableId(2)).as_slice());
-    assert_eq!(key::fence(TableId(2)), key::prefix(TableId(3)));
+    assert!(
+        keys.last().unwrap().as_bytes()
+            < key::fence(crate::relational::KeyFormat::V1, TableId(2)).as_slice()
+    );
+    assert_eq!(
+        key::fence(crate::relational::KeyFormat::V1, TableId(2)),
+        key::prefix(crate::relational::KeyFormat::V1, TableId(3))
+    );
 }
 
 #[test]
@@ -565,7 +575,7 @@ fn inline_i64_lookup_matches_prepared_keys_at_signed_boundaries() {
         let prepared = table.prepare_key(&typed).unwrap();
         assert_eq!(
             prepared.as_bytes(),
-            key::single_i64(table.definition().id(), id)
+            &*key::single_i64(table.definition().key_format(), table.definition().id(), id)
         );
         let first = table
             .with_row(&typed, |row| row.get(1).map(ValueRef::to_owned))
@@ -966,8 +976,11 @@ fn catalog_identity_disagreeing_with_the_wal_reports_corrupt_identity() {
     // Storage binds to `start`, so only the catalog marker carries the foreign identity.
     let raw = Database::open(&tree.path, &wal.path, 256, start, config).unwrap();
     let mut tx = raw.begin_write().unwrap();
-    tx.put_reserved(catalog::META, &catalog::meta([18; 16], 5))
-        .unwrap();
+    tx.put_reserved(
+        catalog::META,
+        &catalog::meta(crate::relational::KeyFormat::V1, [18; 16], 5),
+    )
+    .unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
     assert!(matches!(

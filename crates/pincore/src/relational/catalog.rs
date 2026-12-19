@@ -11,7 +11,8 @@ use super::constraint::{ForeignKey, Reference, ReferentialAction};
 use super::index::{self, ENCODING, INDEX_TAG, Index, IndexDefinition, IndexId, IndexState};
 use super::types::{MAX_COLUMNS, decode_value, identifier};
 use super::{
-    Column, DataType, Error, Result, RowLayout, TableDefinition, TableId, Value, ValueRef,
+    Column, DataType, Error, KeyFormat, Result, RowLayout, TableDefinition, TableId, Value,
+    ValueRef,
 };
 use crate::btree::MAX_VALUE_SIZE;
 use crate::database::{ReadTransaction, WriteTransaction};
@@ -42,7 +43,6 @@ pub(crate) const PUBLIC: &str = "public";
 pub(crate) fn is_reserved_key(key: &[u8]) -> bool {
     matches!(key.first(), Some(&tag) if tag <= LAST_CATALOG_TAG || tag == ROW_TAG || tag == INDEX_TAG)
 }
-const FORMAT: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaId(pub(crate) u64);
@@ -117,28 +117,56 @@ impl Table {
             .iter()
             .find(|fk| fk.name == name)
     }
+    pub(crate) fn key_format(&self) -> KeyFormat {
+        self.layout.definition().key_format()
+    }
+
+    /// The namespace every row key of this table starts with.
+    pub(crate) fn row_prefix(&self) -> Vec<u8> {
+        super::key::prefix(self.key_format(), self.id)
+    }
+
+    pub(crate) fn row_prefix_len(&self) -> usize {
+        super::key::prefix_len(self.key_format(), self.id)
+    }
+
+    /// Exclusive end of this table's row keys.
+    pub(crate) fn row_fence(&self) -> Vec<u8> {
+        super::key::fence(self.key_format(), self.id)
+    }
+
     /// Foreign keys, of any table, that reference this table.
     pub fn referenced_by(&self) -> &[Reference] {
         &self.constraints.referenced_by
     }
 }
 
-pub(crate) fn meta(identity: [u8; 16], next: u64) -> Vec<u8> {
+/// The catalog meta record. Its version is the database's key format: format-1 builds
+/// reject version 2 with `UnsupportedFormat(2)` before reading any row or index entry.
+pub(crate) fn meta(format: KeyFormat, identity: [u8; 16], next: u64) -> Vec<u8> {
     let mut bytes = b"PNRC".to_vec();
-    bytes.extend(FORMAT.to_le_bytes());
+    bytes.extend(format.version().to_le_bytes());
     bytes.extend(identity);
     bytes.extend(next.to_le_bytes());
     bytes
 }
 
-pub(crate) fn next_id(bytes: &[u8], identity: [u8; 16]) -> Result<u64> {
+/// The key format a catalog meta record declares.
+pub(crate) fn meta_key_format(bytes: &[u8]) -> Result<KeyFormat> {
     let mut input = Input(bytes);
     if input.take(4)? != b"PNRC" {
         return Err(Error::Corrupt("catalog magic"));
     }
-    let version = input.u16()?;
-    if version != FORMAT {
-        return Err(Error::UnsupportedFormat(version));
+    KeyFormat::from_version(input.u16()?)
+}
+
+pub(crate) fn next_id(bytes: &[u8], identity: [u8; 16], format: KeyFormat) -> Result<u64> {
+    let mut input = Input(bytes);
+    if input.take(4)? != b"PNRC" {
+        return Err(Error::Corrupt("catalog magic"));
+    }
+    if KeyFormat::from_version(input.u16()?)? != format {
+        return Err(Error::Corrupt("catalog key format changed"));
     }
     if input.take(16)? != identity {
         return Err(Error::Corrupt("catalog database identity"));
@@ -216,6 +244,8 @@ type NameHints = HashMap<String, HashMap<String, (SchemaId, TableId)>>;
 
 #[derive(Default)]
 pub(crate) struct DescriptorCache {
+    /// Key format of the owning database; every descriptor decoded here carries it.
+    key_format: KeyFormat,
     entries: RwLock<HashMap<u64, Vec<Entry>>>,
     names: RwLock<NameHints>,
 }
@@ -231,8 +261,15 @@ enum Probe {
 }
 
 impl DescriptorCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new(key_format: KeyFormat) -> Self {
+        Self {
+            key_format,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn key_format(&self) -> KeyFormat {
+        self.key_format
     }
 
     /// A poisoned lock is treated as a miss.
@@ -390,7 +427,7 @@ pub(crate) fn table_by_id<S: CatalogSnapshot>(
     let table = match probe {
         Probe::Hit(table) => table,
         Probe::Miss(bytes) => {
-            let table = Arc::new(decode_table(&bytes)?);
+            let table = Arc::new(decode_table(&bytes, cache.key_format())?);
             cache.insert(id.0, &bytes, &table);
             table
         }
@@ -443,7 +480,10 @@ fn table_resolved<S: CatalogSnapshot>(
         .ok_or(Error::Corrupt("missing table definition"))?;
     let (table, fresh) = match probe {
         Probe::Hit(table) => (table, None),
-        Probe::Miss(bytes) => (Arc::new(decode_table(&bytes)?), Some(bytes)),
+        Probe::Miss(bytes) => (
+            Arc::new(decode_table(&bytes, cache.key_format())?),
+            Some(bytes),
+        ),
     };
     if table.id != id || table.schema != schema || table.name != name {
         return Err(Error::Corrupt("table name mapping"));
@@ -725,7 +765,7 @@ fn write_name(out: &mut Vec<u8>, name: &str) {
     out.extend(name.as_bytes());
 }
 
-pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
+pub(crate) fn decode_table(bytes: &[u8], key_format: KeyFormat) -> Result<Table> {
     if bytes.len() > MAX_VALUE_SIZE {
         return Err(Error::Corrupt("table definition size"));
     }
@@ -825,7 +865,7 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
         id,
         schema,
         name,
-        layout: RowLayout::with_versions(definition, versions),
+        layout: RowLayout::with_versions(definition.with_key_format(key_format), versions),
         indexes,
         constraints,
     })

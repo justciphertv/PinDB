@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-use super::key::NAMESPACE_LEN;
+use super::key::{self, KeyFormat, NAMESPACE_LEN};
 use super::{
     Column, Error, Result, TableDefinition, Value, ValueRef,
     types::{DataType, decode_value},
@@ -24,7 +24,10 @@ struct Slot {
 /// A primary-key component at a static offset in the encoded key.
 #[derive(Clone, Copy, Debug)]
 struct KeyField {
+    /// Byte offset in a format-1 key.
     offset: usize,
+    /// Component position in the primary key, for format 2, whose widths vary.
+    ordinal: usize,
     kind: DataType,
 }
 
@@ -38,8 +41,10 @@ pub struct RowLayout {
     packed: Vec<Slot>,
     /// Per column, the key field that replaces it in format 2.
     elided: Vec<Option<KeyField>>,
-    /// Minimum key length a format 2 row requires.
+    /// Minimum key length a format 2 row requires (key format 1).
     key_len: usize,
+    /// Whether writers omit at least one primary-key column from the row.
+    elides: bool,
 }
 
 /// Width of a primary-key component with a static key offset.
@@ -96,16 +101,23 @@ impl RowLayout {
         // Only a leading run of fixed-width key components has a static key offset.
         let mut elided = vec![None; columns.len()];
         let mut key_len = NAMESPACE_LEN;
-        for &position in definition.primary_key() {
+        let mut elides = false;
+        for (ordinal, &position) in definition.primary_key().iter().enumerate() {
             let kind = columns[position].data_type();
             let Some(width) = key_width(kind) else {
                 break;
             };
             elided[position] = Some(KeyField {
                 offset: key_len,
+                ordinal,
                 kind,
             });
             key_len += width;
+            elides = true;
+        }
+        if definition.key_format() == KeyFormat::V2 {
+            // Widths vary; components are found by walking the key.
+            key_len = 0;
         }
         let skipped: Vec<bool> = elided.iter().map(Option::is_some).collect();
         let slots = build_slots(columns, &vec![false; columns.len()]);
@@ -117,6 +129,7 @@ impl RowLayout {
             packed,
             elided,
             key_len,
+            elides,
         }
     }
 
@@ -132,7 +145,7 @@ impl RowLayout {
 
     /// Whether writers omit at least one primary-key column from the row.
     fn elides(&self) -> bool {
-        self.key_len > NAMESPACE_LEN
+        self.elides
     }
 
     pub fn encode(&self, values: &[ValueRef<'_>]) -> Result<Vec<u8>> {
@@ -303,6 +316,53 @@ fn be<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
         .map_err(|_| Error::Corrupt("invalid key width"))
 }
 
+/// Decodes one leading fixed-type primary-key component of a format-2 row key.
+fn take_component(kind: DataType, bytes: &[u8]) -> Result<(ValueRef<'static>, &[u8])> {
+    let narrow = |_| Error::Corrupt("key integer out of range");
+    Ok(match kind {
+        DataType::Boolean => match bytes.split_first() {
+            Some((0, rest)) => (ValueRef::Boolean(false), rest),
+            Some((1, rest)) => (ValueRef::Boolean(true), rest),
+            _ => return Err(Error::Corrupt("invalid key boolean")),
+        },
+        DataType::Int8 => match bytes.split_first() {
+            Some((&byte, rest)) => (ValueRef::Int8((byte ^ 0x80).cast_signed()), rest),
+            None => return Err(Error::Corrupt("short row key")),
+        },
+        DataType::Int16 => {
+            let (value, rest) = key::take_svar(bytes)?;
+            (ValueRef::Int16(i16::try_from(value).map_err(narrow)?), rest)
+        }
+        DataType::Int32 => {
+            let (value, rest) = key::take_svar(bytes)?;
+            (ValueRef::Int32(i32::try_from(value).map_err(narrow)?), rest)
+        }
+        DataType::Int64 => {
+            let (value, rest) = key::take_svar(bytes)?;
+            (ValueRef::Int64(value), rest)
+        }
+        DataType::UInt64 => {
+            let (value, rest) = key::take_uvar(bytes)?;
+            (ValueRef::UInt64(value), rest)
+        }
+        _ => return Err(Error::Corrupt("invalid key column")),
+    })
+}
+
+/// Rebuilds an elided column from a format-2 key by walking the leading components.
+fn key_value_v2<'a>(layout: &RowLayout, field: KeyField, key: &[u8]) -> Result<ValueRef<'a>> {
+    let rest = match key.split_first() {
+        Some((&key::ROW_TAG, rest)) => key::take_uvar(rest)?.1,
+        _ => return Err(Error::Corrupt("row key namespace")),
+    };
+    let columns = layout.definition.columns();
+    let mut rest = rest;
+    for &position in &layout.definition.primary_key()[..field.ordinal] {
+        rest = take_component(columns[position].data_type(), rest)?.1;
+    }
+    Ok(take_component(field.kind, rest)?.0)
+}
+
 /// Inverts the primary-key encoding in `key.rs` for one elided component.
 fn key_value<'a>(field: KeyField, key: &[u8]) -> Result<ValueRef<'a>> {
     let width = key_width(field.kind).ok_or(Error::Corrupt("invalid key column"))?;
@@ -361,7 +421,10 @@ impl<'a> RowRef<'a> {
         if self.packed
             && let Some(field) = self.layout.elided[index]
         {
-            return key_value(field, self.key);
+            return match self.layout.definition.key_format() {
+                KeyFormat::V1 => key_value(field, self.key),
+                KeyFormat::V2 => key_value_v2(self.layout, field, self.key),
+            };
         }
         let slot = &self.slots[index];
         let bytes = if slot.variable {
@@ -390,7 +453,7 @@ impl<'a> RowRef<'a> {
 #[cfg(feature = "fuzzing")]
 impl super::Table {
     pub(crate) fn fuzz_decode(bytes: &[u8]) -> Result<Self> {
-        super::catalog::decode_table(bytes)
+        super::catalog::decode_table(bytes, KeyFormat::V1)
     }
 
     pub(crate) fn fuzz_encode(&self) -> Result<Vec<u8>> {
@@ -398,11 +461,11 @@ impl super::Table {
     }
 
     pub(crate) fn fuzz_meta(identity: [u8; 16], next: u64) -> Vec<u8> {
-        super::catalog::meta(identity, next)
+        super::catalog::meta(KeyFormat::V1, identity, next)
     }
 
     pub(crate) fn fuzz_next_id(bytes: &[u8], identity: [u8; 16]) -> Result<u64> {
-        super::catalog::next_id(bytes, identity)
+        super::catalog::next_id(bytes, identity, KeyFormat::V1)
     }
 
     pub(crate) fn fuzz_name(bytes: &[u8]) -> Result<&str> {
