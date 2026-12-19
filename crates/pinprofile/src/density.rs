@@ -58,7 +58,7 @@ fn int_len(format: KeyFormat, bytes: &[u8]) -> BenchResult<usize> {
         KeyFormat::V1 => 8,
         _ => {
             let tag = *bytes.first().ok_or("short key")?;
-            1 + usize::from(if tag >= 0x80 { tag - 0x80 } else { 0x80 - tag })
+            1 + usize::from(tag.abs_diff(0x80))
         }
     })
 }
