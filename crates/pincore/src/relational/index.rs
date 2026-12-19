@@ -276,10 +276,10 @@ pub struct Components<'a, 'k> {
 impl<'a, 'k> Components<'a, 'k> {
     pub(crate) fn new(index: &'a Index, table: &'a TableDefinition, key: &'k [u8]) -> Result<Self> {
         let format = table.key_format();
-        let len = key::namespace_len(format, index.id.0);
-        if key.get(..len) != Some(&prefix(format, index.id)[..]) {
+        if !key::in_namespace(format, INDEX_TAG, index.id.0, key) {
             return Err(Error::Corrupt("index entry namespace"));
         }
+        let len = key::namespace_len(format, index.id.0);
         Ok(Self {
             kinds: index.columns().iter(),
             table,

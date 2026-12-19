@@ -78,16 +78,21 @@ pub(crate) fn put_uvar(key: &mut Vec<u8>, value: u64) {
 /// non-negative value, or `0x80 - n` then the low `n` two's-complement bytes of a negative
 /// value.
 pub(crate) fn put_svar(key: &mut Vec<u8>, value: i64) {
+    let tag = svar_tag(value);
+    let n = usize::from(tag.abs_diff(0x80));
+    key.push(tag);
+    key.extend_from_slice(&value.to_be_bytes()[8 - n..]);
+}
+
+/// The length byte of `put_svar(value)`: `0x80 + n` for a non-negative value of `n` minimal
+/// bytes, `0x80 - n` for a negative value whose low `n` bytes sign-extend to it.
+fn svar_tag(value: i64) -> u8 {
     if value >= 0 {
-        let n = width(value.cast_unsigned());
-        key.push(0x80 + n as u8);
-        key.extend_from_slice(&value.to_be_bytes()[8 - n..]);
+        0x80 + width(value.cast_unsigned()) as u8
     } else {
         // Smallest n whose sign extension reproduces the value.
         let bits = 64 - (!value).cast_unsigned().leading_zeros() as usize;
-        let n = (bits + 8) / 8;
-        key.push(0x80 - n as u8);
-        key.extend_from_slice(&value.to_be_bytes()[8 - n..]);
+        0x80 - ((bits + 8) / 8) as u8
     }
 }
 
@@ -128,9 +133,7 @@ pub(crate) fn take_svar(bytes: &[u8]) -> Result<(i64, &[u8])> {
     be[8 - n..].copy_from_slice(body);
     let value = i64::from_be_bytes(be);
     // Canonical: the value needs exactly n bytes and has the sign its tag claims.
-    let mut check = Vec::with_capacity(9);
-    put_svar(&mut check, value);
-    if check[0] != tag {
+    if svar_tag(value) != tag {
         return Err(Error::Corrupt("non-canonical varint"));
     }
     Ok((value, rest))
