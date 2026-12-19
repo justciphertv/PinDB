@@ -13,6 +13,7 @@ mod constraint;
 mod database;
 pub(crate) mod index;
 mod key;
+pub mod migrate;
 mod row;
 mod types;
 mod write;
@@ -65,6 +66,8 @@ pub enum Error {
     ForeignKeyViolation(String),
     /// Integer division or remainder by zero while evaluating a CHECK constraint.
     DivisionByZero,
+    /// A key-format migration could not start, or its copy differs from the source.
+    Migration(&'static str),
 }
 
 impl From<DatabaseError> for Error {
@@ -90,6 +93,7 @@ impl fmt::Display for Error {
             Self::UnsupportedFormat(version) => {
                 write!(f, "unsupported relational format {version}")
             }
+            Self::Migration(reason) => write!(f, "key-format migration failed: {reason}"),
             other => f.write_str(match other {
                 Self::TypeMismatch => "value has the wrong type",
                 Self::NullRequired => "column requires a non-null value",
