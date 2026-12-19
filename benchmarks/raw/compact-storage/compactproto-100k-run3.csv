@@ -1,0 +1,588 @@
+section,name,metric,value
+fixture,rows_per_table,rows,100000
+fixture,tree,leaf_pages,2976
+fixture,tree,interior_pages,15
+fixture,tree,records,500009
+rowsize,row2,bytes_total,12600000
+rowsize,row2,bytes_per_row,63.000
+rowsize,row3,bytes_total,9581440
+rowsize,row3,bytes_per_row,47.907
+rowsize,row3_offsets,bytes_total,10181440
+rowsize,row3_offsets,bytes_per_row,50.907
+verify,row3,rows_round_tripped_to_row2_bytes,400000
+fill,catalog,records,9
+fill,catalog,actual_leaf_pages,1
+fill,catalog,model_leaf_pages,1
+fill,catalog,calibrated_limit_bytes,4064
+fill,catalog,measured_leaf_fill,0.0579
+fill,items rows,records,100000
+fill,items rows,actual_leaf_pages,1034
+fill,items rows,model_leaf_pages,1028
+fill,items rows,calibrated_limit_bytes,7350
+fill,items rows,measured_leaf_fill,0.8965
+fill,plain rows,records,100000
+fill,plain rows,actual_leaf_pages,1035
+fill,plain rows,model_leaf_pages,1035
+fill,plain rows,calibrated_limit_bytes,7296
+fill,plain rows,measured_leaf_fill,0.8956
+fill,by_email,records,100000
+fill,by_email,actual_leaf_pages,389
+fill,by_email,model_leaf_pages,388
+fill,by_email,calibrated_limit_bytes,7308
+fill,by_email,measured_leaf_fill,0.8964
+fill,by_grp_score,records,100000
+fill,by_grp_score,actual_leaf_pages,283
+fill,by_grp_score,model_leaf_pages,283
+fill,by_grp_score,calibrated_limit_bytes,6599
+fill,by_grp_score,measured_leaf_fill,0.8105
+fill,by_score,records,100000
+fill,by_score,actual_leaf_pages,234
+fill,by_score,model_leaf_pages,234
+fill,by_score,calibrated_limit_bytes,6708
+fill,by_score,measured_leaf_fill,0.8246
+model,current,model_interior_pages,15
+model,current,actual_interior_pages,15
+model,current,model_file_bytes,24453120
+model,current,actual_file_bytes,24510464
+size,current,calibrated_leaf_pages,2969
+size,current,calibrated_interior_pages,15
+size,current,calibrated_file_bytes,24453120
+size,current,calibrated_vs_sqlite,1.4337
+size,current,record_and_directory_bytes,21335808
+size,current,record_and_directory_bytes_per_row,106.679
+size,current,fill90_leaf_pages,2930
+size,current,fill90_interior_pages,14
+size,current,fill90_file_bytes,24125440
+size,current,fill90_vs_sqlite,1.4145
+size,current,fill100_leaf_pages,2639
+size,current,fill100_interior_pages,11
+size,current,fill100_file_bytes,21716992
+size,current,fill100_vs_sqlite,1.2733
+size,R3,calibrated_leaf_pages,2563
+size,R3,calibrated_interior_pages,14
+size,R3,calibrated_file_bytes,21118976
+size,R3,calibrated_vs_sqlite,1.2382
+size,R3,record_and_directory_bytes,18317248
+size,R3,record_and_directory_bytes_per_row,91.586
+size,R3,fill90_leaf_pages,2510
+size,R3,fill90_interior_pages,12
+size,R3,fill90_file_bytes,20668416
+size,R3,fill90_vs_sqlite,1.2118
+size,R3,fill100_leaf_pages,2265
+size,R3,fill100_interior_pages,10
+size,R3,fill100_file_bytes,18644992
+size,R3,fill100_vs_sqlite,1.0932
+size,R3o,calibrated_leaf_pages,2645
+size,R3o,calibrated_interior_pages,14
+size,R3o,calibrated_file_bytes,21790720
+size,R3o,calibrated_vs_sqlite,1.2776
+size,R3o,record_and_directory_bytes,18917248
+size,R3o,record_and_directory_bytes_per_row,94.586
+size,R3o,fill90_leaf_pages,2596
+size,R3o,fill90_interior_pages,13
+size,R3o,fill90_file_bytes,21381120
+size,R3o,fill90_vs_sqlite,1.2536
+size,R3o,fill100_leaf_pages,2335
+size,R3o,fill100_interior_pages,10
+size,R3o,fill100_file_bytes,19218432
+size,R3o,fill100_vs_sqlite,1.1268
+size,F2+S2,calibrated_leaf_pages,2808
+size,F2+S2,calibrated_interior_pages,13
+size,F2+S2,calibrated_file_bytes,23117824
+size,F2+S2,calibrated_vs_sqlite,1.3554
+size,F2+S2,record_and_directory_bytes,20135791
+size,F2+S2,record_and_directory_bytes_per_row,100.679
+size,F2+S2,fill90_leaf_pages,2767
+size,F2+S2,fill90_interior_pages,12
+size,F2+S2,fill90_file_bytes,22773760
+size,F2+S2,fill90_vs_sqlite,1.3353
+size,F2+S2,fill100_leaf_pages,2490
+size,F2+S2,fill100_interior_pages,10
+size,F2+S2,fill100_file_bytes,20488192
+size,F2+S2,fill100_vs_sqlite,1.2012
+size,F2d+S2,calibrated_leaf_pages,2762
+size,F2d+S2,calibrated_interior_pages,13
+size,F2d+S2,calibrated_file_bytes,22740992
+size,F2d+S2,calibrated_vs_sqlite,1.3333
+size,F2d+S2,record_and_directory_bytes,19835791
+size,F2d+S2,record_and_directory_bytes_per_row,99.179
+size,F2d+S2,fill90_leaf_pages,2726
+size,F2d+S2,fill90_interior_pages,12
+size,F2d+S2,fill90_file_bytes,22437888
+size,F2d+S2,fill90_vs_sqlite,1.3156
+size,F2d+S2,fill100_leaf_pages,2456
+size,F2d+S2,fill100_interior_pages,10
+size,F2d+S2,fill100_file_bytes,20209664
+size,F2d+S2,fill100_vs_sqlite,1.1849
+size,P16,calibrated_leaf_pages,2295
+size,P16,calibrated_interior_pages,11
+size,P16,calibrated_file_bytes,18898944
+size,P16,calibrated_vs_sqlite,1.1081
+size,P16,record_and_directory_bytes,16531234
+size,P16,record_and_directory_bytes_per_row,82.656
+size,P16,fill90_leaf_pages,2270
+size,P16,fill90_interior_pages,10
+size,P16,fill90_file_bytes,18685952
+size,P16,fill90_vs_sqlite,1.0956
+size,P16,fill100_leaf_pages,2044
+size,P16,fill100_interior_pages,8
+size,P16,fill100_file_bytes,16818176
+size,P16,fill100_vs_sqlite,0.9861
+size,R3+F2,calibrated_leaf_pages,2392
+size,R3+F2,calibrated_interior_pages,12
+size,R3+F2,calibrated_file_bytes,19701760
+size,R3+F2,calibrated_vs_sqlite,1.1551
+size,R3+F2,record_and_directory_bytes,17117231
+size,R3+F2,record_and_directory_bytes_per_row,85.586
+size,R3+F2,fill90_leaf_pages,2347
+size,R3+F2,fill90_interior_pages,10
+size,R3+F2,fill90_file_bytes,19316736
+size,R3+F2,fill90_vs_sqlite,1.1326
+size,R3+F2,fill100_leaf_pages,2116
+size,R3+F2,fill100_interior_pages,9
+size,R3+F2,fill100_file_bytes,17416192
+size,R3+F2,fill100_vs_sqlite,1.0211
+size,R3+F2d,calibrated_leaf_pages,2347
+size,R3+F2d,calibrated_interior_pages,12
+size,R3+F2d,calibrated_file_bytes,19333120
+size,R3+F2d,calibrated_vs_sqlite,1.1335
+size,R3+F2d,record_and_directory_bytes,16817231
+size,R3+F2d,record_and_directory_bytes_per_row,84.086
+size,R3+F2d,fill90_leaf_pages,2310
+size,R3+F2d,fill90_interior_pages,10
+size,R3+F2d,fill90_file_bytes,19013632
+size,R3+F2d,fill90_vs_sqlite,1.1148
+size,R3+F2d,fill100_leaf_pages,2080
+size,R3+F2d,fill100_interior_pages,9
+size,R3+F2d,fill100_file_bytes,17121280
+size,R3+F2d,fill100_vs_sqlite,1.0038
+size,R3+P8,calibrated_leaf_pages,1924
+size,R3+P8,calibrated_interior_pages,10
+size,R3+P8,calibrated_file_bytes,15851520
+size,R3+P8,calibrated_vs_sqlite,0.9294
+size,R3+P8,record_and_directory_bytes,13817296
+size,R3+P8,record_and_directory_bytes_per_row,69.086
+size,R3+P8,fill90_leaf_pages,1901
+size,R3+P8,fill90_interior_pages,9
+size,R3+P8,fill90_file_bytes,15654912
+size,R3+P8,fill90_vs_sqlite,0.9179
+size,R3+P8,fill100_leaf_pages,1709
+size,R3+P8,fill100_interior_pages,7
+size,R3+P8,fill100_file_bytes,14065664
+size,R3+P8,fill100_vs_sqlite,0.8247
+size,R3+P16,calibrated_leaf_pages,1876
+size,R3+P16,calibrated_interior_pages,9
+size,R3+P16,calibrated_file_bytes,15450112
+size,R3+P16,calibrated_vs_sqlite,0.9059
+size,R3+P16,record_and_directory_bytes,13512674
+size,R3+P16,record_and_directory_bytes_per_row,67.563
+size,R3+P16,fill90_leaf_pages,1858
+size,R3+P16,fill90_interior_pages,8
+size,R3+P16,fill90_file_bytes,15294464
+size,R3+P16,fill90_vs_sqlite,0.8967
+size,R3+P16,fill100_leaf_pages,1672
+size,R3+P16,fill100_interior_pages,7
+size,R3+P16,fill100_file_bytes,13762560
+size,R3+P16,fill100_vs_sqlite,0.8069
+size,R3+P32,calibrated_leaf_pages,1859
+size,R3+P32,calibrated_interior_pages,9
+size,R3+P32,calibrated_file_bytes,15310848
+size,R3+P32,calibrated_vs_sqlite,0.8977
+size,R3+P32,record_and_directory_bytes,13366626
+size,R3+P32,record_and_directory_bytes_per_row,66.833
+size,R3+P32,fill90_leaf_pages,1834
+size,R3+P32,fill90_interior_pages,8
+size,R3+P32,fill90_file_bytes,15097856
+size,R3+P32,fill90_vs_sqlite,0.8852
+size,R3+P32,fill100_leaf_pages,1655
+size,R3+P32,fill100_interior_pages,7
+size,R3+P32,fill100_file_bytes,13623296
+size,R3+P32,fill100_vs_sqlite,0.7988
+size,R3+P16d,calibrated_leaf_pages,1840
+size,R3+P16d,calibrated_interior_pages,9
+size,R3+P16d,calibrated_file_bytes,15155200
+size,R3+P16d,calibrated_vs_sqlite,0.8886
+size,R3+P16d,record_and_directory_bytes,13212674
+size,R3+P16d,record_and_directory_bytes_per_row,66.063
+size,R3+P16d,fill90_leaf_pages,1815
+size,R3+P16d,fill90_interior_pages,8
+size,R3+P16d,fill90_file_bytes,14942208
+size,R3+P16d,fill90_vs_sqlite,0.8761
+size,R3+P16d,fill100_leaf_pages,1634
+size,R3+P16d,fill100_interior_pages,7
+size,R3+P16d,fill100_file_bytes,13451264
+size,R3+P16d,fill100_vs_sqlite,0.7887
+size,R3o+P16,calibrated_leaf_pages,1962
+size,R3o+P16,calibrated_interior_pages,10
+size,R3o+P16,calibrated_file_bytes,16162816
+size,R3o+P16,calibrated_vs_sqlite,0.9476
+size,R3o+P16,record_and_directory_bytes,14112674
+size,R3o+P16,record_and_directory_bytes_per_row,70.563
+size,R3o+P16,fill90_leaf_pages,1946
+size,R3o+P16,fill90_interior_pages,9
+size,R3o+P16,fill90_file_bytes,16023552
+size,R3o+P16,fill90_vs_sqlite,0.9395
+size,R3o+P16,fill100_leaf_pages,1746
+size,R3o+P16,fill100_interior_pages,7
+size,R3o+P16,fill100_file_bytes,14368768
+size,R3o+P16,fill100_vs_sqlite,0.8425
+model,current,model_error_percent,-0.234
+account,current,directory entries,2000036
+account,current,record framing: lengths,1000018
+account,current,catalog key bytes: stored suffix,109
+account,current,catalog value,308
+account,current,items rows key bytes: stored suffix,634207
+account,current,row value (row format 2),12600000
+account,current,plain rows key bytes: stored suffix,634207
+account,current,by_email key bytes: stored suffix,1900000
+account,current,index entry value (primary-key reference),334207
+account,current,by_grp_score key bytes: stored suffix,1264302
+account,current,by_score key bytes: stored suffix,968414
+account,current,leaf page headers (32 + 24 + 8 bytes per page),190016
+account,current,leaf free space,2796224
+account,current,interior pages (separators; child references; headers; free),122880
+account,current,pages outside the tree,8192
+account,current,total,24453120
+account,R3+F2,directory entries,1000018
+account,R3+F2,record framing: lengths,800019
+account,R3+F2,catalog key bytes: stored suffix,109
+account,R3+F2,catalog value,308
+account,R3+F2,items rows key bytes: stored suffix,634207
+account,R3+F2,row value: text payload,8000000
+account,R3+F2,row value: text length bytes,400000
+account,R3+F2,row value: header byte,200000
+account,R3+F2,row value: field-offset table,0
+account,R3+F2,row value: integers (varint),981440
+account,R3+F2,plain rows key bytes: stored suffix,634207
+account,R3+F2,by_email key bytes: stored suffix,1900000
+account,R3+F2,index entry value (primary-key reference),334207
+account,R3+F2,by_grp_score key bytes: stored suffix,1264302
+account,R3+F2,by_score key bytes: stored suffix,968414
+account,R3+F2,leaf page headers (32 + 24 + 8 bytes per page),153088
+account,R3+F2,leaf free space,2324945
+account,R3+F2,interior pages (separators; child references; headers; free),98304
+account,R3+F2,pages outside the tree,8192
+account,R3+F2,total,19701760
+account,R3+P16,estimate: records whose shared and suffix lengths fit one nibble-packed header byte,371611
+account,R3+P16,group header: count byte + 2-byte directory entry,95673
+account,R3+P16,record framing: lengths,1300028
+account,R3+P16,catalog key bytes: restart (full key),1
+account,R3+P16,catalog value,308
+account,R3+P16,directory entries,0
+account,R3+P16,catalog key bytes: stored suffix,67
+account,R3+P16,items rows key bytes: restart (full key),40793
+account,R3+P16,row value: text payload,8000000
+account,R3+P16,row value: text length bytes,400000
+account,R3+P16,row value: header byte,200000
+account,R3+P16,row value: field-offset table,0
+account,R3+P16,row value: integers (varint),981440
+account,R3+P16,items rows key bytes: stored suffix,93934
+account,R3+P16,plain rows key bytes: restart (full key),41162
+account,R3+P16,plain rows key bytes: stored suffix,93882
+account,R3+P16,by_email key bytes: restart (full key),120916
+account,R3+P16,index entry value (primary-key reference),334207
+account,R3+P16,by_email key bytes: stored suffix,759718
+account,R3+P16,by_grp_score key bytes: restart (full key),79653
+account,R3+P16,by_grp_score key bytes: stored suffix,523495
+account,R3+P16,by_score key bytes: restart (full key),61178
+account,R3+P16,by_score key bytes: stored suffix,407142
+account,R3+P16,leaf page headers (32 + 24 + 8 bytes per page),120064
+account,R3+P16,leaf free space,1714531
+account,R3+P16,interior pages (separators; child references; headers; free),73728
+account,R3+P16,pages outside the tree,8192
+account,R3+P16,total,15450112
+account,R3+P16d,estimate: records whose shared and suffix lengths fit one nibble-packed header byte,371692
+account,R3+P16d,group header: count byte + 2-byte directory entry,94983
+account,R3+P16d,record framing: lengths,1000028
+account,R3+P16d,catalog key bytes: restart (full key),1
+account,R3+P16d,catalog value,308
+account,R3+P16d,directory entries,0
+account,R3+P16d,catalog key bytes: stored suffix,67
+account,R3+P16d,items rows key bytes: restart (full key),40183
+account,R3+P16d,row value: text payload,8000000
+account,R3+P16d,row value: text length bytes,400000
+account,R3+P16d,row value: header byte,200000
+account,R3+P16d,row value: field-offset table,0
+account,R3+P16d,row value: integers (varint),981440
+account,R3+P16d,items rows key bytes: stored suffix,94031
+account,R3+P16d,plain rows key bytes: restart (full key),40474
+account,R3+P16d,plain rows key bytes: stored suffix,93988
+account,R3+P16d,by_email key bytes: restart (full key),120403
+account,R3+P16d,index entry value (primary-key reference),334207
+account,R3+P16d,by_email key bytes: stored suffix,760161
+account,R3+P16d,by_grp_score key bytes: restart (full key),79653
+account,R3+P16d,by_grp_score key bytes: stored suffix,523495
+account,R3+P16d,by_score key bytes: restart (full key),61178
+account,R3+P16d,by_score key bytes: stored suffix,407142
+account,R3+P16d,leaf page headers (32 + 24 + 8 bytes per page),117760
+account,R3+P16d,leaf free space,1723778
+account,R3+P16d,interior pages (separators; child references; headers; free),73728
+account,R3+P16d,pages outside the tree,8192
+account,R3+P16d,total,15155200
+verify,current,actual_leaves_roundtrip_ok,2976
+verify,current,actual_leaf_records_roundtrip_ok,500009
+verify,current,packed_pages_roundtrip_ok,2969
+verify,current,packed_records_roundtrip_ok,500009
+verify,current,max_directory_offset,8126
+verify,R3,actual_leaves_roundtrip_ok,2976
+verify,R3,actual_leaf_records_roundtrip_ok,500009
+verify,R3,packed_pages_roundtrip_ok,2563
+verify,R3,packed_records_roundtrip_ok,500009
+verify,R3,max_directory_offset,8126
+verify,R3o,actual_leaves_roundtrip_ok,2976
+verify,R3o,actual_leaf_records_roundtrip_ok,500009
+verify,R3o,packed_pages_roundtrip_ok,2645
+verify,R3o,packed_records_roundtrip_ok,500009
+verify,R3o,max_directory_offset,8126
+verify,F2+S2,actual_leaves_roundtrip_ok,2976
+verify,F2+S2,actual_leaf_records_roundtrip_ok,500009
+verify,F2+S2,packed_pages_roundtrip_ok,2808
+verify,F2+S2,packed_records_roundtrip_ok,500009
+verify,F2+S2,max_directory_offset,8126
+verify,F2d+S2,actual_leaves_roundtrip_ok,2976
+verify,F2d+S2,actual_leaf_records_roundtrip_ok,500009
+verify,F2d+S2,packed_pages_roundtrip_ok,2762
+verify,F2d+S2,packed_records_roundtrip_ok,500009
+verify,F2d+S2,max_directory_offset,8126
+verify,P16,actual_leaves_roundtrip_ok,2976
+verify,P16,actual_leaf_records_roundtrip_ok,500009
+verify,P16,packed_pages_roundtrip_ok,2295
+verify,P16,packed_records_roundtrip_ok,500009
+verify,P16,max_directory_offset,8124
+verify,R3+F2,actual_leaves_roundtrip_ok,2976
+verify,R3+F2,actual_leaf_records_roundtrip_ok,500009
+verify,R3+F2,packed_pages_roundtrip_ok,2392
+verify,R3+F2,packed_records_roundtrip_ok,500009
+verify,R3+F2,max_directory_offset,8126
+verify,R3+F2d,actual_leaves_roundtrip_ok,2976
+verify,R3+F2d,actual_leaf_records_roundtrip_ok,500009
+verify,R3+F2d,packed_pages_roundtrip_ok,2347
+verify,R3+F2d,packed_records_roundtrip_ok,500009
+verify,R3+F2d,max_directory_offset,8126
+verify,R3+P8,actual_leaves_roundtrip_ok,2976
+verify,R3+P8,actual_leaf_records_roundtrip_ok,500009
+verify,R3+P8,packed_pages_roundtrip_ok,1924
+verify,R3+P8,packed_records_roundtrip_ok,500009
+verify,R3+P8,max_directory_offset,8124
+verify,R3+P16,actual_leaves_roundtrip_ok,2976
+verify,R3+P16,actual_leaf_records_roundtrip_ok,500009
+verify,R3+P16,packed_pages_roundtrip_ok,1876
+verify,R3+P16,packed_records_roundtrip_ok,500009
+verify,R3+P16,max_directory_offset,8124
+verify,R3+P32,actual_leaves_roundtrip_ok,2976
+verify,R3+P32,actual_leaf_records_roundtrip_ok,500009
+verify,R3+P32,packed_pages_roundtrip_ok,1859
+verify,R3+P32,packed_records_roundtrip_ok,500009
+verify,R3+P32,max_directory_offset,8124
+verify,R3+P16d,actual_leaves_roundtrip_ok,2976
+verify,R3+P16d,actual_leaf_records_roundtrip_ok,500009
+verify,R3+P16d,packed_pages_roundtrip_ok,1840
+verify,R3+P16d,packed_records_roundtrip_ok,500009
+verify,R3+P16d,max_directory_offset,8124
+verify,R3o+P16,actual_leaves_roundtrip_ok,2976
+verify,R3o+P16,actual_leaf_records_roundtrip_ok,500009
+verify,R3o+P16,packed_pages_roundtrip_ok,1962
+verify,R3o+P16,packed_records_roundtrip_ok,500009
+verify,R3o+P16,max_directory_offset,8124
+rowdecode,all,rows,100000
+rowdecode,full_row_current,ns_per_row,111.1
+rowdecode,full_row_R3,ns_per_row,77.2
+rowdecode,full_row_R3o,ns_per_row,79.4
+rowdecode,column_grp_current,ns_per_row,46.3
+rowdecode,column_grp_R3_skip_walk,ns_per_row,21.5
+rowdecode,column_grp_R3o_direct,ns_per_row,17.1
+rowdecode,column_grp_R3_validated,ns_per_row,69.4
+rowdecode,column_score_current,ns_per_row,47.1
+rowdecode,column_score_R3_skip_walk,ns_per_row,26.8
+rowdecode,column_score_R3o_direct,ns_per_row,20.3
+rowdecode,column_score_R3_validated,ns_per_row,69.5
+rowdecode,column_note_current,ns_per_row,47.1
+rowdecode,column_note_R3_skip_walk,ns_per_row,33.0
+rowdecode,column_note_R3o_direct,ns_per_row,28.0
+rowdecode,column_note_R3_validated,ns_per_row,69.1
+search,items rows:current,pages,48
+search,items rows:current,compares_per_lookup,5.77
+search,items rows:current,ns_per_lookup,66.9
+search,items rows:current,ns_per_compare,11.6
+search,items rows:current(engine SlottedPage),ns_per_lookup,79.9
+search,items rows:F2+S2,pages,48
+search,items rows:F2+S2,compares_per_lookup,5.80
+search,items rows:F2+S2,ns_per_lookup,68.5
+search,items rows:F2+S2,ns_per_compare,11.8
+search,items rows:P16,pages,48
+search,items rows:P16,compares_per_lookup,11.24
+search,items rows:P16,ns_per_lookup,118.6
+search,items rows:P16,ns_per_compare,10.6
+search,items rows:R3+F2,pages,48
+search,items rows:R3+F2,compares_per_lookup,6.04
+search,items rows:R3+F2,ns_per_lookup,75.8
+search,items rows:R3+F2,ns_per_compare,12.5
+search,items rows:R3+P8,pages,48
+search,items rows:R3+P8,compares_per_lookup,8.65
+search,items rows:R3+P8,ns_per_lookup,102.5
+search,items rows:R3+P8,ns_per_compare,11.9
+search,items rows:R3+P16,pages,48
+search,items rows:R3+P16,compares_per_lookup,11.63
+search,items rows:R3+P16,ns_per_lookup,123.8
+search,items rows:R3+P16,ns_per_compare,10.6
+search,items rows:R3+P32,pages,48
+search,items rows:R3+P32,compares_per_lookup,18.31
+search,items rows:R3+P32,ns_per_lookup,272.7
+search,items rows:R3+P32,ns_per_compare,14.9
+search,by_email:current,pages,48
+search,by_email:current,compares_per_lookup,7.06
+search,by_email:current,ns_per_lookup,97.2
+search,by_email:current,ns_per_compare,13.8
+search,by_email:current(engine SlottedPage),ns_per_lookup,111.1
+search,by_email:F2+S2,pages,48
+search,by_email:F2+S2,compares_per_lookup,7.19
+search,by_email:F2+S2,ns_per_lookup,111.7
+search,by_email:F2+S2,ns_per_compare,15.5
+search,by_email:P16,pages,48
+search,by_email:P16,compares_per_lookup,13.37
+search,by_email:P16,ns_per_lookup,158.0
+search,by_email:P16,ns_per_compare,11.8
+search,by_email:R3+F2,pages,48
+search,by_email:R3+F2,compares_per_lookup,7.19
+search,by_email:R3+F2,ns_per_lookup,110.1
+search,by_email:R3+F2,ns_per_compare,15.3
+search,by_email:R3+P8,pages,48
+search,by_email:R3+P8,compares_per_lookup,10.28
+search,by_email:R3+P8,ns_per_lookup,131.9
+search,by_email:R3+P8,ns_per_compare,12.8
+search,by_email:R3+P16,pages,48
+search,by_email:R3+P16,compares_per_lookup,13.37
+search,by_email:R3+P16,ns_per_lookup,156.7
+search,by_email:R3+P16,ns_per_compare,11.7
+search,by_email:R3+P32,pages,48
+search,by_email:R3+P32,compares_per_lookup,20.30
+search,by_email:R3+P32,ns_per_lookup,216.7
+search,by_email:R3+P32,ns_per_compare,10.7
+search,by_grp_score:current,pages,48
+search,by_grp_score:current,compares_per_lookup,7.58
+search,by_grp_score:current,ns_per_lookup,129.1
+search,by_grp_score:current,ns_per_compare,17.0
+search,by_grp_score:current(engine SlottedPage),ns_per_lookup,127.9
+search,by_grp_score:F2+S2,pages,48
+search,by_grp_score:F2+S2,compares_per_lookup,7.81
+search,by_grp_score:F2+S2,ns_per_lookup,137.3
+search,by_grp_score:F2+S2,ns_per_compare,17.6
+search,by_grp_score:P16,pages,48
+search,by_grp_score:P16,compares_per_lookup,14.18
+search,by_grp_score:P16,ns_per_lookup,184.6
+search,by_grp_score:P16,ns_per_compare,13.0
+search,by_grp_score:R3+F2,pages,48
+search,by_grp_score:R3+F2,compares_per_lookup,7.81
+search,by_grp_score:R3+F2,ns_per_lookup,146.9
+search,by_grp_score:R3+F2,ns_per_compare,18.8
+search,by_grp_score:R3+P8,pages,48
+search,by_grp_score:R3+P8,compares_per_lookup,11.02
+search,by_grp_score:R3+P8,ns_per_lookup,173.4
+search,by_grp_score:R3+P8,ns_per_compare,15.7
+search,by_grp_score:R3+P16,pages,48
+search,by_grp_score:R3+P16,compares_per_lookup,14.18
+search,by_grp_score:R3+P16,ns_per_lookup,182.9
+search,by_grp_score:R3+P16,ns_per_compare,12.9
+search,by_grp_score:R3+P32,pages,48
+search,by_grp_score:R3+P32,compares_per_lookup,21.28
+search,by_grp_score:R3+P32,ns_per_lookup,240.9
+search,by_grp_score:R3+P32,ns_per_compare,11.3
+search,by_score:current,pages,48
+search,by_score:current,compares_per_lookup,7.84
+search,by_score:current,ns_per_lookup,129.0
+search,by_score:current,ns_per_compare,16.5
+search,by_score:current(engine SlottedPage),ns_per_lookup,123.3
+search,by_score:F2+S2,pages,48
+search,by_score:F2+S2,compares_per_lookup,8.12
+search,by_score:F2+S2,ns_per_lookup,128.6
+search,by_score:F2+S2,ns_per_compare,15.8
+search,by_score:P16,pages,48
+search,by_score:P16,compares_per_lookup,14.41
+search,by_score:P16,ns_per_lookup,182.3
+search,by_score:P16,ns_per_compare,12.6
+search,by_score:R3+F2,pages,48
+search,by_score:R3+F2,compares_per_lookup,8.12
+search,by_score:R3+F2,ns_per_lookup,126.5
+search,by_score:R3+F2,ns_per_compare,15.6
+search,by_score:R3+P8,pages,48
+search,by_score:R3+P8,compares_per_lookup,11.26
+search,by_score:R3+P8,ns_per_lookup,165.3
+search,by_score:R3+P8,ns_per_compare,14.7
+search,by_score:R3+P16,pages,48
+search,by_score:R3+P16,compares_per_lookup,14.41
+search,by_score:R3+P16,ns_per_lookup,180.7
+search,by_score:R3+P16,ns_per_compare,12.5
+search,by_score:R3+P32,pages,48
+search,by_score:R3+P32,compares_per_lookup,21.40
+search,by_score:R3+P32,ns_per_lookup,230.6
+search,by_score:R3+P32,ns_per_compare,10.8
+scan,items rows:current,ns_per_record,3.8
+scan,items rows:R3+F2,ns_per_record,4.5
+scan,items rows:R3+P16,ns_per_record,5.9
+scan,items rows:R3+P16d,ns_per_record,144.7
+scan,by_email:current,ns_per_record,3.9
+scan,by_email:R3+F2,ns_per_record,4.4
+scan,by_email:R3+P16,ns_per_record,6.3
+scan,by_email:R3+P16d,ns_per_record,11.1
+scan,by_grp_score:current,ns_per_record,3.6
+scan,by_grp_score:R3+F2,ns_per_record,4.2
+scan,by_grp_score:R3+P16,ns_per_record,6.9
+scan,by_grp_score:R3+P16d,ns_per_record,6.9
+scan,by_score:current,ns_per_record,3.6
+scan,by_score:R3+F2,ns_per_record,4.2
+scan,by_score:R3+P16,ns_per_record,6.2
+scan,by_score:R3+P16d,ns_per_record,6.2
+delta,current engine SlottedPage 4-byte slots R2 rows,inserts,9937
+delta,current engine SlottedPage 4-byte slots R2 rows,avg_changed_bytes,237.2
+delta,current engine SlottedPage 4-byte slots R2 rows,avg_changed_runs,203.16
+delta,current engine SlottedPage 4-byte slots R2 rows,needs_compaction_fraction,0.0000
+delta,F2 dense 2-byte slots R3 rows,inserts,11892
+delta,F2 dense 2-byte slots R3 rows,avg_changed_bytes,230.7
+delta,F2 dense 2-byte slots R3 rows,avg_changed_runs,184.05
+delta,F2 dense 2-byte slots R3 rows,needs_compaction_fraction,0.0000
+delta,P8 insert into a 6-record group: rewrite the group,inserts,11892
+delta,P8 insert into a 6-record group: rewrite the group,avg_changed_bytes,221.6
+delta,P8 insert into a 6-record group: rewrite the group,avg_changed_runs,6.11
+delta,P8 insert into a 6-record group: rewrite the group,needs_compaction_fraction,0.0000
+delta,P8 insert that splits a 6-record group in two,inserts,11892
+delta,P8 insert that splits a 6-record group in two,avg_changed_bytes,272.3
+delta,P8 insert that splits a 6-record group in two,avg_changed_runs,31.47
+delta,P8 insert that splits a 6-record group in two,needs_compaction_fraction,0.0000
+delta,P16 insert into a 12-record group: rewrite the group,inserts,11892
+delta,P16 insert into a 12-record group: rewrite the group,avg_changed_bytes,407.3
+delta,P16 insert into a 12-record group: rewrite the group,avg_changed_runs,6.22
+delta,P16 insert into a 12-record group: rewrite the group,needs_compaction_fraction,0.0000
+delta,P16 insert that splits a 12-record group in two,inserts,11892
+delta,P16 insert that splits a 12-record group in two,avg_changed_bytes,440.4
+delta,P16 insert that splits a 12-record group in two,avg_changed_runs,16.95
+delta,P16 insert that splits a 12-record group in two,needs_compaction_fraction,0.0000
+delta,P32 insert into a 24-record group: rewrite the group,inserts,11892
+delta,P32 insert into a 24-record group: rewrite the group,avg_changed_bytes,773.8
+delta,P32 insert into a 24-record group: rewrite the group,avg_changed_runs,6.43
+delta,P32 insert into a 24-record group: rewrite the group,needs_compaction_fraction,0.0000
+delta,P32 insert that splits a 24-record group in two,inserts,11892
+delta,P32 insert that splits a 24-record group in two,avg_changed_bytes,797.8
+delta,P32 insert that splits a 24-record group in two,avg_changed_runs,10.35
+delta,P32 insert that splits a 24-record group in two,needs_compaction_fraction,0.0000
+limits,page_4096,area_bytes,4040
+limits,page_4096,records_in_first_page,592
+limits,page_4096,max_directory_offset,3933
+limits,page_4096,fits_16_bits,true
+limits,page_8192,area_bytes,8136
+limits,page_8192,records_in_first_page,1190
+limits,page_8192,max_directory_offset,8092
+limits,page_8192,fits_16_bits,true
+limits,page_16384,area_bytes,16328
+limits,page_16384,records_in_first_page,2386
+limits,page_16384,max_directory_offset,16310
+limits,page_16384,fits_16_bits,true
+limits,page_32768,area_bytes,32712
+limits,page_32768,records_in_first_page,4782
+limits,page_32768,max_directory_offset,32617
+limits,page_32768,fits_16_bits,true
+limits,page_65536,area_bytes,65480
+limits,page_65536,records_in_first_page,9570
+limits,page_65536,max_directory_offset,65461
+limits,page_65536,fits_16_bits,true
+limits,page_131072,area_bytes,131016
+limits,page_131072,refused,unsupported page size

@@ -14,6 +14,7 @@ mod cache_cfg;
 mod checkpoint;
 mod commit;
 mod compactidx;
+mod compactproto;
 mod density;
 mod fill;
 mod fixture;
@@ -69,6 +70,7 @@ fn main() -> BenchResult<()> {
         "snapio" => snapio::run(&scratch),
         "walproto" => walproto::run(&scratch),
         "compactidx" => compactidx::run(),
+        "compactproto" => compactproto::run(&scratch),
         "lookup" => lookup::run(&scratch),
         "projection" => projection::run(&scratch),
         "startup" => startup::run(&scratch),
