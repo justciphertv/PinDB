@@ -350,6 +350,13 @@ pub use active::{Scope, count, events, scope, set_alloc_probe, totals};
 #[cfg(not(feature = "staging-profile"))]
 pub struct Scope;
 
+// Preserve the guard's explicit end-of-scope API in non-profiling builds.
+#[cfg(not(feature = "staging-profile"))]
+impl Drop for Scope {
+    #[inline(always)]
+    fn drop(&mut self) {}
+}
+
 /// Switches to `phase` until the guard drops (a no-op without `staging-profile`).
 #[cfg(not(feature = "staging-profile"))]
 #[inline(always)]
