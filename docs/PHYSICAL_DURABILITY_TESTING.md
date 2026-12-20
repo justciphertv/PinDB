@@ -34,6 +34,7 @@ pinpower run           --db DIR (--ledger FILE | --ledger-tcp HOST:PORT) [--writ
 pinpower verify        --db DIR --ledger FILE [--cycles K]
 pinpower ledger-server --listen ADDR --ledger FILE
 pinpower kill-cycles   --db DIR --ledger FILE [--cycles N] [--writers N] [--min-ms MS] [--max-ms MS] [--seed S]
+                      [--wal v1|v2] [--checkpoint-mib MIB]
 ```
 
 Build the buffered (default) journal with `cargo build --release -p pinpower`. Build the
@@ -91,6 +92,13 @@ mid-line); any other malformed line fails verification.
 
 `pinpower verify` exits non-zero on FAIL. The harness was checked to fail on an injected lost
 acknowledgment and to pass on a torn ledger tail.
+
+For process-termination runs, each kill cycle must produce new acknowledgments before its
+recovery results count toward a passing verdict. An early writer exit or a failed process kill
+fails the run. Writers retry transaction conflicts and temporary queue, snapshot, or history
+pressure only while their committed head still matches the previous head. Other transaction
+errors, including an unknown commit outcome, stop the workload and surface the error. Failed
+commit attempts produce no acknowledgment.
 
 ## 3. Results so far (process termination only)
 

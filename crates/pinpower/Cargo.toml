@@ -12,6 +12,8 @@ description = "Durability qualification harness for PinDB: acknowledgment ledger
 [features]
 # Builds the harness against the experimental Windows direct (write-through) recovery journal.
 windows-direct-journal = ["pincore/windows-direct-journal"]
+# Deterministic integration-test hooks; not enabled by default.
+test-hooks = []
 
 [dependencies]
 pincore = { path = "../pincore" }

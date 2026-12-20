@@ -174,6 +174,12 @@ fn run(args: &Args) -> Fallible<bool> {
         .then(|| args.num("checkpoint-mib", 64))
         .transpose()?;
     let db = workload::open_with(&dir, checkpoint_mib, wal_format(args)?)?;
+    #[cfg(feature = "test-hooks")]
+    if let Some(marker) = std::env::var_os("PINPOWER_TEST_STALL") {
+        std::fs::write(marker, b"ready")?;
+        std::thread::sleep(Duration::from_secs(30));
+        return Ok(false);
+    }
     let deadline = (seconds > 0.0).then(|| Instant::now() + Duration::from_secs_f64(seconds));
     let stop = AtomicBool::new(false);
     println!("run=start journal={JOURNAL} writers={writers}");
@@ -265,6 +271,8 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             .arg(&ledger_path)
             .stdout(Stdio::null())
             .spawn()?;
+        #[cfg(feature = "test-hooks")]
+        wait_for_test_child(&mut child)?;
         std::thread::sleep(Duration::from_millis(delay));
         let exited_early = child.try_wait()?;
         if let Some(status) = exited_early {
@@ -272,11 +280,16 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             println!("verdict=FAIL");
             return Ok(false);
         }
-        if !kill_succeeded(child.kill(), || match child.try_wait() {
+        if !kill_succeeded(kill_child(&mut child), || match child.try_wait() {
             Ok(Some(status)) => eprintln!("child exited during kill: {status}"),
             Ok(None) => eprintln!("child may still be running (pid {})", child.id()),
             Err(wait_error) => eprintln!("could not check child status: {wait_error}"),
         }) {
+            #[cfg(feature = "test-hooks")]
+            if std::env::var_os("PINPOWER_TEST_KILL_ERROR").is_some() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             return Ok(false);
         }
         child.wait()?;
@@ -328,6 +341,39 @@ fn kill_succeeded(result: std::io::Result<()>, on_failure: impl FnOnce()) -> boo
         }
     }
 }
+// These hooks are compiled only for deterministic subprocess integration tests.
+#[cfg(feature = "test-hooks")]
+fn wait_for_test_child(child: &mut std::process::Child) -> Fallible<()> {
+    if let Some(marker) = std::env::var_os("PINPOWER_TEST_STALL") {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !Path::new(&marker).exists() {
+            match child.try_wait() {
+                Ok(Some(_)) => return Err("test child exited before readiness".into()),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.into());
+                }
+                Ok(None) => {}
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("test child readiness timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+fn kill_child(child: &mut std::process::Child) -> std::io::Result<()> {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("PINPOWER_TEST_KILL_ERROR").is_some() {
+        return Err(std::io::Error::other("injected kill failure"));
+    }
+    child.kill()
+}
+
 #[cfg(test)]
 mod kill_cycle_tests {
     use super::{has_ack_progress, kill_succeeded};

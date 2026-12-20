@@ -23,7 +23,7 @@ use pincore::relational::{
 use pincore::wal::WalIdentity;
 use pincore::wal_file::{WalPosition, WalStart};
 use pincore::{
-    database::{CheckpointPolicy, TransactionConfig},
+    database::{CheckpointPolicy, DatabaseError, TransactionConfig},
     wal_v2::WalFormat,
 };
 
@@ -157,9 +157,9 @@ pub fn head(db: &RelationalDatabase, writer: u32) -> Fallible<(u64, i64)> {
 }
 
 /// Commits one transaction of `writer`.
-fn commit(db: &RelationalDatabase, writer: u32, seq: u64, total: i64) -> Fallible<()> {
+fn commit(db: &RelationalDatabase, writer: u32, seq: u64, total: i64) -> Result<(), Error> {
     let w = i64::from(writer);
-    let s = i64::try_from(seq)?;
+    let s = i64::try_from(seq).map_err(|_| Error::IntegerOverflow)?;
     let payload = payload_of(writer, seq);
     let mut tx = db.begin_write()?;
     tx.open_table("public", "txlog")?.insert(&[
@@ -225,8 +225,19 @@ pub fn run(
                                 commits.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(error) => {
-                                // A failed commit is not acknowledged. Whether it is retryable
-                                // is decided by reading the committed head again.
+                                // A stable head alone cannot distinguish a retryable failure
+                                // from a permanent error or an indeterminate commit outcome.
+                                if !matches!(
+                                    error,
+                                    Error::Storage(
+                                        DatabaseError::Conflict
+                                            | DatabaseError::SnapshotBusy
+                                            | DatabaseError::HistoryFull
+                                            | DatabaseError::QueueFull
+                                    )
+                                ) {
+                                    return Err(format!("commit of {writer}/{next} failed: {error}"));
+                                }
                                 let (now, now_total) =
                                     head(db, writer).map_err(|e| format!("{error}; then {e}"))?;
                                 if now == next {
@@ -321,5 +332,58 @@ fn worker_panic_stops_peers() {
     let stop = AtomicBool::new(false);
     let result = stop_on_error(&stop, || -> Result<(), String> { panic!("test panic") });
     assert!(result.is_err());
+    assert!(stop.load(Ordering::Relaxed));
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_transaction_fails_without_retrying() {
+    let dir = std::env::temp_dir().join(format!(
+        "pinpower-duplicate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    create(&dir).unwrap();
+    let db = open(&dir).unwrap();
+    // Seed a transaction with no matching head so the writer tries to insert it again.
+    let mut tx = db.begin_write().unwrap();
+    tx.open_table("public", "txlog")
+        .unwrap()
+        .insert(&[
+            ValueRef::Int64(0),
+            ValueRef::Int64(1),
+            ValueRef::Int64(a_of(0, 1)),
+            ValueRef::Int64(b_of(0, 1)),
+            ValueRef::Blob(&payload_of(0, 1)),
+        ])
+        .unwrap();
+    tx.commit().unwrap();
+
+    let ledger = dir.join("ledger");
+    let sink = Sink::file(&ledger).unwrap();
+    let stop = AtomicBool::new(false);
+    let result = run(
+        &db,
+        &sink,
+        1,
+        Some(Instant::now() + Duration::from_secs(2)),
+        &stop,
+    );
+    drop(sink);
+    let records = std::fs::read_to_string(ledger).unwrap();
+    db.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let Err(error) = result else {
+        panic!("duplicate transaction was accepted");
+    };
+    assert_eq!(
+        error.to_string(),
+        "commit of 0/1 failed: primary key already exists"
+    );
+    assert_eq!(records, "I 0 1\n");
     assert!(stop.load(Ordering::Relaxed));
 }
