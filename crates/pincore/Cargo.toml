@@ -12,6 +12,10 @@ publish = false
 # Qualification only: databases created without an explicit key format use format 2, so
 # the whole relational and SQL suite runs against compact keys.
 test-key-format-2 = []
+# Qualification only: databases created without explicit formats use row format 3 (which
+# requires key format 2), so the whole relational and SQL suite runs against compact rows.
+# `--all-features` enables it, so the gate also runs a configuration without it.
+test-row-format-3 = []
 windows-direct-journal = []
 fuzzing = []
 force-portable-crc32c = []

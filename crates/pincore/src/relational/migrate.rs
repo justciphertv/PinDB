@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-//! Verified copy of a relational database into a new database with a chosen key format.
+//! Verified copy of a relational database into a new database with a chosen key format and row format.
 //!
 //! The source is only read, through one MVCC snapshot, so it is never modified and other
 //! writers may keep using it. The destination must not exist. A marker file next to the
@@ -25,7 +25,7 @@ use std::{
 
 use super::{
     Error, ForeignKeyDefinition, IndexDefinition, IndexState, KeyFormat, RelationalDatabase,
-    RelationalRead, Result, Table, TableConstraints, TableId, Value, ValueRef,
+    RelationalRead, Result, RowFormat, Table, TableConstraints, TableId, Value, ValueRef,
 };
 use crate::{database::TransactionConfig, wal_file::WalStart};
 
@@ -34,6 +34,8 @@ use crate::{database::TransactionConfig, wal_file::WalStart};
 pub struct MigrationOptions {
     /// Key format of the destination.
     pub key_format: KeyFormat,
+    /// Row format of the destination. Row format 3 requires key format 2.
+    pub row_format: RowFormat,
     /// Page capacity of the destination tree.
     pub max_pages: usize,
     /// WAL start (and database identity) of the destination.
@@ -77,7 +79,7 @@ struct Plan {
 }
 
 /// Copies `source` into a new database at `tree` and `wal`, rebuilding every key and index
-/// entry in `options.key_format`, then verifies the copy against the same snapshot.
+/// entry in `options.key_format` and every row in `options.row_format`, then verifies the copy against the same snapshot.
 ///
 /// Fails with `Error::Migration` when the destination exists, when an index of the source
 /// is still being built, or when verification finds any difference; storage errors (for
@@ -102,13 +104,14 @@ pub fn copy_database(
             .map_err(|_| Error::Migration("marker"))?;
     }
 
-    let dest = RelationalDatabase::create_with_key_format(
+    let dest = RelationalDatabase::create_with_formats(
         tree,
         wal,
         options.max_pages,
         options.start,
         options.config,
         options.key_format,
+        options.row_format,
     )?;
     let mut report = MigrationReport::default();
     let mut tx = dest.begin_write()?;

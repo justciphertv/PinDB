@@ -24,6 +24,7 @@ mod lookup;
 mod memory;
 mod projection;
 mod results;
+mod rowfmt;
 mod rows;
 mod snapio;
 mod startup;
@@ -59,6 +60,7 @@ fn main() -> BenchResult<()> {
     fs::create_dir(&scratch)?;
     let outcome = match command.as_str() {
         "rows" => rows::run(&scratch),
+        "rowfmt" => rowfmt::run(&scratch),
         "memory" => memory::run(&scratch),
         "frontend" => frontend::run(&scratch),
         "results" => results::run(&scratch),

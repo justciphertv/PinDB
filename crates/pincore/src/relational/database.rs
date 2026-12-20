@@ -3,10 +3,11 @@
 
 use std::{ops::Bound, path::Path, sync::Arc};
 
-use super::catalog::{self, DescriptorCache, META, NAME_TAG, PUBLIC, SCHEMA_TAG};
+use super::catalog::{self, DescriptorCache, META, NAME_TAG, PUBLIC, SCHEMA_TAG, StorageFormat};
 use super::index::{self, Component, Components, Index, IndexDefinition, IndexId, IndexState};
 use super::{
-    Error, KeyFormat, PrimaryKey, Result, RowRef, SchemaId, Table, TableId, Value, ValueRef, key,
+    Error, KeyFormat, PrimaryKey, Result, RowFormat, RowRef, SchemaId, Table, TableId, Value,
+    ValueRef, key,
 };
 use crate::database::{
     Database, DatabaseError, ReadCursor, ReadTransaction, TransactionConfig, TransactionStats,
@@ -31,7 +32,15 @@ impl RelationalDatabase {
         start: WalStart,
         config: TransactionConfig,
     ) -> Result<Self> {
-        Self::create_with_key_format(tree, wal, max_pages, start, config, KeyFormat::DEFAULT_NEW)
+        Self::create_with_formats(
+            tree,
+            wal,
+            max_pages,
+            start,
+            config,
+            KeyFormat::DEFAULT_NEW,
+            RowFormat::DEFAULT_NEW,
+        )
     }
 
     /// As [`Self::create`], recording `key_format` for every row key and index entry the
@@ -45,9 +54,31 @@ impl RelationalDatabase {
         config: TransactionConfig,
         key_format: KeyFormat,
     ) -> Result<Self> {
+        // Row format 3 needs key format 2; otherwise the default row format applies.
+        let row_format = if key_format == KeyFormat::V2 {
+            RowFormat::DEFAULT_NEW
+        } else {
+            RowFormat::Current
+        };
+        Self::create_with_formats(tree, wal, max_pages, start, config, key_format, row_format)
+    }
+
+    /// As [`Self::create_with_key_format`], also recording the row format. Row format 3
+    /// requires key format 2 (`InvalidDefinition` otherwise). Neither format changes in
+    /// place; converting is a verified copy (`relational::migrate::copy_database`).
+    pub fn create_with_formats(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+        key_format: KeyFormat,
+        row_format: RowFormat,
+    ) -> Result<Self> {
+        let format = StorageFormat::new(key_format, row_format)?;
         let storage = Database::create(tree, wal, max_pages, start, config)?;
         Self::initialize(storage, start, config, |storage, identity| {
-            write_bootstrap(storage, identity, key_format)?;
+            write_bootstrap(storage, identity, format)?;
             storage.mark_relational();
             Ok(())
         })
@@ -83,7 +114,11 @@ impl RelationalDatabase {
                 }
             };
             if !has_meta {
-                write_bootstrap(storage, identity, KeyFormat::DEFAULT_NEW)?;
+                write_bootstrap(
+                    storage,
+                    identity,
+                    StorageFormat::new(KeyFormat::DEFAULT_NEW, RowFormat::DEFAULT_NEW)?,
+                )?;
                 storage.mark_relational();
             }
             Self::verify(storage, identity)
@@ -142,7 +177,7 @@ impl RelationalDatabase {
         let format = initialize(&storage, identity).and_then(|()| {
             storage
                 .begin_read()?
-                .with_value(META, catalog::meta_key_format)?
+                .with_value(META, catalog::meta_format)?
                 .ok_or(Error::RawDatabase)?
         });
         let key_format = match format {
@@ -166,10 +201,15 @@ impl RelationalDatabase {
         self.cache.key_format()
     }
 
+    /// The row format recorded when the database was created.
+    pub fn row_format(&self) -> RowFormat {
+        self.cache.row_format()
+    }
+
     fn verify(storage: &Database, identity: [u8; 16]) -> Result<()> {
         let read = storage.begin_read()?;
         read.with_value(META, |bytes| {
-            let format = catalog::meta_key_format(bytes)?;
+            let format = catalog::meta_format(bytes)?;
             catalog::next_id(bytes, identity, format)
         })?
         .ok_or(Error::RawDatabase)??;
@@ -319,7 +359,7 @@ impl RelationalDatabase {
 
 /// Commits the META record and the `public` schema name in one transaction.
 /// Shared by `create` and `open_completing_bootstrap` so the two cannot drift.
-fn write_bootstrap(storage: &Database, identity: [u8; 16], format: KeyFormat) -> Result<()> {
+fn write_bootstrap(storage: &Database, identity: [u8; 16], format: StorageFormat) -> Result<()> {
     let mut bootstrap = storage.begin_write()?;
     bootstrap.put_reserved(META, &catalog::meta(format, identity, 2))?;
     bootstrap.put_reserved(

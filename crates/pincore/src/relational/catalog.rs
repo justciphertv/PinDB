@@ -11,8 +11,8 @@ use super::constraint::{ForeignKey, Reference, ReferentialAction};
 use super::index::{self, ENCODING, INDEX_TAG, Index, IndexDefinition, IndexId, IndexState};
 use super::types::{MAX_COLUMNS, decode_value, identifier};
 use super::{
-    Column, DataType, Error, KeyFormat, Result, RowLayout, TableDefinition, TableId, Value,
-    ValueRef,
+    Column, DataType, Error, KeyFormat, Result, RowFormat, RowLayout, TableDefinition, TableId,
+    Value, ValueRef,
 };
 use crate::btree::MAX_VALUE_SIZE;
 use crate::database::{ReadTransaction, WriteTransaction};
@@ -141,32 +141,90 @@ impl Table {
     }
 }
 
-/// The catalog meta record. Its version is the database's key format: format-1 builds
-/// reject version 2 with `UnsupportedFormat(2)` before reading any row or index entry.
-pub(crate) fn meta(format: KeyFormat, identity: [u8; 16], next: u64) -> Vec<u8> {
+/// The key and row formats of one database, recorded together as the catalog meta version.
+///
+/// | version | key format | row format |
+/// |---|---|---|
+/// | 1 | 1 | current |
+/// | 2 | 2 | current |
+/// | 3 | 2 | row format 3 |
+///
+/// Builds that predate a version reject it with `UnsupportedFormat(version)` before reading
+/// any row or index entry: [`KeyFormat::from_version`] knows only 1 and 2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StorageFormat {
+    pub(crate) key: KeyFormat,
+    pub(crate) row: RowFormat,
+}
+
+impl StorageFormat {
+    /// Row format 3 requires key format 2.
+    pub(crate) fn new(key: KeyFormat, row: RowFormat) -> Result<Self> {
+        if row == RowFormat::V3 && key != KeyFormat::V2 {
+            return Err(Error::InvalidDefinition(
+                "row format 3 requires key format 2",
+            ));
+        }
+        Ok(Self { key, row })
+    }
+
+    pub(crate) fn version(self) -> u16 {
+        match self.row {
+            RowFormat::Current => self.key.version(),
+            RowFormat::V3 => 3,
+        }
+    }
+
+    pub(crate) fn from_version(version: u16) -> Result<Self> {
+        match version {
+            3 => Self::new(KeyFormat::V2, RowFormat::V3),
+            other => Ok(Self {
+                key: KeyFormat::from_version(other)?,
+                row: RowFormat::Current,
+            }),
+        }
+    }
+}
+
+impl From<KeyFormat> for StorageFormat {
+    fn from(key: KeyFormat) -> Self {
+        Self {
+            key,
+            row: RowFormat::Current,
+        }
+    }
+}
+
+/// The catalog meta record. Its version is the database's [`StorageFormat`].
+pub(crate) fn meta(format: impl Into<StorageFormat>, identity: [u8; 16], next: u64) -> Vec<u8> {
     let mut bytes = b"PNRC".to_vec();
-    bytes.extend(format.version().to_le_bytes());
+    bytes.extend(format.into().version().to_le_bytes());
     bytes.extend(identity);
     bytes.extend(next.to_le_bytes());
     bytes
 }
 
-/// The key format a catalog meta record declares.
-pub(crate) fn meta_key_format(bytes: &[u8]) -> Result<KeyFormat> {
+/// The formats a catalog meta record declares.
+pub(crate) fn meta_format(bytes: &[u8]) -> Result<StorageFormat> {
     let mut input = Input(bytes);
     if input.take(4)? != b"PNRC" {
         return Err(Error::Corrupt("catalog magic"));
     }
-    KeyFormat::from_version(input.u16()?)
+    StorageFormat::from_version(input.u16()?)
 }
 
-pub(crate) fn next_id(bytes: &[u8], identity: [u8; 16], format: KeyFormat) -> Result<u64> {
+pub(crate) fn next_id(
+    bytes: &[u8],
+    identity: [u8; 16],
+    format: impl Into<StorageFormat>,
+) -> Result<u64> {
+    let format = format.into();
     let mut input = Input(bytes);
     if input.take(4)? != b"PNRC" {
         return Err(Error::Corrupt("catalog magic"));
     }
-    if KeyFormat::from_version(input.u16()?)? != format {
-        return Err(Error::Corrupt("catalog key format changed"));
+    if StorageFormat::from_version(input.u16()?)? != format {
+        return Err(Error::Corrupt("catalog storage format changed"));
     }
     if input.take(16)? != identity {
         return Err(Error::Corrupt("catalog database identity"));
@@ -244,8 +302,8 @@ type NameHints = HashMap<String, HashMap<String, (SchemaId, TableId)>>;
 
 #[derive(Default)]
 pub(crate) struct DescriptorCache {
-    /// Key format of the owning database; every descriptor decoded here carries it.
-    key_format: KeyFormat,
+    /// Formats of the owning database; every descriptor decoded here carries them.
+    format: StorageFormat,
     entries: RwLock<HashMap<u64, Vec<Entry>>>,
     names: RwLock<NameHints>,
 }
@@ -261,15 +319,23 @@ enum Probe {
 }
 
 impl DescriptorCache {
-    pub(crate) fn new(key_format: KeyFormat) -> Self {
+    pub(crate) fn new(format: impl Into<StorageFormat>) -> Self {
         Self {
-            key_format,
+            format: format.into(),
             ..Self::default()
         }
     }
 
     pub(crate) fn key_format(&self) -> KeyFormat {
-        self.key_format
+        self.format.key
+    }
+
+    pub(crate) fn row_format(&self) -> RowFormat {
+        self.format.row
+    }
+
+    pub(crate) fn storage_format(&self) -> StorageFormat {
+        self.format
     }
 
     /// A poisoned lock is treated as a miss.
@@ -427,7 +493,7 @@ pub(crate) fn table_by_id<S: CatalogSnapshot>(
     let table = match probe {
         Probe::Hit(table) => table,
         Probe::Miss(bytes) => {
-            let table = Arc::new(decode_table(&bytes, cache.key_format())?);
+            let table = Arc::new(decode_table(&bytes, cache.storage_format())?);
             cache.insert(id.0, &bytes, &table);
             table
         }
@@ -481,7 +547,7 @@ fn table_resolved<S: CatalogSnapshot>(
     let (table, fresh) = match probe {
         Probe::Hit(table) => (table, None),
         Probe::Miss(bytes) => (
-            Arc::new(decode_table(&bytes, cache.key_format())?),
+            Arc::new(decode_table(&bytes, cache.storage_format())?),
             Some(bytes),
         ),
     };
@@ -765,7 +831,8 @@ fn write_name(out: &mut Vec<u8>, name: &str) {
     out.extend(name.as_bytes());
 }
 
-pub(crate) fn decode_table(bytes: &[u8], key_format: KeyFormat) -> Result<Table> {
+pub(crate) fn decode_table(bytes: &[u8], format: impl Into<StorageFormat>) -> Result<Table> {
+    let storage = format.into();
     if bytes.len() > MAX_VALUE_SIZE {
         return Err(Error::Corrupt("table definition size"));
     }
@@ -801,6 +868,7 @@ pub(crate) fn decode_table(bytes: &[u8], key_format: KeyFormat) -> Result<Table>
     if initial == 0
         || versions.last() != Some(&count)
         || versions.windows(2).any(|w| w[0] + 1 != w[1])
+        || (storage.row == RowFormat::V3 && versions.len() > super::row3::MAX_VERSIONS)
         || primary.iter().any(|&index| index >= initial)
     {
         return Err(Error::Corrupt("schema version history"));
@@ -865,7 +933,12 @@ pub(crate) fn decode_table(bytes: &[u8], key_format: KeyFormat) -> Result<Table>
         id,
         schema,
         name,
-        layout: RowLayout::with_versions(definition.with_key_format(key_format), versions),
+        layout: RowLayout::with_versions(
+            definition
+                .with_key_format(storage.key)
+                .with_row_format(storage.row),
+            versions,
+        ),
         indexes,
         constraints,
     })

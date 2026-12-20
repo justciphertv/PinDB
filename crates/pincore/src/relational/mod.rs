@@ -15,6 +15,7 @@ pub(crate) mod index;
 mod key;
 pub mod migrate;
 mod row;
+pub(crate) mod row3;
 mod types;
 mod write;
 pub(crate) use catalog::{META, is_reserved_key};
@@ -31,7 +32,7 @@ pub use index::{
     MAX_INDEXES,
 };
 pub use key::{KeyFormat, PrimaryKey, TableId};
-pub use row::{RowLayout, RowRef};
+pub use row::{RowFormat, RowLayout, RowRef};
 pub use types::{Column, DataType, TableDefinition, Value, ValueRef};
 pub use write::{IndexPage, RelationalWrite, WriteTable};
 
@@ -129,6 +130,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod row3_tests;
 
 #[cfg(test)]
 mod integration;

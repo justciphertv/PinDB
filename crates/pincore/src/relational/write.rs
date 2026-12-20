@@ -10,10 +10,11 @@ use super::catalog::{
 use super::check;
 use super::constraint::{ForeignKey, Reference, TableConstraints};
 use super::index::{self, Index, IndexDefinition, IndexId, IndexState, MAX_INDEXES};
+use super::row3;
 use super::types::identifier;
 use super::{
-    Column, Error, PrimaryKey, Result, RowLayout, RowRef, SchemaId, Table, TableDefinition,
-    TableId, Value, ValueRef, key,
+    Column, Error, PrimaryKey, Result, RowFormat, RowLayout, RowRef, SchemaId, Table,
+    TableDefinition, TableId, Value, ValueRef, key,
 };
 use crate::database::{CommitReceipt, TransactionConfig, WriteTransaction, Writes};
 use crate::profile::{self, Phase};
@@ -113,13 +114,13 @@ impl RelationalWrite<'_> {
         let id = self
             .tx()
             .with_value(META, |bytes| {
-                catalog::next_id(bytes, self.identity, self.cache.key_format())
+                catalog::next_id(bytes, self.identity, self.cache.storage_format())
             })?
             .ok_or(Error::Corrupt("catalog metadata missing"))??;
         let next = id.checked_add(1).ok_or(Error::IdExhausted)?;
         Ok((
             id,
-            catalog::meta(self.cache.key_format(), self.identity, next),
+            catalog::meta(self.cache.storage_format(), self.identity, next),
         ))
     }
 
@@ -203,7 +204,11 @@ impl RelationalWrite<'_> {
         let mut writes = Writes::from([
             (
                 META.to_vec(),
-                Some(catalog::meta(self.cache.key_format(), self.identity, next)),
+                Some(catalog::meta(
+                    self.cache.storage_format(),
+                    self.identity,
+                    next,
+                )),
             ),
             (key, Some(id.to_le_bytes().to_vec())),
         ]);
@@ -320,7 +325,11 @@ impl RelationalWrite<'_> {
             name: name.to_owned(),
             indexes,
             constraints: Default::default(),
-            layout: RowLayout::new(definition.with_key_format(self.cache.key_format())),
+            layout: RowLayout::new(
+                definition
+                    .with_key_format(self.cache.key_format())
+                    .with_row_format(self.cache.row_format()),
+            ),
         };
         table.constraints.checks = checks;
         table.constraints.foreign_keys = keys;
@@ -395,8 +404,13 @@ impl RelationalWrite<'_> {
         let mut extra = table.layout.definition().clone();
         extra.columns.push(column);
         let definition = TableDefinition::new(extra.columns, extra.primary)?
-            .with_key_format(self.cache.key_format());
+            .with_key_format(self.cache.key_format())
+            .with_row_format(self.cache.row_format());
         let mut versions = table.layout.versions().to_vec();
+        if definition.row_format() == RowFormat::V3 && versions.len() >= row3::MAX_VERSIONS {
+            // The 7-bit header field names 127 versions; a verified copy rebuilds the table.
+            return Err(Error::LimitExceeded);
+        }
         versions.push(definition.columns().len());
         table.layout = RowLayout::with_versions(definition, versions);
         self.tx_mut().apply(

@@ -9,7 +9,9 @@ use std::ops::Bound::{Included, Unbounded};
 use super::*;
 use crate::{
     file_pages::tests::TempFile,
-    relational::{CheckExpr, CheckOp, Column, DataType, ReferentialAction, TableDefinition},
+    relational::{
+        CheckExpr, CheckOp, Column, DataType, ReferentialAction, RowFormat, TableDefinition,
+    },
     wal::WalIdentity,
     wal_file::WalPosition,
 };
@@ -56,6 +58,7 @@ fn start(id: u8) -> WalStart {
 fn options(format: KeyFormat) -> MigrationOptions {
     MigrationOptions {
         key_format: format,
+        row_format: RowFormat::Current,
         max_pages: 8192,
         start: start(77),
         config: TransactionConfig::default(),
@@ -461,4 +464,88 @@ fn verification_detects_a_changed_copy() {
         verify_copy(&source, &copy),
         Err(Error::Migration("rows differ"))
     ));
+}
+
+fn v3_options() -> MigrationOptions {
+    MigrationOptions {
+        row_format: RowFormat::V3,
+        ..options(KeyFormat::V2)
+    }
+}
+
+#[test]
+fn migration_into_and_out_of_row_format_3_is_verified() {
+    let source_files = files();
+    let source = RelationalDatabase::create_with_formats(
+        &source_files.tree.path,
+        &source_files.wal.path,
+        8192,
+        start(31),
+        TransactionConfig::default(),
+        KeyFormat::V1,
+        RowFormat::Current,
+    )
+    .unwrap();
+    populate(&source, 800);
+
+    let up = destination();
+    let report = copy_database(&source, &up.tree.path, &up.wal.path, v3_options()).unwrap();
+    assert!(report.rows >= 800);
+    assert!(!is_incomplete(&up.tree.path));
+    let v3 = open(&up, 77);
+    assert_eq!(v3.key_format(), KeyFormat::V2);
+    assert_eq!(v3.row_format(), RowFormat::V3);
+    assert_eq!(verify_copy(&source, &v3).unwrap().rows, report.rows);
+    {
+        let read = v3.begin_read().unwrap();
+        let table = read.open_table("sales", "orders").unwrap();
+        assert_eq!(
+            table.definition().layout().definition().row_format(),
+            RowFormat::V3
+        );
+    }
+
+    // Row format 3 and back to the current formats, then to key format 1.
+    let mid = destination();
+    let back = copy_database(&v3, &mid.tree.path, &mid.wal.path, options(KeyFormat::V2)).unwrap();
+    assert_eq!(back.rows, report.rows);
+    let current = open(&mid, 77);
+    assert_eq!(current.row_format(), RowFormat::Current);
+    verify_copy(&source, &current).unwrap();
+    let down = destination();
+    copy_database(
+        &current,
+        &down.tree.path,
+        &down.wal.path,
+        options(KeyFormat::V1),
+    )
+    .unwrap();
+    let v1 = open(&down, 77);
+    assert_eq!(v1.key_format(), KeyFormat::V1);
+    verify_copy(&v3, &v1).unwrap();
+
+    // A verification of a changed row 3 copy fails.
+    let mut tx = v3.begin_write().unwrap();
+    let mut owners = tx.open_table("public", "owners").unwrap();
+    owners
+        .insert(&refs(&[Value::Int64(9_999), Value::Text("late".into())]))
+        .unwrap();
+    drop(owners);
+    tx.commit().unwrap();
+    assert!(matches!(
+        verify_copy(&source, &v3),
+        Err(Error::Migration(_))
+    ));
+    // Row format 3 needs key format 2.
+    let bad = destination();
+    let invalid = MigrationOptions {
+        key_format: KeyFormat::V1,
+        row_format: RowFormat::V3,
+        ..options(KeyFormat::V1)
+    };
+    assert!(copy_database(&source, &bad.tree.path, &bad.wal.path, invalid).is_err());
+    v1.shutdown().unwrap();
+    current.shutdown().unwrap();
+    v3.shutdown().unwrap();
+    source.shutdown().unwrap();
 }

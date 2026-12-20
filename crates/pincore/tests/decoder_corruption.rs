@@ -53,6 +53,7 @@ corruption_tests!(
     value,
     primary_key,
     compact_key,
+    row_v3,
     catalog_table,
     wal_batch,
     wal_compact,
@@ -63,10 +64,10 @@ corruption_tests!(
 #[test]
 fn target_table_is_complete_and_named_uniquely() {
     let mut names: Vec<&str> = TARGETS.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 13);
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 12, "duplicate target names");
+    assert_eq!(names.len(), 13, "duplicate target names");
     for (name, _) in TARGETS {
         assert!(
             fuzzing::accepts(name, &[]).is_some(),

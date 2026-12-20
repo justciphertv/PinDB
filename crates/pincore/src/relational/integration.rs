@@ -421,13 +421,13 @@ fn damaged_catalog_records_are_reported_on_open() {
         start.identity.database_id,
         5,
     );
-    marker[4] = 3;
+    marker[4] = 4;
     tx.put_reserved(catalog::META, &marker).unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
     assert!(matches!(
         RelationalDatabase::open(&tree.path, &wal.path, 256, start, config),
-        Err(Error::UnsupportedFormat(3))
+        Err(Error::UnsupportedFormat(4))
     ));
 }
 
@@ -915,10 +915,17 @@ fn unknown_stored_row_format_is_unsupported_on_read() {
     let db = RelationalDatabase::open(&tree.path, &wal.path, 256, start, config).unwrap();
     let read = db.begin_read().unwrap();
     let table = read.open_table("app", "items").unwrap();
-    assert!(matches!(
-        table.get(&[ValueRef::Int64(1)]),
-        Err(Error::UnsupportedFormat(3))
-    ));
+    // Row format 3 rows have no format byte: byte 3 is a schema version the table lacks.
+    match db.row_format() {
+        crate::relational::RowFormat::Current => assert!(matches!(
+            table.get(&[ValueRef::Int64(1)]),
+            Err(Error::UnsupportedFormat(3))
+        )),
+        crate::relational::RowFormat::V3 => assert!(matches!(
+            table.get(&[ValueRef::Int64(1)]),
+            Err(Error::Corrupt(_))
+        )),
+    }
 }
 
 #[test]

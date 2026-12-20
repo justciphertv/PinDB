@@ -17,6 +17,7 @@ PinDB decodes pages, rows, keys, catalog records and WAL data from files it does
 | `row` | Binary row decoder (formats 1 and 2) against fixed layouts |
 | `value` | Single stored values of every native type, including UTF-8 text |
 | `primary_key` | Single and composite primary-key encodings |
+| `row_v3` | Row Format 3 decoder, strict validation and canonical re-encoding (not yet run for a campaign) |
 | `catalog_table` | Catalog table and schema definition records |
 | `wal_batch` | WAL record and batch decoding |
 | `wal_compact` | Compact WAL reconstruction |

@@ -4,9 +4,33 @@
 use super::key::{self, KeyFormat, NAMESPACE_LEN};
 use super::{
     Column, Error, Result, TableDefinition, Value, ValueRef,
+    row3::{self, Plan},
     types::{DataType, decode_value},
 };
 use crate::btree::MAX_VALUE_SIZE;
+
+/// How a database encodes row values. Recorded once per database in the catalog meta
+/// record together with the key format; a database never mixes row formats, because row
+/// bytes are not self-identifying across them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RowFormat {
+    /// Row formats 1 and 2: fixed-width columns, 2-byte offsets, elided leading key columns.
+    #[default]
+    Current,
+    /// Row Format 3 (`docs/research/ROW_FORMAT_V3.md`): compact schema-aware rows. Requires
+    /// key format 2. Builds without it reject the database with `UnsupportedFormat(3)`.
+    V3,
+}
+
+impl RowFormat {
+    /// The format `RelationalDatabase::create` records when none is named: the current
+    /// format, or format 3 under the qualification-only `test-row-format-3` feature.
+    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-row-format-3") {
+        Self::V3
+    } else {
+        Self::Current
+    };
+}
 
 const FORMAT: u8 = 1;
 /// Omits primary-key columns that are rebuilt from the B-tree key.
@@ -45,6 +69,8 @@ pub struct RowLayout {
     key_len: usize,
     /// Whether writers omit at least one primary-key column from the row.
     elides: bool,
+    /// Row Format 3 codec, when the database uses it.
+    compact: Option<Plan>,
 }
 
 /// Width of a primary-key component with a static key offset.
@@ -122,6 +148,8 @@ impl RowLayout {
         let skipped: Vec<bool> = elided.iter().map(Option::is_some).collect();
         let slots = build_slots(columns, &vec![false; columns.len()]);
         let packed = build_slots(columns, &skipped);
+        let compact = (definition.row_format() == RowFormat::V3)
+            .then(|| Plan::new(&definition, &versions, false));
         Self {
             definition,
             versions,
@@ -130,7 +158,15 @@ impl RowLayout {
             elided,
             key_len,
             elides,
+            compact,
         }
+    }
+
+    /// Row Format 3 only: writers add the field-offset table to rows with a body of at most
+    /// 255 bytes. Readers accept rows with and without it, so this is not persisted.
+    pub fn with_offset_table(mut self, offsets: bool) -> Self {
+        self.compact = self.compact.map(|plan| plan.with_offsets(offsets));
+        self
     }
 
     pub fn definition(&self) -> &TableDefinition {
@@ -158,6 +194,9 @@ impl RowLayout {
     /// Layouts with elided primary-key columns write format 2. On error the reusable
     /// output buffer retains its previous contents.
     pub fn encode_into(&self, values: &[ValueRef<'_>], bytes: &mut Vec<u8>) -> Result<()> {
+        if let Some(plan) = &self.compact {
+            return plan.encode(&self.definition, values, bytes);
+        }
         self.encode_format(values, bytes, self.elides())
     }
 
@@ -238,6 +277,13 @@ impl RowLayout {
         if bytes.len() > MAX_VALUE_SIZE {
             return Err(Error::Corrupt("oversized row"));
         }
+        if let Some(plan) = &self.compact {
+            return Ok(RowRef {
+                layout: self,
+                key,
+                repr: Repr::Compact(plan.decode(&self.definition, bytes)?),
+            });
+        }
         let [format, version] = bytes
             .first_chunk::<HEADER>()
             .copied()
@@ -295,13 +341,15 @@ impl RowLayout {
         Ok(RowRef {
             layout: self,
             key,
-            slots,
-            packed,
-            count,
-            version,
-            nulls,
-            fixed,
-            payload,
+            repr: Repr::Legacy(Legacy {
+                slots,
+                packed,
+                count,
+                version,
+                nulls,
+                fixed,
+                payload,
+            }),
         })
     }
 }
@@ -317,7 +365,7 @@ fn be<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
 }
 
 /// Decodes one leading fixed-type primary-key component of a format-2 row key.
-fn take_component(kind: DataType, bytes: &[u8]) -> Result<(ValueRef<'static>, &[u8])> {
+pub(super) fn take_component(kind: DataType, bytes: &[u8]) -> Result<(ValueRef<'static>, &[u8])> {
     let narrow = |_| Error::Corrupt("key integer out of range");
     Ok(match kind {
         DataType::Boolean => match bytes.split_first() {
@@ -391,6 +439,15 @@ fn key_value<'a>(field: KeyField, key: &[u8]) -> Result<ValueRef<'a>> {
 pub struct RowRef<'a> {
     layout: &'a RowLayout,
     key: &'a [u8],
+    repr: Repr<'a>,
+}
+
+enum Repr<'a> {
+    Legacy(Legacy<'a>),
+    Compact(row3::Row<'a>),
+}
+
+struct Legacy<'a> {
     slots: &'a [Slot],
     packed: bool,
     count: usize,
@@ -402,23 +459,33 @@ pub struct RowRef<'a> {
 
 impl<'a> RowRef<'a> {
     pub fn stored_schema_version(&self) -> u8 {
-        self.version
+        match &self.repr {
+            Repr::Legacy(row) => row.version,
+            Repr::Compact(row) => row.version(),
+        }
     }
 
     pub fn get(&self, index: usize) -> Result<ValueRef<'a>> {
+        let row = match &self.repr {
+            Repr::Legacy(row) => row,
+            Repr::Compact(row) => {
+                let plan = self.layout.compact.as_ref().ok_or(Error::Corrupt("row"))?;
+                return row.get(plan, &self.layout.definition, self.key, index);
+            }
+        };
         let column = self
             .layout
             .definition
             .columns
             .get(index)
             .ok_or(Error::ColumnOutOfRange)?;
-        if index >= self.count {
+        if index >= row.count {
             return column.missing();
         }
-        if self.nulls[index / 8] & (1 << (index % 8)) != 0 {
+        if row.nulls[index / 8] & (1 << (index % 8)) != 0 {
             return Ok(ValueRef::Null);
         }
-        if self.packed
+        if row.packed
             && let Some(field) = self.layout.elided[index]
         {
             return match self.layout.definition.key_format() {
@@ -426,12 +493,12 @@ impl<'a> RowRef<'a> {
                 KeyFormat::V2 => key_value_v2(self.layout, field, self.key),
             };
         }
-        let slot = &self.slots[index];
+        let slot = &row.slots[index];
         let bytes = if slot.variable {
-            let start = slot.previous_var.map_or(0, |at| offset(self.fixed, at));
-            &self.payload[start..offset(self.fixed, slot.offset)]
+            let start = slot.previous_var.map_or(0, |at| offset(row.fixed, at));
+            &row.payload[start..offset(row.fixed, slot.offset)]
         } else {
-            &self.fixed[slot.offset..slot.end]
+            &row.fixed[slot.offset..slot.end]
         };
         decode_value(column.data_type(), bytes)
     }

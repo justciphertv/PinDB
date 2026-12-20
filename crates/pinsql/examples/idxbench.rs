@@ -28,7 +28,7 @@
 //! only). Every read checks every returned row inside the timed loop.
 //!
 //! Usage: `idxbench [--rows N] [--trials T] [--ops N] [--update-ops N] [--insert-batches N]
-//! [--cache-mib N] [--wal 1|2]` (buffer pool size, default 16; WAL record revision, default 1).
+//! [--cache-mib N] [--wal 1|2] [--key-format 1|2] [--row-format 1|3]` (buffer pool size, default 16; WAL record revision, default 1).
 //! Output as in `sqlbench`: a `#` header (including the `EXPLAIN` of each read), then
 //! `workload,path,rows,ops,ns_per_op,p50_ns,p99_ns` medians on stdout and per-trial rows on
 //! stderr. The work directory comes from `PINBENCH_WORK_DIR`.
@@ -41,7 +41,7 @@ use std::{
 use pincore::{
     btree::BufferPoolConfig,
     database::TransactionConfig,
-    relational::{KeyFormat, RelationalDatabase, Value, ValueRef},
+    relational::{KeyFormat, RelationalDatabase, RowFormat, Value, ValueRef},
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
     wal_v2::WalFormat,
@@ -118,6 +118,7 @@ struct Config {
     cache_mib: usize,
     wal: u64,
     key_format: u64,
+    row_format: u64,
 }
 
 fn parse_args() -> BenchResult<Config> {
@@ -130,6 +131,7 @@ fn parse_args() -> BenchResult<Config> {
         cache_mib: DEFAULT_CACHE_MIB,
         wal: 1,
         key_format: 1,
+        row_format: 1,
     };
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -146,6 +148,7 @@ fn parse_args() -> BenchResult<Config> {
             "--cache-mib" => config.cache_mib = value.try_into()?,
             "--wal" if matches!(value, 1 | 2) => config.wal = value,
             "--key-format" if matches!(value, 1 | 2) => config.key_format = value,
+            "--row-format" if matches!(value, 1 | 3) => config.row_format = value,
             _ => return Err(format!("unknown flag {flag}").into()),
         }
     }
@@ -380,6 +383,7 @@ fn database(
     cache_mib: usize,
     wal: u64,
     key_format: u64,
+    row_format: u64,
 ) -> BenchResult<RelationalDatabase> {
     fs::create_dir(dir)?;
     let start = WalStart {
@@ -410,13 +414,18 @@ fn database(
     } else {
         KeyFormat::V1
     };
-    let db = RelationalDatabase::create_with_key_format(
+    let db = RelationalDatabase::create_with_formats(
         dir.join("tree"),
         dir.join("wal"),
         max_pages,
         start,
         config,
         format,
+        if row_format == 3 {
+            RowFormat::V3
+        } else {
+            RowFormat::Current
+        },
     )?;
     if env::var_os("PINBENCH_COMMIT_SAMPLES").is_none() {
         return Ok(db);
@@ -710,6 +719,7 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
         config.cache_mib,
         config.wal,
         config.key_format,
+        config.row_format,
     )?;
     load(&db, &fx)?;
     println!("# idxbench (PinSQL Phase 13)");
@@ -717,6 +727,7 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
     println!("# os={} arch={}", env::consts::OS, env::consts::ARCH);
     println!("# wal_revision={}", config.wal);
     println!("# key_format={}", config.key_format);
+    println!("# row_format={}", config.row_format);
     println!(
         "# rows={} trials={} ops={} update_ops={} insert_batches={}x{INSERT_BATCH} cache_mib={}",
         config.rows,
