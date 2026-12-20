@@ -6,9 +6,9 @@ use std::sync::Arc;
 use pincore::relational::{Error as StorageError, RelationalRead, Value};
 
 use crate::binder::{BoundExprKind, SqlType};
-use crate::exec::{QueryResult, Rows, eval};
+use crate::exec::{QueryResult, Rows, eval, run};
 use crate::plan::{AccessPath, PlanNode};
-use crate::{PreparedStatement, Result};
+use crate::{Limits, PreparedStatement, Result};
 
 /// Runs a projection of plain columns using one validated, borrowed point read.
 /// Other plan shapes and catalog changes go through the regular executor.
@@ -16,6 +16,7 @@ pub(super) fn select(
     snapshot: &RelationalRead,
     statement: &PreparedStatement,
     parameters: &[Value],
+    limits: &Limits,
 ) -> Result<Option<QueryResult>> {
     if statement.needs_rebind() {
         return Ok(None);
@@ -68,7 +69,32 @@ pub(super) fn select(
     let row = if matches!(key_value, Value::Null) {
         None
     } else {
-        handle.with_row(&[key_value.as_ref()], |row| {
+        let found = handle.with_row(&[key_value.as_ref()], |row| {
+            // Charge the borrowed values before copying any of them.
+            let mut failure = None;
+            let mut remaining = limits.max_result_bytes;
+            let charged = run::charge_values(
+                &mut remaining,
+                columns.len(),
+                columns.iter().map_while(|column| {
+                    let BoundExprKind::Column(position) = column.expr.kind else {
+                        unreachable!("projection was checked above");
+                    };
+                    match row.get(position) {
+                        Ok(value) => Some(value),
+                        Err(error) => {
+                            failure = Some(error);
+                            None
+                        }
+                    }
+                }),
+            );
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if let Err(error) = charged {
+                return Ok(Err(error));
+            }
             columns
                 .iter()
                 .map(|column| {
@@ -78,7 +104,9 @@ pub(super) fn select(
                     Ok(row.get(position)?.to_owned())
                 })
                 .collect::<pincore::relational::Result<Vec<_>>>()
-        })?
+                .map(Ok)
+        })?;
+        found.transpose()?
     };
     // The row's own vector becomes the result's value run: no second allocation.
     let rows = row.map_or_else(|| Rows::new(columns.len()), Rows::single);

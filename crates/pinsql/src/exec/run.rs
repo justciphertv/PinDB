@@ -57,7 +57,7 @@ pub(super) fn charge(remaining: &mut usize, row: &[Value]) -> Result<()> {
 }
 
 /// [`charge`] for a row of `columns` values, whatever holds them.
-fn charge_values<'v>(
+pub(super) fn charge_values<'v>(
     remaining: &mut usize,
     columns: usize,
     mut values: impl Iterator<Item = ValueRef<'v>>,

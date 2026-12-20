@@ -108,7 +108,7 @@ impl<'db> Session<'db> {
         if self.explicit.is_none() && matches!(parsed.statement, Statement::Select(_)) {
             let mut read = self.db.begin_read()?;
             let statement = prepare_parsed(parsed, &mut read)?;
-            if let Some(result) = point::select(&read, &statement, params)? {
+            if let Some(result) = point::select(&read, &statement, params, &self.limits)? {
                 return Ok(result);
             }
             statement.check_parameters(params)?;
@@ -163,7 +163,7 @@ impl<'db> Session<'db> {
 
         if select {
             let mut read = self.db.begin_read()?;
-            if let Some(result) = point::select(&read, stmt, params)? {
+            if let Some(result) = point::select(&read, stmt, params, &limits)? {
                 return Ok(result);
             }
             stmt.validated_plan(&mut read)?;
