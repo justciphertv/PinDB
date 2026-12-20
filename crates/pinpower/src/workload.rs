@@ -182,6 +182,18 @@ pub struct RunStats {
     pub commits: u64,
     pub retries: u64,
 }
+// Signal peers before joining them, even if a writer panics.
+fn stop_on_error<T>(
+    stop: &AtomicBool,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("writer panicked".to_owned()));
+    if result.is_err() {
+        stop.store(true, Ordering::Relaxed);
+    }
+    result
+}
 
 /// Runs `writers` writers until `deadline` (or forever) or `stop`. Each resumes after its
 /// committed head. Returns on the first non-retryable error.
@@ -195,11 +207,10 @@ pub fn run(
     let commits = AtomicU64::new(0);
     let retries = AtomicU64::new(0);
     let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> =
-            (0..writers)
-                .map(|writer| {
-                    let (commits, retries) = (&commits, &retries);
-                    scope.spawn(move || -> Result<(), String> {
+        let handles: Vec<_> = (0..writers)
+            .map(|writer| {
+                let (commits, retries) = (&commits, &retries);
+                scope.spawn(move || stop_on_error(stop, || -> Result<(), String> {
                     let (mut seq, mut total) = head(db, writer).map_err(|e| e.to_string())?;
                     while !stop.load(Ordering::Relaxed)
                         && deadline.is_none_or(|d| Instant::now() < d)
@@ -232,9 +243,9 @@ pub fn run(
                         }
                     }
                     Ok(())
-                })
-                })
-                .collect();
+                }))
+            })
+            .collect();
         handles
             .into_iter()
             .map(|h| {
@@ -286,4 +297,29 @@ pub fn writers(db: &RelationalDatabase) -> Fallible<Vec<u32>> {
         out.push(u32::try_from(w)?);
     }
     Ok(out)
+}
+#[cfg(test)]
+#[test]
+fn worker_failure_stops_peers() {
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let peer = s.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            stop.load(Ordering::Relaxed)
+        });
+        let failed = s.spawn(|| stop_on_error(&stop, || Err::<(), _>("failure".to_owned())));
+        assert!(failed.join().unwrap().is_err());
+        assert!(peer.join().unwrap());
+    });
+}
+#[cfg(test)]
+#[test]
+fn worker_panic_stops_peers() {
+    let stop = AtomicBool::new(false);
+    let result = stop_on_error(&stop, || -> Result<(), String> { panic!("test panic") });
+    assert!(result.is_err());
+    assert!(stop.load(Ordering::Relaxed));
 }

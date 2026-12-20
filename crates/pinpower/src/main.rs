@@ -224,11 +224,22 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         .has("checkpoint-mib")
         .then(|| args.num("checkpoint-mib", 64))
         .transpose()?;
+    wal_format(args)?;
+    if cycles == 0 || writers == 0 {
+        return Err("kill-cycles requires nonzero cycles and writers".into());
+    }
+
     if !workload::tree_path(&dir).exists() {
         workload::create(&dir)?;
     }
     let exe = std::env::current_exe()?;
     println!("kill-cycles journal={JOURNAL} cycles={cycles} writers={writers}");
+    // Each cycle must add acknowledgements, not just re-verify old ones.
+    let mut previous_acked: u64 = if ledger_path.exists() {
+        ledger::read(&ledger_path)?.values().map(|m| m.acked).sum()
+    } else {
+        0
+    };
     for cycle in 1..=cycles {
         state ^= state << 13;
         state ^= state >> 7;
@@ -256,7 +267,21 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             .spawn()?;
         std::thread::sleep(Duration::from_millis(delay));
         let exited_early = child.try_wait()?;
-        child.kill().ok();
+        if let Some(status) = exited_early {
+            eprintln!("FAIL: child exited before kill: {status}");
+            println!("verdict=FAIL");
+            return Ok(false);
+        }
+        if let Err(error) = child.kill() {
+            eprintln!("FAIL: failed to kill child: {error}");
+            match child.try_wait() {
+                Ok(Some(status)) => eprintln!("child exited during kill: {status}"),
+                Ok(None) => eprintln!("child may still be running (pid {})", child.id()),
+                Err(wait_error) => eprintln!("could not check child status: {wait_error}"),
+            }
+            println!("verdict=FAIL");
+            return Ok(false);
+        }
         child.wait()?;
         let marks = ledger::read(&ledger_path)?;
         let report = verify::verify(&dir, &marks, 1);
@@ -279,6 +304,14 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             println!("verdict=FAIL");
             return Ok(false);
         }
+        if acked <= previous_acked {
+            eprintln!(
+                "FAIL: no acknowledged progress in cycle {cycle} (before={previous_acked}, after={acked})"
+            );
+            println!("verdict=FAIL");
+            return Ok(false);
+        }
+        previous_acked = acked;
     }
     println!("verdict=PASS");
     Ok(true)
