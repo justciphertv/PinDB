@@ -272,14 +272,11 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             println!("verdict=FAIL");
             return Ok(false);
         }
-        if let Err(error) = child.kill() {
-            eprintln!("FAIL: failed to kill child: {error}");
-            match child.try_wait() {
-                Ok(Some(status)) => eprintln!("child exited during kill: {status}"),
-                Ok(None) => eprintln!("child may still be running (pid {})", child.id()),
-                Err(wait_error) => eprintln!("could not check child status: {wait_error}"),
-            }
-            println!("verdict=FAIL");
+        if !kill_succeeded(child.kill(), || match child.try_wait() {
+            Ok(Some(status)) => eprintln!("child exited during kill: {status}"),
+            Ok(None) => eprintln!("child may still be running (pid {})", child.id()),
+            Err(wait_error) => eprintln!("could not check child status: {wait_error}"),
+        }) {
             return Ok(false);
         }
         child.wait()?;
@@ -304,7 +301,7 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             println!("verdict=FAIL");
             return Ok(false);
         }
-        if acked <= previous_acked {
+        if !has_ack_progress(previous_acked, acked) {
             eprintln!(
                 "FAIL: no acknowledged progress in cycle {cycle} (before={previous_acked}, after={acked})"
             );
@@ -315,4 +312,43 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
     }
     println!("verdict=PASS");
     Ok(true)
+}
+
+fn has_ack_progress(previous: u64, current: u64) -> bool {
+    current > previous
+}
+fn kill_succeeded(result: std::io::Result<()>, on_failure: impl FnOnce()) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("FAIL: failed to kill child: {error}");
+            on_failure();
+            println!("verdict=FAIL");
+            false
+        }
+    }
+}
+#[cfg(test)]
+mod kill_cycle_tests {
+    use super::{has_ack_progress, kill_succeeded};
+    #[test]
+    fn zero_or_stalled_ack_is_failure() {
+        assert!(!has_ack_progress(0, 0));
+        assert!(!has_ack_progress(5, 5));
+        assert!(!has_ack_progress(5, 4));
+        assert!(has_ack_progress(5, 6));
+    }
+    #[test]
+    fn kill_error_is_failure_and_runs_diagnostics() {
+        let called = std::cell::Cell::new(false);
+        let result = kill_succeeded(Err(std::io::Error::other("injected")), || called.set(true));
+        assert!(!result);
+        assert!(called.get());
+    }
+    #[test]
+    fn successful_kill_skips_diagnostics() {
+        let called = std::cell::Cell::new(false);
+        assert!(kill_succeeded(Ok(()), || called.set(true)));
+        assert!(!called.get());
+    }
 }
