@@ -94,8 +94,10 @@ mid-line); any other malformed line fails verification.
 acknowledgment and to pass on a torn ledger tail.
 
 For process-termination runs, each kill cycle must produce new acknowledgments before its
-recovery results count toward a passing verdict. An early writer exit or a failed process kill
-fails the run. Writers retry transaction conflicts and temporary queue, snapshot, or history
+recovery results count toward a passing verdict. The harness checks the child's termination
+status and requires strict reopen before counting a cycle. An early writer exit, failed process
+kill or strict-open rejection fails the run. Writers retry transaction conflicts and temporary
+queue, snapshot, or history
 pressure only while their committed head still matches the previous head. Other transaction
 errors, including an unknown commit outcome, stop the workload and surface the error. Failed
 commit attempts produce no acknowledgment.

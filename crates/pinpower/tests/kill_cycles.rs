@@ -60,7 +60,7 @@ fn early_child_exit_is_failure() {
     fs::remove_dir_all(root).unwrap();
 }
 // Opt-in subprocess regressions: cargo test -p pinpower --features test-hooks --test kill_cycles
-// The kill error is simulated; the test hook reaps the real child after diagnostics.
+// The kill error is simulated; the normal error path reaps the real child.
 #[cfg(feature = "test-hooks")]
 fn run_hooked(root: &Path, kill_error: bool) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_pinpower"));
@@ -118,7 +118,7 @@ fn injected_kill_error_is_failure_end_to_end() {
         err.contains("failed to kill child: injected kill failure"),
         "{o:?}"
     );
-    assert!(err.contains("child may still be running"), "{o:?}");
+    assert!(err.contains("child reaped after failure"), "{o:?}");
     fs::remove_dir_all(root).unwrap();
 }
 #[cfg(feature = "test-hooks")]

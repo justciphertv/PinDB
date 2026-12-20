@@ -25,7 +25,7 @@ mod workload;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -178,7 +178,7 @@ fn run(args: &Args) -> Fallible<bool> {
     if let Some(marker) = std::env::var_os("PINPOWER_TEST_STALL") {
         std::fs::write(marker, b"ready")?;
         std::thread::sleep(Duration::from_secs(30));
-        return Ok(false);
+        return Err("test child termination timed out".into());
     }
     let deadline = (seconds > 0.0).then(|| Instant::now() + Duration::from_secs_f64(seconds));
     let stop = AtomicBool::new(false);
@@ -206,7 +206,12 @@ fn wal_format(args: &Args) -> Fallible<pincore::wal_v2::WalFormat> {
 fn verify_cmd(args: &Args) -> Fallible<bool> {
     let dir = args.path("db")?;
     let marks = ledger::read(&args.path("ledger")?)?;
-    let report = verify::verify(&dir, &marks, args.num("cycles", 3)?);
+    let report = verify::verify(
+        &dir,
+        &marks,
+        args.num("cycles", 3)?,
+        verify::OpenMode::RepairTail,
+    );
     println!("journal={JOURNAL}");
     for line in &report.lines {
         println!("{line}");
@@ -274,27 +279,25 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         #[cfg(feature = "test-hooks")]
         wait_for_test_child(&mut child)?;
         std::thread::sleep(Duration::from_millis(delay));
-        let exited_early = child.try_wait()?;
-        if let Some(status) = exited_early {
+        let status = child
+            .try_wait()
+            .inspect_err(|_| cleanup_child(&mut child))?;
+        if let Some(status) = status {
             eprintln!("FAIL: child exited before kill: {status}");
             println!("verdict=FAIL");
             return Ok(false);
         }
-        if !kill_succeeded(kill_child(&mut child), || match child.try_wait() {
-            Ok(Some(status)) => eprintln!("child exited during kill: {status}"),
-            Ok(None) => eprintln!("child may still be running (pid {})", child.id()),
-            Err(wait_error) => eprintln!("could not check child status: {wait_error}"),
-        }) {
-            #[cfg(feature = "test-hooks")]
-            if std::env::var_os("PINPOWER_TEST_KILL_ERROR").is_some() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if !kill_succeeded(kill_child(&mut child), || cleanup_child(&mut child)) {
             return Ok(false);
         }
-        child.wait()?;
+        let status = child.wait().inspect_err(|_| cleanup_child(&mut child))?;
+        if !was_killed(status) {
+            eprintln!("FAIL: child exited during kill with unexpected status: {status}");
+            println!("verdict=FAIL");
+            return Ok(false);
+        }
         let marks = ledger::read(&ledger_path)?;
-        let report = verify::verify(&dir, &marks, 1);
+        let report = verify::verify(&dir, &marks, 1, verify::OpenMode::Strict);
         let acked: u64 = marks.values().map(|m| m.acked).sum();
         let summary = report
             .lines
@@ -304,8 +307,7 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             .collect::<Vec<_>>()
             .join(" ");
         println!(
-            "cycle={cycle} kill_after_ms={delay} early_exit={} acked_total={acked} {summary}",
-            exited_early.is_some()
+            "cycle={cycle} kill_after_ms={delay} early_exit=false kill_confirmed=true acked_total={acked} {summary}",
         );
         if !report.failures.is_empty() {
             for failure in &report.failures {
@@ -341,24 +343,54 @@ fn kill_succeeded(result: std::io::Result<()>, on_failure: impl FnOnce()) -> boo
         }
     }
 }
+// A successful kill request can race with the child exiting by itself.
+fn was_killed(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        const SIGKILL: i32 = 9;
+        status.signal() == Some(SIGKILL)
+    }
+    #[cfg(windows)]
+    {
+        // Rust's Windows Child::kill uses TerminateProcess with code 1.
+        // The run subcommand exits with 0 on completion or 2 on a handled error.
+        status.code() == Some(1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+fn cleanup_child(child: &mut Child) {
+    // Retry the real kill before waiting so an unbounded writer cannot block cleanup.
+    match child.kill().and_then(|()| child.wait()) {
+        Ok(status) => eprintln!("child reaped after failure: {status}"),
+        Err(error) => eprintln!(
+            "could not reap child after failure (pid {}): {error}",
+            child.id()
+        ),
+    }
+}
+
 // These hooks are compiled only for deterministic subprocess integration tests.
 #[cfg(feature = "test-hooks")]
-fn wait_for_test_child(child: &mut std::process::Child) -> Fallible<()> {
+fn wait_for_test_child(child: &mut Child) -> Fallible<()> {
     if let Some(marker) = std::env::var_os("PINPOWER_TEST_STALL") {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !Path::new(&marker).exists() {
             match child.try_wait() {
                 Ok(Some(_)) => return Err("test child exited before readiness".into()),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(e.into());
+                Err(error) => {
+                    cleanup_child(child);
+                    return Err(error.into());
                 }
                 Ok(None) => {}
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                cleanup_child(child);
                 return Err("test child readiness timed out".into());
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -366,7 +398,7 @@ fn wait_for_test_child(child: &mut std::process::Child) -> Fallible<()> {
     }
     Ok(())
 }
-fn kill_child(child: &mut std::process::Child) -> std::io::Result<()> {
+fn kill_child(child: &mut Child) -> std::io::Result<()> {
     #[cfg(feature = "test-hooks")]
     if std::env::var_os("PINPOWER_TEST_KILL_ERROR").is_some() {
         return Err(std::io::Error::other("injected kill failure"));
@@ -376,7 +408,32 @@ fn kill_child(child: &mut std::process::Child) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod kill_cycle_tests {
-    use super::{has_ack_progress, kill_succeeded};
+    use super::{has_ack_progress, kill_succeeded, was_killed};
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_verdict_requires_sigkill() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        assert!(!was_killed(ExitStatus::from_raw(0)));
+        assert!(!was_killed(ExitStatus::from_raw(2 << 8)));
+        assert!(!was_killed(ExitStatus::from_raw(15)));
+        assert!(was_killed(ExitStatus::from_raw(9)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_verdict_rejects_natural_run_exit_codes() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        for code in [0, 2, 101] {
+            assert!(!was_killed(ExitStatus::from_raw(code)));
+        }
+        assert!(was_killed(ExitStatus::from_raw(1)));
+    }
+
     #[test]
     fn zero_or_stalled_ack_is_failure() {
         assert!(!has_ack_progress(0, 0));

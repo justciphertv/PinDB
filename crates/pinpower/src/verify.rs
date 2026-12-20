@@ -6,7 +6,7 @@
 //! 1. Storage: `WalTree::open` (strict) validates the whole WAL and the recovery journal and
 //!    replays the batches after the last checkpoint; `validate` then walks every reachable page
 //!    (decoding, key order, separator bounds, uniform depth, no shared pages, sibling chain). A
-//!    strict-open failure is reported; the harness then tries `open_repairing_tail`, which only
+//!    strict-open failure is reported; explicit verification can then try `open_repairing_tail`, which only
 //!    repairs an incomplete final record that is provably unacknowledged, and reports that too.
 //! 2. Relational: the catalog opens, and per writer the `txlog` rows are exactly `1..=L` with the
 //!    derived values, `heads` agrees, and `acked <= L <= intended` against the ledger.
@@ -40,8 +40,14 @@ impl Report {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum OpenMode {
+    Strict,
+    RepairTail,
+}
+
 /// Storage-level check. Returns whether the database is usable afterwards.
-fn storage(dir: &Path, report: &mut Report) -> bool {
+fn storage(dir: &Path, report: &mut Report, mode: OpenMode) -> bool {
     let (tree, wal) = (workload::tree_path(dir), workload::wal_path(dir));
     match WalTree::open(&tree, &wal, MAX_PAGES, workload::start()) {
         Ok(opened) => {
@@ -54,6 +60,10 @@ fn storage(dir: &Path, report: &mut Report) -> bool {
                 Err(error) => report.fail(format!("storage.validate: {error}")),
             }
             true
+        }
+        Err(strict) if matches!(mode, OpenMode::Strict) => {
+            report.fail(format!("storage.open: strict reopen failed ({strict})"));
+            false
         }
         Err(strict) => {
             report.note(format!("storage.open=strict-rejected ({strict})"));
@@ -149,14 +159,14 @@ fn relational(
 }
 
 /// Full verification: storage, relational, then `cycles` close/reopen rounds.
-pub fn verify(dir: &Path, ledger: &BTreeMap<u32, Marks>, cycles: u32) -> Report {
+pub fn verify(dir: &Path, ledger: &BTreeMap<u32, Marks>, cycles: u32, mode: OpenMode) -> Report {
     let mut report = Report::default();
     let acked: u64 = ledger.values().map(|m| m.acked).sum();
     report.note(format!(
         "ledger.writers={} ledger.acked={acked}",
         ledger.len()
     ));
-    if !storage(dir, &mut report) {
+    if !storage(dir, &mut report, mode) {
         return report;
     }
     for cycle in 0..=cycles {
@@ -183,4 +193,46 @@ pub fn verify(dir: &Path, ledger: &BTreeMap<u32, Marks>, cycles: u32) -> Report 
         }
     }
     report
+}
+
+#[cfg(test)]
+#[test]
+fn strict_verification_preserves_a_repairable_tail() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = std::env::temp_dir().join(format!(
+        "pinpower-strict-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let tree_path = workload::tree_path(&dir);
+    let wal_path = workload::wal_path(&dir);
+    let mut tree = WalTree::create(&tree_path, &wal_path, MAX_PAGES, workload::start()).unwrap();
+    tree.insert(1, b"key", b"value").unwrap();
+    drop(tree);
+    let original = fs::read(&wal_path).unwrap();
+    let mut torn = original.clone();
+    torn.extend_from_slice(b"PNW");
+    fs::write(&wal_path, &torn).unwrap();
+
+    let mut strict = Report::default();
+    let strict_ok = storage(&dir, &mut strict, OpenMode::Strict);
+    let after_strict = fs::read(&wal_path).unwrap();
+
+    let mut repair = Report::default();
+    let repair_ok = storage(&dir, &mut repair, OpenMode::RepairTail);
+    let after_repair = fs::read(&wal_path).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+
+    assert!(!strict_ok);
+    assert_eq!(strict.failures.len(), 1);
+    assert_eq!(after_strict, torn);
+    assert!(repair_ok);
+    assert!(repair.failures.is_empty(), "{:?}", repair.failures);
+    assert_eq!(after_repair, original);
 }
