@@ -4,7 +4,7 @@
 //! Profiling harness for PinDB. Not a benchmark of record: the counting allocator adds a few
 //! nanoseconds per allocation, so compare its numbers with each other, not with `sqlbench`.
 //!
-//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile batch`, `pinprofile commit`, `pinprofile checkpoint`, `pinprofile workers`, `pinprofile snapio`, `pinprofile lookup`, `pinprofile projection` `pinprofile startup` or `pinprofile writepath` (per-row write-path phase breakdown, see `docs/WRITE_PATH_PROFILE.md`). The work directory must come from `PINBENCH_WORK_DIR`; each run
+//! Usage: `pinprofile rows`, `pinprofile memory`, `pinprofile frontend`, `pinprofile results`, `pinprofile barrier`, `pinprofile commitproto` (experimental durable-commit prototype, bench and sim), `pinprofile batch`, `pinprofile commit`, `pinprofile checkpoint`, `pinprofile workers`, `pinprofile snapio`, `pinprofile lookup`, `pinprofile projection` `pinprofile startup` or `pinprofile writepath` (per-row write-path phase breakdown, see `docs/WRITE_PATH_PROFILE.md`). The work directory must come from `PINBENCH_WORK_DIR`; each run
 //! creates and removes its own subdirectory there.
 
 mod alloc;
@@ -13,6 +13,7 @@ mod batch;
 mod cache_cfg;
 mod checkpoint;
 mod commit;
+mod commitproto;
 mod compactidx;
 mod compactproto;
 mod density;
@@ -65,6 +66,7 @@ fn main() -> BenchResult<()> {
         "batch" => batch::run(&scratch),
         "fill" => fill::run(&scratch),
         "commit" => commit::run(&scratch),
+        "commitproto" => commitproto::run(&scratch),
         "density" => density::run(&scratch),
         "checkpoint" => checkpoint::run(&scratch),
         "workers" => workers::run(&scratch),

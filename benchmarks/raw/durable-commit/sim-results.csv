@@ -1,0 +1,16 @@
+suite,cases,accepted_exact,rejected_incomplete,detected_errors,silent_losses,max_silent_window
+truncate_every_byte_zero_fill,8711,2151,6560,0,0,0
+truncate_every_byte_stale_fill,8711,2136,6575,0,0,0
+truncate_every_byte_file_extended,8711,2130,6581,0,0,0
+sector_subsets_reordered_tear,192,14,178,0,0,0
+group_commit_truncate_every_byte,2561,3482,4201,0,0,0
+reorder_later_record_survives,12,0,0,12,0,0
+fail_flush,126,36,0,90,0,0
+interrupted_repair_and_repeat,16181,0,72,0,0,0
+stale_foreign_and_gap_records,4,0,3,1,0,0
+rollback_and_anchor_integrity,11,0,0,9,9,0
+drop_suffix_no_anchor,860,0,0,0,820,40
+drop_suffix_anchor_lag_1,1720,0,0,1600,40,1
+drop_suffix_anchor_lag_4,1090,0,0,940,100,4
+drop_suffix_anchor_lag_16,910,0,0,560,308,16
+verdict=PASS
