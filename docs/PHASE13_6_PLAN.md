@@ -54,3 +54,25 @@ Each stage follows the AGENTS.md workflow and ends with a qualified commit.
 - **Next, in order:** owner decision on the compact key format; a split and merge policy that
   keeps leaves above ~85% full (also needed for compact keys, which exposed a split heuristic
   that drops fill to 54%); per-key commit costs (staging, history capture, publication).
+
+## Independent review findings (2026-12-20)
+
+An independent engine review at `39d9b59` ([handoff](CODEX_ENGINEERING_HANDOFF.md),
+[engine review](research/CODEX_ENGINE_REVIEW.md),
+[durability review](research/DURABILITY_INDEPENDENT_REVIEW.md)) reproduced the 1M-row read gap and
+added the items below. None changes a competitive requirement. Each is its own qualified commit.
+
+| Item | Severity | Workstream and order |
+|---|---|---|
+| Owned SQL point read bypasses `max_result_bytes` (`exec.rs` point fast path) | P2 correctness | Fix now, isolated from the format work; measure fast-path overhead |
+| Automatic checkpoint can overtake a queued write | P2 scheduling | Durable commit research defines priority and starvation rules first; fix after history retention lands |
+| Windows concurrent reads serialize on the shared file object (64 workers: 129k vs 334k ops/s) | Performance | After the formats land; overlapped reads only with a tested locking and version contract |
+| Buffer pool admission and replacement | Performance | Four-way admission stays optional; revisit with Page Format 2 density at 1M rows |
+| Clean-open validation (1M rows: 62 ms slot scan, 136 ms tree validation; target 30 ms) | Performance | After Page Format 2, which provides the batching hook; no check may be skipped or deferred past first use |
+| Public-API persistence fault matrix | Qualification | After history retention lands (shares `database/tests.rs`) |
+| First-commit and parent-directory durability on creation | Durability | Test both, with shared and split parents; any fix needs its own review |
+
+Order of integration: snapshot history retention, Row Format 3, Page Format 2, result-budget fix
+(independent, may land earlier), then batched index maintenance, specialized SQL insert, startup
+validation batching, checkpoint scheduling, Windows reads and buffer pool. Durable commit
+alternatives stay research until a measured proposal is approved.
