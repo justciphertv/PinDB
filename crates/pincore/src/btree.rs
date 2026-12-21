@@ -105,6 +105,14 @@ pub struct BTree {
     root: PageRef,
 }
 
+/// The next slot after a successful insert in the same staged tree.
+/// At a leaf boundary, retain the exclusive fence from its descent.
+pub(crate) struct InsertGap {
+    page: PageRef,
+    slot: usize,
+    fence: Option<Vec<u8>>,
+}
+
 impl BTree {
     /// Allocates an empty root leaf.
     pub fn create<P: TreePager>(pager: &mut P) -> PagerResult<P, Self> {
@@ -224,6 +232,11 @@ impl BTree {
         if key.len() > MAX_KEY_SIZE || value.len() > MAX_VALUE_SIZE {
             return Err(Error::LimitExceeded.into());
         }
+        if let Some(gap) = store.take_gap()
+            && self.insert_adjacent(store, gap, key, value)?
+        {
+            return Ok(None);
+        }
         let mut path = {
             let _scope = crate::profile::scope(crate::profile::Phase::TreeDescend);
             self.descend(store, Some(key))?
@@ -239,7 +252,7 @@ impl BTree {
             }
             Err(slot) => (slot, None),
         };
-        let record = leaf_record(key, value);
+
         // The batch's previous insert is the record just before this one: keys are arriving
         // in order (staging applies a transaction's writes sorted).
         let adjacent = previous.is_none()
@@ -260,13 +273,35 @@ impl BTree {
         let mut leaf = store.own(page, leaf);
         drop(own_scope);
         let edit_scope = crate::profile::scope(crate::profile::Phase::TreeEdit);
-        let stored = if previous.is_some() {
-            leaf.area.update(slot, &record)
+        // Ordinary inserts need no temporary record. Splits and replacements
+        // still need a standalone image while rearranging the existing heap.
+        let replacement = previous.as_ref().map(|_| leaf_record(key, value));
+        let stored = if let Some(record) = &replacement {
+            leaf.area.update(slot, record)
         } else {
-            leaf.area.insert(slot, &record)
+            leaf.insert_record(slot, key, value)
         };
         match stored {
             Ok(()) => {
+                if previous.is_none() {
+                    // Inside the leaf the next record is the upper bound.
+                    // Otherwise the nearest ancestor with a child to our
+                    // right supplies it. Only the rightmost path has none.
+                    let fence = if slot + 1 == leaf.area.len() {
+                        path.iter().rev().find_map(|(_, node)| {
+                            let child = node.child_index(key);
+                            (child < node.area.len())
+                                .then(|| record_key(node.record(child)).to_vec())
+                        })
+                    } else {
+                        None
+                    };
+                    store.remember_gap(InsertGap {
+                        page,
+                        slot: slot + 1,
+                        fence,
+                    });
+                }
                 store.put(page, leaf)?;
                 store.note_insert(key, adjacent);
                 self.write_root_count(store, &mut path, root_count_changed, entries)?;
@@ -282,6 +317,7 @@ impl BTree {
             return Err(Error::LimitExceeded.into());
         }
         let mut records: Vec<_> = leaf.area.iter().collect();
+        let record = replacement.unwrap_or_else(|| leaf_record(key, value));
         // A long run of adjacent inserts is a table or index appended to in key order, even
         // with other namespaces after it in the leaf. Short runs (clustered writes) are not.
         let sequential = adjacent && store.run_length() >= SEQUENTIAL_RUN;
@@ -366,6 +402,49 @@ impl BTree {
         Ok(previous)
     }
 
+    /// Only the immediately preceding, non-structural insert can establish
+    /// this gap. Do not touch shared images or nodes flushed out of the batch.
+    fn insert_adjacent<S: NodeStore>(
+        self,
+        store: &mut S,
+        mut gap: InsertGap,
+        key: &[u8],
+        value: &[u8],
+    ) -> PagerResult<S::Pager, bool> {
+        let (page, slot) = (gap.page, gap.slot);
+        if store.previous_insert().is_none_or(|last| key <= last)
+            || gap.fence.as_deref().is_some_and(|end| key >= end)
+        {
+            return Ok(false);
+        }
+        let Some(leaf) = store.dirty_mut(page) else {
+            return Ok(false);
+        };
+        if slot < leaf.area.len() && key >= record_key(leaf.record(slot)) {
+            return Ok(false);
+        }
+        match leaf.insert_record(slot, key, value) {
+            Err(Error::PageFull) => return Ok(false),
+            Err(error) => return Err(error.into()),
+            Ok(()) => {}
+        }
+        if page != self.root {
+            // The preceding insert wrote the root count last. No buffer
+            // operation between these two in-place edits can evict it.
+            let root = store
+                .dirty_mut(self.root)
+                .ok_or(Error::Corruption("missing staged root"))?;
+            root.root_entries = root
+                .root_entries
+                .checked_add(1)
+                .ok_or(Error::LimitExceeded)?;
+        }
+        store.note_insert(key, true);
+        gap.slot += 1;
+        store.remember_gap(gap);
+        Ok(true)
+    }
+
     fn write_root_count<S: NodeStore>(
         self,
         store: &mut S,
@@ -410,6 +489,7 @@ impl BTree {
         store: &mut S,
         key: &[u8],
     ) -> PagerResult<S::Pager, Option<Vec<u8>>> {
+        store.take_gap();
         let mut path = self.descend(store, Some(key))?;
         let (page, leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let Ok(slot) = leaf.search(key) else {
@@ -1380,6 +1460,18 @@ impl Node {
         self.level == 0
     }
 
+    fn insert_record(&mut self, slot: usize, key: &[u8], value: &[u8]) -> Result<()> {
+        let dst = self
+            .area
+            .insert_space(slot, KEY_LENGTH_SIZE + key.len() + value.len())?;
+        let (len, body) = dst.split_at_mut(KEY_LENGTH_SIZE);
+        len.copy_from_slice(&key_length(key));
+        let (k, v) = body.split_at_mut(key.len());
+        k.copy_from_slice(key);
+        v.copy_from_slice(value);
+        Ok(())
+    }
+
     fn record(&self, slot: usize) -> &[u8] {
         self.area.get(slot).unwrap_or_default()
     }
@@ -1446,8 +1538,16 @@ pub(crate) trait NodeStore {
     fn free_pages(&self) -> usize;
     /// Writes any buffered nodes and returns the pager, for whole-tree inspection.
     fn settle(&mut self) -> PagerResult<Self::Pager, &Self::Pager>;
+    /// A gap is valid for one mutation only, within a single batch.
+    fn take_gap(&mut self) -> Option<InsertGap> {
+        None
+    }
+    fn remember_gap(&mut self, _gap: InsertGap) {}
+    fn dirty_mut(&mut self, _page: PageRef) -> Option<&mut Node> {
+        None
+    }
     /// The key of the previous successful insert through this store, if it remembers one.
-    /// Only a split-placement hint: any answer keeps the tree correct.
+    /// When a gap is returned this must be its exact lower bound.
     fn previous_insert(&self) -> Option<&[u8]> {
         None
     }
@@ -2005,14 +2105,14 @@ const SEQUENTIAL_RUN: usize = 32;
 enum Split {
     /// The fullness of both halves is balanced.
     Balanced,
-    /// An insert past the last key of the tree: pack the left leaf to about 90%.
+    /// An insert past the last key of the tree: pack the left leaf to about 98%.
     Append,
     /// An insert that ends a run of related keys: split right after it (this record index), or
     /// right before it when that does not fit, if the left leaf stays at least 7/8 full.
     RunEnd(usize),
     /// A sequential insert (it follows the batch's previous insert) inside a node: split right
     /// after it, or right before it when that does not fit, whatever the fill. The run's next
-    /// inserts then land at the end of the left node, which appends pack to about 90%.
+    /// inserts then land at the end of the left node, which appends pack to about 98%.
     After(usize),
 }
 
@@ -2031,7 +2131,7 @@ fn run_end(records: &[&[u8]], slot: usize, key: &[u8]) -> bool {
 }
 
 /// Picks a split that fits both pages. Appends on the right edge can
-/// pack the left leaf to about 90%, with a balanced fallback when the record
+/// pack the left leaf to about 98%, with a balanced fallback when the record
 /// sizes leave no split near that fill. A run end splits right after the inserted record, or
 /// right before it, when the left leaf stays at least 7/8 full. Interior nodes promote the
 /// middle record.
@@ -2042,7 +2142,14 @@ fn split_point(records: &[&[u8]], interior: bool, hint: Split) -> Result<usize> 
     let mut left = 0;
     let mut best: Option<(usize, usize)> = None;
     let mut dense = None;
-    let append_fill = NODE_CAPACITY * 7 / 8..=NODE_CAPACITY * 9 / 10;
+    // Close an ascending leaf near capacity. Interior nodes still need room
+    // for new separators from splits anywhere in their subtree.
+    let target = if interior {
+        NODE_CAPACITY * 9 / 10
+    } else {
+        NODE_CAPACITY * 98 / 100
+    };
+    let append_fill = NODE_CAPACITY * 7 / 8..=target;
     for (middle, record) in records.iter().enumerate() {
         let promoted = if interior { cost(record) } else { 0 };
         let right = total - left - promoted;
@@ -2346,6 +2453,17 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn append_reserves_more_space_for_interior_separators_than_leaf_records() {
+        let cost = 64;
+        let record = vec![0; cost - SLOT_SIZE];
+        let records = vec![record.as_slice(); NODE_CAPACITY / cost + 1];
+        let leaf = split_point(&records, false, Split::Append).unwrap();
+        let interior = split_point(&records, true, Split::Append).unwrap();
+        assert_eq!(leaf, NODE_CAPACITY * 98 / 100 / cost);
+        assert_eq!(interior, NODE_CAPACITY * 9 / 10 / cost);
     }
 
     #[test]

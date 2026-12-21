@@ -149,31 +149,40 @@ impl SlottedPage {
     }
 
     /// Whether a record of `record_len` bytes plus its slot would fit.
+    /// The contiguous gap is a lower bound. Only sum slot lengths when fragments could matter.
     pub fn can_insert(&self, record_len: usize) -> bool {
-        record_len
-            .checked_add(SLOT_SIZE)
-            .is_some_and(|needed| needed <= self.free_space())
+        record_len.checked_add(SLOT_SIZE).is_some_and(|needed| {
+            needed <= self.contiguous_free_space() || needed <= self.free_space()
+        })
     }
 
     /// Inserts a record so that it becomes slot `slot`, shifting later slots.
     pub fn insert(&mut self, slot: usize, record: &[u8]) -> Result<()> {
+        self.insert_space(slot, record.len())?
+            .copy_from_slice(record);
+        Ok(())
+    }
+
+    /// Insert a slot backed by zeroed free space, for encoding directly into the heap.
+    pub(crate) fn insert_space(&mut self, slot: usize, len: usize) -> Result<&mut [u8]> {
         if slot > self.len() {
             return Err(Error::SlotOutOfRange(slot));
         }
-        if !self.can_insert(record.len()) {
+        if !self.can_insert(len) {
             return Err(Error::PageFull);
         }
-        if self.contiguous_free_space() < record.len() + SLOT_SIZE {
+        if self.contiguous_free_space() < len + SLOT_SIZE {
             self.compact();
         }
-        let offset = self.allocate(record);
+        let offset = self.heap_start() - len;
+        self.set_heap_start(offset);
         let count = self.len();
         let position = HEADER_SIZE + slot * SLOT_SIZE;
         let end = HEADER_SIZE + count * SLOT_SIZE;
         self.bytes.copy_within(position..end, position + SLOT_SIZE);
         self.set_slot_count(count + 1);
-        self.set_slot(slot, offset, record.len());
-        Ok(())
+        self.set_slot(slot, offset, len);
+        Ok(&mut self.bytes[offset..offset + len])
     }
 
     pub fn push(&mut self, record: &[u8]) -> Result<()> {
@@ -354,6 +363,7 @@ mod tests {
         let mut page = SlottedPage::new(32).unwrap();
         let capacity = 32 - HEADER_SIZE - SLOT_SIZE;
         assert!(page.can_insert(capacity));
+        assert!(!page.can_insert(usize::MAX));
         assert!(!page.can_insert(capacity + 1));
         let before = page.clone();
         assert_eq!(page.push(&[7; 21]), Err(Error::PageFull));
@@ -382,7 +392,9 @@ mod tests {
         // The contiguous gap is too small, but total free space fits the record.
         let big = vec![9; page.free_space() - SLOT_SIZE];
         assert!(page.contiguous_free_space() < big.len() + SLOT_SIZE);
-        page.insert(1, &big).unwrap();
+        let space = page.insert_space(1, big.len()).unwrap();
+        assert!(space.iter().all(|&byte| byte == 0));
+        space.copy_from_slice(&big);
         assert_eq!(page.fragmented_space(), 0);
         assert_eq!(page.free_space(), 0);
         assert_eq!(records(&page), [&b"aaaa"[..], &big, b"cccc", b"dddd"]);
@@ -522,7 +534,12 @@ mod tests {
             match next(4) {
                 0 | 1 => {
                     let slot = next(model.len() + 1);
-                    let fits = page.can_insert(record.len());
+                    // Use the model, not the same capacity check as insert.
+                    let used = HEADER_SIZE
+                        + model.len() * SLOT_SIZE
+                        + model.iter().map(Vec::len).sum::<usize>();
+                    let fits = used + SLOT_SIZE + record.len() <= 512;
+                    assert_eq!(page.can_insert(record.len()), fits);
                     let result = page.insert(slot, &record);
                     assert_eq!(result.is_ok(), fits);
                     if fits {

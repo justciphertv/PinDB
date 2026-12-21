@@ -29,7 +29,7 @@ use std::{
 use pindb_types::PageId;
 
 use crate::{
-    btree::{Node, NodeStore, own_node, read_node},
+    btree::{InsertGap, Node, NodeStore, own_node, read_node},
     pager::{PageRef, TreePager},
     profile::Phase,
 };
@@ -289,8 +289,9 @@ pub(crate) struct NodeBuffer<'pager, P: StagedView> {
     decoded: Cell<u64>,
     reused: Cell<u64>,
     cached: Cell<u64>,
-    /// The batch's previous inserted key, a split-placement hint for sequential runs.
+    /// The batch's previous inserted key, the gap's lower bound and a split-placement hint.
     last_insert: Option<Vec<u8>>,
+    gap: Option<InsertGap>,
     /// Consecutive adjacent inserts ending at `last_insert`.
     run: usize,
 }
@@ -334,6 +335,7 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
             reused: Cell::new(0),
             cached: Cell::new(0),
             last_insert: None,
+            gap: None,
             run: 0,
         }
     }
@@ -364,6 +366,18 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
 
 impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
     type Pager = P;
+
+    fn take_gap(&mut self) -> Option<InsertGap> {
+        self.gap.take()
+    }
+
+    fn remember_gap(&mut self, gap: InsertGap) {
+        self.gap = Some(gap);
+    }
+
+    fn dirty_mut(&mut self, page: PageRef) -> Option<&mut Node> {
+        Arc::get_mut(&mut self.dirty.get_mut(&key(page))?.1)
+    }
 
     fn previous_insert(&self) -> Option<&[u8]> {
         self.last_insert.as_deref()
@@ -570,6 +584,43 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[test]
+    fn adjacent_inserts_respect_existing_keys_deletes_and_leaf_fences() {
+        let f = files();
+        let mut tree = WalTree::create(&f.main.path, &f.log.path, 4096, START).unwrap();
+        let mut model = BTreeMap::new();
+        // Leave holes in a multi-leaf tree. Fill them in ascending order,
+        // hitting existing separator keys as well as splitting full leaves.
+        let put = |n: u32, byte| Op::Put(n.to_be_bytes().to_vec(), vec![byte; 100]);
+        let seed = (0..600).step_by(4).map(|n| put(n, 1)).collect::<Vec<_>>();
+        let mut fill = (0..600).map(|n| put(n, 2)).collect::<Vec<_>>();
+        fill.extend([
+            put(601, 3),
+            put(602, 4),
+            Op::Del(601u32.to_be_bytes().to_vec()),
+            put(603, 5),
+            put(601, 6),
+            put(601, 7),
+            put(604, 8),
+        ]);
+        for (id, ops) in [(1, seed), (2, fill)] {
+            let previous = tree.write_batch(id, &mutations(&ops)).unwrap();
+            assert_eq!(previous.len(), ops.len());
+            for (op, old) in ops.into_iter().zip(previous) {
+                let expected = match op {
+                    Op::Put(key, value) => model.insert(key, value),
+                    Op::Del(key) => model.remove(&key),
+                };
+                assert_eq!(old, expected);
+            }
+            assert_eq!(tree.validate().unwrap().entries, model.len());
+        }
+        drop(tree);
+        let reopened = WalTree::open(&f.main.path, &f.log.path, 4096, START).unwrap();
+        reopened.validate().unwrap();
+        assert_eq!(contents(&reopened), model.into_iter().collect::<Vec<_>>());
     }
 
     /// Buffered batches against the model and against the same operations committed one key

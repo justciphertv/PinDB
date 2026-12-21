@@ -8,7 +8,7 @@ earlier builds read.
 
 | Situation | Action |
 |---|---|
-| Insert past a leaf's last key (right edge, or the end of a run) | `Append`: the left leaf stays 87.5–90% full, the new key starts the right leaf. |
+| Insert past a leaf's last key (right edge, or the end of a run) | `Append`: target 87.5–98% left-leaf fill, falling back to a balanced split when no cut fits. Interior append splits still target 87.5–90%. |
 | Insert right after the batch's previous insert, after a run of ≥ 32 adjacent inserts | `After`: split just after the new key, whatever the fill. A table or index appended in key order inside the shared tree (other namespaces after it) then packs leaves like a right-edge append. |
 | Insert that ends a short run of related keys | `RunEnd`: split after it if the left leaf stays ≥ 7/8 full. |
 | Any other insert into a full leaf (random) | 1. **Redistribute**: move records to the right, else left, sibling under the same parent when the pair's use is ≤ 15/16 of two pages; rewrite the separator. 2. Otherwise **2→3 split**: re-spread the leaf and a full same-parent sibling over three pages (about two thirds full each), rewrite the old separator and insert one new one. 3. Otherwise a balanced two-way split. |
@@ -90,3 +90,7 @@ deferred splits, which rewrite more pages per split; neither is implemented.
 - `write_back::tests::buffered_batches_match_unbuffered_commits_and_the_model` (buffered
   staging, including the run detector, against unbuffered commits).
 - The crash matrix and recovery tests run with the new policy unchanged.
+
+## Linux follow-up
+
+The historical measurements above use the previous 90% leaf ceiling. See [the 98% append experiment](../benchmarks/raw/linux-tree/README.md) for current results, including the variable-length regression.
