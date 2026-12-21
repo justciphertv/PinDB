@@ -1,0 +1,16 @@
+trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns
+trial,pk_point,pindb_prepared,0,3000,4095.1,1683,26059
+trial,pk_point,pindb_visit_ref,0,3000,1931.2,1823,2664
+trial,unique_point,pindb_prepared,0,3000,4483.8,3105,22243
+trial,unique_point,pindb_visit_ref,0,3000,2944.6,2804,4367
+trial,prefix_eq16,pindb_prepared,0,3000,5877.4,4527,25258
+trial,prefix_eq16,pindb_visit_ref,0,3000,4140.8,3956,5558
+trial,composite_eq_range,pindb_prepared,0,3000,3483.1,3275,4597
+trial,composite_eq_range,pindb_visit_ref,0,3000,2975.7,2884,3495
+trial,range32,pindb_prepared,0,3000,9561.3,6690,45599
+trial,range32,pindb_visit_ref,0,3000,6177.9,5649,11738
+trial,range1024,pindb_prepared,0,300,163938.5,159181,209717
+trial,range1024,pindb_visit_ref,0,300,130349.9,127402,158430
+trial,update_indexed,pindb_prepared,0,5,775616.8,650193,1505487
+trial,insert_indexed,pindb_prepared,0,2,8767.5,8617,8918
+trial,insert_plain,pindb_prepared,0,2,3633.5,3557,3710
