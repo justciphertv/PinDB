@@ -69,3 +69,5 @@ SQLite was faster in all nine medians. PinDB's database took 21,037,056 bytes vs
 [Overlay and result accounting](../benchmarks/raw/linux-overlay/README.md) reduced prepared indexed allocations to 19.01 per row. The new profiler measures phases for the same slowest groups. WAL sync and the journal dominated their service time on this machine. The density experiment was rejected.
 
 [WAL and group staging](../benchmarks/raw/linux-wal-stage/README.md) reduced allocated bytes per indexed update by 6.2% in the WAL 2 profiler. Prepared indexed insert timing was mixed. The offline compression estimate applies only to the synthetic fixtures. SQLite still leads on writes.
+
+[Committed node reuse](../benchmarks/raw/linux-reuse/README.md) cut history capture time in the profiler but lost all four longer insert comparisons. The experiment was removed. Correlate journal, sync and capture timings with the actual slow operations in idxbench next.
