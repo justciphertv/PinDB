@@ -1989,3 +1989,42 @@ fn disk_full_at_each_shutdown_checkpoint_step_recovers_case(format: crate::wal_v
         recovered(&main, &wal, start, &expected);
     }
 }
+
+#[test]
+fn publication_keeps_history_for_snapshots_admitted_during_persistence() {
+    use std::time::Duration;
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    for value in [b"one", b"two"] {
+        let mut edit = db.begin_write().unwrap();
+        edit.put(b"x", value).unwrap();
+        edit.commit().unwrap();
+        assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
+    }
+    let (stopped, resume) = stop_before_publication(&db);
+    let mut edit = db.begin_write().unwrap();
+    edit.put(b"x", b"three").unwrap();
+    let result = submit(&db, edit);
+    stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+    let reader = db.begin_read().unwrap();
+    let mut stale = db.begin_write().unwrap();
+    resume.send(()).unwrap();
+    result
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reader.get(b"x").unwrap().unwrap(), b"two");
+    assert_eq!(
+        db.begin_read().unwrap().get(b"x").unwrap().unwrap(),
+        b"three"
+    );
+    stale.put(b"x", b"four").unwrap();
+    assert!(matches!(stale.commit(), Err(DatabaseError::Conflict)));
+}

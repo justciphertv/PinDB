@@ -224,10 +224,20 @@ impl Pins {
         Ok(())
     }
 
-    pub(super) fn publish(&self, sequence: u64, pages: usize) -> Result<(), FilePageError> {
+    /// Return whether any pin outside this commit group could see the old boundary.
+    /// Count while advancing all shards so an arriving snapshot is either counted
+    /// here or starts at the new sequence.
+    pub(super) fn publish(
+        &self,
+        sequence: u64,
+        pages: usize,
+        group_pins: usize,
+    ) -> Result<bool, FilePageError> {
+        let mut pins = 0;
         // Do not release any shard until all descriptors reflect the new
         // boundary. Otherwise later begin calls could observe an older view.
         for shard in &mut self.lock_all()? {
+            pins += shard.readers + shard.writers;
             debug_assert!(sequence > shard.sequence);
             // Ordinary admission changes only the current count. The
             // coordinator creates an older entry only for a live boundary.
@@ -240,7 +250,8 @@ impl Pins {
             shard.pages = pages;
             shard.paused = false;
         }
-        Ok(())
+        debug_assert!(pins >= group_pins);
+        Ok(pins != group_pins)
     }
 
     fn lock(&self, index: usize) -> Result<MutexGuard<'_, Shard>, FilePageError> {

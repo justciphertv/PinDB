@@ -1017,46 +1017,62 @@ impl WalTree {
         &mut self,
         batches: &[WalWriteBatch<'_>],
     ) -> Result<(PreparedWalGroup, PreparedStage, Vec<WalBatchResults>), WalTreeError> {
-        self.prepare_group_with(batches, false, |_| {})
+        let mut results = Vec::with_capacity(batches.len().min(MAX_GROUP_COMMITS));
+        let (group, stage) = self.prepare_group_with(batches, Some(&mut results), |_| {})?;
+        Ok((group, stage, results))
     }
 
     pub(crate) fn prepare_shared_group(
         &mut self,
         batches: &[WalWriteBatch<'_>],
         report: impl FnMut(Option<u64>),
-    ) -> Result<(PreparedWalGroup, PreparedStage, Vec<WalBatchResults>), WalTreeError> {
-        self.prepare_group_with(batches, true, report)
+    ) -> Result<(PreparedWalGroup, PreparedStage), WalTreeError> {
+        self.prepare_group_with(batches, None, report)
     }
 
     fn prepare_group_with(
         &mut self,
         batches: &[WalWriteBatch<'_>],
-        use_sequence_ids: bool,
+        mut results: Option<&mut Vec<WalBatchResults>>,
         mut report: impl FnMut(Option<u64>),
-    ) -> Result<(PreparedWalGroup, PreparedStage, Vec<WalBatchResults>), WalTreeError> {
+    ) -> Result<(PreparedWalGroup, PreparedStage), WalTreeError> {
         if batches.len() > MAX_GROUP_COMMITS {
             return Err(FilePageError::Storage(Error::LimitExceeded).into());
         }
         let mut stage = self.pager.stage(MAX_BATCH_PAGES)?;
         let mut group = self.wal.prepare_group()?;
-        let mut results = Vec::with_capacity(batches.len());
-        for batch in batches {
+        for (index, batch) in batches.iter().enumerate() {
             check_transaction_id(batch.transaction_id)?;
-            // Keep the preceding view so the WAL gets this transaction's
-            // after-images, while subsequent transactions see the entire stage.
-            let mut next = timed(&STAGE_COUNTERS.fork_ns, Phase::StageFork, || stage.fork())?;
-            results.push(timed(&STAGE_COUNTERS.stage_ns, Phase::TreeMutate, || {
-                stage_batch(self.tree, &mut next, batch.mutations)
-            })?);
+            // The initial stage contains no images. Only later transactions
+            // need a previous view to identify their own changed frames.
+            let prior = if index == 0 {
+                None
+            } else {
+                let next = timed(&STAGE_COUNTERS.fork_ns, Phase::StageFork, || stage.fork())?;
+                Some(std::mem::replace(&mut stage, next))
+            };
+            timed(&STAGE_COUNTERS.stage_ns, Phase::TreeMutate, || {
+                if let Some(output) = results.as_mut() {
+                    output.push(stage_batch(self.tree, &mut stage, batch.mutations)?);
+                    Ok(())
+                } else {
+                    // The shared coordinator returns receipts, never old rows.
+                    stage_batch_into(self.tree, &mut stage, batch.mutations, drop)
+                }
+            })?;
             let frames: Vec<_> = timed(&STAGE_COUNTERS.frames_ns, Phase::FrameCollect, || {
-                next.changed_frames_from(&stage).collect()
-            });
+                if let Some(previous) = &prior {
+                    Ok::<_, FilePageError>(stage.changed_frames_from(previous).collect())
+                } else {
+                    Ok(stage.frames()?.collect())
+                }
+            })?;
             let sequence = if frames.is_empty() {
                 None
             } else {
                 group.next_sequence()
             };
-            let id = if use_sequence_ids {
+            let id = if results.is_none() {
                 sequence.unwrap_or(batch.transaction_id)
             } else {
                 batch.transaction_id
@@ -1065,12 +1081,11 @@ impl WalTree {
                 group.push(id, &frames)
             })?;
             report(sequence);
-            stage = next;
         }
         let prepared = timed(&STAGE_COUNTERS.prepare_ns, Phase::StagePrepare, || {
             stage.prepare()
         })?;
-        Ok((group, prepared, results))
+        Ok((group, prepared))
     }
 
     pub(crate) fn shared_read_parts(
@@ -1335,6 +1350,16 @@ fn stage_batch(
     previous_values
         .try_reserve_exact(mutations.len())
         .map_err(|_| FilePageError::Storage(Error::LimitExceeded))?;
+    stage_batch_into(tree, stage, mutations, |old| previous_values.push(old))?;
+    Ok(previous_values)
+}
+
+fn stage_batch_into(
+    tree: BTree,
+    stage: &mut StagedPager<'_>,
+    mutations: &[WalMutation<'_>],
+    mut previous: impl FnMut(Option<Vec<u8>>),
+) -> Result<(), FilePageError> {
     // All operations share one staged view. Publication starts only after
     // every operation has succeeded. Decoded nodes are buffered for the whole
     // batch and each changed page is encoded once; running the batch as one
@@ -1343,13 +1368,13 @@ fn stage_batch(
     stage.apply_mutation(|stage| {
         let mut nodes = NodeBuffer::new(stage);
         for mutation in mutations {
-            previous_values.push(match mutation {
+            previous(match mutation {
                 WalMutation::Insert { key, value } => tree.insert_entry(&mut nodes, key, value)?,
                 WalMutation::Delete { key } => tree.delete_entry(&mut nodes, key)?,
             });
         }
         nodes.finish()?;
-        Ok(previous_values)
+        Ok(())
     })
 }
 

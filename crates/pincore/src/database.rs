@@ -1070,11 +1070,12 @@ impl WriteTransaction {
     }
 
     fn insert_write(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
-        let added = !self.writes.contains_key(&key);
-        if added && self.checked.contains(&key) {
+        let checked = self.checked.contains(&key);
+        let previous = self.writes.insert(key, value);
+        if checked && previous.is_none() {
             self.checked_only -= 1;
         }
-        self.writes.insert(key, value)
+        previous
     }
 
     fn remove_write(&mut self, key: &[u8]) {
@@ -1844,6 +1845,13 @@ fn select_requests(read: &ReadState, group: &[WriteRequest]) -> Result<Vec<usize
     if read.failed.load(Ordering::Acquire) {
         return Err(DatabaseError::Closed);
     }
+    // A lone writer at the published boundary has neither a newer commit
+    // nor an earlier group member to conflict with (including range checks).
+    if let [request] = group
+        && request.snapshot.pin.sequence == state.sequence
+    {
+        return Ok(vec![0]);
+    }
     let mut earlier = BTreeSet::new();
     let mut selected = Vec::new();
     for (index, request) in group.iter().enumerate() {
@@ -1867,7 +1875,10 @@ fn select_requests(read: &ReadState, group: &[WriteRequest]) -> Result<Vec<usize
         });
         if !conflict {
             selected.push(index);
-            earlier.extend(request.writes.keys().map(Vec::as_slice));
+            // Only subsequent requests can conflict with this group's writes.
+            if index + 1 < group.len() {
+                earlier.extend(request.writes.keys().map(Vec::as_slice));
+            }
         }
     }
     Ok(selected)
@@ -1897,7 +1908,6 @@ struct PreparedGroup<'a> {
     end: u64,
     reservation: HistoryReservation<'a>,
     before: Vec<(PageId, RetainedNode)>,
-    keys: Vec<Arc<[u8]>>,
     charge: usize,
 }
 
@@ -1960,7 +1970,7 @@ fn prepare_commit<'a>(
     let mut sequences = Vec::with_capacity(selected.len());
     drop(batch_scope);
     profile::count(Counter::Commits, 1);
-    let (wal, stage, _) = tree.prepare_shared_group(&batches, |seq| sequences.push(seq))?;
+    let (wal, stage) = tree.prepare_shared_group(&batches, |seq| sequences.push(seq))?;
     if let Some(sample) = sample {
         sample.persistence.staging = lap(clock);
     }
@@ -2000,7 +2010,6 @@ fn prepare_commit<'a>(
     }
 
     let mut before = Vec::new();
-    let mut keys = Vec::new();
     let mut charge = 0usize;
     profile::count(Counter::FramesStaged, page_count as u64);
     let capture_scope = profile::scope(Phase::HistCapture);
@@ -2032,15 +2041,9 @@ fn prepare_commit<'a>(
                 ));
             }
         }
-        for (&index, sequence) in selected.iter().zip(&sequences) {
-            if sequence.is_some() {
-                for key in group[index].writes.keys() {
-                    charge += KEY_CHARGE + key.len();
-                    keys.push(Arc::<[u8]>::from(key.as_slice()));
-                    profile::count(Counter::HistoryKeys, 1);
-                }
-            }
-        }
+        // The reservation already validated the full key charge. Keep the
+        // request keys borrowed until publication establishes a need for them.
+        charge += key_charge.ok_or(DatabaseError::HistoryFull)?;
         #[cfg(feature = "staging-profile")]
         profile::count(
             if observers.is_empty() {
@@ -2061,7 +2064,6 @@ fn prepare_commit<'a>(
         end,
         reservation,
         before,
-        keys,
         charge,
     })))
 }
@@ -2085,7 +2087,6 @@ fn persist_commit(
         end,
         mut reservation,
         before,
-        keys,
         charge,
     } = prepared;
     let mut io = WalCommitPhaseTimings::default();
@@ -2133,24 +2134,37 @@ fn persist_commit(
             read.failed.store(true, Ordering::Release);
             return Err(error);
         }
-        let history_scope = profile::scope(Phase::PubHistory);
-        for (id, image) in before {
-            state.prior.insert((id, end), image);
-            state.retired.push_back((end, Retired::Page(id)));
+        // Keep the history write gate until all images and conflict keys are
+        // installed. New pins can register, but cannot resolve pages through
+        // this gate until publication completes. Group pins never read again.
+        let retain = {
+            let _scope = profile::scope(Phase::PubPins);
+            read.pins
+                .publish(end, pager.allocated_pages(), group.len())
+                .inspect_err(|_| {
+                    read.failed.store(true, Ordering::Release);
+                })?
+        };
+        if retain {
+            let _history_scope = profile::scope(Phase::PubHistory);
+            for (id, image) in before {
+                state.prior.insert((id, end), image);
+                state.retired.push_back((end, Retired::Page(id)));
+            }
+            for (&index, sequence) in selected.iter().zip(&sequences) {
+                if sequence.is_some() {
+                    for key in group[index].writes.keys() {
+                        let key = Arc::<[u8]>::from(key.as_slice());
+                        state.keys.insert(Arc::clone(&key), end);
+                        state.retired.push_back((end, Retired::Key(key)));
+                        profile::count(Counter::HistoryKeys, 1);
+                    }
+                }
+            }
+            state.bytes += charge;
         }
-        for key in keys {
-            state.keys.insert(Arc::clone(&key), end);
-            state.retired.push_back((end, Retired::Key(key)));
-        }
-        state.bytes += charge;
         state.pending_bytes = 0;
         state.sequence = end;
-        drop(history_scope);
-        let _pins_scope = profile::scope(Phase::PubPins);
-        if let Err(error) = read.pins.publish(end, pager.allocated_pages()) {
-            read.failed.store(true, Ordering::Release);
-            return Err(error);
-        }
         reservation.armed = false;
         if let Some(sample) = &mut sample {
             sample.visibility = lap(&mut gate_clock);
