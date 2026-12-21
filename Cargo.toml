@@ -12,3 +12,9 @@ repository = "https://github.com/HiveFoundry/PinDB"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Opt in for latency benchmarks. Keep normal release builds quick.
+[profile.latency]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

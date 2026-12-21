@@ -12,14 +12,26 @@
 // Build (MinGW-w64, Windows SDK SQLite), as benchmarks/sqlite-sqlbench.c:
 //   gcc -O2 -std=c17 -Wall -Wextra -Werror -I<dir with winsqlite/winsqlite3.h>
 //       benchmarks/sqlite-idxbench.c "<SDK>/Lib/<ver>/um/x64/winsqlite3.lib" -o sqlite-idxbench.exe
+// Linux with SQLite development headers: gcc -O2 -std=c17 -Wall -Wextra -Werror
+//     benchmarks/sqlite-idxbench.c -lsqlite3 -o sqlite-idxbench
 // Run: PINBENCH_WORK_DIR=<dir> sqlite-idxbench.exe [--rows N] [--trials T] [--ops N]
-//      [--update-ops N] [--insert-batches N] [--cache-mib N]
+//      [--update-ops N] [--insert-batches N] [--cache-mib N] [--checkpoint-frames N]
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#define PATH_SEP "\\"
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#define PATH_SEP "/"
+#define MAX_PATH 4096
+#endif
 /* Build against the Windows SDK's winsqlite3 by default, or against a SQLite amalgamation with
  * -DPINBENCH_SQLITE_AMALGAMATION -I<amalgamation dir> and sqlite3.c on the command line. */
-#ifdef PINBENCH_SQLITE_AMALGAMATION
+#if defined(PINBENCH_SQLITE_AMALGAMATION) || !defined(_WIN32)
 #include "sqlite3.h"
 #else
 #include <winsqlite/winsqlite3.h>
@@ -53,7 +65,9 @@ typedef struct {
 
 static Result results[MAX_RESULTS];
 static unsigned result_count;
+#ifdef _WIN32
 static LONGLONG frequency;
+#endif
 static uint64_t groups, inverse;
 
 static void die(const char *message, const char *detail) {
@@ -93,9 +107,15 @@ static uint64_t below(uint64_t *state, uint64_t bound) {
 }
 
 static uint64_t now_ns(void) {
+#ifdef _WIN32
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
     return (uint64_t)((double)counter.QuadPart * 1e9 / (double)frequency);
+#else
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) die("clock_gettime", NULL);
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
+#endif
 }
 
 static uint64_t grp_of(uint64_t id) { return id % groups; }
@@ -182,15 +202,15 @@ static const char COLUMNS[] = "(id INTEGER PRIMARY KEY, email TEXT NOT NULL, grp
                               " score INTEGER NOT NULL, note TEXT NOT NULL)";
 
 // WAL frames appended by the most recent commit. Installing a WAL hook replaces SQLite's
-// automatic checkpoint, so the hook repeats it: a PASSIVE checkpoint at 1,000 frames, which is
-// what the default hook does.
+// automatic checkpoint. Preserve the default unless matching another engine's WAL budget.
+static int checkpoint_frames = 1000;
 static int wal_frames_last = 0, wal_frames_commit = 0;
 
 static int frame_hook(void *arg, sqlite3 *db, const char *name, int pages) {
     (void)arg;
     wal_frames_commit = pages > wal_frames_last ? pages - wal_frames_last : pages;
     wal_frames_last = pages;
-    if (pages >= 1000) (void)sqlite3_wal_checkpoint_v2(db, name, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+    if (pages >= checkpoint_frames) (void)sqlite3_wal_checkpoint_v2(db, name, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
     return SQLITE_OK;
 }
 
@@ -429,6 +449,8 @@ int main(int argc, char **argv) {
         else if (strcmp(flag, "--update-ops") == 0) c.update_ops = parse_unsigned(flag, value);
         else if (strcmp(flag, "--insert-batches") == 0) c.insert_batches = parse_unsigned(flag, value);
         else if (strcmp(flag, "--cache-mib") == 0) c.cache_mib = parse_unsigned(flag, value);
+        else if (strcmp(flag, "--checkpoint-frames") == 0)
+            checkpoint_frames = (int)parse_unsigned(flag, value);
         else die("unknown or incomplete flag", flag);
     }
     if (c.rows < 10000 || c.rows % 16 || c.rows % 7919 == 0)
@@ -437,25 +459,38 @@ int main(int argc, char **argv) {
     groups = c.rows / 16;
     inverse = modular_inverse(7919, (int64_t)c.rows);
     const char *work_dir = getenv("PINBENCH_WORK_DIR");
+#ifdef _WIN32
     DWORD attributes = work_dir ? GetFileAttributesA(work_dir) : INVALID_FILE_ATTRIBUTES;
     if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
         die("PINBENCH_WORK_DIR must name an existing directory", work_dir);
     LARGE_INTEGER qpf;
     QueryPerformanceFrequency(&qpf);
     frequency = qpf.QuadPart;
+    unsigned long pid = GetCurrentProcessId();
+#else
+    struct stat st;
+    if (!work_dir || stat(work_dir, &st) || !S_ISDIR(st.st_mode))
+        die("PINBENCH_WORK_DIR must name an existing directory", work_dir);
+    unsigned long pid = (unsigned long)getpid();
+#endif
 
     char scratch[MAX_PATH], db_path[MAX_PATH + 32], file[MAX_PATH + 48];
-    const int n = snprintf(scratch, sizeof scratch, "%s\\sqlite-idxbench-%lu-%llu", work_dir,
-                           GetCurrentProcessId(), (unsigned long long)now_ns());
+    const int n = snprintf(scratch, sizeof scratch, "%s" PATH_SEP "sqlite-idxbench-%lu-%llu", work_dir,
+                           pid, (unsigned long long)now_ns());
     if (n < 0 || n >= MAX_PATH - 32) die("PINBENCH_WORK_DIR is too long", work_dir);
+#ifdef _WIN32
     if (!CreateDirectoryA(scratch, NULL)) die("cannot create scratch directory", scratch);
-    (void)snprintf(db_path, sizeof db_path, "%s\\fixture.db", scratch);
+#else
+    if (mkdir(scratch, 0700)) die("cannot create scratch directory", scratch);
+#endif
+    (void)snprintf(db_path, sizeof db_path, "%s" PATH_SEP "fixture.db", scratch);
 
     const uint64_t load_started = now_ns();
     sqlite3 *db = open_fixture(db_path, c.rows, c.cache_mib);
     printf("# sqlite-idxbench (SQLite counterpart of idxbench)\n");
     printf("# sqlite=%s journal_mode=wal synchronous=full page_size=8192 cache_mib=%d\n",
            sqlite3_libversion(), c.cache_mib);
+    printf("# checkpoint_frames=%d\n", checkpoint_frames);
     printf("# rows=%" PRIu64 " trials=%u ops=%u update_ops=%u insert_batches=%ux%d\n", c.rows,
            c.trials, c.ops, c.update_ops, c.insert_batches, INSERT_BATCH);
     printf("# load_s=%.1f\n", (double)(now_ns() - load_started) / 1e9);
@@ -474,9 +509,13 @@ int main(int argc, char **argv) {
     const char *suffixes[] = {"", "-wal", "-shm"};
     for (int i = 0; i < 3; i++) {
         (void)snprintf(file, sizeof file, "%s%s", db_path, suffixes[i]);
-        DeleteFileA(file);
+        remove(file);
     }
+#ifdef _WIN32
     RemoveDirectoryA(scratch);
+#else
+    rmdir(scratch);
+#endif
     for (unsigned i = 0; i < result_count; i++) print_median(&results[i], c.rows);
     return 0;
 }

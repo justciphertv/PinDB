@@ -13,7 +13,8 @@
 //!
 //! Output (stdout): `workload,keyfmt,wal,kind,name,value`, with kinds `scalar`, `phase_us` (µs per
 //! row), `phase_allocs` (allocation calls per row), `phase_entries` (scope entries per row),
-//! `counter` (events per commit) and `sample_us` (median coordinator phase per commit).
+//! `counter` (events per commit), `sample_us` (median coordinator phase per commit) and
+//! `tail_us` (mean phases of the slowest 1% by service time, minimum 100 complete samples).
 //!
 //! `history` mode measures version history created by commits with 0, 1 and 4 active snapshots.
 //!
@@ -276,6 +277,34 @@ fn emit(
             counter.name(),
             per_commit((a - b) as f64),
         );
+    }
+    // Compare phases of the same slow commits. Independent phase percentiles
+    // may describe entirely different groups. Exclude incomplete/retried groups.
+    let mut complete: Vec<_> = samples
+        .iter()
+        .filter(|s| {
+            !s.retried
+                && s.persistence.wal_sync.is_some()
+                && s.persistence.journal.is_some()
+                && s.persistence.publication.is_some()
+        })
+        .collect();
+    out.line(workload, "scalar", "complete_groups", complete.len() as f64);
+    if complete.len() >= 100 {
+        let count = complete.len().div_ceil(100);
+        complete.select_nth_unstable_by_key(count - 1, |s| std::cmp::Reverse(s.service));
+        let tail = &complete[..count];
+        out.line(workload, "scalar", "tail_groups", count as f64);
+        let mean = |name, phase: fn(&CommitGroupSample) -> Duration| {
+            let total: f64 = tail.iter().map(|s| phase(s).as_secs_f64()).sum();
+            out.line(workload, "tail_us", name, total * 1e6 / count as f64);
+        };
+        mean("service", |s| s.service);
+        mean("staging", |s| s.persistence.staging);
+        mean("history_capture", |s| s.history_capture);
+        mean("wal_sync", |s| s.persistence.wal_sync.unwrap());
+        mean("journal", |s| s.persistence.journal.unwrap());
+        mean("publication_write", |s| s.persistence.publication.unwrap());
     }
     if !samples.is_empty() {
         out.line(
