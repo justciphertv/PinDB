@@ -199,21 +199,25 @@ pub(crate) fn encode_staged_into(
         out.extend_from_slice(&frame.id.get().to_le_bytes());
         out.extend_from_slice(&[0; 4]);
         let body_start = out.len();
-        let gap = longest_zero_run(image);
-        let compact_body = (gap.1 >= MIN_COMPACT_GAP).then(|| 4 + PAGE_SIZE - gap.1);
-        let image_limit = compact_body.unwrap_or(PAGE_SIZE);
         let tracked = anchors.tracks(frame.id);
-        let mut kind = 0;
-        if let Some(base) = anchors.get(frame.id)
-            && base.generation == generation
-            && base.live == live
-            && encode_delta(out, &base.image, image, image_limit)
-        {
+        let delta = anchors.get(frame.id).is_some_and(|base| {
+            base.generation == generation
+                && base.live == live
+                && encode_delta(out, &base.image, image, PAGE_SIZE)
+        });
+        let delta_len = out.len() - body_start;
+        let gap = if delta && delta_must_win(image, delta_len) {
+            (0, 0)
+        } else {
+            longest_zero_run(image)
+        };
+        let compact = gap.1 >= MIN_COMPACT_GAP;
+        let kind;
+        if delta && (!compact || delta_len < 4 + PAGE_SIZE - gap.1) {
             kind = KIND_DELTA;
-        }
-        if kind == 0 {
+        } else {
             out.truncate(body_start);
-            if compact_body.is_some() {
+            if compact {
                 let (gap_start, gap_length) = gap;
                 let heap = PAGE_SIZE - gap_start - gap_length;
                 out.extend_from_slice(&(gap_start as u16).to_le_bytes());
@@ -257,6 +261,18 @@ pub(crate) fn encode_staged_into(
     anchors.added += added;
     anchors.overlay.extend(updates);
     Ok(())
+}
+
+/// A compact frame beating or tying a delta of length D must remove at
+/// least PAGE_SIZE + 4 - D consecutive zeros. For D <= one quarter page,
+/// every such gap spans the entire middle half. A nonzero probe there
+/// rules it out. Inconclusive probes still take the full scan.
+fn delta_must_win(image: &PageImage, len: usize) -> bool {
+    let quarter = PAGE_SIZE / 4;
+    len <= quarter
+        && [quarter, 2 * quarter, 3 * quarter - 8]
+            .into_iter()
+            .any(|at| image[at..at + 8] != [0; 8])
 }
 
 /// The longest run of zero bytes after the page header, as (start, length).

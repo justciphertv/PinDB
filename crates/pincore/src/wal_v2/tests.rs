@@ -322,3 +322,33 @@ fn randomized_sequences_match_revision_one() {
         lsn += pages.len() as u64;
     }
 }
+
+#[test]
+fn delta_shortcut_requires_a_strict_win_over_compaction() {
+    let quarter = PAGE_SIZE / 4;
+    let mut page = [0; PAGE_SIZE];
+    assert!(!delta_must_win(&page, quarter));
+    // Include both ends of each probe, plus unprobed positions.
+    for at in [
+        32,
+        quarter,
+        quarter + 7,
+        2 * quarter,
+        2 * quarter + 7,
+        3 * quarter - 8,
+        3 * quarter - 1,
+        PAGE_SIZE - 1,
+    ] {
+        page[at] = 1;
+        let compact_len = 4 + PAGE_SIZE - longest_zero_run(&page).1;
+        assert_eq!(
+            delta_must_win(&page, quarter),
+            (quarter..3 * quarter).contains(&at)
+        );
+        if delta_must_win(&page, quarter) {
+            assert!(quarter < compact_len);
+        }
+        assert!(!delta_must_win(&page, quarter + 1));
+        page[at] = 0;
+    }
+}
