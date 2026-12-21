@@ -100,6 +100,24 @@ fn svar_tag(value: i64) -> u8 {
     }
 }
 
+/// Decode a length-checked big-endian body. Fixed-width loads avoid a
+/// variable-size copy for short namespace IDs and integer index components.
+fn varint_bits(body: &[u8], pad: u8) -> u64 {
+    let bytes = match body {
+        [] => [pad; 8],
+        &[a] => [pad, pad, pad, pad, pad, pad, pad, a],
+        &[a, b] => [pad, pad, pad, pad, pad, pad, a, b],
+        &[a, b, c] => [pad, pad, pad, pad, pad, a, b, c],
+        &[a, b, c, d] => [pad, pad, pad, pad, a, b, c, d],
+        _ => {
+            let mut bytes = [pad; 8];
+            bytes[8 - body.len()..].copy_from_slice(body);
+            bytes
+        }
+    };
+    u64::from_be_bytes(bytes)
+}
+
 /// Decodes a canonical `put_uvar` encoding, returning the value and the bytes after it.
 pub(crate) fn take_uvar(bytes: &[u8]) -> Result<(u64, &[u8])> {
     let (&n, rest) = bytes
@@ -115,9 +133,7 @@ pub(crate) fn take_uvar(bytes: &[u8]) -> Result<(u64, &[u8])> {
     if body.first() == Some(&0) {
         return Err(Error::Corrupt("non-canonical varint"));
     }
-    let mut be = [0; 8];
-    be[8 - n..].copy_from_slice(body);
-    Ok((u64::from_be_bytes(be), rest))
+    Ok((varint_bits(body, 0), rest))
 }
 
 /// Decodes a canonical `put_svar` encoding.
@@ -133,9 +149,7 @@ pub(crate) fn take_svar(bytes: &[u8]) -> Result<(i64, &[u8])> {
     let (body, rest) = rest
         .split_at_checked(n)
         .ok_or(Error::Corrupt("truncated varint"))?;
-    let mut be = if negative { [0xff; 8] } else { [0; 8] };
-    be[8 - n..].copy_from_slice(body);
-    let value = i64::from_be_bytes(be);
+    let value = varint_bits(body, if negative { 0xff } else { 0 }).cast_signed();
     // Canonical: the value needs exactly n bytes and has the sign its tag claims.
     if svar_tag(value) != tag {
         return Err(Error::Corrupt("non-canonical varint"));

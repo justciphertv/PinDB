@@ -744,6 +744,59 @@ impl IndexCursor<'_> {
         }))
     }
 
+    /// Visit index columns followed by primary-key columns, decoding each
+    /// component once. Escaped text or blobs require the original row instead.
+    /// Both callbacks borrow data from the same snapshot.
+    pub fn next_covered_values<S, T>(
+        &mut self,
+        state: &mut S,
+        covered: impl FnOnce(&mut S, &[ValueRef<'_>]) -> Result<T>,
+        with_row: impl FnOnce(&mut S, RowRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some((key, value)) = self.cursor.next_entry()? else {
+            return Ok(None);
+        };
+        let definition = self.table.layout.definition();
+        let width = self.index.columns().len() + definition.primary_key().len();
+        let mut inline = [ValueRef::Null; 8];
+        let mut spill;
+        let values = if width <= inline.len() {
+            &mut inline[..width]
+        } else {
+            spill = vec![ValueRef::Null; width];
+            &mut spill[..]
+        };
+        let mut escaped = false;
+        let mut slots = values.iter_mut();
+        let mut collect = |part| {
+            *slots.next().expect("one slot per component") = match part {
+                Component::Null => ValueRef::Null,
+                Component::Value(value) => value,
+                Component::Escaped => {
+                    escaped = true;
+                    ValueRef::Null
+                }
+            };
+        };
+        let primary = index::visit_primary(self.index, definition, key, value, &mut collect)?;
+        for component in Components::primary(definition, primary) {
+            collect(component?);
+        }
+        if !escaped {
+            return covered(state, values).map(Some);
+        }
+        self.row_key.truncate(self.table.row_prefix_len());
+        self.row_key.extend_from_slice(primary);
+        let layout = &self.table.layout;
+        let row_key = &self.row_key;
+        self.transaction
+            .with_value(row_key, |bytes| {
+                with_row(state, layout.decode(row_key, bytes)?)
+            })?
+            .ok_or(Error::Corrupt("index entry without a row"))?
+            .map(Some)
+    }
+
     /// Index-only (covering) step: offers the next entry to `covered` without reading its row.
     /// When `covered` returns `Ok(None)`, for example because a component it needs is
     /// [`Component::Escaped`](super::Component::Escaped), the row is read from the same snapshot

@@ -38,8 +38,12 @@ pub(crate) fn select<S: Store + ?Sized>(
     let budget = limits.max_result_bytes;
     let mut rows = Rows::with_limits(columns.len(), limits);
     let mut remaining = budget;
-    stream::visit_plan(store, root, params, budget, &mut |row| {
-        charge_values(&mut remaining, row.len(), row.iter().copied())?;
+    stream::visit_plan(store, root, params, budget, &mut |row, bytes| {
+        // Projection already accounted for every slot and variable-length value.
+        remaining = remaining
+            .checked_sub(bytes)
+            .and_then(|left| left.checked_sub(size_of::<Vec<Value>>()))
+            .ok_or_else(result_limit)?;
         rows.try_push(row.iter().copied().map(ValueRef::to_owned))
             .map_err(|_| result_limit())?;
         Ok(ControlFlow::Continue(()))

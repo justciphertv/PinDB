@@ -449,10 +449,24 @@ pub(crate) fn primary<'k>(
     key: &'k [u8],
     value: &'k [u8],
 ) -> Result<&'k [u8]> {
+    visit_primary(index, table, key, value, |_| {})
+}
+
+/// Locate the row key and pass each decoded index column to the caller.
+/// The caller must wait for successful framing validation before using them.
+pub(crate) fn visit_primary<'k>(
+    index: &Index,
+    table: &TableDefinition,
+    key: &'k [u8],
+    value: &'k [u8],
+    mut visit: impl FnMut(Component<'k>),
+) -> Result<&'k [u8]> {
     let mut parts = Components::new(index, table, key)?;
     let mut null = false;
     for part in &mut parts {
-        null |= matches!(part?, Component::Null);
+        let component = part?;
+        null |= matches!(component, Component::Null);
+        visit(component);
     }
     let suffix = parts.rest();
     let primary = if index.is_unique() && !null {

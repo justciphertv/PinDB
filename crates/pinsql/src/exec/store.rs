@@ -7,7 +7,7 @@
 use std::ops::{Bound, ControlFlow};
 
 use pincore::relational::{
-    Component, IndexEntry, IndexId, RelationalRead, RelationalWrite, RowRef, Table, Value, ValueRef,
+    IndexId, RelationalRead, RelationalWrite, RowRef, Table, Value, ValueRef,
 };
 
 use crate::binder::{BoundIndex, BoundTableRef};
@@ -119,9 +119,6 @@ impl ScanRow<'_> {
     }
 }
 
-/// Values of a covering index entry held without a heap allocation.
-const INLINE_COVERED: usize = 8;
-
 /// Where each table column sits in a covering entry: index columns first, then primary-key
 /// columns not already in the index. See [`ScanRow::Covered`].
 fn covered_slots(table: &BoundTableRef, index: &BoundIndex) -> Vec<Option<usize>> {
@@ -137,24 +134,6 @@ fn covered_slots(table: &BoundTableRef, index: &BoundIndex) -> Vec<Option<usize>
         }
     }
     slots
-}
-
-/// Decodes every component of `entry`: index columns, then primary-key columns. `None` when a
-/// component is escaped TEXT or BLOB, which only the row holds verbatim.
-fn entry_values<'e>(
-    entry: &IndexEntry<'e>,
-    width: usize,
-) -> pincore::relational::Result<Option<Tuple<ValueRef<'e>, INLINE_COVERED>>> {
-    let mut values = Tuple::filled(width, || ValueRef::Null);
-    let components = entry.components().chain(entry.primary_components());
-    for (slot, component) in values.as_mut_slice().iter_mut().zip(components) {
-        *slot = match component? {
-            Component::Null => ValueRef::Null,
-            Component::Value(value) => value,
-            Component::Escaped => return Ok(None),
-        };
-    }
-    Ok(Some(values))
 }
 
 pub(crate) fn refs(values: &[Value]) -> Vec<ValueRef<'_>> {
@@ -283,18 +262,15 @@ impl Store for RelationalRead {
         // Covering: values come from the entry. An entry with an escaped component falls back
         // to its row, read from the same snapshot.
         let slots = covered_slots(table, index);
-        let width = index.columns.len() + table.primary_key.len();
-        while let Some(step) = cursor.next_covered(
+        while let Some(step) = cursor.next_covered_values(
             visit,
-            |visit, entry| {
-                Ok(entry_values(entry, width)?.map(|values| {
-                    visit(ScanRow::Covered {
-                        slots: &slots,
-                        values: values.as_slice(),
-                    })
+            |visit, values| {
+                Ok(visit(ScanRow::Covered {
+                    slots: &slots,
+                    values,
                 }))
             },
-            |visit, _, row| Ok(visit(ScanRow::Borrowed(row))),
+            |visit, row| Ok(visit(ScanRow::Borrowed(row))),
         )? {
             if step?.is_break() {
                 break;

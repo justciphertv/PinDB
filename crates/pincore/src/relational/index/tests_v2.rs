@@ -473,3 +473,28 @@ fn compact_entries_are_smaller_and_corruption_is_rejected() {
     nulled[11] = Value::Null;
     assert!(entry(&index, &table, |c| Ok(nulled[c].as_ref()), &primary(1)).is_err());
 }
+
+#[test]
+fn varints_leave_following_components_intact_at_every_width() {
+    let suffix = [0xff, 0, 0x80];
+    for width in 0..=8 {
+        let unsigned = if width == 0 {
+            0
+        } else {
+            1u64 << (8 * (width - 1))
+        };
+        let mut bytes = Vec::new();
+        key::put_uvar(&mut bytes, unsigned);
+        bytes.extend_from_slice(&suffix);
+        assert_eq!(
+            key::take_uvar(&bytes).unwrap(),
+            (unsigned, suffix.as_slice())
+        );
+        for signed in [unsigned.cast_signed(), !unsigned.cast_signed()] {
+            bytes.clear();
+            key::put_svar(&mut bytes, signed);
+            bytes.extend_from_slice(&suffix);
+            assert_eq!(key::take_svar(&bytes).unwrap(), (signed, suffix.as_slice()));
+        }
+    }
+}

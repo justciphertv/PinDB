@@ -30,7 +30,7 @@ pub(super) fn visit<S: Store + Catalog>(
         &statement.plan().root,
         params,
         max_row_bytes,
-        &mut |row| Ok(consume(statement.result_columns(), row)),
+        &mut |row, _| Ok(consume(statement.result_columns(), row)),
     )
 }
 
@@ -58,7 +58,8 @@ pub(super) fn visit_owned<S: Store + Catalog>(
 
 /// Runs a SELECT plan (`Project`, optionally under `Limit`) one row at a time. Filter,
 /// projection, OFFSET and LIMIT are fused into the scan, so the scan stops at the last row
-/// LIMIT needs. `consume` sees each projected row and may stop early or fail.
+/// LIMIT needs. `consume` receives the projected row and the byte cost of its
+/// value slots and payloads, excluding the row header.
 ///
 /// A bare column is passed through as a value borrowed from the scanned row, so projection
 /// copies no TEXT or BLOB bytes. Other expressions are evaluated into a scratch buffer that is
@@ -68,7 +69,7 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
     root: &PlanNode,
     params: &[Value],
     max_row_bytes: usize,
-    consume: &mut impl FnMut(&[ValueRef<'_>]) -> Result<ControlFlow<()>>,
+    consume: &mut impl FnMut(&[ValueRef<'_>], usize) -> Result<ControlFlow<()>>,
 ) -> Result<u64> {
     let (project, count, offset) = match root {
         PlanNode::Limit {
@@ -154,7 +155,8 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
                 *slot = value;
             }
             delivered += 1;
-            let stop = consume(projected)?.is_break() || delivered == take;
+            let stop =
+                consume(projected, max_row_bytes - remaining)?.is_break() || delivered == take;
             return Ok(if stop {
                 ControlFlow::Break(())
             } else {
@@ -188,7 +190,7 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
             }
         }
         delivered += 1;
-        let stop = consume(projected)?.is_break() || delivered == take;
+        let stop = consume(projected, max_row_bytes - remaining)?.is_break() || delivered == take;
         Ok(if stop {
             ControlFlow::Break(())
         } else {

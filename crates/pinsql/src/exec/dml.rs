@@ -5,9 +5,9 @@
 //! transaction. The caller makes the statement atomic (a savepoint or a whole autocommit
 //! transaction), so a failure here leaves no partial effects.
 
-use pincore::relational::{RelationalWrite, Value};
+use pincore::relational::{RelationalWrite, Value, ValueRef};
 
-use crate::binder::{BoundAssignment, BoundExpr, BoundTableRef};
+use crate::binder::{BoundAssignment, BoundExpr, BoundExprKind, BoundTableRef, SqlType};
 use crate::exec::eval::{eval, value_type};
 use crate::exec::store::{primary_key, refs};
 use crate::{Error, ErrorKind, Result};
@@ -20,7 +20,15 @@ pub(crate) fn insert(
     params: &[Value],
 ) -> Result<u64> {
     let mut count = 0_u64;
+    let mut inline = [ValueRef::Null; 8];
     for exprs in rows {
+        if let Some(values) = inline.get_mut(..exprs.len())
+            && borrow_values(table, exprs, params, values)
+        {
+            tx.open_table(&table.schema, &table.name)?.insert(values)?;
+            count += 1;
+            continue;
+        }
         let row = exprs
             .iter()
             .map(|expr| eval(expr, &[], params))
@@ -31,6 +39,42 @@ pub(crate) fn insert(
         count += 1;
     }
     Ok(count)
+}
+
+/// Borrow simple VALUES without cloning TEXT/BLOB payloads. Fall back to the
+/// evaluator for conversions, computed expressions and all diagnostics, so a
+/// later expression error still precedes row validation.
+fn borrow_values<'a>(
+    table: &BoundTableRef,
+    exprs: &'a [BoundExpr],
+    params: &'a [Value],
+    out: &mut [ValueRef<'a>],
+) -> bool {
+    if exprs.len() != table.columns.len() {
+        return false;
+    }
+    for ((expr, column), slot) in exprs.iter().zip(table.columns.iter()).zip(out) {
+        let value = match &expr.kind {
+            BoundExprKind::Literal(value) => value,
+            BoundExprKind::Parameter(index) => {
+                let Some(value) = params.get(*index as usize) else {
+                    return false;
+                };
+                if expr.ty != SqlType::Known(column.data_type) {
+                    return false;
+                }
+                value
+            }
+            _ => return false,
+        };
+        match value_type(value) {
+            Some(kind) if kind == column.data_type => {}
+            None if column.nullable => {}
+            _ => return false,
+        }
+        *slot = value.as_ref();
+    }
+    true
 }
 
 /// Applies assignments to the target rows, which the caller has already collected. Every

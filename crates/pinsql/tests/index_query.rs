@@ -1060,3 +1060,27 @@ fn parameter_bounds_pick_the_tightest_at_execution() {
     }
     assert_eq!(checked, 1500);
 }
+
+#[test]
+fn wide_covering_scan_preserves_nulls_and_primary_key_order() {
+    let scratch = Scratch::new("wide-cover");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE wide (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, c BIGINT, d BIGINT, e BIGINT, f BIGINT, g BIGINT, h TEXT)",
+    );
+    run(
+        &mut s,
+        "INSERT INTO wide VALUES (1, 2, 3, 4, NULL, 6, 7, 8, 'x'), (2, 2, 3, 4, 5, 6, 7, 8, 'y')",
+    );
+    let sql = "SELECT h, id, d, g, f, a FROM wide WHERE a = 2";
+    let expected = sorted(run(&mut s, sql));
+    run(
+        &mut s,
+        "CREATE INDEX wide_cover ON wide (a, b, c, d, e, f, g, h)",
+    );
+    let plan = explain(&mut s, &format!("EXPLAIN {sql}")).join("\n");
+    assert!(plan.contains(" covering"), "{plan}");
+    assert_eq!(sorted(run(&mut s, sql)), expected);
+}

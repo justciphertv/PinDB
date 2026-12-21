@@ -1915,3 +1915,66 @@ fn shared_result_columns_are_reused_outlive_statements_and_stay_correct_concurre
         });
     });
 }
+
+#[test]
+fn prepared_insert_reuses_parameters_across_borrowed_and_computed_rows() {
+    let scratch = Scratch::new("borrowed-insert");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    let mut insert = s
+        .prepare("INSERT INTO notes VALUES ($1, $2), ($1 + 1, $2)")
+        .unwrap();
+    run(&mut s, "BEGIN");
+    for (id, body) in [(1, Value::Text("a\\b".into())), (3, Value::Null)] {
+        s.execute_prepared(&mut insert, &[Value::Int64(id), body])
+            .unwrap();
+    }
+    run(&mut s, "COMMIT");
+    let got = rows(run(&mut s, "SELECT id, body FROM notes"));
+    assert_eq!(
+        got,
+        vec![
+            vec![Value::Int64(1), Value::Text("a\\b".into())],
+            vec![Value::Int64(2), Value::Text("a\\b".into())],
+            vec![Value::Int64(3), Value::Null],
+            vec![Value::Int64(4), Value::Null],
+        ]
+    );
+}
+
+#[test]
+fn projected_text_is_charged_per_output_column_at_the_exact_limit() {
+    let scratch = Scratch::new("projection-budget");
+    let db = database(&scratch);
+    let mut setup = Session::new(&db);
+    accounts(&mut setup);
+    run(
+        &mut setup,
+        "INSERT INTO accounts (id, name) VALUES (1, 'abc'), (2, 'xy')",
+    );
+    for sql in [
+        "SELECT name, name FROM accounts",
+        "SELECT name, name, id + 1 FROM accounts",
+    ] {
+        let expected = rows(run(&mut setup, sql));
+        let budget = 2 * (size_of::<Vec<Value>>() + expected[0].len() * size_of::<Value>()) + 10;
+        let limited = |bytes| {
+            Session::with_limits(
+                &db,
+                pinsql::Limits {
+                    max_result_bytes: bytes,
+                    ..pinsql::Limits::DEFAULT
+                },
+            )
+        };
+        assert_eq!(rows(run(&mut limited(budget), sql)), expected);
+        assert_eq!(
+            fail(&mut limited(budget - 1), sql).kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
+}
