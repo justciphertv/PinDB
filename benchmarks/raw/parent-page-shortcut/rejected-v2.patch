@@ -1,0 +1,316 @@
+diff --git a/crates/pincore/src/btree.rs b/crates/pincore/src/btree.rs
+index d5d05fa..3fcd4bf 100644
+--- a/crates/pincore/src/btree.rs
++++ b/crates/pincore/src/btree.rs
+@@ -111,6 +111,16 @@ pub(crate) struct InsertGap {
+     page: PageRef,
+     slot: usize,
+     fence: Option<Vec<u8>>,
++    /// The leaf's parent, unless the leaf is the root. Boxed because a run of adjacent inserts
++    /// moves the gap for every key and never looks at the parent.
++    parent: Option<Box<InsertParent>>,
++}
++
++/// An interior node just above the leaves, and the exclusive upper bound of its subtree
++/// (`None` on the rightmost path). The previous insert's key is inside that subtree.
++struct InsertParent {
++    page: PageRef,
++    fence: Option<Vec<u8>>,
+ }
+ 
+ impl BTree {
+@@ -263,10 +273,16 @@ impl BTree {
+         if key.len() > MAX_KEY_SIZE || value.len() > MAX_VALUE_SIZE {
+             return Err(Error::LimitExceeded.into());
+         }
+-        if let Some(gap) = store.take_gap()
+-            && self.insert_adjacent(store, gap, key, value)?
+-        {
+-            return Ok(None);
++        if let Some(mut gap) = store.take_gap() {
++            if self.insert_adjacent(store, &mut gap, key, value)? {
++                store.remember_gap(gap);
++                return Ok(None);
++            }
++            if let Some(parent) = gap.parent
++                && self.insert_below(store, parent, key, value)?
++            {
++                return Ok(None);
++            }
+         }
+         let mut path = {
+             let _scope = crate::profile::scope(crate::profile::Phase::TreeDescend);
+@@ -319,18 +335,21 @@ impl BTree {
+                     // Otherwise the nearest ancestor with a child to our
+                     // right supplies it. Only the rightmost path has none.
+                     let fence = if slot + 1 == leaf.area.len() {
+-                        path.iter().rev().find_map(|(_, node)| {
+-                            let child = node.child_index(key);
+-                            (child < node.area.len())
+-                                .then(|| record_key(node.record(child)).to_vec())
+-                        })
++                        upper_fence(&path, key)
+                     } else {
+                         None
+                     };
++                    let parent = path.split_last().map(|((page, _), above)| {
++                        Box::new(InsertParent {
++                            page: *page,
++                            fence: upper_fence(above, key),
++                        })
++                    });
+                     store.remember_gap(InsertGap {
+                         page,
+                         slot: slot + 1,
+                         fence,
++                        parent,
+                     });
+                 }
+                 store.put(page, leaf)?;
+@@ -438,7 +457,7 @@ impl BTree {
+     fn insert_adjacent<S: NodeStore>(
+         self,
+         store: &mut S,
+-        mut gap: InsertGap,
++        gap: &mut InsertGap,
+         key: &[u8],
+         value: &[u8],
+     ) -> PagerResult<S::Pager, bool> {
+@@ -472,10 +491,82 @@ impl BTree {
+         }
+         store.note_insert(key, true);
+         gap.slot += 1;
+-        store.remember_gap(gap);
+         Ok(true)
+     }
+ 
++    /// Inserts a new key that falls under the same parent as the previous insert, without
++    /// descending from the root. Like a gap, `parent` comes from the immediately preceding,
++    /// non-structural insert, so the parent and everything above it are unchanged except for
++    /// the root count. Returns `false`, having changed nothing, when the key is outside the
++    /// parent, already stored, or needs a split: those take the ordinary path.
++    fn insert_below<S: NodeStore>(
++        self,
++        store: &mut S,
++        parent: Box<InsertParent>,
++        key: &[u8],
++        value: &[u8],
++    ) -> PagerResult<S::Pager, bool> {
++        if store.previous_insert().is_none_or(|last| key <= last)
++            || parent.fence.as_deref().is_some_and(|end| key >= end)
++        {
++            return Ok(false);
++        }
++        let node = store.node(parent.page)?;
++        let child = node.child_index(key);
++        let page = node.child_at(child)?;
++        let leaf = store.node(page)?;
++        // The parent is the root in a two-level tree, and only a root carries a count.
++        leaf.check_parent(&node)?;
++        let Err(slot) = leaf.search(key) else {
++            return Ok(false);
++        };
++        let adjacent = slot > 0
++            && store
++                .previous_insert()
++                .is_some_and(|last| last == record_key(leaf.record(slot - 1)));
++        let fence = if slot < leaf.area.len() {
++            None
++        } else if child < node.area.len() {
++            Some(record_key(node.record(child)).to_vec())
++        } else {
++            parent.fence.clone()
++        };
++        drop(node);
++        match store.edit(page, leaf, |leaf| leaf.insert_record(slot, key, value))? {
++            Err(Error::PageFull) => return Ok(false),
++            Err(error) => return Err(error.into()),
++            Ok(()) => {}
++        }
++        let root = store.node(self.root)?;
++        let entries = root
++            .root_entries
++            .checked_add(1)
++            .ok_or(Error::LimitExceeded)?;
++        self.set_root_count(store, root, entries)?;
++        store.note_insert(key, adjacent);
++        store.remember_gap(InsertGap {
++            page,
++            slot: slot + 1,
++            fence,
++            parent: Some(parent),
++        });
++        Ok(true)
++    }
++
++    fn set_root_count<S: NodeStore>(
++        self,
++        store: &mut S,
++        root: Arc<Node>,
++        entries: u32,
++    ) -> PagerResult<S::Pager, ()> {
++        store
++            .edit(self.root, root, |root| {
++                root.root_entries = entries;
++                Ok(())
++            })?
++            .map_err(Into::into)
++    }
++
+     fn write_root_count<S: NodeStore>(
+         self,
+         store: &mut S,
+@@ -485,10 +576,8 @@ impl BTree {
+     ) -> PagerResult<S::Pager, ()> {
+         // If the split reached the root, its new count was already stored.
+         if changed && !path.is_empty() {
+-            let (page, root) = path.swap_remove(0);
+-            let mut root = store.own(page, root);
+-            root.root_entries = entries;
+-            store.put(self.root, root)?;
++            let (_, root) = path.swap_remove(0);
++            self.set_root_count(store, root, entries)?;
+         }
+         Ok(())
+     }
+@@ -1606,6 +1695,21 @@ pub(crate) trait NodeStore {
+         own_node(node)
+     }
+     fn put(&mut self, page: PageRef, node: Node) -> PagerResult<Self::Pager, ()>;
++    /// Changes `node`, just read from `page`, and stores the result. When `change` fails it
++    /// must leave the node as it was, and then the page is unchanged too.
++    fn edit(
++        &mut self,
++        page: PageRef,
++        node: Arc<Node>,
++        change: impl FnOnce(&mut Node) -> Result<()>,
++    ) -> PagerResult<Self::Pager, Result<()>> {
++        let mut node = own_node(node);
++        let changed = change(&mut node);
++        if changed.is_ok() {
++            self.put(page, node)?;
++        }
++        Ok(changed)
++    }
+     fn allocate(&mut self, node: Node) -> PagerResult<Self::Pager, PageRef>;
+     fn free(&mut self, page: PageRef) -> PagerResult<Self::Pager, ()>;
+     fn free_pages(&self) -> usize;
+@@ -1635,6 +1739,15 @@ pub(crate) trait NodeStore {
+     }
+ }
+ 
++/// The exclusive upper bound of the subtree that `path`, a descent for `key`, leads into: the
++/// separator after its child in the nearest node that has one, or `None` on the rightmost path.
++fn upper_fence(path: &[(PageRef, Arc<Node>)], key: &[u8]) -> Option<Vec<u8>> {
++    path.iter().rev().find_map(|(_, node)| {
++        let child = node.child_index(key);
++        (child < node.area.len()).then(|| record_key(node.record(child)).to_vec())
++    })
++}
++
+ /// Takes a shared node for modification: moved out when this is the only reference, copied
+ /// otherwise. Counted for staging profiles.
+ pub(crate) fn own_node(node: Arc<Node>) -> Node {
+diff --git a/crates/pincore/src/write_back.rs b/crates/pincore/src/write_back.rs
+index be8c65d..65d45fc 100644
+--- a/crates/pincore/src/write_back.rs
++++ b/crates/pincore/src/write_back.rs
+@@ -26,7 +26,7 @@ use std::{
+     },
+ };
+ 
+-use pindb_types::PageId;
++use pindb_types::{PageId, Result};
+ 
+ use crate::{
+     btree::{InsertGap, Node, NodeStore, own_node, read_node},
+@@ -447,6 +447,37 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
+         own_node(node)
+     }
+ 
++    fn edit(
++        &mut self,
++        page: PageRef,
++        node: Arc<Node>,
++        change: impl FnOnce(&mut Node) -> Result<()>,
++    ) -> PagerResult<P, Result<()>> {
++        // A node this batch already changed is edited where it is buffered.
++        if let Some((_, held)) = self.dirty.get_mut(&key(page))
++            && Arc::ptr_eq(held, &node)
++        {
++            drop(node);
++            if let Some(held) = Arc::get_mut(held) {
++                self.stats.puts += 1;
++                return Ok(change(held));
++            }
++            let mut copy = Node::clone(held);
++            let changed = change(&mut copy);
++            if changed.is_ok() {
++                self.stats.puts += 1;
++                *held = Arc::new(copy);
++            }
++            return Ok(changed);
++        }
++        let mut node = own_node(node);
++        let changed = change(&mut node);
++        if changed.is_ok() {
++            self.put(page, node)?;
++        }
++        Ok(changed)
++    }
++
+     fn allocate(&mut self, node: Node) -> PagerResult<P, PageRef> {
+         // Allocation is rare (splits) and must reserve a slot now.
+         self.stats.encoded += 1;
+@@ -623,6 +654,51 @@ mod tests {
+         assert_eq!(contents(&reopened), model.into_iter().collect::<Vec<_>>());
+     }
+ 
++    /// Sorted batches of scattered keys, as staging receives them: most inserts land in another
++    /// leaf under the parent of the previous one. Existing keys, deletes, separators and splits
++    /// interrupt that shortcut.
++    #[test]
++    fn sorted_scattered_batches_match_the_model() {
++        let a = files();
++        let mut sorted = WalTree::create(&a.main.path, &a.log.path, 4096, START).unwrap();
++        let mut model = BTreeMap::<Vec<u8>, Vec<u8>>::new();
++        let mut rng = Rng(0x50f7_ed00_0000_0003);
++        for round in 0..12u64 {
++            // Long keys give small interior nodes, so the tree has several parents.
++            let ops: BTreeMap<Vec<u8>, bool> = (0..150)
++                .map(|_| {
++                    let mut key = format!("{:06}", rng.below(20_000)).into_bytes();
++                    key.resize(400, b'k');
++                    (key, round > 6 && rng.below(4) == 0)
++                })
++                .collect();
++            let ops: Vec<Op> = ops
++                .into_iter()
++                .map(|(key, delete)| match delete {
++                    true => Op::Del(key),
++                    false => Op::Put(key, value(&mut rng)),
++                })
++                .collect();
++            let previous = sorted.write_batch(round + 1, &mutations(&ops)).unwrap();
++            for (op, previous) in ops.into_iter().zip(previous) {
++                let expected = match op {
++                    Op::Put(key, value) => model.insert(key, value),
++                    Op::Del(key) => model.remove(&key),
++                };
++                assert_eq!(previous, expected, "round {round}");
++            }
++            let stats = sorted.validate().unwrap();
++            assert_eq!(stats.entries, model.len(), "round {round}");
++            assert!(round < 3 || stats.height >= 3, "{stats:?}");
++        }
++        let expected: Vec<_> = model.into_iter().collect();
++        assert_eq!(contents(&sorted), expected);
++        drop(sorted);
++        let reopened = WalTree::open(&a.main.path, &a.log.path, 4096, START).unwrap();
++        reopened.validate().unwrap();
++        assert_eq!(contents(&reopened), expected);
++    }
++
+     /// Buffered batches against the model and against the same operations committed one key
+     /// at a time through the unbuffered path: same previous values, same final contents, same
+     /// tree shape, and a valid tree after every batch and after reopening.
