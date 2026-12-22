@@ -73,3 +73,5 @@ SQLite was faster in all nine medians. PinDB's database took 21,037,056 bytes vs
 [Committed node reuse](../benchmarks/raw/linux-reuse/README.md) cut history capture time in the profiler but lost all four longer insert comparisons. The experiment was removed. Correlate journal, sync and capture timings with the actual slow operations in idxbench next.
 
 [Deferred history decoding](../benchmarks/raw/deferred-history-decode/README.md) roughly halves capture time by leaving replaced pages undecoded until a snapshot reads them. Prepared indexed inserts took about 7% less time end to end on Linux and Windows. SQLite was not rerun.
+
+[Resolved tables](../benchmarks/raw/resolved-tables/README.md) stops write transactions from looking up the same table twice per row. Prepared plain inserts took about 30% less time on Linux and 15% less on Windows. SQLite 3.55.0 was rerun on the same VM and still wins every workload; plain inserts are now at 2.1 times its time, from 2.7.

@@ -37,6 +37,11 @@ pub(crate) const LAST_CATALOG_TAG: u8 = DROPPED_INDEX_TAG;
 pub(crate) const ROW_TAG: u8 = 0x20;
 pub(crate) const PUBLIC: &str = "public";
 
+/// Whether `key` holds a catalog record, as opposed to a row or an index entry.
+pub(crate) fn is_catalog_key(key: &[u8]) -> bool {
+    matches!(key.first(), Some(&tag) if tag <= LAST_CATALOG_TAG)
+}
+
 /// Whether a key is owned by the relational layer: any catalog record
 /// (tags `0..=LAST_CATALOG_TAG`), any row key (`ROW_TAG`) or any index entry (`INDEX_TAG`).
 /// Other bytes and empty keys are not reserved.

@@ -113,6 +113,8 @@ The A/B work directory was on a USB-attached 12 TB hard drive, so its durable-up
 
 `open_table` used to decode the table's catalog record and rebuild its row layout, including the format 2 elided-column offsets, on every call. A per-database descriptor cache now keeps validated, immutable `Arc<Table>` descriptors keyed by table ID. A lookup hits only when the catalog record bytes in the caller's snapshot exactly match the cached bytes, so renames, column additions and older snapshots each get the descriptor their own snapshot implies, and nothing needs invalidating. Each table keeps at most four versions, and the cache holds at most 1,024 entries. The on-disk format is unchanged.
 
+A write transaction also keeps the last four tables it opened, so writing the next row needs no catalog read at all. Its snapshot is fixed, so only its own catalog writes can change a name. `WriteTransaction` counts those, savepoint rollbacks included, and a kept table is used only while the count is unchanged. See the [measurements](../benchmarks/raw/resolved-tables/README.md).
+
 Four alternating baseline/cache process pairs, three trials each (12 samples per side), were measured on 100,000 rows with a 16 MiB pool on the internal NVMe drive (`env.csv` records the device). The baseline is `65ed75d`. Values are medians per operation.
 
 | Workload | Baseline ns/op | Cached ns/op | Change |

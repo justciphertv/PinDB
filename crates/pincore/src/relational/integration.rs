@@ -1242,3 +1242,106 @@ fn cloned_handles_and_transactions_release_the_database_in_varied_orders() {
         reopened.shutdown().unwrap();
     }
 }
+
+/// Opens each name through the transaction and through an uncached catalog lookup on the same
+/// view. Both must find the same descriptor or both must find nothing.
+fn assert_opens_match(tx: &mut RelationalWrite<'_>, names: &[(&str, &str)]) {
+    for _ in 0..2 {
+        for &(schema, name) in names {
+            let format = tx.storage_format_for_test();
+            let fresh = super::catalog::table_cached(
+                tx.storage(),
+                &super::catalog::DescriptorCache::new(format),
+                schema,
+                name,
+            );
+            match (tx.open_table(schema, name), fresh) {
+                (Ok(open), Ok(fresh)) => {
+                    assert_eq!(format!("{:?}", open.definition()), format!("{fresh:?}"));
+                }
+                (Err(Error::NotFound), Err(Error::NotFound)) => {}
+                (open, fresh) => panic!(
+                    "{schema}.{name}: opened {:?}, catalog has {:?}",
+                    open.map(|table| table.definition().clone()),
+                    fresh
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn tables_kept_resolved_follow_catalog_changes_and_rollbacks() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    // More names than the transaction keeps, two of them equal in different schemas.
+    let names = [
+        ("app", "items"),
+        ("public", "items"),
+        ("app", "moved"),
+        ("app", "extra"),
+        ("public", "extra"),
+        ("public", "missing"),
+    ];
+    let mut tx = db.begin_write().unwrap();
+    assert_opens_match(&mut tx, &names);
+
+    type Change = fn(&mut RelationalWrite<'_>) -> Result<()>;
+    let changes: [Change; 6] = [
+        |tx| tx.create_table("app", "extra", definition()).map(|_| ()),
+        |tx| {
+            tx.add_column(
+                "app",
+                "items",
+                Column::new("note", DataType::Text).nullable(),
+            )
+        },
+        |tx| tx.rename_table("app", "items", "moved"),
+        // The old name now belongs to a new table.
+        |tx| tx.create_table("app", "items", definition()).map(|_| ()),
+        |tx| tx.drop_table("public", "items").map(|_| ()),
+        |tx| tx.create_table("public", "items", definition()).map(|_| ()),
+    ];
+    for change in changes {
+        // Rolled back, with the changed catalog already resolved inside the savepoint.
+        let undone: Result<()> = tx.with_savepoint(|outer| {
+            assert_opens_match(outer, &names);
+            outer.with_savepoint(|inner| {
+                change(inner)?;
+                assert_opens_match(inner, &names);
+                Ok(())
+            })?;
+            assert_opens_match(outer, &names);
+            Err(Error::LimitExceeded)
+        });
+        assert!(matches!(undone, Err(Error::LimitExceeded)));
+        assert_opens_match(&mut tx, &names);
+        // Then kept.
+        tx.with_savepoint(change).unwrap();
+        assert_opens_match(&mut tx, &names);
+    }
+    tx.commit().unwrap();
+    assert_opens_match(&mut db.begin_write().unwrap(), &names);
+}
+
+#[test]
+fn a_resolved_table_still_conflicts_with_a_concurrent_schema_change() {
+    let (tree, wal, start) = files();
+    let db = database(&tree, &wal, start);
+    setup(&db);
+    let mut writer = db.begin_write().unwrap();
+    writer.open_table("app", "items").unwrap();
+    let mut ddl = db.begin_write().unwrap();
+    ddl.drop_table("app", "items").unwrap();
+    ddl.commit().unwrap();
+    writer
+        .open_table("app", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(2), ValueRef::Text("late")])
+        .unwrap();
+    assert!(matches!(
+        writer.commit(),
+        Err(Error::Storage(DatabaseError::Conflict))
+    ));
+}

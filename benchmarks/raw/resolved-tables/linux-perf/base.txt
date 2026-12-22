@@ -1,0 +1,120 @@
+sql_prepared_plain,2,2,scalar,rows,750000.0000
+sql_prepared_plain,2,2,scalar,commits,1500.0000
+sql_prepared_plain,2,2,scalar,wall_us_row,4.6854
+sql_prepared_plain,2,2,scalar,stmt_us_row,2.3064
+sql_prepared_plain,2,2,scalar,commit_us_row,2.3790
+sql_prepared_plain,2,2,scalar,allocs_row,7.4767
+sql_prepared_plain,2,2,scalar,alloc_bytes_row,1927.3398
+sql_prepared_plain,2,2,scalar,wal_bytes_commit,44787.4600
+== --no-children
+     7.14%  fp               fp                 [.] _RNvMs7_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_4Node6search
+     5.40%  fp               fp                 [.] _RINvMs_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_5BTree9read_leafNtNtB7_8database13SnapshotPagerEB7_.llvm.729686907609483646
+     2.90%  pincore-transac  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     2.88%  fp               fp                 [.] _RNvMsh_NtCs4TC8vOVzKZr_7pincore8databaseNtB5_16WriteTransaction5apply
+     2.66%  fp               fp                 [.] _RNvMNtCs4TC8vOVzKZr_7pincore7slottedNtB2_11SlottedPage4slot
+     2.51%  fp               libc.so.6          [.] 0x00000000001986a5
+     2.18%  fp               fp                 [.] _RNvMs4_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_9NodeCache6lookup
+     2.06%  fp               libc.so.6          [.] 0x00000000001986b7
+     1.99%  fp               fp                 [.] _RNvMsi_NtNtNtCs6i54tJFfzR_5alloc11collections5btree3mapINtB5_8BTreeMapINtNtBb_3vec3VechEINtNtCsgxBkk5gSRhY_4core6option6OptionB16_EE6insertCs4TC8vOVzKZr_7pincore
+     1.94%  fp               fp                 [.] _RNvCs1njKG4L9aB3_7___rustc12___rust_alloc
+     1.79%  fp               fp                 [.] _RNvMs_NtNtCs4TC8vOVzKZr_7pincore10relational3rowNtB4_9RowLayout11encode_into
+     1.74%  fp               libc.so.6          [.] 0x00000000001986ab
+     1.32%  fp               libc.so.6          [.] 0x0000000000198684
+     1.21%  pincore-transac  [kernel.kallsyms]  [k] __pv_queued_spin_lock_slowpath
+     1.19%  pincore-transac  fp                 [.] _RNvNtNtCs4TC8vOVzKZr_7pincore6format11accelerated3x86.llvm.48137961651479885
+     1.17%  fp               fp                 [.] _RNvNtNtCs1bFG4RoJdtA_6pinsql4exec3dml6insert
+     1.17%  fp               libc.so.6          [.] malloc
+     1.17%  fp               libc.so.6          [.] 0x0000000000198680
+     1.17%  fp               libc.so.6          [.] 0x000000000019869e
+     1.14%  fp               fp                 [.] _RINvMsh_NtCs4TC8vOVzKZr_7pincore8databaseNtB6_16WriteTransaction10with_valueuNCNvMs0_NtNtB8_10relational5writeNtB1l_10WriteTable3has0EB8_
+     1.14%  fp               fp                 [.] _RNvMs5_NtNtCs4TC8vOVzKZr_7pincore10relational7catalogNtB5_15DescriptorCache10resolution
+     1.04%  fp               fp                 [.] _RNvMs5_NtNtCs4TC8vOVzKZr_7pincore10relational7catalogNtB5_15DescriptorCache6lookup
+     1.01%  pincore-transac  libc.so.6          [.] 0x00000000001a197f
+     0.97%  fp               fp                 [.] _RNvMse_NtCs4TC8vOVzKZr_7pincore8databaseNtB5_13SnapshotPager7visible
+     0.94%  pincore-transac  [kernel.kallsyms]  [k] copy_folio_from_iter_atomic
+     0.89%  pincore-transac  [kernel.kallsyms]  [k] vm_notify
+     0.87%  pincore-transac  libc.so.6          [.] 0x00000000001a19d2
+     0.85%  fp               libc.so.6          [.] 0x0000000000198698
+     0.84%  fp               fp                 [.] _RINvMs_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_5BTree19with_resolved_valueNtNtB7_8database13SnapshotPagerINtNtCsgxBkk5gSRhY_4core6option6OptionINtNtCs6i54tJFfzR_5alloc4sync3ArcNtNtNtB7_10relational7catalog5TableEENCINvB2L_12table_cachedNtB17_16WriteTransactionE0EB7_
+     0.82%  fp               fp                 [.] _RINvYNtNtNtCs9k3SxhrAWiO_3std4hash6random11RandomStateNtNtCsgxBkk5gSRhY_4core4hash11BuildHasher8hash_oneReECs4TC8vOVzKZr_7pincore
+     0.77%  fp               [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     0.74%  fp               fp                 [.] _RNvMse_NtCs4TC8vOVzKZr_7pincore8databaseNtB5_13SnapshotPager4load
+     0.72%  fp               fp                 [.] _RINvNtCsgxBkk5gSRhY_4core3ptr9drop_glueANtNtNtCs4TC8vOVzKZr_7pincore10relational5types5Valuej5_ECs4gsxBf2k8du_10pinprofile.llvm.14622895276341996966
+== --children
+    70.44%     0.00%  fp               fp                    [.] _RINvNtNtCs9k3SxhrAWiO_3std3sys9backtrace28___rust_begin_short_backtraceFEINtNtCsgxBkk5gSRhY_4core6result6ResultuINtNtCs6i54tJFfzR_5alloc5boxed3BoxDNtNtB1e_5error5ErrorEL_EEB19_ECs4gsxBf2k8du_10pinprofile
+    70.44%     0.00%  fp               fp                    [.] _RNCINvNtCs9k3SxhrAWiO_3std2rt10lang_startINtNtCsgxBkk5gSRhY_4core6result6ResultuINtNtCs6i54tJFfzR_5alloc5boxed3BoxDNtNtBI_5error5ErrorEL_EEE0Cs4gsxBf2k8du_10pinprofile.llvm.7492126616236734730
+    70.44%     0.00%  fp               fp                    [.] _RNvCs4gsxBf2k8du_10pinprofile4main
+    70.44%     0.00%  fp               fp                    [.] _RNvNtCs9k3SxhrAWiO_3std2rt19lang_start_internal
+    70.44%     0.00%  fp               fp                    [.] _start
+    70.44%     0.00%  fp               fp                    [.] main
+    70.44%     0.00%  fp               libc.so.6             [.] __libc_start_main
+    70.44%     0.00%  fp               libc.so.6             [.] 0x00007f2db922a1ca
+    70.20%     0.00%  fp               fp                    [.] _RNvNtCs4gsxBf2k8du_10pinprofile9writepath3run
+    66.77%     0.00%  fp               fp                    [.] _RNvNtCs4gsxBf2k8du_10pinprofile9writepath9workloads
+    66.62%     0.27%  fp               fp                    [.] _RNCNvNtCs4gsxBf2k8du_10pinprofile9writepath9workloads0B5_
+    59.39%     0.42%  fp               fp                    [.] _RNvMNtCs1bFG4RoJdtA_6pinsql4execNtB2_7Session16execute_prepared
+    42.75%     0.18%  fp               fp                    [.] _RINvNtCs1bFG4RoJdtA_6pinsql4exec12in_savepointNtB2_11QueryResultNCNvMB2_NtB2_7Session16execute_prepared0EB4_
+    42.52%     0.54%  fp               fp                    [.] _RINvMs_NtNtCs4TC8vOVzKZr_7pincore10relational5writeNtB5_15RelationalWrite14with_savepointNtNtCs1bFG4RoJdtA_6pinsql4exec11QueryResultNCINvB1r_12in_savepointB1p_NCNvMB1r_NtB1r_7Session16execute_prepared0E0EB1t_
+    41.61%     0.15%  fp               fp                    [.] _RNvNtNtCs1bFG4RoJdtA_6pinsql4exec3run5write
+    41.39%     1.17%  fp               fp                    [.] _RNvNtNtCs1bFG4RoJdtA_6pinsql4exec3dml6insert
+    29.55%     0.00%  pincore-transac  libc.so.6             [.] 0x00007f2db9329e8c
+    29.46%     0.00%  pincore-transac  fp                    [.] _RINvNtNtCs9k3SxhrAWiO_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMs7_NtCs4TC8vOVzKZr_7pincore8databaseNtB1f_8Database5starts0_0uEB1h_
+    29.46%     0.00%  pincore-transac  fp                    [.] _RNSNvYNCINvNtNtCs9k3SxhrAWiO_3std6thread9lifecycle15spawn_uncheckedNCNvMs7_NtCs4TC8vOVzKZr_7pincore8databaseNtB1b_8Database5starts0_0uEs_0INtNtNtCsgxBkk5gSRhY_4core3ops8function6FnOnceuE9call_once6vtableB1d_
+    29.46%     0.00%  pincore-transac  fp                    [.] _RNvNvMs0_NtNtNtCs9k3SxhrAWiO_3std3sys6thread4unixNtB7_6Thread3new12thread_start
+    29.46%     0.00%  pincore-transac  libc.so.6             [.] 0x00007f2db929cb64
+    29.45%     0.02%  pincore-transac  fp                    [.] _RNvNtCs4TC8vOVzKZr_7pincore8database10coordinate
+    27.53%     0.40%  fp               fp                    [.] _RNvMs0_NtNtCs4TC8vOVzKZr_7pincore10relational5writeNtB5_10WriteTable6insert
+    26.33%     0.39%  fp               fp                    [.] _RNvMs_NtNtCs4TC8vOVzKZr_7pincore10relational5writeNtB4_15RelationalWrite10open_table
+    25.83%     0.25%  fp               fp                    [.] _RINvNtNtCs4TC8vOVzKZr_7pincore10relational7catalog12table_cachedNtNtB6_8database16WriteTransactionEB6_
+    24.99%     0.03%  pincore-transac  fp                    [.] _RNvNtCs4TC8vOVzKZr_7pincore8database12commit_group
+    21.87%     5.40%  fp               fp                    [.] _RINvMs_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_5BTree9read_leafNtNtB7_8database13SnapshotPagerEB7_.llvm.729686907609483646
+    21.80%     0.65%  fp               fp                    [.] _RINvXs4_NtNtCs4TC8vOVzKZr_7pincore10relational7catalogNtNtBa_8database16WriteTransactionNtB6_15CatalogSnapshot10value_withINtNtCsgxBkk5gSRhY_4core6option6OptionINtNtCs6i54tJFfzR_5alloc4sync3ArcNtB6_5TableEENCINvB6_12table_cachedBQ_E0EBa_
+    21.03%     0.84%  fp               fp                    [.] _RINvMs_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_5BTree19with_resolved_valueNtNtB7_8database13SnapshotPagerINtNtCsgxBkk5gSRhY_4core6option6OptionINtNtCs6i54tJFfzR_5alloc4sync3ArcNtNtNtB7_10relational7catalog5TableEENCINvB2L_12table_cachedNtB17_16WriteTransactionE0EB7_
+    14.40%     0.25%  fp               fp                    [.] _RNvMNtCs1bFG4RoJdtA_6pinsql8preparedNtB2_17PreparedStatement10revalidate
+    14.21%     0.00%  pincore-transac  [kernel.kallsyms]     [k] entry_SYSCALL_64_after_hwframe
+    14.18%     0.12%  pincore-transac  [kernel.kallsyms]     [k] do_syscall_64
+    13.89%     0.23%  fp               fp                    [.] _RNvXs_NtNtCs1bFG4RoJdtA_6pinsql6binder7catalogNtNtNtCs4TC8vOVzKZr_7pincore10relational5write15RelationalWriteNtB4_7Catalog19matches_table_stamp
+    13.89%     0.02%  pincore-transac  [kernel.kallsyms]     [k] x64_sys_call
+    13.29%     0.00%  pincore-transac  fp                    [.] _RINvMs4_NtCs4TC8vOVzKZr_7pincore8wal_treeNtB6_7WalTree20publish_shared_groupNCNvNtB8_8database14persist_commits_0EB8_
+    10.64%     1.14%  fp               fp                    [.] _RINvMsh_NtCs4TC8vOVzKZr_7pincore8databaseNtB6_16WriteTransaction10with_valueuNCNvMs0_NtNtB8_10relational5writeNtB1l_10WriteTable3has0EB8_
+     9.55%     0.03%  pincore-transac  fp                    [.] _RINvMs4_NtCs4TC8vOVzKZr_7pincore8wal_treeNtB6_7WalTree20prepare_shared_groupNCNvNtB8_8database14prepare_commits1_0EB8_
+     9.44%     0.42%  fp               fp                    [.] _RINvMs_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_5BTree19with_resolved_valueNtNtB7_8database13SnapshotPageruNCNCNvMs_NtNtB7_10relational5writeNtB1K_15RelationalWrite17create_table_withs3_00EB7_
+     8.61%     7.14%  fp               fp                    [.] _RNvMs7_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_4Node6search
+     7.94%     2.88%  fp               fp                    [.] _RNvMsh_NtCs4TC8vOVzKZr_7pincore8databaseNtB5_16WriteTransaction5apply
+     7.74%     0.07%  pincore-transac  fp                    [.] _RINvXs3_NtCs4TC8vOVzKZr_7pincore10file_pagerNtB6_11StagedPagerNtNtB8_5pager9TreePager14apply_mutationuNCINvNtB8_8wal_tree16stage_batch_intoINvNtCsgxBkk5gSRhY_4core3mem4dropINtNtB2i_6option6OptionINtNtCs6i54tJFfzR_5alloc3vec3VechEEEE0EB8_
+     7.54%     0.05%  pincore-transac  fp                    [.] _RNvMs2_NtCs9k3SxhrAWiO_3std2fsNtB5_4File8sync_all
+     7.49%     0.08%  pincore-transac  libc.so.6             [.] fsync
+     7.26%     0.02%  pincore-transac  [kernel.kallsyms]     [k] __x64_sys_fsync
+     7.17%     0.05%  pincore-transac  [kernel.kallsyms]     [k] vfs_fsync_range
+     7.17%     0.03%  pincore-transac  [kernel.kallsyms]     [k] do_fsync
+     7.11%     0.07%  pincore-transac  [kernel.kallsyms]     [k] ext4_sync_file
+     6.49%     0.02%  pincore-transac  fp                    [.] _RINvMs5_NtCs4TC8vOVzKZr_7pincore8wal_fileNtB6_7WalFile22append_group_with_syncNCINvMs4_NtB8_8wal_treeNtB1n_7WalTree20publish_shared_groupNCNvNtB8_8database14persist_commits_0E0EB8_
+     5.98%     0.49%  pincore-transac  fp                    [.] _RINvMs_NtCs4TC8vOVzKZr_7pincore5btreeNtB5_5BTree12insert_entryINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager11StagedPagerEEB7_
+     5.80%     0.50%  fp               fp                    [.] _RNvMse_NtCs4TC8vOVzKZr_7pincore8databaseNtB5_13SnapshotPager7resolve
+     5.68%     0.52%  fp               fp                    [.] _RNvMs0_NtNtCs4TC8vOVzKZr_7pincore10relational5writeNtB5_10WriteTable6encode
+     5.20%     0.74%  fp               fp                    [.] _RNvMse_NtCs4TC8vOVzKZr_7pincore8databaseNtB5_13SnapshotPager4load
+     4.51%     0.08%  pincore-transac  [kernel.kallsyms]     [k] vfs_write
+     4.47%     0.02%  pincore-transac  fp                    [.] _RNvNtCs4TC8vOVzKZr_7pincore8wal_tree10timed_sync
+     4.39%     0.00%  pincore-transac  [kernel.kallsyms]     [k] ext4_file_write_iter
+     4.37%     0.00%  pincore-transac  [kernel.kallsyms]     [k] ext4_buffered_write_iter
+     4.36%     1.94%  fp               fp                    [.] _RNvCs1njKG4L9aB3_7___rustc12___rust_alloc
+     3.75%     0.03%  pincore-transac  [kernel.kallsyms]     [k] generic_perform_write
+     3.69%     0.03%  pincore-transac  [kernel.kallsyms]     [k] file_write_and_wait_range
+     3.64%     0.00%  pincore-transac  fp                    [.] _RNvMs_NtCs4TC8vOVzKZr_7pincore17recovery_boundaryNtB4_15RecoveryJournal13advance_inner.llvm.48137961651479885
+     3.59%     0.02%  pincore-transac  fp                    [.] _RNvMs_NtCs4TC8vOVzKZr_7pincore17recovery_boundaryNtB4_15RecoveryJournal7publish
+     3.40%     1.79%  fp               fp                    [.] _RNvMs_NtNtCs4TC8vOVzKZr_7pincore10relational3rowNtB4_9RowLayout11encode_into
+     3.34%     1.99%  fp               fp                    [.] _RNvMsi_NtNtNtCs6i54tJFfzR_5alloc11collections5btree3mapINtB5_8BTreeMapINtNtBb_3vec3VechEINtNtCsgxBkk5gSRhY_4core6option6OptionB16_EE6insertCs4TC8vOVzKZr_7pincore
+     3.30%     0.37%  fp               libc.so.6             [.] cfree
+     3.23%     0.03%  pincore-transac  [kernel.kallsyms]     [k] jbd2_complete_transaction
+     3.23%     0.00%  pincore-transac  [kernel.kallsyms]     [k] ext4_fc_commit
+     3.17%     1.17%  fp               libc.so.6             [.] malloc
+     3.17%     0.03%  fp               fp                    [.] _RNvNtCs4gsxBf2k8du_10pinprofile9writepath4load
+     3.15%     0.97%  fp               fp                    [.] _RNvMse_NtCs4TC8vOVzKZr_7pincore8databaseNtB5_13SnapshotPager7visible
+     3.10%     0.00%  pincore-transac  fp                    [.] _RNCNvNtCs4TC8vOVzKZr_7pincore8database14persist_commits_0B5_
+     3.07%     0.02%  pincore-transac  [kernel.kallsyms]     [k] filemap_fdatawrite_wbc
+     3.07%     0.00%  pincore-transac  [kernel.kallsyms]     [k] __filemap_fdatawrite_range
+     3.07%     0.00%  pincore-transac  fp                    [.] _RNvXNtNtNtCs9k3SxhrAWiO_3std2os4unix2fsNtNtB8_2fs4FileNtB2_7FileExt8write_at
+     3.07%     0.00%  pincore-transac  fp                    [.] _RNvXs5_NtCs4TC8vOVzKZr_7pincore10file_pagesNtB5_10PositionedNtB5_10PageAccess8write_at
+     3.05%     0.07%  pincore-transac  libc.so.6             [.] __libc_pwrite
+grep: write error: Broken pipe
+grep: write error: Broken pipe

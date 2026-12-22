@@ -28,7 +28,7 @@ use crate::{
     format::{PAGE_SIZE, decode_page},
     pager::{PageRef, TreePager},
     profile::{self, Counter, Phase},
-    relational::{META, is_reserved_key},
+    relational::{META, is_catalog_key, is_reserved_key},
     wal_file::{WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
         MAX_GROUP_COMMITS, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError, WalWriteBatch,
@@ -483,6 +483,7 @@ impl Database {
             bytes: 0,
             undo: Vec::new(),
             savepoints: 0,
+            catalog_version: 0,
         })
     }
 
@@ -1047,6 +1048,10 @@ pub struct WriteTransaction {
     undo: Vec<Undo>,
     /// Open savepoints. Changes are recorded in `undo` only while this is non-zero.
     savepoints: usize,
+    /// Bumped whenever a catalog record in `writes` is set or removed, savepoint rollback
+    /// included. The snapshot never changes, so catalog reads made at one version stay valid
+    /// until the next bump.
+    catalog_version: u64,
 }
 
 /// One recorded overlay change.
@@ -1095,7 +1100,19 @@ impl WriteTransaction {
                 .count()
     }
 
+    /// Identifies the catalog state this transaction sees; see the field.
+    pub(crate) fn catalog_version(&self) -> u64 {
+        self.catalog_version
+    }
+
+    fn note_catalog_change(&mut self, key: &[u8]) {
+        if is_catalog_key(key) {
+            self.catalog_version += 1;
+        }
+    }
+
     fn insert_write(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
+        self.note_catalog_change(&key);
         let checked = self.checked.contains(&key);
         let previous = self.writes.insert(key, value);
         if checked && previous.is_none() {
@@ -1105,6 +1122,7 @@ impl WriteTransaction {
     }
 
     fn remove_write(&mut self, key: &[u8]) {
+        self.note_catalog_change(key);
         if self.writes.remove(key).is_some() && self.checked.contains(key) {
             self.checked_only += 1;
         }

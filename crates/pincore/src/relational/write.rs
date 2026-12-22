@@ -30,6 +30,43 @@ pub struct RelationalWrite<'a> {
     identity: [u8; 16],
     config: TransactionConfig,
     cache: Arc<DescriptorCache>,
+    resolved: ResolvedTables,
+}
+
+/// Tables a transaction can keep resolved at once.
+const MAX_RESOLVED: usize = 4;
+
+/// Tables this transaction opened, so that opening one again for the next row needs no catalog
+/// read. The transaction's snapshot is fixed, so only its own catalog writes (or their rollback)
+/// can change what a name means, and each of those moves
+/// [`WriteTransaction::catalog_version`]. Entries from another version are discarded.
+#[derive(Default)]
+struct ResolvedTables {
+    version: u64,
+    /// Schema name and descriptor, oldest first.
+    tables: Vec<(String, Arc<Table>)>,
+}
+
+impl ResolvedTables {
+    fn get(&self, version: u64, schema: &str, name: &str) -> Option<Arc<Table>> {
+        if self.version != version {
+            return None;
+        }
+        self.tables
+            .iter()
+            .find(|(known, table)| table.name == name && known == schema)
+            .map(|(_, table)| Arc::clone(table))
+    }
+
+    fn remember(&mut self, version: u64, schema: &str, table: &Arc<Table>) {
+        if self.version != version {
+            self.tables.clear();
+            self.version = version;
+        } else if self.tables.len() >= MAX_RESOLVED {
+            self.tables.remove(0);
+        }
+        self.tables.push((schema.to_owned(), Arc::clone(table)));
+    }
 }
 
 impl RelationalWrite<'static> {
@@ -44,6 +81,7 @@ impl RelationalWrite<'static> {
             identity,
             config,
             cache,
+            resolved: ResolvedTables::default(),
         }
     }
 
@@ -66,6 +104,11 @@ impl RelationalWrite<'_> {
     /// Largest page of rows that a transactional range read can request.
     pub fn range_page_limit(&self) -> usize {
         self.config.max_write_keys
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_format_for_test(&self) -> catalog::StorageFormat {
+        self.cache.storage_format()
     }
 
     pub(crate) fn storage(&self) -> &WriteTransaction {
@@ -93,16 +136,25 @@ impl RelationalWrite<'_> {
     ) -> Result<T> {
         let (identity, config) = (self.identity, self.config);
         let cache = Arc::clone(&self.cache);
+        // Lent to the inner view and taken back. A rollback that undoes catalog changes moves
+        // the catalog version, so nothing resolved inside it survives.
+        let resolved = std::mem::take(&mut self.resolved);
         let mut savepoint = self.tx_mut().savepoint();
-        let result = run(&mut RelationalWrite {
+        let mut inner = RelationalWrite {
             handle: WriteHandle::Borrowed(savepoint.transaction_mut()),
             identity,
             config,
             cache,
-        });
+            resolved,
+        };
+        let result = run(&mut inner);
+        let resolved = inner.resolved;
         if result.is_ok() {
             savepoint.release();
+        } else {
+            savepoint.rollback();
         }
+        self.resolved = resolved;
         result
     }
 
@@ -359,7 +411,15 @@ impl RelationalWrite<'_> {
     }
 
     pub fn open_table(&mut self, schema: &str, name: &str) -> Result<WriteTable<'_>> {
-        let table = self.table(schema, name)?;
+        let version = self.tx().catalog_version();
+        let table = match self.resolved.get(version, schema, name) {
+            Some(table) => table,
+            None => {
+                let table = self.table(schema, name)?;
+                self.resolved.remember(version, schema, &table);
+                table
+            }
+        };
         let cache = Arc::clone(&self.cache);
         Ok(WriteTable {
             table,

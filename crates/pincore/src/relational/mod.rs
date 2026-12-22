@@ -18,7 +18,7 @@ mod row;
 pub(crate) mod row3;
 mod types;
 mod write;
-pub(crate) use catalog::{META, is_reserved_key};
+pub(crate) use catalog::{META, is_catalog_key, is_reserved_key};
 pub use catalog::{SchemaId, Table};
 pub use check::{Check, CheckExpr, CheckOp, MAX_CHECK_DEPTH};
 pub use constraint::{
