@@ -59,15 +59,16 @@ corruption_tests!(
     wal_compact,
     wal_v2,
     wal_file,
+    wal_reuse,
 );
 
 #[test]
 fn target_table_is_complete_and_named_uniquely() {
     let mut names: Vec<&str> = TARGETS.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 14);
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 13, "duplicate target names");
+    assert_eq!(names.len(), 14, "duplicate target names");
     for (name, _) in TARGETS {
         assert!(
             fuzzing::accepts(name, &[]).is_some(),

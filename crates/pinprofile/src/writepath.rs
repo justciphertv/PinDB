@@ -31,7 +31,7 @@ use std::{
 
 use pincore::{
     btree::BufferPoolConfig,
-    database::{CommitGroupSample, Database, TransactionConfig},
+    database::{CheckpointPolicy, CommitGroupSample, Database, TransactionConfig},
     profile::{self, Counter, Phase, PhaseTotals},
     relational::{KeyFormat, RelationalDatabase, Value, ValueRef},
     wal_file::WalStart,
@@ -61,6 +61,9 @@ struct Env {
     rows: u64,
     keyfmt: u64,
     wal: u64,
+    /// Write new WAL generations over the retired log.
+    reuse: u64,
+    checkpoint_mib: u64,
     commits: u64,
     updates: u64,
 }
@@ -81,6 +84,11 @@ fn open(dir: &Path, cfg: &Env) -> BenchResult<(RelationalDatabase, Receiver<Comm
             WalFormat::V2_DEFAULT
         } else {
             WalFormat::V1
+        },
+        reuse_wal_space: cfg.reuse == 1,
+        checkpoint: CheckpointPolicy {
+            wal_bytes: Some(cfg.checkpoint_mib << 20),
+            ..CheckpointPolicy::default()
         },
         ..TransactionConfig::default()
     };
@@ -445,6 +453,8 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
         rows: number("PINPROFILE_ROWS", 100_000)?,
         keyfmt: number("PINPROFILE_KEYFMT", 2)?,
         wal: number("PINPROFILE_WAL", 1)?,
+        reuse: number("PINPROFILE_WAL_REUSE", 0)?,
+        checkpoint_mib: number("PINPROFILE_CHECKPOINT_MIB", 64)?,
         commits: number("PINPROFILE_COMMITS", 12)?,
         updates: number("PINPROFILE_UPDATES", 300)?,
     };

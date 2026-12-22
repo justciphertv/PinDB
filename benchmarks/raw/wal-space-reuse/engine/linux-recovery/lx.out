@@ -1,0 +1,41 @@
+exhaustive rc 0 6s
+test wal_tree::crash_matrix::reuse::random_histories_with_reuse_match_the_model_across_crashes ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 334 filtered out; finished in 5.82s
+
+all lib tests, reuse on: rc 101
+    wal_tree::crash_matrix::compact_wal_survives_interrupted_checkpoint_and_rotation
+    wal_tree::crash_matrix::reuse::turning_reuse_off_returns_both_logs_and_the_journal_to_the_old_form
+    wal_tree::tests::retry_rotation_finishes_interrupted_retirement_without_another_commit
+    wal_tree::tests::rotation_reclaims_the_retired_log_and_preserves_the_tree
+test result: FAILED. 342 passed; 6 failed; 1 ignored; 0 measured; 0 filtered out; finished in 11.91s
+thread 'wal_tree::crash_matrix::compact_wal_survives_interrupted_checkpoint_and_rotation' (4158) panicked at crates/pincore/src/wal_tree/crash_matrix.rs:157:5:
+thread 'wal_tree::crash_matrix::reuse::turning_reuse_off_returns_both_logs_and_the_journal_to_the_old_form' (4620) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:597:5:
+thread 'wal_tree::crash_matrix::v2::mixed_generations_rotate_back_to_revision_one_for_downgrade' (4633) panicked at crates/pincore/src/wal_tree/crash_matrix/v2.rs:406:5:
+thread 'wal_tree::crash_matrix::v2::v2_survives_interrupted_checkpoint_rotation_and_group_chains' (4675) panicked at crates/pincore/src/wal_tree/crash_matrix/v2.rs:496:5:
+thread 'wal_tree::tests::retry_rotation_finishes_interrupted_retirement_without_another_commit' (4708) panicked at crates/pincore/src/wal_tree.rs:2315:9:
+thread 'wal_tree::tests::rotation_reclaims_the_retired_log_and_preserves_the_tree' (4709) panicked at crates/pincore/src/wal_tree.rs:2189:9:
+mutation m1 rc 101
+test wal_tree::crash_matrix::reuse::a_torn_group_never_returns_after_a_later_commit_of_the_same_length ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_alternate_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_alternate_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_alternate_file ... FAILED
+test result: FAILED. 8 passed; 7 failed; 0 ignored; 0 measured; 334 filtered out; finished in 2.34s
+mutation m2 rc 101
+test wal_tree::crash_matrix::reuse::a_record_forged_in_old_bytes_is_not_replayed_without_the_salt ... FAILED
+test wal_tree::crash_matrix::reuse::an_interrupted_rotation_over_an_old_log_keeps_the_selected_generation ... FAILED
+test wal_tree::crash_matrix::reuse::failed_rotation_steps_with_reuse_recover_and_rotate_again ... FAILED
+test wal_tree::crash_matrix::reuse::random_histories_with_reuse_match_the_model_across_crashes ... FAILED
+test result: FAILED. 11 passed; 4 failed; 0 ignored; 0 measured; 334 filtered out; finished in 3.05s
+mutation m3 rc 101
+test wal_tree::crash_matrix::reuse::a_torn_group_never_returns_after_a_later_commit_of_the_same_length ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_alternate_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_alternate_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_alternate_file ... FAILED
+test result: FAILED. 8 passed; 7 failed; 0 ignored; 0 measured; 334 filtered out; finished in 3.06s

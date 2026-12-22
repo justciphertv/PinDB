@@ -1,0 +1,9 @@
+init=ok journal=buffered db=k2/off-v1-16/db
+kill-cycles journal=buffered cycles=60 writers=4
+cycle=1 kill_after_ms=173 early_exit=false kill_confirmed=true acked_total=149 storage.open=strict-ok recovery.rows=151 recovery.unacknowledged_but_durable=2 recovery.index_entries=151
+cycle=2 kill_after_ms=261 early_exit=false kill_confirmed=true acked_total=366 storage.open=strict-ok recovery.rows=368 recovery.unacknowledged_but_durable=2 recovery.index_entries=368
+cycle=3 kill_after_ms=237 early_exit=false kill_confirmed=true acked_total=576 storage.open=strict-ok recovery.rows=578 recovery.unacknowledged_but_durable=2 recovery.index_entries=578
+cycle=4 kill_after_ms=232 early_exit=false kill_confirmed=true acked_total=790 storage.open=strict-ok recovery.rows=792 recovery.unacknowledged_but_durable=2 recovery.index_entries=792
+cycle=5 kill_after_ms=404 early_exit=false kill_confirmed=true acked_total=1193 
+FAIL storage.open: strict reopen failed (incomplete WAL record at byte 599948)
+verdict=FAIL

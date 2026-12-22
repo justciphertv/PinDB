@@ -21,13 +21,16 @@ use crate::{
         encode_staged_batch_into, validate_batch_header_prefix,
     },
     wal_delta::{self, Anchors},
+    wal_salt::{SALT_SIZE, Salt},
     wal_v2::{self, WalFormat},
 };
 
 const FILE_MAGIC: &[u8; 4] = b"PNWL";
 const FILE_VERSION: u16 = 1;
 pub(crate) const FILE_HEADER_SIZE: usize = 52;
-const CHECKPOINT_MAGIC: &[u8; 4] = b"PNWK";
+const SALTED_FILE_VERSION: u16 = 2;
+const SALTED_HEADER_SIZE: usize = 68;
+pub(crate) const CHECKPOINT_MAGIC: &[u8; 4] = b"PNWK";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalPosition {
@@ -169,6 +172,7 @@ pub(crate) struct PreparedWalGroup {
     compact: bool,
     anchors: Anchors,
     v2: Option<wal_v2::WriterAnchors>,
+    salt: Option<Salt>,
 }
 
 impl PreparedWalGroup {
@@ -221,6 +225,9 @@ impl PreparedWalGroup {
                 None => self.anchors.remember(pages.iter().copied()),
             }
         }
+        if let Some(salt) = &self.salt {
+            salt.seal(&mut self.bytes[start..]);
+        }
         self.frames = frames;
         self.last = Some((metadata, commit_lsn));
         self.next = following_position(commit_lsn, metadata.commit_sequence);
@@ -242,7 +249,7 @@ impl WalFile {
         file.sync_all()?;
         Ok(Self {
             file,
-            state: WalState::new(start),
+            state: WalState::new(start, None),
         })
     }
 
@@ -272,7 +279,7 @@ impl WalFile {
         visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let file = Self::lock_existing(path)?;
-        Self::inspect_locked(file, expected, boundary, tail, visit)
+        Self::inspect_locked(file, expected, None, boundary, tail, visit)
     }
 
     pub(crate) fn lock_existing(path: impl AsRef<Path>) -> Result<File, WalFileError> {
@@ -284,12 +291,13 @@ impl WalFile {
     pub(crate) fn inspect_locked<E: From<WalFileError>>(
         mut file: File,
         expected: WalStart,
+        salt: Option<Salt>,
         boundary: Option<RecoveryBoundary>,
         tail: TailPolicy,
         mut visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut found = boundary.is_none();
-        let state = WalState::scan(&mut file, expected, tail, |record| {
+        let state = WalState::scan(&mut file, expected, salt, tail, |record| {
             found |= record.commit_boundary() == boundary;
             visit(record)
         })?;
@@ -314,9 +322,17 @@ impl WalFile {
         Ok(file)
     }
 
-    pub(crate) fn prepare_successor(file: &mut File, start: WalStart) -> Result<(), WalFileError> {
-        let header = encode_file_header(start)?;
-        file.set_len(0)?;
+    /// Writes the header of an unselected generation. A salted one overwrites the retired
+    /// log in place; a plain one has to start from an empty file.
+    pub(crate) fn prepare_successor(
+        file: &mut File,
+        start: WalStart,
+        salt: Option<Salt>,
+    ) -> Result<(), WalFileError> {
+        let header = encode_log_header(start, salt)?;
+        if salt.is_none() {
+            file.set_len(0)?;
+        }
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
         file.sync_all()?;
@@ -324,16 +340,22 @@ impl WalFile {
     }
 
     /// The journal has durably selected the successor. Both locks stay held.
-    pub(crate) fn switch_to(&mut self, standby: &mut File, start: WalStart) {
+    pub(crate) fn switch_to(&mut self, standby: &mut File, start: WalStart, salt: Option<Salt>) {
         std::mem::swap(&mut self.file, standby);
         let (compact, format) = (self.state.compact, self.state.format);
-        self.state = WalState::new(start);
+        self.state = WalState::new(start, salt);
         self.state.compact = compact;
         self.state.format = format;
     }
 
-    pub(crate) fn retire(file: &File) -> Result<(), WalFileError> {
-        file.set_len(0)?;
+    /// Clears the retired log, or keeps up to `reuse` bytes for a salted generation to
+    /// overwrite.
+    pub(crate) fn retire(file: &File, reuse: Option<u64>) -> Result<(), WalFileError> {
+        let keep = reuse.unwrap_or(0);
+        if reuse.is_some() && file.metadata()?.len() <= keep {
+            return Ok(());
+        }
+        file.set_len(keep)?;
         file.sync_all()?;
         Ok(())
     }
@@ -367,7 +389,7 @@ impl WalFile {
         expected: WalStart,
         mut visit: impl FnMut(DecodedBatch<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut state = WalState::new(expected);
+        let mut state = WalState::new(expected, self.state.salt);
         if let Some((checkpoint, end)) = self.state.checkpoint {
             state.end = end;
             // The checkpoint itself consumes neither an LSN nor a commit sequence.
@@ -448,6 +470,7 @@ impl WalFile {
                 .format
                 .anchor_pages()
                 .map(|limit| self.state.v2_anchors.writer(limit)),
+            salt: self.state.salt,
         })
     }
 
@@ -537,14 +560,18 @@ fn lock(file: &File) -> Result<(), WalFileError> {
     Ok(())
 }
 
-struct WalState {
+pub(crate) struct WalState {
     identity: WalIdentity,
     next: Option<WalPosition>,
     last_commit: Option<(u64, u64)>,
     checkpoint: Option<(WalCheckpoint, u64)>,
     end: u64,
     needs_reopen: bool,
+    /// Bytes follow the end of the log: a torn record or, in a salted generation, what an
+    /// older log left there. They must be cut off before the first append.
     incomplete_tail: bool,
+    /// Present when the generation may overwrite an older log.
+    salt: Option<Salt>,
     compact: bool,
     anchors: Anchors,
     format: WalFormat,
@@ -552,15 +579,16 @@ struct WalState {
 }
 
 impl WalState {
-    fn new(start: WalStart) -> Self {
+    fn new(start: WalStart, salt: Option<Salt>) -> Self {
         Self {
             identity: start.identity,
             next: Some(start.position),
             last_commit: None,
             checkpoint: None,
-            end: FILE_HEADER_SIZE as u64,
+            end: log_header_size(salt.is_some()) as u64,
             needs_reopen: false,
             incomplete_tail: false,
+            salt,
             compact: false,
             anchors: Anchors::default(),
             format: WalFormat::V1,
@@ -571,11 +599,12 @@ impl WalState {
     fn scan<E: From<WalFileError>>(
         source: &mut impl Read,
         expected: WalStart,
+        salt: Option<Salt>,
         tail: TailPolicy,
         visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let expected_header = encode_file_header(expected).map_err(WalFileError::from)?;
-        let mut header = [0; FILE_HEADER_SIZE];
+        let expected_header = encode_log_header(expected, salt).map_err(WalFileError::from)?;
+        let mut header = vec![0; expected_header.len()];
         if read_up_to(source, &mut header).map_err(WalFileError::from)? != header.len() {
             return Err(WalFileError::IncompleteTail { offset: 0 }.into());
         }
@@ -585,10 +614,111 @@ impl WalState {
             );
         }
 
-        Self::new(expected).scan_records(source, tail, visit)
+        Self::new(expected, salt).scan_records(source, tail, visit)
     }
 
     fn scan_records<E: From<WalFileError>>(
+        self,
+        source: &mut impl Read,
+        tail: TailPolicy,
+        visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        match self.salt {
+            Some(salt) => self.scan_salted(source, salt, tail, visit),
+            None => self.scan_plain(source, tail, visit),
+        }
+    }
+
+    /// Finds the end of a log that may be followed by bytes of older generations. The log
+    /// ends at the first header without this generation's checksum. A valid header at the
+    /// next position whose record is short or fails its trailer is a torn append. Anything
+    /// else with valid checksums is judged by the plain scanner.
+    fn scan_salted<E: From<WalFileError>>(
+        mut self,
+        source: &mut impl Read,
+        salt: Salt,
+        tail: TailPolicy,
+        mut visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut record = Vec::new();
+        loop {
+            record.clear();
+            record.resize(BATCH_HEADER_SIZE, 0);
+            let mut read = read_up_to(source, &mut record).map_err(WalFileError::from)?;
+            if read == 0 {
+                return Ok(self);
+            }
+            if read == record.len() && wal_v2::is_v2(&record) {
+                record.resize(wal_v2::HEADER_SIZE, 0);
+                read += read_up_to(source, &mut record[read..]).map_err(WalFileError::from)?;
+            }
+            if read < record.len() || !salt.unseal_header(&mut record) {
+                self.incomplete_tail = true;
+                return Ok(self);
+            }
+            if let Some(length) = self
+                .batch_length(&record)
+                .map_err(|error| E::from(error.into()))?
+            {
+                record
+                    .try_reserve_exact(length - read)
+                    .map_err(|_| WalFileError::Format(Error::LimitExceeded))?;
+                record.resize(length, 0);
+                read += read_up_to(source, &mut record[read..]).map_err(WalFileError::from)?;
+                if read < length || !salt.unseal_body(&mut record) {
+                    return self.stop_at_tail(tail).map_err(E::from);
+                }
+            }
+            self = self.scan_plain(&mut record.as_slice(), TailPolicy::Reject, &mut visit)?;
+        }
+    }
+
+    /// The length of the batch a complete plain header begins, or None for a checkpoint.
+    fn batch_length(&self, header: &[u8]) -> Result<Option<usize>, Error> {
+        let short = header
+            .first_chunk::<BATCH_HEADER_SIZE>()
+            .ok_or(Error::Corruption("truncated WAL record header"))?;
+        if &short[..4] == CHECKPOINT_MAGIC {
+            return Ok(None);
+        }
+        let (metadata, length) = if let Some(full) = header.first_chunk() {
+            let (metadata, _, length) = wal_v2::decode_header(full, self.identity)?;
+            (metadata, length)
+        } else if &short[..4] == wal_delta::MAGIC {
+            wal_delta::header(short, self.identity)?
+        } else {
+            decode_batch_header(short, self.identity)?
+        };
+        if self.next
+            != Some(WalPosition {
+                first_lsn: metadata.first_lsn,
+                commit_sequence: metadata.commit_sequence,
+            })
+        {
+            return Err(Error::Corruption("WAL batch position is out of order"));
+        }
+        Ok(Some(length))
+    }
+
+    /// Scans the records of a salted generation held in memory. Returns the end of the log,
+    /// whether other bytes follow it, and the number of records.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn scan_salted_records(
+        start: WalStart,
+        salt: Salt,
+        mut records: &[u8],
+    ) -> Result<(usize, bool, usize), WalFileError> {
+        let mut count = 0;
+        let state =
+            Self::new(start, Some(salt)).scan_records(&mut records, TailPolicy::Inspect, |_| {
+                count += 1;
+                Ok::<(), WalFileError>(())
+            })?;
+        let end = usize::try_from(state.end).expect("bounded input") - SALTED_HEADER_SIZE;
+        Ok((end, state.incomplete_tail, count))
+    }
+
+    fn scan_plain<E: From<WalFileError>>(
         mut self,
         source: &mut impl Read,
         tail: TailPolicy,
@@ -814,6 +944,7 @@ impl WalState {
             let mut anchors = self.v2_anchors.writer(limit);
             let mut record = Vec::new();
             wal_v2::encode_staged_into(&mut record, metadata, pages, &mut anchors)?;
+            self.seal(&mut record);
             self.write_record(file, &record, sync, WalFileError::CommitUnknown)?;
             self.v2_anchors.commit(anchors);
             self.record_commit(commit_lsn, position.commit_sequence);
@@ -824,15 +955,13 @@ impl WalState {
             .compact
             .then(|| self.anchors.encode(&full, pages))
             .flatten();
-        self.write_record(
-            file,
-            compact.as_deref().unwrap_or(&full),
-            sync,
-            WalFileError::CommitUnknown,
-        )?;
+        let is_full = compact.is_none();
+        let mut record = compact.unwrap_or(full);
+        self.seal(&mut record);
+        self.write_record(file, &record, sync, WalFileError::CommitUnknown)?;
         if !self.compact {
             self.anchors.reset();
-        } else if compact.is_none() {
+        } else if is_full {
             self.anchors.remember(pages.iter().copied());
         }
         self.record_commit(commit_lsn, position.commit_sequence);
@@ -865,12 +994,19 @@ impl WalState {
         {
             return Ok(Some(checkpoint));
         }
-        let header = encode_checkpoint(self.identity, checkpoint);
+        let mut header = encode_checkpoint(self.identity, checkpoint);
+        self.seal(&mut header);
         self.write_record(file, &header, sync, WalFileError::CheckpointUnknown)?;
         self.checkpoint = Some((checkpoint, self.end));
         self.anchors.reset();
         self.v2_anchors.reset();
         Ok(Some(checkpoint))
+    }
+
+    fn seal(&self, record: &mut [u8]) {
+        if let Some(salt) = &self.salt {
+            salt.seal(record);
+        }
     }
 
     fn record_commit(&mut self, commit_lsn: u64, commit_sequence: u64) {
@@ -932,6 +1068,26 @@ fn decode_checkpoint(
 
 fn encode_file_header(start: WalStart) -> Result<[u8; FILE_HEADER_SIZE], Error> {
     encode_generation_header(start, FILE_MAGIC)
+}
+
+pub(crate) const fn log_header_size(salted: bool) -> usize {
+    if salted {
+        SALTED_HEADER_SIZE
+    } else {
+        FILE_HEADER_SIZE
+    }
+}
+
+/// The header of a log file: version 1, or version 2 when the generation has a salt.
+fn encode_log_header(start: WalStart, salt: Option<Salt>) -> Result<Vec<u8>, Error> {
+    let mut header = encode_file_header(start)?.to_vec();
+    if let Some(salt) = salt {
+        header[4..6].copy_from_slice(&SALTED_FILE_VERSION.to_le_bytes());
+        header.truncate(SALTED_HEADER_SIZE - SALT_SIZE - 4);
+        header.extend_from_slice(salt.bytes());
+        header.extend_from_slice(&crc32c(&header).to_le_bytes());
+    }
+    Ok(header)
 }
 
 pub(crate) fn encode_generation_header(
@@ -1116,7 +1272,7 @@ mod tests {
             bytes: Cursor::new(encode_file_header(START).unwrap().to_vec()),
             budget: BATCH_HEADER_SIZE + 17,
         };
-        let mut state = WalState::new(START);
+        let mut state = WalState::new(START, None);
         assert!(matches!(
             state.append(&mut file, 0, &pages, |_| panic!(
                 "invalid batch tried to sync"
@@ -1143,7 +1299,7 @@ mod tests {
         );
         file.bytes.set_position(0);
         assert!(matches!(
-            WalState::scan(&mut file.bytes, START, TailPolicy::Reject, |_| Ok::<_, WalFileError>(())),
+            WalState::scan(&mut file.bytes, START, None, TailPolicy::Reject, |_| Ok::<_, WalFileError>(())),
             Err(WalFileError::IncompleteTail { offset }) if offset == FILE_HEADER_SIZE as u64
         ));
     }
@@ -1179,7 +1335,7 @@ mod tests {
         let (id, image) = image();
         let pages = [PageFrame { id, image: &image }];
         let mut file = Cursor::new(encode_file_header(START).unwrap().to_vec());
-        let mut state = WalState::new(START);
+        let mut state = WalState::new(START, None);
         state.append(&mut file, 1, &pages, |_| Ok(())).unwrap();
         let marker_start = file.get_ref().len();
         assert!(matches!(
@@ -1208,7 +1364,7 @@ mod tests {
         for length in 1..BATCH_HEADER_SIZE {
             let mut truncated = Cursor::new(&bytes[..marker_start + length]);
             assert!(matches!(
-                WalState::scan(&mut truncated, START, TailPolicy::Reject, |_| Ok::<_, WalFileError>(())),
+                WalState::scan(&mut truncated, START, None, TailPolicy::Reject, |_| Ok::<_, WalFileError>(())),
                 Err(WalFileError::IncompleteTail { offset }) if offset == marker_start as u64
             ));
         }
@@ -1218,6 +1374,7 @@ mod tests {
             WalState::scan(
                 &mut Cursor::new(corrupt),
                 START,
+                None,
                 TailPolicy::Reject,
                 |_| Ok::<_, WalFileError>(())
             ),
@@ -1226,9 +1383,13 @@ mod tests {
             )))
         ));
 
-        let reopened = WalState::scan(&mut Cursor::new(bytes), START, TailPolicy::Reject, |_| {
-            Ok::<_, WalFileError>(())
-        })
+        let reopened = WalState::scan(
+            &mut Cursor::new(bytes),
+            START,
+            None,
+            TailPolicy::Reject,
+            |_| Ok::<_, WalFileError>(()),
+        )
         .unwrap();
         assert!(reopened.checkpoint.is_some());
         assert_eq!(reopened.next, next);
@@ -1239,7 +1400,7 @@ mod tests {
         let (id, image) = image();
         let pages = [PageFrame { id, image: &image }];
         let mut file = Cursor::new(encode_file_header(START).unwrap().to_vec());
-        let mut state = WalState::new(START);
+        let mut state = WalState::new(START, None);
         state.append(&mut file, 1, &pages, |_| Ok(())).unwrap();
         let batch_end = file.get_ref().len();
         state.checkpoint(&mut file, 2, |_| Ok(())).unwrap();
@@ -1248,7 +1409,7 @@ mod tests {
         for (start, end) in [(FILE_HEADER_SIZE, batch_end), (batch_end, bytes.len())] {
             for cut in start + 1..end {
                 let mut input = Cursor::new(&bytes[..cut]);
-                let scanned = WalState::scan(&mut input, START, TailPolicy::Inspect, |_| {
+                let scanned = WalState::scan(&mut input, START, None, TailPolicy::Inspect, |_| {
                     Ok::<_, WalFileError>(())
                 })
                 .unwrap_or_else(|error| panic!("valid cut at byte {cut}: {error}"));
@@ -1264,6 +1425,7 @@ mod tests {
                         WalState::scan(
                             &mut Cursor::new(bad),
                             START,
+                            None,
                             TailPolicy::Inspect,
                             |_| Ok::<_, WalFileError>(())
                         ),
@@ -1280,7 +1442,7 @@ mod tests {
         let (id, image) = image();
         let pages = [PageFrame { id, image: &image }];
         let mut file = Cursor::new(encode_file_header(START).unwrap().to_vec());
-        let mut state = WalState::new(START);
+        let mut state = WalState::new(START, None);
         assert!(matches!(
             state.append(&mut file, 3, &pages, |_| Err(io::Error::other(
                 "injected sync error"
@@ -1294,7 +1456,7 @@ mod tests {
             Err(WalFileError::NeedsReopen)
         ));
         file.set_position(0);
-        let reopened = WalState::scan(&mut file, START, TailPolicy::Reject, |_| {
+        let reopened = WalState::scan(&mut file, START, None, TailPolicy::Reject, |_| {
             Ok::<_, WalFileError>(())
         })
         .unwrap();

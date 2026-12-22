@@ -1,7 +1,9 @@
-# WAL space reuse: proposed specification
+# WAL space reuse: specification of an opt-in prototype
 
-**Status: proposed. Not implemented and not approved.** It changes the on-disk log, so it needs the owner's
-approval before engine work, and separate approval before it becomes the default.
+**Status: experimental prototype, off by default** (`TransactionConfig::reuse_wal_space`,
+`WalTree::set_wal_space_reuse`). It changes the on-disk log, so it needs the owner's separate approval before
+it becomes the default. [Engine results](../../benchmarks/raw/wal-space-reuse/engine/README.md): on Linux
+plain inserts took 19% and indexed updates 30% less time; on Windows there was no useful gain.
 
 ## Why
 
@@ -9,7 +11,7 @@ On Linux a plain-insert commit of 500 rows takes about 697 µs, 359 µs of it th
 ([profile](../../benchmarks/raw/commit-flush-cost/README.md)). Most of that flush pays for growing the file.
 In a [file-level probe](../../benchmarks/raw/wal-space-reuse/README.md), overwriting space written earlier
 cut the I/O of a commit to 0.45 of today's on Linux (12/12 rounds) and 0.92 on Windows (10/12, provisional,
-control 1.03). Both flushes stay. The engine gain is **not measured**.
+control 1.03). Both flushes stay.
 
 ## Proposal
 
@@ -51,9 +53,14 @@ with salt bytes before the record bytes: header and checkpoint checksums use byt
 bytes 8–15. Record layouts and lengths do not change. Page checksums do not change. If no random bytes are
 available, rotation fails before activation; it never falls back to a fixed salt.
 
+The prototype has no dependencies and no `unsafe`, so it takes the salt from the standard library: a new
+thread's `RandomState`, whose keys come from the system's random source, hashes two constants. That seeding
+is how the library works today, not a documented guarantee. Decide on a direct source before this becomes
+the default.
+
 The journal must name the salt as well as the epoch, so that a header from another history of the same
 database is rejected. This adds 16 bytes to the journal's generation fields, distinguished by payload length
-as the existing extension is.
+as the existing extension is. A zero salt is invalid.
 
 ## Finding the end of the log
 
@@ -89,15 +96,17 @@ counts as a clean end; today ordinary `open` refuses that case too.
 
 - This build reads both header versions. Version 1 generations keep today's rules exactly.
 - Existing files are not rewritten. With the option on, the next rotation creates a version 2 generation.
-- Older builds stop at open with a header mismatch and change nothing. They report it as corruption rather
-  than an unsupported version.
-- Downgrade: turn the option off, rotate, and shut down with a checkpoint. The active generation and the
-  journal record are then in the old form.
+- Older builds stop at open because the journal record is longer than they know, and change nothing. They
+  report corruption rather than an unsupported version. Checked with a build of 252e785.
+- Downgrade: turn the option off, rotate, **commit at least once**, and shut down. The rotation alone is not
+  enough: the journal's other slot still names the salted generation until the next commit replaces it, and
+  older builds reject either slot.
 
 ## Costs
 
 - Up to two full log files stay on disk, about 128 MiB at the default threshold, instead of one.
 - Deleted data stays readable in the retired log until it is overwritten. An option to truncate must remain.
+- Open reads each record checksum of a version 2 generation twice, and each commit computes it twice.
 - Copy-on-write filesystems probably gain nothing.
 
 ## Alternative: write zeros ahead
@@ -106,7 +115,11 @@ Zeroing 1 MiB ahead as the log grows needs no salt, because no old bytes are eve
 the first commit. It still needs the truncation and end-of-log rules. The probe gave 0.51 on Linux, but every
 log byte is written twice, p99 rose from 762 to 1,273 µs, and Windows gained nothing. Reuse is preferred.
 
-## Qualification before approval as an option
+## Qualification
+
+Items 1, 2, 3 and 7 are covered. Item 4 is covered except for a crash inside the truncation itself. Item 5
+covers downgrade, mixed record revisions and rejection by an older build; version 1 fixtures run only with
+the option off. Item 6 ran for four CPU-minutes of fuzzing and 440 kill cycles, so longer runs are still due.
 
 1. Crash matrix with old-generation bytes behind the log: cuts at every header byte, each frame boundary and
    the marker, for WAL revisions 1 and 2, groups, checkpoint records and both rotation directions.

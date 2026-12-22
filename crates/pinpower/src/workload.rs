@@ -118,20 +118,22 @@ pub fn create(dir: &Path) -> Fallible<()> {
 }
 
 pub fn open(dir: &Path) -> Result<RelationalDatabase, Error> {
-    open_with(dir, None, WalFormat::V1)
+    open_with(dir, None, WalFormat::V1, false)
 }
 
 /// Opens with an automatic checkpoint every `checkpoint_mib` MiB of WAL, so a short run
 /// rotates the WAL often and a kill can land inside an automatic checkpoint or rotation.
 /// `None` keeps the default policy. `wal_format` selects the record format later commits use;
-/// recovery reads every format.
+/// recovery reads every format. `reuse_wal_space` writes new generations over the retired log.
 pub fn open_with(
     dir: &Path,
     checkpoint_mib: Option<u64>,
     wal_format: WalFormat,
+    reuse_wal_space: bool,
 ) -> Result<RelationalDatabase, Error> {
     let mut config = TransactionConfig {
         wal_format,
+        reuse_wal_space,
         ..TransactionConfig::default()
     };
     if let Some(mib) = checkpoint_mib {

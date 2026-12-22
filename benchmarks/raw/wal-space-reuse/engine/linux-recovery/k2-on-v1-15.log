@@ -1,0 +1,7 @@
+init=ok journal=buffered db=k2/on-v1-15/db
+kill-cycles journal=buffered cycles=60 writers=4
+cycle=1 kill_after_ms=75 early_exit=false kill_confirmed=true acked_total=63 storage.open=strict-ok recovery.rows=66 recovery.unacknowledged_but_durable=3 recovery.index_entries=66
+cycle=2 kill_after_ms=420 early_exit=false kill_confirmed=true acked_total=456 storage.open=strict-ok recovery.rows=457 recovery.unacknowledged_but_durable=1 recovery.index_entries=457
+cycle=3 kill_after_ms=259 early_exit=false kill_confirmed=true acked_total=692 
+FAIL storage.open: strict reopen failed (incomplete WAL record at byte 674052)
+verdict=FAIL

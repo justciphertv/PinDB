@@ -1,0 +1,11 @@
+init=ok journal=buffered db=k2/on-v2-13/db
+kill-cycles journal=buffered cycles=60 writers=4
+cycle=1 kill_after_ms=73 early_exit=false kill_confirmed=true acked_total=62 storage.open=strict-ok recovery.rows=64 recovery.unacknowledged_but_durable=2 recovery.index_entries=64
+cycle=2 kill_after_ms=183 early_exit=false kill_confirmed=true acked_total=236 storage.open=strict-ok recovery.rows=238 recovery.unacknowledged_but_durable=2 recovery.index_entries=238
+cycle=3 kill_after_ms=401 early_exit=false kill_confirmed=true acked_total=566 storage.open=strict-ok recovery.rows=569 recovery.unacknowledged_but_durable=3 recovery.index_entries=569
+cycle=4 kill_after_ms=341 early_exit=false kill_confirmed=true acked_total=879 storage.open=strict-ok recovery.rows=881 recovery.unacknowledged_but_durable=2 recovery.index_entries=881
+cycle=5 kill_after_ms=174 early_exit=false kill_confirmed=true acked_total=1046 storage.open=strict-ok recovery.rows=1049 recovery.unacknowledged_but_durable=3 recovery.index_entries=1049
+cycle=6 kill_after_ms=381 early_exit=false kill_confirmed=true acked_total=1423 storage.open=strict-ok recovery.rows=1425 recovery.unacknowledged_but_durable=2 recovery.index_entries=1425
+cycle=7 kill_after_ms=204 early_exit=false kill_confirmed=true acked_total=1589 
+FAIL storage.open: strict reopen failed (incomplete WAL record at byte 212076)
+verdict=FAIL

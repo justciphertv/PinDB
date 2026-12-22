@@ -1,0 +1,68 @@
+
+running 15 tests
+test wal_tree::crash_matrix::reuse::a_retired_log_is_cut_to_the_limit_and_salts_do_not_repeat ... ok
+test wal_tree::crash_matrix::reuse::a_record_forged_in_old_bytes_is_not_replayed_without_the_salt ... ok
+test wal_tree::crash_matrix::reuse::a_torn_group_never_returns_after_a_later_commit_of_the_same_length ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_alternate_file ... FAILED
+test wal_tree::crash_matrix::reuse::an_interrupted_rotation_over_an_old_log_keeps_the_selected_generation ... ok
+test wal_tree::crash_matrix::reuse::a_torn_checkpoint_record_over_an_old_log_only_means_more_replay ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_alternate_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_primary_file ... FAILED
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_alternate_file ... FAILED
+test wal_tree::crash_matrix::reuse::failed_rotation_steps_with_reuse_recover_and_rotate_again ... ok
+test wal_tree::crash_matrix::reuse::random_histories_with_reuse_match_the_model_across_crashes ... ok
+test wal_tree::crash_matrix::reuse::turning_reuse_off_returns_both_logs_and_the_journal_to_the_old_form ... ok
+test wal_tree::crash_matrix::reuse::damage_to_any_acknowledged_commit_fails_open_without_changes ... ok
+
+failures:
+
+---- wal_tree::crash_matrix::reuse::a_torn_group_never_returns_after_a_later_commit_of_the_same_length stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::a_torn_group_never_returns_after_a_later_commit_of_the_same_length' (5108) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:379:50:
+called `Result::unwrap()` on an `Err` value: Wal(Format(Corruption("WAL commit marker mismatch")))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_alternate_file stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_alternate_file' (5133) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:299:31:
+None alternate true cut 16604: corrupt storage (invalid page magic)
+
+---- wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_primary_file stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_primary_file' (5165) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:299:31:
+None alternate false cut 16604: corrupt storage (invalid page magic)
+
+---- wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_primary_file stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_primary_file' (5177) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:299:31:
+Some(V1) alternate false cut 16604: corrupt storage (invalid page magic)
+
+---- wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_alternate_file stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_alternate_file' (5176) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:299:31:
+Some(V1) alternate true cut 16604: corrupt storage (invalid page magic)
+
+---- wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_primary_file stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_primary_file' (5197) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:299:31:
+Some(V2 { anchor_pages: 2048 }) alternate false cut 7977: corrupt storage (WAL v2 commit marker mismatch)
+
+---- wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_alternate_file stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_alternate_file' (5194) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:299:31:
+Some(V2 { anchor_pages: 2048 }) alternate true cut 7977: corrupt storage (WAL v2 commit marker mismatch)
+
+
+failures:
+    wal_tree::crash_matrix::reuse::a_torn_group_never_returns_after_a_later_commit_of_the_same_length
+    wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_alternate_file
+    wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_primary_file
+    wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_alternate_file
+    wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_primary_file
+    wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_alternate_file
+    wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_primary_file
+
+test result: FAILED. 8 passed; 7 failed; 0 ignored; 0 measured; 334 filtered out; finished in 3.06s
+

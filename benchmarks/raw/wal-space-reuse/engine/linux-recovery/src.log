@@ -1,0 +1,20 @@
+
+running 15 tests
+test wal_tree::crash_matrix::reuse::a_retired_log_is_cut_to_the_limit_and_salts_do_not_repeat ... ok
+test wal_tree::crash_matrix::reuse::a_record_forged_in_old_bytes_is_not_replayed_without_the_salt ... ok
+test wal_tree::crash_matrix::reuse::a_torn_group_never_returns_after_a_later_commit_of_the_same_length ... ok
+test wal_tree::crash_matrix::reuse::an_interrupted_rotation_over_an_old_log_keeps_the_selected_generation ... ok
+test wal_tree::crash_matrix::reuse::a_torn_checkpoint_record_over_an_old_log_only_means_more_replay ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_alternate_file ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_primary_file ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_primary_file ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_alternate_file ... ok
+test wal_tree::crash_matrix::reuse::failed_rotation_steps_with_reuse_recover_and_rotate_again ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_alternate_file ... ok
+test wal_tree::crash_matrix::reuse::turning_reuse_off_returns_both_logs_and_the_journal_to_the_old_form ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_primary_file ... ok
+test wal_tree::crash_matrix::reuse::damage_to_any_acknowledged_commit_fails_open_without_changes ... ok
+test wal_tree::crash_matrix::reuse::random_histories_with_reuse_match_the_model_across_crashes ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 334 filtered out; finished in 5.82s
+

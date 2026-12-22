@@ -1,0 +1,10 @@
+trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns
+trial,pk_point,sqlite_prepared,0,200,3954.3,3620,8240
+trial,unique_point,sqlite_prepared,0,200,5069.5,4581,11200
+trial,prefix_eq16,sqlite_prepared,0,200,6783.3,6550,11660
+trial,composite_eq_range,sqlite_prepared,0,200,5184.3,4990,6990
+trial,range32,sqlite_prepared,0,200,9453.6,9150,16930
+trial,range1024,sqlite_prepared,0,20,132234.6,124231,201102
+trial,update_indexed,sqlite_prepared,0,300,344138.3,353624,505025
+trial,insert_indexed,sqlite_prepared,0,120,2883.4,2488,12312
+trial,insert_plain,sqlite_prepared,0,120,844.6,702,1365

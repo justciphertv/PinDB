@@ -42,8 +42,10 @@ use crate::{
     },
     wal_delta::{self, Anchors},
     wal_file::{
-        FILE_HEADER_SIZE, WalFile, WalFileError, WalPosition, WalStart, encode_generation_header,
+        FILE_HEADER_SIZE, WalFile, WalFileError, WalPosition, WalStart, WalState,
+        encode_generation_header,
     },
+    wal_salt::Salt,
     wal_v2::{self, WalFormat},
 };
 
@@ -63,6 +65,7 @@ pub const TARGETS: &[(&str, fn(&[u8]))] = &[
     ("wal_compact", wal_compact),
     ("wal_v2", wal_v2),
     ("wal_file", wal_file),
+    ("wal_reuse", wal_reuse),
 ];
 
 const DATABASE_ID: [u8; 16] = [7; 16];
@@ -166,6 +169,11 @@ pub fn wal_file(data: &[u8]) {
     run_wal_file(data);
 }
 
+/// Finds the end of a salted WAL generation followed by arbitrary older bytes.
+pub fn wal_reuse(data: &[u8]) {
+    run_wal_reuse(data);
+}
+
 /// Runs a target and reports whether its primary decoder accepted the input.
 /// Returns `None` for an unknown target. Panics on invariant violations, the
 /// same as the target function.
@@ -184,6 +192,7 @@ pub fn accepts(target: &str, data: &[u8]) -> Option<bool> {
         "wal_compact" => run_wal_compact(data),
         "wal_v2" => run_wal_v2(data),
         "wal_file" => run_wal_file(data),
+        "wal_reuse" => run_wal_reuse(data),
         _ => return None,
     })
 }
@@ -205,6 +214,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "wal_compact" => wal_compact_seeds(),
         "wal_v2" => wal_v2_seeds(),
         "wal_file" => wal_file_seeds(),
+        "wal_reuse" => wal_reuse_seeds(),
         _ => Vec::new(),
     }
 }
@@ -1400,6 +1410,81 @@ fn wal_v2_seeds() -> Vec<Vec<u8>> {
         .expect("seed v2 batch encodes");
         seeds.push(record);
     }
+    seeds
+}
+
+const REUSE_SALT: [u8; 16] = *b"wal reuse target";
+
+/// Acknowledged records of a salted generation, which every input follows.
+fn reuse_prefix() -> Vec<u8> {
+    let image = base_image();
+    let frames = [PageFrame {
+        id: page_id(BASE_PAGE),
+        image: &image,
+    }];
+    let mut record = encode_batch(BATCH, &frames).expect("prefix encodes");
+    Salt::from_bytes(REUSE_SALT)
+        .expect("nonzero")
+        .seal(&mut record);
+    record
+}
+
+/// The first byte selects whether the rest is sealed as one record first, so that inputs
+/// reach the checks behind the checksums.
+fn run_wal_reuse(data: &[u8]) -> bool {
+    let salt = Salt::from_bytes(REUSE_SALT).expect("nonzero");
+    let (selector, rest) = data.split_first().unwrap_or((&0, &[]));
+    let mut rest = rest.to_vec();
+    if selector & 1 != 0 {
+        salt.try_seal(&mut rest);
+    }
+    let prefix = reuse_prefix();
+    let mut log = prefix.clone();
+    log.extend_from_slice(&rest);
+    let Ok((end, more, count)) = WalState::scan_salted_records(WAL_START, salt, &log) else {
+        return false;
+    };
+    assert!(
+        end >= prefix.len() && count >= 1,
+        "an acknowledged record was dropped"
+    );
+    assert_eq!(
+        more,
+        end < log.len(),
+        "bytes behind the log were not reported"
+    );
+    // Recovery cuts the file here. The rest of the log must read the same afterwards.
+    assert_eq!(
+        WalState::scan_salted_records(WAL_START, salt, &log[..end]).expect("accepted prefix"),
+        (end, false, count),
+    );
+    count > 1
+}
+
+fn wal_reuse_seeds() -> Vec<Vec<u8>> {
+    let mut seeds: Vec<Vec<u8>> = wal_v2_seeds();
+    let image = base_image();
+    let frames = [PageFrame {
+        id: page_id(BASE_PAGE),
+        image: &image,
+    }];
+    let next = BatchMetadata {
+        transaction_id: 12,
+        commit_sequence: 2,
+        first_lsn: 3,
+        ..BATCH
+    };
+    seeds.clear();
+    let mut full = vec![1];
+    full.extend(encode_batch(next, &frames).expect("seed encodes"));
+    seeds.push(full);
+    let mut anchors = wal_v2::Anchors::default();
+    let mut compact = Vec::new();
+    wal_v2::encode_staged_into(&mut compact, next, &frames, &mut anchors.writer(4))
+        .expect("seed encodes");
+    anchors.reset();
+    compact.insert(0, 1);
+    seeds.push(compact);
     seeds
 }
 

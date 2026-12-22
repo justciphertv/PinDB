@@ -33,6 +33,7 @@ use crate::{
         PreparedWalGroup, TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
         encode_generation_header,
     },
+    wal_salt::Salt,
     wal_v2::WalFormat,
     write_back::{NodeBuffer, STAGE_COUNTERS, timed},
 };
@@ -179,6 +180,8 @@ pub struct WalTree {
     wal: WalFile,
     journal: RecoveryJournal,
     standby: Option<File>,
+    /// Bytes a retired log may keep for the next generation to overwrite. None truncates it.
+    reuse: Option<u64>,
     open_timings: Option<WalTreeOpenTimings>,
     /// Test-only: the next checkpoint or rotation fails with "storage full" at this step.
     #[cfg(test)]
@@ -405,6 +408,7 @@ impl WalTree {
             wal,
             journal,
             standby,
+            reuse: None,
             open_timings: None,
             #[cfg(test)]
             fault: None,
@@ -506,8 +510,13 @@ impl WalTree {
             capacity: capacity as u64,
         };
         let mut latest = None;
-        let mut wal =
-            WalFile::inspect_locked(active_file, active.start, recorded, tail, |record| {
+        let mut wal = WalFile::inspect_locked(
+            active_file,
+            active.start,
+            active.salt,
+            recorded,
+            tail,
+            |record| {
                 if let Some(boundary) = record.commit_boundary() {
                     latest = Some(boundary);
                 }
@@ -527,7 +536,8 @@ impl WalTree {
                     }
                 }
                 Ok::<(), WalTreeError>(())
-            })?;
+            },
+        )?;
         // Replay starts after the checkpoint, so it cannot supply a missing
         // slot that was already covered by that checkpoint.
         if wal
@@ -548,8 +558,10 @@ impl WalTree {
             .into());
         }
 
-        // Only the opt-in scanner can return an incomplete tail. The checked
-        // prefix, journal, and tree extent above establish the cut point.
+        // A torn record needs the opt-in scanner to get here. Bytes left by an older log
+        // behind a salted generation always do: a record written among them would let a later
+        // recovery read on into a group that was never acknowledged. The checked prefix,
+        // journal, and tree extent above establish the cut point.
         wal.trim_inspected_tail()?;
         lap(&mut timings.wal_inspect);
 
@@ -599,6 +611,7 @@ impl WalTree {
             wal,
             journal,
             standby,
+            reuse: None,
             open_timings: Some(timings),
             #[cfg(test)]
             fault: None,
@@ -685,6 +698,15 @@ impl WalTree {
     pub fn set_wal_format(&mut self, format: WalFormat) -> Result<(), WalTreeError> {
         self.pager.ensure_open()?;
         self.wal.set_format(format)?;
+        Ok(())
+    }
+
+    /// Lets later rotations write the new log over the retired one instead of truncating it,
+    /// keeping at most `limit` bytes of the retired log. Experimental: builds that predate it
+    /// refuse to open the files after such a rotation. `None`, the default, truncates.
+    pub fn set_wal_space_reuse(&mut self, limit: Option<u64>) -> Result<(), WalTreeError> {
+        self.pager.ensure_open()?;
+        self.reuse = limit;
         Ok(())
     }
 
@@ -830,16 +852,22 @@ impl WalTree {
             .then(|| FilePageError::Io(storage_full()));
         #[cfg(not(test))]
         let injected: Option<FilePageError> = None;
+        // Without random bytes the rotation stops here, before anything names the successor.
+        let salt = match self.reuse {
+            Some(_) => Some(Salt::fresh().map_err(WalFileError::Io)?),
+            None => None,
+        };
         let standby = self
             .standby
             .as_mut()
             .expect("rotation requires the alternate WAL lock");
-        WalFile::prepare_successor(standby, start)?;
+        WalFile::prepare_successor(standby, start, salt)?;
         let activated = match injected {
             Some(error) => Err(error),
             None => self.journal.activate(ActiveGeneration {
                 start,
                 base_slots: checkpoint.page_count,
+                salt,
             }),
         };
         if let Err(error) = activated {
@@ -848,7 +876,7 @@ impl WalTree {
             self.pager.require_reopen();
             return Err(WalTreeError::Journal(error));
         }
-        self.wal.switch_to(standby, start);
+        self.wal.switch_to(standby, start, salt);
         self.retire_standby()?;
         Ok(Some(start))
     }
@@ -866,7 +894,7 @@ impl WalTree {
             .expect("rotation holds both WAL locks");
         let retired = match injected {
             Some(error) => Err(error),
-            None => WalFile::retire(standby),
+            None => WalFile::retire(standby, self.reuse),
         };
         if let Err(error) = retired {
             self.pager.require_reopen();
@@ -2189,12 +2217,13 @@ mod tests {
                 },
                 position: tree.wal.next_position().unwrap(),
             };
-            WalFile::prepare_successor(tree.standby.as_mut().unwrap(), start).unwrap();
+            WalFile::prepare_successor(tree.standby.as_mut().unwrap(), start, None).unwrap();
             if activated {
                 tree.journal
                     .activate(ActiveGeneration {
                         start,
                         base_slots: checkpoint.page_count,
+                        salt: None,
                     })
                     .unwrap();
             }
@@ -2264,11 +2293,12 @@ mod tests {
             },
             position: tree.wal.next_position().unwrap(),
         };
-        WalFile::prepare_successor(tree.standby.as_mut().unwrap(), successor).unwrap();
+        WalFile::prepare_successor(tree.standby.as_mut().unwrap(), successor, None).unwrap();
         tree.journal
             .activate(ActiveGeneration {
                 start: successor,
                 base_slots: checkpoint.page_count,
+                salt: None,
             })
             .unwrap();
         drop(tree);

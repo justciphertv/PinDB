@@ -17,7 +17,10 @@ use crate::{
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     format::{PAGE_SIZE, PageImage, decode_slot, encode_page},
     wal::WalIdentity,
-    wal_file::{FILE_HEADER_SIZE, WalPosition, WalStart, encode_generation_header},
+    wal_file::{
+        FILE_HEADER_SIZE, WalPosition, WalStart, encode_generation_header, log_header_size,
+    },
+    wal_salt::{SALT_SIZE, Salt},
 };
 
 const JOURNAL_MAGIC: &[u8; 4] = b"PNWR";
@@ -45,6 +48,8 @@ pub struct RecoveryJournal {
 pub(crate) struct ActiveGeneration {
     pub(crate) start: WalStart,
     pub(crate) base_slots: u64,
+    /// Names the exact header of a generation that may overwrite an older log.
+    pub(crate) salt: Option<Salt>,
 }
 
 impl ActiveGeneration {
@@ -52,6 +57,7 @@ impl ActiveGeneration {
         Self {
             start,
             base_slots: 0,
+            salt: None,
         }
     }
 }
@@ -143,7 +149,7 @@ impl RecoveryJournal {
         timing: Option<&mut Option<Duration>>,
     ) -> Result<(), FilePageError> {
         let previous = self.current()?;
-        validate_boundary(self.active.active.start, boundary)?;
+        validate_boundary(self.active.active, boundary)?;
         if previous == Some(boundary) {
             // A previous opener may have observed a complete update after an
             // ambiguous sync. Sync it before acknowledging the same boundary.
@@ -241,12 +247,12 @@ fn encode_record(
 }
 
 fn encode_generation_record(start: WalStart, record: Record) -> Result<PageImage, Error> {
-    let mut payload = [0; FILE_HEADER_SIZE + POSITION_SIZE + GENERATION_SIZE];
+    let mut payload = [0; FILE_HEADER_SIZE + POSITION_SIZE + GENERATION_SIZE + SALT_SIZE];
     payload[..FILE_HEADER_SIZE].copy_from_slice(&encode_generation_header(start, JOURNAL_MAGIC)?);
     let position_end = FILE_HEADER_SIZE + POSITION_SIZE;
     let position = &mut payload[FILE_HEADER_SIZE..position_end];
     if let Some(boundary) = record.boundary {
-        validate_boundary(record.active.start, boundary)?;
+        validate_boundary(record.active, boundary)?;
         position[..8].copy_from_slice(&boundary.wal_end.to_le_bytes());
         position[8..16].copy_from_slice(&boundary.commit_lsn.to_le_bytes());
         position[16..].copy_from_slice(&boundary.commit_sequence.to_le_bytes());
@@ -263,7 +269,8 @@ fn encode_generation_record(start: WalStart, record: Record) -> Result<PageImage
             active.start.position.commit_sequence,
             active.base_slots,
         ];
-        for (output, value) in payload[position_end..]
+        let generation_end = position_end + GENERATION_SIZE;
+        for (output, value) in payload[position_end..generation_end]
             .as_chunks_mut::<8>()
             .0
             .iter_mut()
@@ -271,7 +278,12 @@ fn encode_generation_record(start: WalStart, record: Record) -> Result<PageImage
         {
             *output = value.to_le_bytes();
         }
-        payload.len()
+        if let Some(salt) = active.salt {
+            payload[generation_end..].copy_from_slice(salt.bytes());
+            payload.len()
+        } else {
+            generation_end
+        }
     };
     encode_page(
         slot_for(record.generation),
@@ -296,7 +308,9 @@ fn read_record(
         .ok_or(Error::Corruption("free recovery journal slot"))?;
     let position_end = FILE_HEADER_SIZE + POSITION_SIZE;
     if slot_for(slot.generation) != id
-        || !(payload.len() == position_end || payload.len() == position_end + GENERATION_SIZE)
+        || ![0, GENERATION_SIZE, GENERATION_SIZE + SALT_SIZE]
+            .iter()
+            .any(|extension| payload.len() == position_end + extension)
     {
         return Err(Error::Corruption("invalid recovery journal record layout").into());
     }
@@ -308,7 +322,14 @@ fn read_record(
     let active = if generation.is_empty() {
         ActiveGeneration::original(start)
     } else {
+        let (generation, salt) = generation.split_at(GENERATION_SIZE);
         let [epoch, lsn, sequence, base] = read_fields::<4>(generation);
+        let salt = match salt.first_chunk() {
+            Some(&bytes) => {
+                Some(Salt::from_bytes(bytes).ok_or(Error::Corruption("zero WAL salt"))?)
+            }
+            None => None,
+        };
         ActiveGeneration {
             start: WalStart {
                 identity: WalIdentity {
@@ -321,6 +342,7 @@ fn read_record(
                 },
             },
             base_slots: base,
+            salt,
         }
     };
     validate_generation(start, active)?;
@@ -342,7 +364,7 @@ fn read_record(
             commit_lsn,
             commit_sequence,
         };
-        validate_boundary(active.start, boundary)?;
+        validate_boundary(active, boundary)?;
         Some(boundary)
     };
     if slot.generation == PageGeneration::INITIAL && active != ActiveGeneration::original(start) {
@@ -411,8 +433,9 @@ fn choose_record(left: Option<Record>, right: Option<Record>) -> Result<Record, 
     }
 }
 
-fn validate_boundary(start: WalStart, boundary: RecoveryBoundary) -> Result<(), Error> {
-    if boundary.wal_end <= FILE_HEADER_SIZE as u64
+fn validate_boundary(active: ActiveGeneration, boundary: RecoveryBoundary) -> Result<(), Error> {
+    let start = active.start;
+    if boundary.wal_end <= log_header_size(active.salt.is_some()) as u64
         || boundary.wal_end > i64::MAX as u64
         || boundary.commit_lsn <= start.position.first_lsn
         || boundary.commit_sequence < start.position.commit_sequence

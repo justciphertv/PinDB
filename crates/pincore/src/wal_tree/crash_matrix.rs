@@ -26,6 +26,7 @@ const CAPACITY: usize = 12;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
+mod reuse;
 mod v2;
 
 struct Files {
@@ -197,7 +198,7 @@ fn compact_wal_group_keeps_individual_commit_positions() {
 
     let mut observed = Vec::new();
     let wal = WalFile::lock_existing(&files.wal.path).unwrap();
-    WalFile::inspect_locked(wal, START, None, TailPolicy::Reject, |record| {
+    WalFile::inspect_locked(wal, START, None, None, TailPolicy::Reject, |record| {
         if let WalRecord::Batch { batch, .. } = record {
             observed.push(batch.metadata().transaction_id);
         }

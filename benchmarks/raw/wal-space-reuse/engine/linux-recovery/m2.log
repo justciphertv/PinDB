@@ -1,0 +1,52 @@
+
+running 15 tests
+test wal_tree::crash_matrix::reuse::a_retired_log_is_cut_to_the_limit_and_salts_do_not_repeat ... ok
+test wal_tree::crash_matrix::reuse::a_record_forged_in_old_bytes_is_not_replayed_without_the_salt ... FAILED
+test wal_tree::crash_matrix::reuse::an_interrupted_rotation_over_an_old_log_keeps_the_selected_generation ... FAILED
+test wal_tree::crash_matrix::reuse::a_torn_group_never_returns_after_a_later_commit_of_the_same_length ... ok
+test wal_tree::crash_matrix::reuse::a_torn_checkpoint_record_over_an_old_log_only_means_more_replay ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_alternate_file ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_compact_deltas_in_the_primary_file ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_primary_file ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_full_images_in_the_alternate_file ... ok
+test wal_tree::crash_matrix::reuse::failed_rotation_steps_with_reuse_recover_and_rotate_again ... FAILED
+test wal_tree::crash_matrix::reuse::random_histories_with_reuse_match_the_model_across_crashes ... FAILED
+test wal_tree::crash_matrix::reuse::turning_reuse_off_returns_both_logs_and_the_journal_to_the_old_form ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_primary_file ... ok
+test wal_tree::crash_matrix::reuse::every_cut_over_an_old_log_recovers_revision_2_in_the_alternate_file ... ok
+test wal_tree::crash_matrix::reuse::damage_to_any_acknowledged_commit_fails_open_without_changes ... ok
+
+failures:
+
+---- wal_tree::crash_matrix::reuse::a_record_forged_in_old_bytes_is_not_replayed_without_the_salt stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::a_record_forged_in_old_bytes_is_not_replayed_without_the_salt' (4975) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:443:9:
+assertion `left == right` failed
+  left: 24812
+ right: 16540
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- wal_tree::crash_matrix::reuse::an_interrupted_rotation_over_an_old_log_keeps_the_selected_generation stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::an_interrupted_rotation_over_an_old_log_keeps_the_selected_generation' (4985) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:546:41:
+called `Result::unwrap()` on an `Err` value: Wal(Format(Corruption("WAL database identity or epoch mismatch")))
+
+---- wal_tree::crash_matrix::reuse::failed_rotation_steps_with_reuse_recover_and_rotate_again stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::failed_rotation_steps_with_reuse_recover_and_rotate_again' (5071) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:583:49:
+called `Result::unwrap()` on an `Err` value: Wal(Format(Corruption("WAL database identity or epoch mismatch")))
+
+---- wal_tree::crash_matrix::reuse::random_histories_with_reuse_match_the_model_across_crashes stdout ----
+
+thread 'wal_tree::crash_matrix::reuse::random_histories_with_reuse_match_the_model_across_crashes' (5075) panicked at crates/pincore/src/wal_tree/crash_matrix/reuse.rs:682:67:
+1/29: corrupt storage (WAL database identity or epoch mismatch)
+
+
+failures:
+    wal_tree::crash_matrix::reuse::a_record_forged_in_old_bytes_is_not_replayed_without_the_salt
+    wal_tree::crash_matrix::reuse::an_interrupted_rotation_over_an_old_log_keeps_the_selected_generation
+    wal_tree::crash_matrix::reuse::failed_rotation_steps_with_reuse_recover_and_rotate_again
+    wal_tree::crash_matrix::reuse::random_histories_with_reuse_match_the_model_across_crashes
+
+test result: FAILED. 11 passed; 4 failed; 0 ignored; 0 measured; 334 filtered out; finished in 3.05s
+

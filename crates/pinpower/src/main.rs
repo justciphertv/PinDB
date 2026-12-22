@@ -8,12 +8,12 @@
 //! ```text
 //! pinpower init         --db DIR
 //! pinpower run          --db DIR (--ledger FILE | --ledger-tcp HOST:PORT) [--writers N]
-//!                       [--seconds S] [--allow-same-device] [--checkpoint-mib M] [--wal v1|v2]
+//!                       [--seconds S] [--allow-same-device] [--checkpoint-mib M] [--wal v1|v2] [--wal-reuse]
 //! pinpower verify       --db DIR --ledger FILE [--cycles K]
 //! pinpower ledger-server --listen ADDR --ledger FILE
 //! pinpower kill-cycles  --db DIR --ledger FILE [--cycles N] [--writers N]
 //!                       [--min-ms MS] [--max-ms MS] [--seed S] [--checkpoint-mib M]
-//!                       [--wal v1|v2]
+//!                       [--wal v1|v2] [--wal-reuse]
 //! ```
 //!
 //! Output is `key=value` lines ending in `verdict=PASS` or `verdict=FAIL`; the process exits
@@ -47,7 +47,7 @@ impl Args {
             let name = flag
                 .strip_prefix("--")
                 .ok_or_else(|| format!("unexpected argument {flag}"))?;
-            if name == "allow-same-device" {
+            if matches!(name, "allow-same-device" | "wal-reuse") {
                 map.insert(name.to_owned(), String::new());
             } else {
                 let value = items
@@ -173,7 +173,12 @@ fn run(args: &Args) -> Fallible<bool> {
         .has("checkpoint-mib")
         .then(|| args.num("checkpoint-mib", 64))
         .transpose()?;
-    let db = workload::open_with(&dir, checkpoint_mib, wal_format(args)?)?;
+    let db = workload::open_with(
+        &dir,
+        checkpoint_mib,
+        wal_format(args)?,
+        args.has("wal-reuse"),
+    )?;
     #[cfg(feature = "test-hooks")]
     if let Some(marker) = std::env::var_os("PINPOWER_TEST_STALL") {
         std::fs::write(marker, b"ready")?;
@@ -268,6 +273,9 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         }
         if let Some(format) = args.value("wal") {
             command.args(["--wal", format]);
+        }
+        if args.has("wal-reuse") {
+            command.arg("--wal-reuse");
         }
         let mut child = command
             .arg("--db")

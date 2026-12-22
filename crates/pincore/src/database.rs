@@ -29,6 +29,7 @@ use crate::{
     pager::{PageRef, TreePager},
     profile::{self, Counter, Phase},
     relational::{META, is_catalog_key, is_reserved_key},
+    wal::MAX_BATCH_PAGES,
     wal_file::{WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
         MAX_GROUP_COMMITS, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError, WalWriteBatch,
@@ -43,6 +44,7 @@ const PAGE_CHARGE: usize = PAGE_SIZE + 192;
 const KEY_CHARGE: usize = 192;
 const GC_BUDGET: usize = 64;
 const MAX_RESOURCE_SLOTS: usize = 65_536;
+const DEFAULT_WAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Independent limits for buffer residency, retained history, and writes.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +61,11 @@ pub struct TransactionConfig {
     /// The WAL record format later commits are written in. [`WalFormat::V1`] by default;
     /// [`WalFormat::V2`] is opt-in and unreadable by builds that predate it.
     pub wal_format: WalFormat,
+    /// Experimental: write each new WAL generation over the retired log instead of truncating
+    /// it, which makes the commit flush cheaper where growing a file is expensive. Keeps up to
+    /// two full logs on disk, and deleted data stays in the retired one until overwritten.
+    /// Files rotated this way are refused by builds that predate the option. Off by default.
+    pub reuse_wal_space: bool,
 }
 
 /// Automatic checkpoint and WAL rotation thresholds.
@@ -96,7 +103,7 @@ impl CheckpointPolicy {
 impl Default for CheckpointPolicy {
     fn default() -> Self {
         Self {
-            wal_bytes: Some(64 * 1024 * 1024),
+            wal_bytes: Some(DEFAULT_WAL_BYTES),
             commits: None,
             on_shutdown: true,
         }
@@ -140,6 +147,7 @@ impl Default for TransactionConfig {
             max_write_keys: 4096,
             checkpoint: CheckpointPolicy::default(),
             wal_format: WalFormat::V1,
+            reuse_wal_space: false,
         }
     }
 }
@@ -389,6 +397,11 @@ impl Database {
     ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
         tree.set_wal_format(config.wal_format)?;
+        tree.set_wal_space_reuse(config.reuse_wal_space.then(|| {
+            // The threshold is checked after a group, so a log can exceed it by one group.
+            let threshold = config.checkpoint.wal_bytes.unwrap_or(DEFAULT_WAL_BYTES);
+            threshold.saturating_add((MAX_BATCH_PAGES * (PAGE_SIZE + 128)) as u64)
+        }))?;
         if window > Duration::from_micros(250) {
             return Err(DatabaseError::InvalidCommitWindow);
         }

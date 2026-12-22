@@ -28,7 +28,8 @@
 //! only). Every read checks every returned row inside the timed loop.
 //!
 //! Usage: `idxbench [--rows N] [--trials T] [--ops N] [--update-ops N] [--insert-batches N]
-//! [--cache-mib N] [--cache-ways 1|4] [--wal 1|2] [--key-format 1|2] [--row-format 1|3]` (buffer pool size, default 16; WAL record revision, default 1).
+//! [--cache-mib N] [--cache-ways 1|4] [--wal 1|2] [--wal-reuse 0|1]
+//! [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3]` (buffer pool size, default 16; WAL record revision, default 1).
 //! Output as in `sqlbench`: a `#` header (including the `EXPLAIN` of each read), then
 //! `workload,path,rows,ops,ns_per_op,p50_ns,p99_ns` medians on stdout and per-trial rows on
 //! stderr, along with `pool,` rows: buffer-pool hits, misses, internal and leaf loads of each
@@ -41,7 +42,7 @@ use std::{
 
 use pincore::{
     btree::{BufferPoolConfig, BufferPoolPolicy},
-    database::TransactionConfig,
+    database::{CheckpointPolicy, TransactionConfig},
     relational::{KeyFormat, RelationalDatabase, RowFormat, Value, ValueRef},
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
@@ -119,6 +120,8 @@ struct Config {
     cache_mib: usize,
     cache_policy: BufferPoolPolicy,
     wal: u64,
+    wal_reuse: bool,
+    checkpoint_mib: u64,
     key_format: u64,
     row_format: u64,
 }
@@ -133,6 +136,8 @@ fn parse_args() -> BenchResult<Config> {
         cache_mib: DEFAULT_CACHE_MIB,
         cache_policy: BufferPoolPolicy::default(),
         wal: 1,
+        wal_reuse: false,
+        checkpoint_mib: 64,
         key_format: 1,
         row_format: 1,
     };
@@ -157,6 +162,8 @@ fn parse_args() -> BenchResult<Config> {
                 }
             }
             "--wal" if matches!(value, 1 | 2) => config.wal = value,
+            "--wal-reuse" if matches!(value, 0 | 1) => config.wal_reuse = value == 1,
+            "--checkpoint-mib" if value > 0 => config.checkpoint_mib = value,
             "--key-format" if matches!(value, 1 | 2) => config.key_format = value,
             "--row-format" if matches!(value, 1 | 3) => config.row_format = value,
             _ => return Err(format!("unknown flag {flag}").into()),
@@ -387,15 +394,7 @@ fn check(mut got: Vec<(u64, u64)>, expect: &[(u64, u64)]) -> BenchResult<()> {
     }
 }
 
-fn database(
-    dir: &PathBuf,
-    rows: u64,
-    cache_mib: usize,
-    policy: BufferPoolPolicy,
-    wal: u64,
-    key_format: u64,
-    row_format: u64,
-) -> BenchResult<RelationalDatabase> {
+fn database(dir: &PathBuf, options: &Config) -> BenchResult<RelationalDatabase> {
     fs::create_dir(dir)?;
     let start = WalStart {
         identity: WalIdentity {
@@ -409,18 +408,23 @@ fn database(
     };
     let config = TransactionConfig {
         buffer_pool: BufferPoolConfig {
-            memory_budget_bytes: cache_mib << 20,
-            policy,
+            memory_budget_bytes: options.cache_mib << 20,
+            policy: options.cache_policy,
         },
-        wal_format: if wal == 2 {
+        wal_format: if options.wal == 2 {
             WalFormat::V2_DEFAULT
         } else {
             WalFormat::V1
         },
+        reuse_wal_space: options.wal_reuse,
+        checkpoint: CheckpointPolicy {
+            wal_bytes: Some(options.checkpoint_mib << 20),
+            ..CheckpointPolicy::default()
+        },
         ..TransactionConfig::default()
     };
-    let max_pages = usize::try_from(rows / 4 + 4096)?;
-    let format = if key_format == 2 {
+    let max_pages = usize::try_from(options.rows / 4 + 4096)?;
+    let format = if options.key_format == 2 {
         KeyFormat::V2
     } else {
         KeyFormat::V1
@@ -432,7 +436,7 @@ fn database(
         start,
         config,
         format,
-        if row_format == 3 {
+        if options.row_format == 3 {
             RowFormat::V3
         } else {
             RowFormat::Current
@@ -734,20 +738,16 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
         groups: config.rows / 16,
     };
     let started = Instant::now();
-    let db = database(
-        &scratch.join("db"),
-        config.rows,
-        config.cache_mib,
-        config.cache_policy,
-        config.wal,
-        config.key_format,
-        config.row_format,
-    )?;
+    let db = database(&scratch.join("db"), config)?;
     load(&db, &fx)?;
     println!("# idxbench (PinSQL Phase 13)");
     println!("# commit={}", git_commit());
     println!("# os={} arch={}", env::consts::OS, env::consts::ARCH);
     println!("# wal_revision={}", config.wal);
+    println!(
+        "# wal_reuse={} checkpoint_mib={}",
+        config.wal_reuse, config.checkpoint_mib
+    );
     println!("# key_format={}", config.key_format);
     println!("# row_format={}", config.row_format);
     println!(

@@ -176,6 +176,11 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     !update_crc(u32::MAX, bytes)
 }
 
+/// The CRC32C of a prefix with checksum `crc` followed by `bytes`; the empty prefix has 0.
+pub(crate) fn crc32c_extend(crc: u32, bytes: &[u8]) -> u32 {
+    !update_crc(!crc, bytes)
+}
+
 static CRC_TABLES: [[u32; 256]; 16] = crc_tables();
 
 const fn crc_tables() -> [[u32; 256]; 16] {

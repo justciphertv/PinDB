@@ -20,6 +20,7 @@ pub mod wal;
 mod wal_delta;
 pub mod wal_file;
 pub mod wal_queue;
+pub(crate) mod wal_salt;
 pub mod wal_tree;
 pub mod wal_v2;
 mod write_back;
