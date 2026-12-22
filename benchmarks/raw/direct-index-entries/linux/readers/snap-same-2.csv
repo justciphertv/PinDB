@@ -1,0 +1,5 @@
+mix,workers,reads_per_s,commits_per_s,read_p50_us,read_p99_us,commit_p50_us,commit_p99_us,gate_wait_p50_us,gate_wait_p99_us,gate_wait_max_us,unlocked_loads,load_retries,locked_loads,pool_misses,read_p95_us,read_p999_us,wal_sync_p50_us,wal_sync_p99_us,wal_bytes
+mixed,1,131136,859,7.3,25.8,938,4855,0.1,0.5,1.1,201553,1436,0,201557,13.8,94.3,398,2747,62674684
+# checkpoint mixed 1 ms=48.1
+mixed,4,254784,999,7.2,46.5,1635,8541,0.2,1.3,3366.7,387583,3136,0,388436,15.1,112.0,358,2711,35974972
+# checkpoint mixed 4 ms=19.1

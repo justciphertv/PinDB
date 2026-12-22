@@ -92,5 +92,6 @@ A [parent-page shortcut](../benchmarks/raw/parent-page-shortcut/README.md) for s
 
 [Handing cached pages to the commit](../benchmarks/raw/cached-page-handover/README.md) instead of copying them was rejected: indexed inserts allocated about 20% fewer bytes, but no end-to-end gain was confirmed and native indexed inserts leaned slower on this VM. SQLite was not rerun and no engine code changed.
 
-
 [Sharing page images with the log's delta bases](../benchmarks/raw/shared-log-base/README.md) was rejected for the same reason: indexed inserts allocated about 20% fewer bytes, but no end-to-end gain was confirmed over 60 rounds. SQLite was not rerun and no engine code changed.
+
+[Staging index entries directly](../benchmarks/raw/direct-index-entries/README.md) puts a new row and its index entries into the pending changes without a temporary map. Prepared indexed inserts took about 7% less time end to end on this VM. SQLite 3.55.0 was rerun and still won every write workload in every round: indexed inserts took 1.4 times its time, plain inserts 2.6 and indexed updates 1.4.

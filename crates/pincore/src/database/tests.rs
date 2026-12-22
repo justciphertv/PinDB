@@ -1372,19 +1372,43 @@ fn nested_savepoints_restore_exactly_what_an_overlay_copy_would() {
 /// One step for `single_row_apply_matches_apply`: what to do, a key, a value and a check key.
 type RowStep = (u64, Vec<u8>, Vec<u8>, Vec<u8>);
 
-/// Runs `steps`, rows through `apply_row` or `apply`, and reports which were refused.
-fn run_row_steps(tx: &mut WriteTransaction, steps: &[RowStep], single: bool) -> Vec<bool> {
+/// How `run_row_steps` stages a row.
+#[derive(Clone, Copy)]
+enum RowPath {
+    /// `apply_row`, or `apply_entries` when the row has an index entry.
+    Direct,
+    /// `apply`, the reference.
+    Map,
+}
+
+/// Runs `steps`, rows through the given path, and reports which were refused. With `indexed`,
+/// each row brings a second entry, whose key other rows also use.
+fn run_row_steps(
+    tx: &mut WriteTransaction,
+    steps: &[RowStep],
+    path: RowPath,
+    indexed: bool,
+) -> Vec<bool> {
     steps
         .iter()
         .map(|(roll, key, value, check)| {
             let result = match roll {
                 0 => tx.set(key, None),
                 1 => tx.check_key(key.clone()),
-                _ if single => tx.apply_row(key.clone(), value.clone(), check),
-                _ => tx.apply(
-                    Writes::from([(key.clone(), Some(value.clone()))]),
-                    Some(check.clone()),
-                ),
+                _ => {
+                    let mut entries = vec![(key.clone(), value.clone())];
+                    if indexed {
+                        entries.insert(0, ([key.as_slice(), b"k"].concat(), Vec::new()));
+                    }
+                    match path {
+                        RowPath::Direct if indexed => tx.apply_entries(entries, check),
+                        RowPath::Direct => tx.apply_row(key.clone(), value.clone(), check),
+                        RowPath::Map => tx.apply(
+                            entries.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+                            Some(check.clone()),
+                        ),
+                    }
+                }
             };
             assert!(matches!(result, Ok(()) | Err(DatabaseError::WriteLimit)));
             result.is_err()
@@ -1397,11 +1421,18 @@ fn run_row_steps(tx: &mut WriteTransaction, steps: &[RowStep], single: bool) -> 
 #[test]
 fn single_row_apply_matches_apply() {
     // Each limit is the binding one in turn.
-    compare_row_applies(12, 4096);
-    compare_row_applies(1000, 400);
+    compare_row_applies(12, 4096, false);
+    compare_row_applies(1000, 400, false);
 }
 
-fn compare_row_applies(max_write_keys: usize, max_write_bytes: usize) {
+/// The same for `apply_entries`, a row with its index entries.
+#[test]
+fn indexed_row_apply_matches_apply() {
+    compare_row_applies(12, 4096, true);
+    compare_row_applies(1000, 400, true);
+}
+
+fn compare_row_applies(max_write_keys: usize, max_write_bytes: usize, indexed: bool) {
     let (main, wal, start) = files();
     let config = TransactionConfig {
         max_write_keys,
@@ -1436,13 +1467,13 @@ fn compare_row_applies(max_write_keys: usize, max_write_bytes: usize) {
             let before = overlay_state(&single);
             let mode = next(3);
             let mut outcomes = Vec::new();
-            for (tx, one) in [(&mut single, true), (&mut batch, false)] {
+            for (tx, path) in [(&mut single, RowPath::Direct), (&mut batch, RowPath::Map)] {
                 if mode == 0 {
-                    outcomes.push(run_row_steps(tx, &steps, one));
+                    outcomes.push(run_row_steps(tx, &steps, path, indexed));
                     continue;
                 }
                 let mut save = tx.savepoint();
-                outcomes.push(run_row_steps(save.transaction_mut(), &steps, one));
+                outcomes.push(run_row_steps(save.transaction_mut(), &steps, path, indexed));
                 if mode == 1 {
                     save.release();
                 }

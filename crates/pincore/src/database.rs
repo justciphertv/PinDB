@@ -1380,6 +1380,60 @@ impl WriteTransaction {
         Ok(())
     }
 
+    /// `apply` for a row and its index entries, whose keys must be distinct: same limits, charges,
+    /// conflict check and undo, without building a map or searching the overlay twice per key.
+    pub(crate) fn apply_entries(
+        &mut self,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        check: &[u8],
+    ) -> Result<(), DatabaseError> {
+        let config = self.read.shared.config;
+        // Charging every key as new can only overestimate. When even that fits, nothing below
+        // can fail; otherwise `apply` works out the exact charge before changing anything.
+        let mut most = Some(self.bytes);
+        for (key, value) in &entries {
+            if key.len() > MAX_KEY_SIZE || value.len() > MAX_VALUE_SIZE {
+                return Err(DatabaseError::WriteLimit);
+            }
+            most = most.and_then(|bytes| bytes.checked_add(key.len() + value.len()));
+        }
+        let fits = most.is_some_and(|bytes| bytes <= config.max_write_bytes)
+            && self.key_count() + entries.len() <= config.max_write_keys;
+        if !fits || !self.checked.contains(check) {
+            let writes = entries
+                .into_iter()
+                .map(|(key, value)| (key, Some(value)))
+                .collect();
+            return self.apply(writes, Some(check.to_vec()));
+        }
+        for (key, value) in entries {
+            let key_len = key.len();
+            let added = key_len + value.len();
+            if self.savepoints > 0 {
+                self.undo_keys.extend_from_slice(&key);
+            }
+            let checked = self.checked.contains(&key);
+            self.note_catalog_change(&key);
+            let prior = self.writes.insert(key, Some(value));
+            let old = match &prior {
+                Some(old) => key_len + old.as_ref().map_or(0, Vec::len),
+                None if checked => {
+                    self.checked_only -= 1;
+                    key_len
+                }
+                None => 0,
+            };
+            self.bytes = self.bytes - old + added;
+            if self.savepoints > 0 {
+                self.undo.push(Undo {
+                    key_len,
+                    change: Change::Write(prior),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Records that `key`, not yet in `checked`, is about to be added to it.
     fn record_checked(&mut self, key: &[u8]) {
         self.undo_keys.extend_from_slice(key);

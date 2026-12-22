@@ -1157,6 +1157,37 @@ impl WriteTable<'_> {
         Ok(())
     }
 
+    /// The entries a new row adds: one per index, then the row itself. Each index and the table
+    /// have their own key namespace, so the keys are distinct.
+    fn new_entries(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        row: &[ValueRef<'_>],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let _scope = profile::scope(Phase::IndexEntry);
+        let definition = self.table.layout.definition();
+        let mut entries = Vec::with_capacity(self.table.indexes.len() + 1);
+        for index in &self.table.indexes {
+            let (entry, primary) = index::entry(
+                index,
+                definition,
+                |c| match row.get(c) {
+                    Some(value) => Ok(*value),
+                    None => definition.columns()[c].missing(),
+                },
+                &key[self.table.row_prefix_len()..],
+            )?;
+            // Only an entry of a unique index has a value.
+            if !primary.is_empty() && self.has(&entry)? {
+                return Err(Error::UniqueViolation(index.name.clone()));
+            }
+            entries.push((entry, primary));
+        }
+        entries.push((key, value));
+        Ok(entries)
+    }
+
     pub fn with_row<T>(
         &self,
         key: &[ValueRef<'_>],
@@ -1264,10 +1295,14 @@ impl WriteTable<'_> {
         if duplicate {
             return Err(Error::DuplicateKey);
         }
-        if self.table.indexes.is_empty() && self.table.constraints.foreign_keys.is_empty() {
+        if self.table.constraints.foreign_keys.is_empty() {
             let mut check = [TABLE_TAG; 9];
             check[1..].copy_from_slice(&self.table.id.0.to_be_bytes());
-            return Ok(self.tx.apply_row(key, value, &check)?);
+            if self.table.indexes.is_empty() {
+                return Ok(self.tx.apply_row(key, value, &check)?);
+            }
+            let entries = self.new_entries(key, value, row)?;
+            return Ok(self.tx.apply_entries(entries, &check)?);
         }
         let mut writes = Writes::new();
         self.stage_indexes(&mut writes, None, Some((&key, row)))?;
