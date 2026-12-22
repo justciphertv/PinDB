@@ -1,0 +1,60 @@
+diff --git a/crates/pincore/src/slotted.rs b/crates/pincore/src/slotted.rs
+index 528318f..7b7ad0a 100644
+--- a/crates/pincore/src/slotted.rs
++++ b/crates/pincore/src/slotted.rs
+@@ -65,30 +65,40 @@ impl SlottedPage {
+         if heap_start < directory_end || heap_start > bytes.len() {
+             return Err(Error::Corruption("invalid record heap start"));
+         }
+-        // Each live record as `offset << 16 | length`: both fit 16 bits because the area does,
+-        // so sorting one `u32` orders by offset. One allocation; no per-gap list.
+-        let mut extents: Vec<u32> = Vec::with_capacity(page.len());
+-        let mut sorted = true;
++        let extent = |(offset, length): (usize, usize)| (offset as u32) << 16 | length as u32;
+         // Records pushed in slot order fill the heap downwards without gaps. `packed_from` is
+-        // where such a run has reached, and stays valid only while every record continues it.
++        // where such a run has reached, and is `None` once a record does not continue it.
+         let mut packed_from = Some(bytes.len());
++        // Filled only from the first such record on. Each live record is `offset << 16 | length`:
++        // both fit 16 bits because the area does, so sorting one `u32` orders by offset.
++        let mut extents: Vec<u32> = Vec::new();
++        let mut sorted = true;
+         for slot in 0..page.len() {
+             let (offset, length) = page.slot(slot);
+             if offset < heap_start || offset + length > bytes.len() {
+                 return Err(Error::Corruption("record out of bounds"));
+             }
+-            packed_from = packed_from
+-                .filter(|&from| length == 0 || offset + length == from)
+-                .map(|from| if length == 0 { from } else { offset });
+-            if length > 0 {
+-                let extent = (offset as u32) << 16 | length as u32;
+-                sorted &= extents.last().is_none_or(|&last| last <= extent);
+-                extents.push(extent);
++            if length == 0 {
++                continue;
++            }
++            if let Some(from) = packed_from {
++                if offset + length == from {
++                    packed_from = Some(offset);
++                    continue;
++                }
++                // The run so far descends, so listing it backwards is already in order.
++                packed_from = None;
++                extents.reserve_exact(page.len());
++                let run = (0..slot).rev().map(|earlier| page.slot(earlier));
++                extents.extend(run.filter(|&(_, length)| length > 0).map(extent));
+             }
++            let extent = extent((offset, length));
++            sorted &= extents.last().is_none_or(|&last| last <= extent);
++            extents.push(extent);
+         }
+-        if packed_from == Some(heap_start) {
+-            // The records tile the heap exactly: no overlap and no gap to check.
+-            return if all_zero(&bytes[directory_end..heap_start]) {
++        if let Some(from) = packed_from {
++            // The records tile everything from `from` up, so only the space below can be wrong.
++            return if all_zero(&bytes[directory_end..from]) {
+                 Ok(page)
+             } else {
+                 Err(Error::Corruption("nonzero slotted free space"))

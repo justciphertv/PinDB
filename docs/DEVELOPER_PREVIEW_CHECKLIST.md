@@ -32,6 +32,10 @@ all three platforms, `LIMITATIONS.md`, `CHANGELOG.md`, `CONTRIBUTING.md` and the
 policy exist, and the durability statement says plainly that physical power-loss qualification
 is outstanding (or reports its result).
 
+**Open correctness blocker (2026-12-22):** one bulk load on the Windows machine failed with `page checksum mismatch`
+and has not been reproduced or explained. That machine has a history of memory faults, which may or may not be the
+cause. Evidence: [page-decode](../benchmarks/raw/page-decode/README.md#unexplained-checksum-failure).
+
 ## Phase 13.6C–D update (2026-12-18)
 
 - WAL v2 is opt-in and documented with a compatibility and migration guide (`WAL_V2.md`).

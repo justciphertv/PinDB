@@ -1,0 +1,32 @@
+diff --git a/crates/pincore/src/format.rs b/crates/pincore/src/format.rs
+index 3ea8ac0..37a62f2 100644
+--- a/crates/pincore/src/format.rs
++++ b/crates/pincore/src/format.rs
+@@ -133,6 +133,7 @@ pub(crate) fn decode_slot(bytes: &[u8], expected_id: PageId) -> Result<DecodedSl
+     }
+     let checksum = u32::from_le_bytes(read_field(image, CHECKSUM_OFFSET)?);
+     if page_checksum(image) != checksum {
++        diagnose(image, expected_id, checksum);
+         return Err(Error::Corruption("page checksum mismatch"));
+     }
+     if !matches!(image[6], DATA_PAGE | FREE_PAGE) || image[7] != 0 {
+@@ -159,6 +160,19 @@ pub(crate) fn decode_slot(bytes: &[u8], expected_id: PageId) -> Result<DecodedSl
+     })
+ }
+ 
++/// Diagnostic build only: saves the rejected image and says where it was decoded.
++fn diagnose(image: &PageImage, id: PageId, stored: u32) {
++    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let again = page_checksum(image);
++    eprintln!("BADPAGE n={n} id={} stored={stored:08x} recomputed={again:08x} thread={:?}\n{}",
++        id.get(), std::thread::current().name(), std::backtrace::Backtrace::force_capture());
++    if let Some(dir) = std::env::var_os("PINDIAG_DIR") {
++        let name = format!("bad-{}-{n}-{}.page", std::process::id(), id.get());
++        let _ = std::fs::write(std::path::Path::new(&dir).join(name), image);
++    }
++}
++
+ fn read_field<const WIDTH: usize>(image: &PageImage, offset: usize) -> Result<[u8; WIDTH]> {
+     image[offset..]
+         .first_chunk::<WIDTH>()

@@ -29,6 +29,25 @@ with a byte-by-byte statement of the layout rules on 20,000 intact and damaged a
 
 At 1,000,000 rows and 16 MiB only three rounds completed: ratios were 0.917 to 0.997, too few rounds to confirm a gain.
 
+### Rejected: listing records only for unpacked pages
+
+Base `50bf58b`. A packed page never uses the sorted list of record extents, so two versions avoided allocating it: the
+first rebuilt it in a second pass, the second ([patch](lazy-extents/rejected-v2.patch)) started it at the first record
+that breaks the packing. All checks were kept. Ratios are the new build over the mean of two identical old builds in
+the same round, with 95% bootstrap intervals; the last column is one old build over the other.
+
+| Second version | Rounds | Unique lookup, prepared | 1,024-row visitor scan | Same scan, old / old |
+|---|---:|---:|---:|---:|
+| Linux, 100k rows, 4 MiB | 18 | 0.931 [0.913, 0.977] | **1.046 [1.003, 1.070]** | 1.004 [0.971, 1.036] |
+| Linux, 1M rows, 16 MiB | 9 | 0.997 [0.939, 1.080] | 1.049 [0.984, 1.092] | 0.997 [0.904, 1.103] |
+| Windows, 100k rows, 4 MiB (provisional) | 12 | 0.978 [0.952, 0.999] | 1.001 [0.990, 1.023] | 1.000 [0.974, 1.005] |
+
+The rule set beforehand was to keep it only if lookups were clearly faster and nothing was clearly slower. Lookups
+gained at 100,000 rows, but the long visitor scan was slower on Linux and the million-row lookup gain of the first
+version (0.929 over 6 rounds) did not repeat. The code was removed. The scan result is close to the noise level, and
+its cause was not found. First-version results are in the `-v1` folders; `python lazy-extents/pooled.py <folder>...`
+prints every workload.
+
 ## Unexplained checksum failure
 
 Round 4 of the million-row set stopped with `page checksum mismatch` in `decode/1000000-16-same-4.log`. That run used
@@ -40,6 +59,26 @@ None of that rules out an engine defect.
 
 Including those 48, 136 repeats of the load completed without a failure (128 on the NVMe drive, 8 on the hard disk),
 using a build that saves a bad page. The cause is still unknown and the issue stays open.
+
+Linux control, same engine and bad-page saver, with the eight-page joined writes that normally run only on Windows:
+48 loads in three concurrent lanes, no failure and no saved page ([script](checksum/lxck2.sh)). It exercises the
+joined-write code but not Windows file I/O, and one failure in well over a hundred loads is too rare for 48 clean runs
+to exclude a defect.
+
+### The Windows machine has a history of memory faults
+
+Checked afterwards, because the Rust compiler also crashed once that day with an internal consistency error
+(unstable fingerprint) while building the gate; the same configuration then built and passed.
+
+- Windows logged "removed bad memory regions from this PC" on 2026-10-11, 2026-10-16 and 2026-11-04.
+- It logged 14 blue screens between 2026-09-30 and 2026-11-24. Five were `0x1A` with first parameter `0x3F`, a
+  checksum failure on memory read back from the page file. None is logged since 2026-11-24.
+- The memory has no ECC, so a flipped bit would not be reported. A one-minute pattern test of 1 GiB found no error,
+  which says little about the other 23 GiB.
+
+Faulty memory is therefore a plausible cause of the checksum failure, but **nothing ties that page to it** and an
+engine defect is not ruled out. The earlier statement that Windows logged no hardware error covered disk and
+WHEA events only. The issue stays open and blocks a release.
 
 ## Cache placement
 

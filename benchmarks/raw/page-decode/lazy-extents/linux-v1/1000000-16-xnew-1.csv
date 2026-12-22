@@ -1,0 +1,45 @@
+# idxbench (PinSQL Phase 13)
+# commit=unknown
+# os=linux arch=x86_64
+# wal_revision=2
+# wal_reuse=false checkpoint_mib=64
+# key_format=2
+# row_format=3
+# rows=1000000 trials=3 ops=20000 update_ops=1 insert_batches=1x500 cache_mib=16 cache_policy=Direct
+# load_s=24.1
+# footprint_pages=24821 footprint_bytes=203333632
+# plan pk_point: Project [id, score]
+# plan pk_point:   Scan public.items PointLookup [id: $1]
+# plan unique_point: Project [id, score]
+# plan unique_point:   Scan public.items UniqueIndex by_email [email: $1]
+# plan prefix_eq16: Project [id, score]
+# plan prefix_eq16:   Scan public.items Index by_grp_score [grp: $1] covering
+# plan composite_eq_range: Project [id, score]
+# plan composite_eq_range:   Scan public.items Index by_grp_score [grp: $1] score<$2 covering
+# plan range32: Project [id, score]
+# plan range32:   Scan public.items Index by_score [] score>=$1 score<$2 covering
+# plan range1024: Project [id, score]
+# plan range1024:   Scan public.items Index by_score [] score>=$1 score<$2 covering
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+# wal_bytes_per_commit update_indexed=21227 checkpoints=0
+# wal_bytes_per_commit insert_indexed=163130 checkpoints=0
+# staging_per_commit insert_indexed stage_us=0 read_us=0 flush_us=0 alloc_us=0 frames_us=0 prepare_us=0 base_reads=24 allocations=0 node_copies=30
+# commit_us_median insert_indexed=2758
+# wal_bytes_per_commit insert_plain=108741 checkpoints=0
+# staging_per_commit insert_plain stage_us=0 read_us=0 flush_us=0 alloc_us=0 frames_us=0 prepare_us=0 base_reads=0 allocations=0 node_copies=3
+# commit_us_median insert_plain=864
+pk_point,pindb_prepared,1000000,20000,7552.8,8470,17180
+pk_point,pindb_visit_ref,1000000,20000,7763.0,8731,17130
+unique_point,pindb_prepared,1000000,20000,17110.2,17800,33890
+unique_point,pindb_visit_ref,1000000,20000,19064.1,19860,37142
+prefix_eq16,pindb_prepared,1000000,20000,11280.3,7730,28770
+prefix_eq16,pindb_visit_ref,1000000,20000,11257.3,6451,30140
+composite_eq_range,pindb_prepared,1000000,20000,10175.9,6240,27880
+composite_eq_range,pindb_visit_ref,1000000,20000,10389.7,5270,28411
+range32,pindb_prepared,1000000,20000,12516.0,8190,32310
+range32,pindb_visit_ref,1000000,20000,12362.3,7241,32901
+range1024,pindb_prepared,1000000,2000,154149.9,148322,228152
+range1024,pindb_visit_ref,1000000,2000,127514.1,124510,196062
+update_indexed,pindb_prepared,1000000,1,939297.0,939297,939297
+insert_indexed,pindb_prepared,1000000,1,8237.0,8237,8237
+insert_plain,pindb_prepared,1000000,1,3030.0,3030,3030
