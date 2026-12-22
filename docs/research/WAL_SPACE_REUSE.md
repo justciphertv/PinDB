@@ -120,10 +120,11 @@ log byte is written twice, p99 rose from 762 to 1,273 µs, and Windows gained no
 
 ## Qualification
 
-Items 1, 2, 3 and 7 are covered, item 7 at both 8 and 64 MiB checkpoints. Item 4 is covered except for a crash
-inside the truncation itself. Item 5 covers downgrade, mixed record revisions and rejection by an older build;
-version 1 fixtures run only with the option off. Item 6 ran for four CPU-minutes of fuzzing and 440 kill
-cycles, so longer runs are still due.
+Items 1 to 4 and 7 are covered, item 7 at both 8 and 64 MiB checkpoints. Item 4 models an interrupted
+truncation as a file of any length between the old and new ones. Item 5 covers downgrade, mixed record
+revisions and rejection by an older build; version 1 fixtures run only with the option off. Item 6
+is covered by 329 million fuzz cases and 3,223 kill cycles with reuse on, without a lost acknowledged commit;
+[details](../../benchmarks/raw/wal-space-reuse/qualification/README.md).
 
 1. Crash matrix with old-generation bytes behind the log: cuts at every header byte, each frame boundary and
    the marker, for WAL revisions 1 and 2, groups, checkpoint records and both rotation directions.

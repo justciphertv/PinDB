@@ -1,0 +1,13 @@
+journal=buffered
+ledger.writers=4 ledger.acked=155880
+storage.open=strict-rejected (incomplete WAL record at byte 493148)
+storage.open=tail-repaired
+recovery.rows=155881 recovery.unacknowledged_but_durable=1
+recovery.index_entries=155881
+cycle1.rows=155881 cycle1.unacknowledged_but_durable=1
+cycle1.index_entries=155881
+cycle2.rows=155881 cycle2.unacknowledged_but_durable=1
+cycle2.index_entries=155881
+cycle3.rows=155881 cycle3.unacknowledged_but_durable=1
+cycle3.index_entries=155881
+verdict=PASS

@@ -1,0 +1,9 @@
+v2 off STOP after 216: FAIL: no acknowledged progress in cycle 69 (before=215049, after=215049)
+v2 on STOP after 286: FAIL: no acknowledged progress in cycle 189 (before=307929, after=307929)
+v1 off cycles 450 torn-and-repaired 11 acked_total=477810
+v1 on cycles 450 torn-and-repaired 6 acked_total=530738
+KILLON_DONE
+v2 off cycles 234 torn-and-repaired 5 acked_total=370368
+KILLON_DONE
+v2 on cycles 164 torn-and-repaired 3 acked_total=297936
+KILLON_DONE
