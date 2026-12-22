@@ -1,0 +1,144 @@
+sql_prepared_plain,2,2,scalar,rows,750000.0000
+sql_prepared_plain,2,2,scalar,commits,1500.0000
+sql_prepared_plain,2,2,scalar,wall_us_row,2.1182
+sql_prepared_plain,2,2,scalar,stmt_us_row,0.5964
+sql_prepared_plain,2,2,scalar,commit_us_row,1.5218
+sql_prepared_plain,2,2,scalar,allocs_row,4.4847
+sql_prepared_plain,2,2,scalar,alloc_bytes_row,1350.7594
+sql_prepared_plain,2,2,scalar,wal_bytes_commit,44787.4600
+sql_prepared_plain,2,2,scalar,auto_checkpoints,1.0000
+sql_prepared_plain,2,2,scalar,complete_groups,1500.0000
+sql_prepared_plain,2,2,scalar,tail_groups,15.0000
+sql_prepared_plain,2,2,tail_us,service,1232.9147
+sql_prepared_plain,2,2,tail_us,staging,172.6108
+sql_prepared_plain,2,2,tail_us,history_capture,34.5069
+sql_prepared_plain,2,2,tail_us,wal_sync,535.5347
+sql_prepared_plain,2,2,tail_us,journal,284.0224
+sql_prepared_plain,2,2,tail_us,publication_write,46.4046
+sql_prepared_plain,2,2,sample_us,service,696.6950
+sql_prepared_plain,2,2,sample_us,staging,110.3710
+sql_prepared_plain,2,2,sample_us,history_reservation,1.8290
+sql_prepared_plain,2,2,sample_us,history_capture,11.5900
+sql_prepared_plain,2,2,sample_us,wal_append_incl_sync,388.9030
+sql_prepared_plain,2,2,sample_us,wal_sync,359.4030
+sql_prepared_plain,2,2,sample_us,journal,84.3610
+sql_prepared_plain,2,2,sample_us,publication_write,33.4500
+sql_prepared_plain,2,2,sample_us,publication_gate_wait,0.0500
+sql_prepared_plain,2,2,sample_us,pin_release,0.4310
+[ perf record: Woken up 4 times to write data ]
+[ perf record: Captured and wrote 1.079 MB fp.data (5674 samples) ]
+==== commit self
+     2.91%  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     2.89%  fp                 [.] _RNvNtNtCscrZDR09Fe92_7pincore6format11accelerated3x86.llvm.1778592611470969394
+     1.92%  libc.so.6          [.] 0x00000000001a197f
+     1.55%  [kernel.kallsyms]  [k] copy_folio_from_iter_atomic
+     1.22%  [kernel.kallsyms]  [k] vm_notify
+     1.15%  libc.so.6          [.] 0x00000000001a19d2
+     1.13%  fp                 [.] _RINvMs_NtCscrZDR09Fe92_7pincore5btreeNtB5_5BTree12insert_entryINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager11StagedPagerEEB7_
+     1.06%  [kernel.kallsyms]  [k] finish_task_switch.isra.0
+     0.81%  fp                 [.] _RNvMNtCscrZDR09Fe92_7pincore7slottedNtB2_11SlottedPage12insert_space
+     0.72%  libc.so.6          [.] cfree
+     0.67%  fp                 [.] _RNvNtCscrZDR09Fe92_7pincore6wal_v218encode_staged_into
+     0.63%  libc.so.6          [.] 0x00000000001986a5
+     0.62%  fp                 [.] _RNvCs1njKG4L9aB3_7___rustc14___rust_dealloc
+     0.58%  libc.so.6          [.] 0x00000000001a1efa
+     0.56%  fp                 [.] _RNvXsk_NtNtNtCs6i54tJFfzR_5alloc11collections5btree3mapINtB5_4IterINtNtBb_3vec3VechEINtNtCsgxBkk5gSRhY_4core6option6OptionB12_EENtNtNtNtB1p_4iter6traits8i
+     0.53%  [kernel.kallsyms]  [k] _raw_spin_unlock_irq
+     0.53%  fp                 [.] _RNvMs9_NtCscrZDR09Fe92_7pincore5btreeNtB5_4Node6search
+     0.46%  fp                 [.] _RNvMNtCscrZDR09Fe92_7pincore7slottedNtB2_11SlottedPage4slot
+     0.44%  [kernel.kallsyms]  [k] do_user_addr_fault
+     0.44%  libc.so.6          [.] 0x00000000000ab3cd
+==== commit children
+    44.80%     0.00%  libc.so.6          [.] 0x00007fa38e129e8c
+    44.50%     0.00%  fp                 [.] _RINvNtNtCs9k3SxhrAWiO_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMs7_NtCscrZDR09Fe92_7pincore8databaseNtB1f_8Database5starts0_0uEB1h_
+    44.50%     0.00%  fp                 [.] _RNSNvYNCINvNtNtCs9k3SxhrAWiO_3std6thread9lifecycle15spawn_uncheckedNCNvMs7_NtCscrZDR09Fe92_7pincore8databaseNtB1b_8Database5starts0_0uEs_0INtNtN
+    44.50%     0.00%  fp                 [.] _RNvNvMs0_NtNtNtCs9k3SxhrAWiO_3std3sys6thread4unixNtB7_6Thread3new12thread_start
+    44.50%     0.00%  libc.so.6          [.] 0x00007fa38e09cb64
+    44.45%     0.00%  fp                 [.] _RNvNtCscrZDR09Fe92_7pincore8database10coordinate
+    38.51%     0.09%  fp                 [.] _RNvNtCscrZDR09Fe92_7pincore8database12commit_group
+    20.09%     0.00%  [kernel.kallsyms]  [k] entry_SYSCALL_64_after_hwframe
+    20.00%     0.26%  [kernel.kallsyms]  [k] do_syscall_64
+    19.55%     0.16%  [kernel.kallsyms]  [k] x64_sys_call
+    18.84%     0.00%  fp                 [.] _RINvMs4_NtCscrZDR09Fe92_7pincore8wal_treeNtB6_7WalTree20publish_shared_groupNCNvNtB8_8database14persist_commits_0EB8_
+    16.64%     0.00%  fp                 [.] _RINvMs4_NtCscrZDR09Fe92_7pincore8wal_treeNtB6_7WalTree20prepare_shared_groupNCNvNtB8_8database14prepare_commits1_0EB8_
+    13.01%     0.05%  fp                 [.] _RINvXs3_NtCscrZDR09Fe92_7pincore10file_pagerNtB6_11StagedPagerNtNtB8_5pager9TreePager14apply_mutationuNCINvNtB8_8wal_tree16stage_batch_intoINvNt
+    10.35%     1.13%  fp                 [.] _RINvMs_NtCscrZDR09Fe92_7pincore5btreeNtB5_5BTree12insert_entryINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager11StagedPagerEEB7_
+    10.33%     0.02%  fp                 [.] _RINvMs5_NtCscrZDR09Fe92_7pincore8wal_fileNtB6_7WalFile22append_group_with_syncNCINvMs4_NtB8_8wal_treeNtB1n_7WalTree20publish_shared_groupNCNvNtB
+     9.22%     0.05%  fp                 [.] _RNvMs2_NtCs9k3SxhrAWiO_3std2fsNtB5_4File8sync_all
+     9.09%     0.18%  libc.so.6          [.] fsync
+     8.67%     0.04%  [kernel.kallsyms]  [k] __x64_sys_fsync
+     8.64%     0.02%  [kernel.kallsyms]  [k] vfs_fsync_range
+     8.62%     0.00%  [kernel.kallsyms]  [k] do_fsync
+     8.57%     0.00%  [kernel.kallsyms]  [k] ext4_sync_file
+     7.84%     0.16%  [kernel.kallsyms]  [k] vfs_write
+     7.54%     0.00%  [kernel.kallsyms]  [k] ext4_file_write_iter
+     7.42%     0.07%  [kernel.kallsyms]  [k] ext4_buffered_write_iter
+     6.77%     0.05%  [kernel.kallsyms]  [k] file_write_and_wait_range
+     6.71%     0.21%  [kernel.kallsyms]  [k] generic_perform_write
+     6.26%     0.00%  fp                 [.] _RNvNtCscrZDR09Fe92_7pincore8wal_tree10timed_sync
+     5.96%     0.04%  [kernel.kallsyms]  [k] __filemap_fdatawrite_range
+     5.85%     0.02%  [kernel.kallsyms]  [k] filemap_fdatawrite_wbc
+     5.78%     0.02%  [kernel.kallsyms]  [k] do_writepages
+     5.76%     0.04%  [kernel.kallsyms]  [k] ext4_writepages
+     5.62%     0.04%  [kernel.kallsyms]  [k] ext4_do_writepages
+     4.93%     0.04%  fp                 [.] _RNCNvNtCscrZDR09Fe92_7pincore8database14persist_commits_0B5_
+     4.83%     0.05%  fp                 [.] _RNvXs5_NtCscrZDR09Fe92_7pincore10file_pagesNtB5_10PositionedNtB5_10PageAccess8write_at
+     4.76%     0.00%  fp                 [.] _RNvXNtNtNtCs9k3SxhrAWiO_3std2os4unix2fsNtNtB8_2fs4FileNtB2_7FileExt8write_at
+     4.72%     0.16%  libc.so.6          [.] __libc_pwrite
+     4.49%     0.04%  fp                 [.] _RNvMNtCscrZDR09Fe92_7pincore10file_pagerNtB2_9FilePager7publish
+     4.35%     0.02%  [kernel.kallsyms]  [k] __x64_sys_pwrite64
+     4.30%     0.07%  fp                 [.] _RINvMs_NtCscrZDR09Fe92_7pincore5btreeNtB5_5BTree5splitINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager11StagedPagerEEB7_
+     3.91%     0.05%  [kernel.kallsyms]  [k] ext4_da_write_begin
+     3.68%     0.02%  fp                 [.] _RNvXsb_NtCs9k3SxhrAWiO_3std2fsNtB5_4FileNtNtB7_2io5Write5write
+     3.67%     0.02%  libc.so.6          [.] write
+     3.67%     0.00%  fp                 [.] _RNvYNtNtCs9k3SxhrAWiO_3std2fs4FileNtNtB6_2io5Write9write_allCscrZDR09Fe92_7pincore
+     3.65%     0.00%  [kernel.kallsyms]  [k] __x64_sys_write
+     3.63%     0.00%  [kernel.kallsyms]  [k] ksys_write
+     3.52%     0.02%  fp                 [.] _RNvMs_NtCscrZDR09Fe92_7pincore17recovery_boundaryNtB4_15RecoveryJournal13advance_inner
+     3.52%     0.00%  fp                 [.] _RNvMs4_NtCscrZDR09Fe92_7pincore8wal_fileNtB5_16PreparedWalGroup4push
+     3.40%     0.00%  fp                 [.] _RNvMs_NtCscrZDR09Fe92_7pincore17recovery_boundaryNtB4_15RecoveryJournal7publish
+     3.14%     0.32%  fp                 [.] _RNvXNtNtNtCs6i54tJFfzR_5alloc11collections5btree3mapINtB2_8BTreeMapINtNtB8_3vec3VechEINtNtCsgxBkk5gSRhY_4core6option6OptionB13_EENtNtNtB1q_3ops4
+     2.91%     2.91%  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     2.89%     2.89%  fp                 [.] _RNvNtNtCscrZDR09Fe92_7pincore6format11accelerated3x86.llvm.1778592611470969394
+     2.84%     0.00%  fp                 [.] _RNvXs1_NtCscrZDR09Fe92_7pincore10write_backINtB5_10NodeBufferNtNtB7_10file_pager11StagedPagerENtNtB7_5btree9NodeStore8allocateB7_
+     2.77%     0.72%  libc.so.6          [.] cfree
+     2.59%     0.67%  fp                 [.] _RNvNtCscrZDR09Fe92_7pincore6wal_v218encode_staged_into
+     2.34%     0.00%  libc.so.6          [.] 0x00007fa38e1a197f
+     2.22%     0.00%  [kernel.kallsyms]  [k] mpage_map_and_submit_extent
+     1.96%     0.14%  [kernel.kallsyms]  [k] __filemap_get_folio
+     1.92%     1.92%  libc.so.6          [.] 0x00000000001a197f
+     1.83%     0.09%  [kernel.kallsyms]  [k] ext4_block_write_begin
+     1.82%     0.00%  fp                 [.] _RINvMNtCscrZDR09Fe92_7pincore10file_pagerNtB3_9FilePager12before_imageTNtCskdWz3LSPCNA_11pindb_types14PageGenerationINtNtCs6i54tJFfzR_5alloc5box
+     1.76%     0.32%  fp                 [.] _RNvCs1njKG4L9aB3_7___rustc12___rust_alloc
+     1.71%     0.07%  fp                 [.] _RINvMs_NtCscrZDR09Fe92_7pincore5btreeNtB5_5BTree7descendINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager11StagedPagerEEB7_
+     1.67%     0.00%  libc.so.6          [.] 0x00007fa38e1a19d2
+     1.66%     0.02%  [kernel.kallsyms]  [k] blk_finish_plug
+     1.66%     0.02%  [kernel.kallsyms]  [k] blk_mq_flush_plug_list
+     1.66%     0.00%  [kernel.kallsyms]  [k] asm_exc_page_fault
+     1.66%     0.00%  [kernel.kallsyms]  [k] exc_page_fault
+     1.64%     0.44%  [kernel.kallsyms]  [k] do_user_addr_fault
+     1.64%     0.00%  [kernel.kallsyms]  [k] blk_mq_dispatch_queue_requests.constprop.0
+     1.62%     0.02%  [kernel.kallsyms]  [k] ext4_fc_commit
+     1.62%     0.02%  [kernel.kallsyms]  [k] jbd2_complete_transaction
+     1.62%     0.00%  [kernel.kallsyms]  [k] __blk_flush_plug
+     1.62%     0.00%  [kernel.kallsyms]  [k] virtio_queue_rqs
+     1.60%     0.23%  libc.so.6          [.] malloc
+     1.57%     1.55%  [kernel.kallsyms]  [k] copy_folio_from_iter_atomic
+     1.39%     0.00%  [kernel.kallsyms]  [k] virtblk_add_req_batch
+     1.36%     0.04%  fp                 [.] _RNvMs0_NtCscrZDR09Fe92_7pincore10write_backINtB5_10NodeBufferNtNtB7_10file_pager11StagedPagerE5flushB7_.llvm.11124117575592383078
+     1.30%     0.00%  [kernel.kallsyms]  [k] ext4_map_blocks
+     1.29%     0.02%  [kernel.kallsyms]  [k] ext4_map_create_blocks
+     1.25%     0.05%  [kernel.kallsyms]  [k] mpage_submit_folio
+     1.23%     0.11%  [kernel.kallsyms]  [k] ext4_da_get_block_prep
+     1.22%     1.22%  [kernel.kallsyms]  [k] vm_notify
+     1.22%     0.07%  fp                 [.] _RNvXs0_NtCscrZDR09Fe92_7pincore10file_pagerNtB5_11StagedPagerNtNtB7_10write_back10StagedView10write_node
+     1.20%     0.00%  [kernel.kallsyms]  [k] __wake_up
+     1.18%     0.00%  fp                 [.] _RNvMs3_NtCscrZDR09Fe92_7pincore10file_pagesNtB5_13FilePageStore10read_image
+     1.15%     1.15%  libc.so.6          [.] 0x00000000001a19d2
+     1.15%     0.16%  fp                 [.] _RNvXs1_NtCscrZDR09Fe92_7pincore10write_backINtB5_10NodeBufferNtNtB7_10file_pager11StagedPagerENtNtB7_5btree9NodeStore4nodeB7_
+     1.09%     0.14%  [kernel.kallsyms]  [k] ext4_da_map_blocks.constprop.0
+     1.09%     0.04%  [kernel.kallsyms]  [k] __schedule
+     1.09%     0.00%  [kernel.kallsyms]  [k] schedule
+==== comm
+    55.20%    55.20%  fp             
+    44.80%    44.80%  pincore-transac

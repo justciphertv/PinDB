@@ -79,3 +79,5 @@ SQLite was faster in all nine medians. PinDB's database took 21,037,056 bytes vs
 [Nearby leaf](../benchmarks/raw/nearby-leaf/README.md) lets a duplicate-key check reuse the leaf it searched last. Prepared plain insert statements took 16–19% less time for keys inserted in order; commit time did not change. Scattered keys gained nothing. SQLite still wins every workload; plain inserts took 2.6 times its time in this run.
 
 [Single-row overlay](../benchmarks/raw/single-row-overlay/README.md) stages a plain row without a temporary map. Plain insert statements took about a third less time, but the end-to-end benchmark did not resolve a gain. SQLite still wins every workload; plain inserts took about 3 times its time in this run.
+
+[Commit flush cost](../benchmarks/raw/commit-flush-cost/README.md) finds that growing the WAL file accounts for most of its flush on this VM: overwriting written space cut the modelled commit I/O by 56%, with both flushes kept. That is a file-level probe, not an engine result, and using it needs a WAL tail specification. A buffered-split experiment was rejected. No engine code changed.

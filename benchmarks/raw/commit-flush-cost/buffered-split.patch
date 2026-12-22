@@ -1,0 +1,26 @@
+diff --git a/crates/pincore/src/write_back.rs b/crates/pincore/src/write_back.rs
+index be8c65d..ce77e37 100644
+--- a/crates/pincore/src/write_back.rs
++++ b/crates/pincore/src/write_back.rs
+@@ -448,13 +448,16 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
+     }
+ 
+     fn allocate(&mut self, node: Node) -> PagerResult<P, PageRef> {
+-        // Allocation is rare (splits) and must reserve a slot now.
+-        self.stats.encoded += 1;
++        // Allocation is rare (splits) and must reserve a slot now, but the page usually
++        // changes again before the batch ends. Stage an empty payload, which no reader
++        // accepts as a node, and buffer the node: the flush writes the real image once.
+         #[cfg(feature = "staging-profile")]
+         STAGE_COUNTERS.allocations.fetch_add(1, Ordering::Relaxed);
+-        timed(&STAGE_COUNTERS.alloc_ns, Phase::PageAlloc, || {
+-            self.inner.allocate(&node.encode())
+-        })
++        let page = timed(&STAGE_COUNTERS.alloc_ns, Phase::PageAlloc, || {
++            self.inner.allocate(&[])
++        })?;
++        self.put(page, node)?;
++        Ok(page)
+     }
+ 
+     fn free(&mut self, page: PageRef) -> PagerResult<P, ()> {
