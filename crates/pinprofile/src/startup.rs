@@ -9,7 +9,8 @@
 //!
 //! * `clean`: `PINPROFILE_TRIALS` (default 3) reopens after a clean shutdown. Each trial opens
 //!   the bare `WalTree` once for its phase timings (`files`, `wal_inspect`, `recovery_sync`,
-//!   `replay`, `page_scan`, `tree_validate`, see `WalTreeOpenTimings`) and then times a full
+//!   `replay`, `page_scan`, `tree_validate`, see `WalTreeOpenTimings`; `fast_path` is 1 when a
+//!   clean-close record let it skip the whole-file checks) and then times a full
 //!   `RelationalDatabase::open` (`open_ms`: phases plus transaction coordinator, buffer pool and
 //!   catalog check), its idle heap (`idle_heap`), the first point read and `shutdown`.
 //! * `dirty`: a child process (`pinprofile startup-dirty`) opens the database, commits
@@ -225,7 +226,7 @@ fn reopen(paths: &Paths, rows: u64, rng: &mut Lcg) -> BenchResult<String> {
     db.shutdown()?;
     let shutdown_ms = ms(t0.elapsed());
     Ok(format!(
-        "{tree_ms:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{open_ms:.2},{idle_heap},{first_us:.1},{shutdown_ms:.2}",
+        "{tree_ms:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{open_ms:.2},{idle_heap},{first_us:.1},{shutdown_ms:.2}",
         ms(phases.files),
         ms(phases.wal_inspect),
         ms(phases.recovery_sync),
@@ -234,6 +235,7 @@ fn reopen(paths: &Paths, rows: u64, rng: &mut Lcg) -> BenchResult<String> {
         ms(phases.tree_validate),
         phases.page_slots,
         phases.replayed_batches,
+        u8::from(phases.fast_path),
     ))
 }
 
@@ -270,7 +272,7 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
     let dirty_commits = env_u64("PINPROFILE_DIRTY_COMMITS", 200)?;
     let mut built = Vec::new();
     println!(
-        "rows,kind,trial,tree_open_ms,files_ms,wal_inspect_ms,recovery_sync_ms,replay_ms,page_scan_ms,tree_validate_ms,page_slots,replayed_batches,open_ms,idle_heap,first_read_us,shutdown_ms,load_s,db_bytes,seq_read_ms"
+        "rows,kind,trial,tree_open_ms,files_ms,wal_inspect_ms,recovery_sync_ms,replay_ms,page_scan_ms,tree_validate_ms,page_slots,replayed_batches,fast_path,open_ms,idle_heap,first_read_us,shutdown_ms,load_s,db_bytes,seq_read_ms"
     );
     for rows in sizes()? {
         let (paths, load_s) = build(scratch, rows)?;

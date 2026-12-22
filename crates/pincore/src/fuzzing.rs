@@ -66,6 +66,7 @@ pub const TARGETS: &[(&str, fn(&[u8]))] = &[
     ("wal_v2", wal_v2),
     ("wal_file", wal_file),
     ("wal_reuse", wal_reuse),
+    ("clean_close", clean_close),
 ];
 
 const DATABASE_ID: [u8; 16] = [7; 16];
@@ -174,6 +175,53 @@ pub fn wal_reuse(data: &[u8]) {
     run_wal_reuse(data);
 }
 
+/// Clean-close record decoder: an accepted record re-encodes to the same bytes, and the
+/// allocator bounds check never panics on what it accepted.
+pub fn clean_close(data: &[u8]) {
+    run_clean_close(data);
+}
+
+fn run_clean_close(data: &[u8]) -> bool {
+    let Some(record) = crate::clean_close::CleanClose::decode(data) else {
+        return false;
+    };
+    assert_eq!(record.encode(), data, "clean-close record is not canonical");
+    for slots in [0, 2, record.tree_page_count, u64::MAX] {
+        let _ = record.allocator_fits(slots);
+    }
+    true
+}
+
+fn clean_close_seeds() -> Vec<Vec<u8>> {
+    let free = |entries: &[(u64, u64)]| {
+        entries
+            .iter()
+            .map(|&(id, generation)| {
+                PageRef::from_parts(page_id(id), PageGeneration::new(generation).unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let record = |free| crate::clean_close::CleanClose {
+        database_id: DATABASE_ID,
+        journal_generation: 4,
+        journal_slot_crc: 0x0bad_cafe,
+        wal_epoch: 3,
+        wal_first_lsn: 1,
+        wal_commit_sequence: 1,
+        wal_salt: [0; 16],
+        wal_end: 4096,
+        checkpoint_sequence: 9,
+        tree_page_count: 12,
+        live_pages: 6,
+        root_crc: 0x1357_9bdf,
+        free,
+    };
+    vec![
+        record(Vec::new()).encode(),
+        record(free(&[(3, 1), (7, 4), (12, 2)])).encode(),
+    ]
+}
+
 /// Runs a target and reports whether its primary decoder accepted the input.
 /// Returns `None` for an unknown target. Panics on invariant violations, the
 /// same as the target function.
@@ -193,6 +241,7 @@ pub fn accepts(target: &str, data: &[u8]) -> Option<bool> {
         "wal_v2" => run_wal_v2(data),
         "wal_file" => run_wal_file(data),
         "wal_reuse" => run_wal_reuse(data),
+        "clean_close" => run_clean_close(data),
         _ => return None,
     })
 }
@@ -215,6 +264,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "wal_v2" => wal_v2_seeds(),
         "wal_file" => wal_file_seeds(),
         "wal_reuse" => wal_reuse_seeds(),
+        "clean_close" => clean_close_seeds(),
         _ => Vec::new(),
     }
 }

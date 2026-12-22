@@ -410,6 +410,11 @@ impl WalFile {
         self.state.end
     }
 
+    /// Whether inspection found bytes after the last complete record that a trim will cut.
+    pub(crate) fn has_incomplete_tail(&self) -> bool {
+        self.state.incomplete_tail
+    }
+
     pub(crate) fn last_checkpoint(&self) -> Option<WalCheckpoint> {
         self.state.checkpoint.map(|(checkpoint, _)| checkpoint)
     }

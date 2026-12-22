@@ -654,8 +654,14 @@ impl BTree {
         Ok(self.inspect(pager)?.stats)
     }
 
-    fn inspect<P: TreePager>(self, pager: &P) -> PagerResult<P, Validation<'_, P>> {
-        let root = read_node(pager, self.root)?;
+    /// Reads the root and checks only what [`Self::validate`] checks of it before descending:
+    /// its checksum and generation, its height against the page count, and that a root leaf
+    /// has no sibling.
+    pub(crate) fn check_root<P: TreePager>(self, pager: &P) -> PagerResult<P, ()> {
+        Self::check_root_node(pager, &read_node(pager, self.root)?)
+    }
+
+    fn check_root_node<P: TreePager>(pager: &P, root: &Node) -> PagerResult<P, ()> {
         // Every interior node has at least two children. Bound recursion by
         // the minimum possible number of leaves for the claimed height.
         if pager
@@ -668,6 +674,12 @@ impl BTree {
         if root.is_leaf() && root.link.is_some() {
             return Err(Error::Corruption("root leaf has a sibling").into());
         }
+        Ok(())
+    }
+
+    fn inspect<P: TreePager>(self, pager: &P) -> PagerResult<P, Validation<'_, P>> {
+        let root = read_node(pager, self.root)?;
+        Self::check_root_node(pager, &root)?;
         let mut validation = Validation {
             pager,
             visited: BTreeMap::new(),

@@ -2502,3 +2502,344 @@ fn nearby_existence_checks_stop_after_an_engine_failure() {
     db.shared.read.failed.store(true, Ordering::Release);
     assert!(tx.contains_near(&miss_key(7)).is_err());
 }
+
+mod clean_close_open {
+    use super::*;
+    use crate::clean_close;
+
+    const PAGES: usize = 4096;
+
+    fn key(index: u32) -> Vec<u8> {
+        format!("key-{index:06}").into_bytes()
+    }
+
+    /// Inserts, then deletes a spread of keys so the tree file has reusable free slots.
+    fn churn(db: &Database, seed: u64, rounds: u32) {
+        let mut rng = seed | 1;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..rounds {
+            let mut edit = db.begin_write().unwrap();
+            for _ in 0..40 {
+                let index = (next() % 2000) as u32;
+                if next() % 3 == 0 {
+                    edit.delete(&key(index)).unwrap();
+                } else {
+                    edit.put(&key(index), &[(index % 251) as u8; 120]).unwrap();
+                }
+            }
+            edit.commit().unwrap();
+        }
+        // Thin out most keys so merges leave reusable free slots behind.
+        let mut edit = db.begin_write().unwrap();
+        for index in (0..2000).filter(|index| !(index + seed as u32).is_multiple_of(5)) {
+            edit.delete(&key(index)).unwrap();
+        }
+        edit.commit().unwrap();
+    }
+
+    fn contents(tree: &WalTree) -> Vec<(Vec<u8>, Vec<u8>)> {
+        tree.range(Unbounded, Unbounded)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect()
+    }
+
+    /// Opens the tree, waiting for a dropped database's worker to release the files.
+    fn open(main: &TempFile, wal: &TempFile, start: WalStart, verify: VerifyOnOpen) -> WalTree {
+        for _ in 0..200 {
+            match WalTree::open_with(&main.path, &wal.path, PAGES, start, verify) {
+                Err(WalTreeError::Page(FilePageError::Busy)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                opened => return opened.unwrap(),
+            }
+        }
+        panic!("files stayed locked");
+    }
+
+    fn fast(tree: &WalTree) -> bool {
+        tree.open_timings().unwrap().fast_path
+    }
+
+    fn create(main: &TempFile, wal: &TempFile, start: WalStart) -> Database {
+        Database::create(
+            &main.path,
+            &wal.path,
+            PAGES,
+            start,
+            TransactionConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn reopen(main: &TempFile, wal: &TempFile, start: WalStart) -> Database {
+        Database::from_tree(
+            open(main, wal, start, VerifyOnOpen::AfterUncleanShutdown),
+            TransactionConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn clean_shutdown_restores_the_scanned_allocator_exactly() {
+        for seed in 1..=6 {
+            let (main, wal, start) = files();
+            let db = create(&main, &wal, start);
+            churn(&db, seed, 20 + seed as u32 * 7);
+            db.shutdown().unwrap();
+            assert!(clean_close::path_for(&main.path).exists());
+
+            let full = open(&main, &wal, start, VerifyOnOpen::Always);
+            assert!(!fast(&full));
+            let expected = (full.allocator_state(), contents(&full));
+            assert!(!expected.0.0.is_empty(), "seed {seed} left no free slots");
+            drop(full);
+
+            let quick = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+            assert!(fast(&quick), "seed {seed}");
+            assert_eq!((quick.allocator_state(), contents(&quick)), expected);
+            quick.verify().unwrap();
+            drop(quick);
+
+            // A database opened through the fast path keeps working and closes cleanly again.
+            let db = reopen(&main, &wal, start);
+            db.verify().unwrap();
+            churn(&db, seed + 100, 10);
+            db.shutdown().unwrap();
+            let full = open(&main, &wal, start, VerifyOnOpen::Always);
+            let expected = (full.allocator_state(), contents(&full));
+            drop(full);
+            let quick = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+            assert!(fast(&quick));
+            assert_eq!((quick.allocator_state(), contents(&quick)), expected);
+        }
+    }
+
+    #[test]
+    fn without_a_clean_shutdown_the_full_checks_run() {
+        let (main, wal, start) = files();
+        let db = create(&main, &wal, start);
+        churn(&db, 3, 10);
+        // Dropping without shutdown writes no record.
+        drop(db);
+        assert!(!clean_close::path_for(&main.path).exists());
+        assert!(!fast(&open(
+            &main,
+            &wal,
+            start,
+            VerifyOnOpen::AfterUncleanShutdown
+        )));
+
+        // A shutdown that skips its checkpoint writes none either.
+        let config = TransactionConfig {
+            checkpoint: CheckpointPolicy::MANUAL,
+            ..TransactionConfig::default()
+        };
+        let db =
+            Database::from_tree(open(&main, &wal, start, VerifyOnOpen::Always), config).unwrap();
+        churn(&db, 4, 5);
+        db.shutdown().unwrap();
+        assert!(!clean_close::path_for(&main.path).exists());
+        assert!(!fast(&open(
+            &main,
+            &wal,
+            start,
+            VerifyOnOpen::AfterUncleanShutdown
+        )));
+    }
+
+    #[test]
+    fn a_record_from_before_later_changes_never_matches() {
+        let (main, wal, start) = files();
+        let db = create(&main, &wal, start);
+        churn(&db, 5, 15);
+        db.shutdown().unwrap();
+        let record = clean_close::path_for(&main.path);
+        let old = std::fs::read(&record).unwrap();
+
+        // Commits after a fast open, then a crash: the stale record must not be used.
+        let db = reopen(&main, &wal, start);
+        churn(&db, 6, 3);
+        drop(db);
+        let tree = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+        assert!(!fast(&tree));
+        let crashed = contents(&tree);
+        drop(tree);
+
+        // A build that predates the record commits and closes cleanly without rewriting it.
+        let db = reopen(&main, &wal, start);
+        churn(&db, 7, 3);
+        db.shutdown().unwrap();
+        std::fs::write(&record, &old).unwrap();
+        let tree = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+        assert!(!fast(&tree));
+        assert_ne!(contents(&tree), crashed);
+        tree.verify().unwrap();
+    }
+
+    #[test]
+    fn damaged_or_partial_records_fall_back() {
+        let (main, wal, start) = files();
+        let db = create(&main, &wal, start);
+        churn(&db, 8, 12);
+        db.shutdown().unwrap();
+        let record = clean_close::path_for(&main.path);
+        let good = std::fs::read(&record).unwrap();
+        let expected = contents(&open(&main, &wal, start, VerifyOnOpen::Always));
+
+        let mut cases: Vec<Vec<u8>> = vec![Vec::new(), good[..good.len() / 2].to_vec()];
+        for index in [0, 4, 30, good.len() - 1] {
+            let mut damaged = good.clone();
+            damaged[index] ^= 1;
+            cases.push(damaged);
+        }
+        for bytes in cases {
+            std::fs::write(&record, &bytes).unwrap();
+            let tree = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+            assert!(!fast(&tree));
+            assert_eq!(contents(&tree), expected);
+        }
+
+        // A shutdown that stopped before the rename leaves only the temporary file.
+        std::fs::remove_file(&record).unwrap();
+        let mut temporary = record.clone().into_os_string();
+        temporary.push(".tmp");
+        std::fs::write(&temporary, &good).unwrap();
+        assert!(!fast(&open(
+            &main,
+            &wal,
+            start,
+            VerifyOnOpen::AfterUncleanShutdown
+        )));
+        std::fs::remove_file(&temporary).unwrap();
+
+        // Creating a database at a path removes a record left by an earlier one.
+        let (main, wal, start) = files();
+        let record = clean_close::path_for(&main.path);
+        std::fs::write(&record, &good).unwrap();
+        drop(WalTree::create(&main.path, &wal.path, PAGES, start).unwrap());
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn always_matches_the_full_open_and_a_changed_tree_is_caught() {
+        let (main, wal, start) = files();
+        let db = create(&main, &wal, start);
+        churn(&db, 9, 12);
+        db.shutdown().unwrap();
+        assert!(!fast(&open(&main, &wal, start, VerifyOnOpen::Always)));
+        let config = TransactionConfig {
+            verify_on_open: VerifyOnOpen::Always,
+            ..TransactionConfig::default()
+        };
+        Database::open(&main.path, &wal.path, PAGES, start, config)
+            .unwrap()
+            .shutdown()
+            .unwrap();
+
+        // The record names the tree length; one more slot means it no longer describes the file.
+        let length = std::fs::metadata(&main.path).unwrap().len();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&main.path)
+            .unwrap();
+        file.set_len(length + PAGE_SIZE as u64).unwrap();
+        drop(file);
+        let opened = WalTree::open_with(
+            &main.path,
+            &wal.path,
+            PAGES,
+            start,
+            VerifyOnOpen::AfterUncleanShutdown,
+        );
+        assert!(opened.is_err() || !fast(&opened.unwrap()));
+    }
+
+    #[test]
+    fn verify_finds_damage_that_a_clean_open_skips() {
+        let (main, wal, start) = files();
+        let db = create(&main, &wal, start);
+        churn(&db, 10, 20);
+        db.shutdown().unwrap();
+        let tree = open(&main, &wal, start, VerifyOnOpen::Always);
+        let (free, _) = tree.allocator_state();
+        drop(tree);
+        // Damage the payload of one live, non-root page while the database is closed.
+        let live = (3..)
+            .find(|id| !free.iter().any(|page| page.id().get() == *id))
+            .unwrap();
+        let mut bytes = std::fs::read(&main.path).unwrap();
+        let offset = (live as usize - 1) * PAGE_SIZE + PAGE_SIZE / 2;
+        bytes[offset] ^= 0xff;
+        std::fs::write(&main.path, &bytes).unwrap();
+
+        assert!(
+            WalTree::open_with(&main.path, &wal.path, PAGES, start, VerifyOnOpen::Always).is_err()
+        );
+        let db = reopen(&main, &wal, start);
+        assert!(db.verify().is_err());
+    }
+}
+
+#[test]
+fn verify_finds_a_leaked_page_that_a_clean_open_trusts() {
+    use crate::clean_close;
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        4096,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    for round in 0..30_u32 {
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..40 {
+            edit.put(format!("k{round:03}-{index:03}").as_bytes(), &[7; 150])
+                .unwrap();
+        }
+        edit.commit().unwrap();
+    }
+    let mut edit = db.begin_write().unwrap();
+    for round in 0..30_u32 {
+        for index in 0..40 {
+            if round % 3 != 0 {
+                edit.delete(format!("k{round:03}-{index:03}").as_bytes())
+                    .unwrap();
+            }
+        }
+    }
+    edit.commit().unwrap();
+    db.shutdown().unwrap();
+    assert!(clean_close::path_for(&main.path).exists());
+
+    // Turn one free slot into a checksum-valid live page that nothing references.
+    let tree =
+        WalTree::open_with(&main.path, &wal.path, 4096, start, VerifyOnOpen::Always).unwrap();
+    let (free, _) = tree.allocator_state();
+    drop(tree);
+    let leaked = *free.first().expect("a free slot");
+    let image = crate::format::encode_page(leaked.id(), leaked.generation(), b"leaked").unwrap();
+    let mut bytes = std::fs::read(&main.path).unwrap();
+    let offset = (leaked.id().get() as usize - 1) * PAGE_SIZE;
+    bytes[offset..offset + PAGE_SIZE].copy_from_slice(&image);
+    std::fs::write(&main.path, &bytes).unwrap();
+
+    assert!(WalTree::open_with(&main.path, &wal.path, 4096, start, VerifyOnOpen::Always).is_err());
+    let tree = WalTree::open_with(
+        &main.path,
+        &wal.path,
+        4096,
+        start,
+        VerifyOnOpen::AfterUncleanShutdown,
+    )
+    .unwrap();
+    assert!(tree.open_timings().unwrap().fast_path);
+    assert!(tree.verify().is_err());
+}

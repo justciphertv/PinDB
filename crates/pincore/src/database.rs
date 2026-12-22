@@ -33,7 +33,8 @@ use crate::{
     wal::MAX_BATCH_PAGES,
     wal_file::{WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
-        MAX_GROUP_COMMITS, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError, WalWriteBatch,
+        MAX_GROUP_COMMITS, VerifyOnOpen, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError,
+        WalWriteBatch,
     },
     wal_v2::WalFormat,
 };
@@ -67,6 +68,10 @@ pub struct TransactionConfig {
     /// two full logs on disk, and deleted data stays in the retired one until overwritten.
     /// Files rotated this way are refused by builds that predate the option. Off by default.
     pub reuse_wal_space: bool,
+    /// When opening runs the whole-file checks. By default they are skipped when the last
+    /// shutdown wrote a clean-close record that still matches the files; run them on demand
+    /// with [`Database::verify`]. The record is advisory: builds that predate it ignore it.
+    pub verify_on_open: VerifyOnOpen,
 }
 
 /// Automatic checkpoint and WAL rotation thresholds.
@@ -135,6 +140,9 @@ pub struct CheckpointStats {
     pub automatic_micros: u64,
     /// Longest single checkpoint (automatic, manual or shutdown), in microseconds.
     pub max_micros: u64,
+    /// Shutdowns whose checkpoint succeeded but whose clean-close record could not be written.
+    /// The next open then runs the full checks; nothing else is affected.
+    pub clean_close_failures: u64,
 }
 
 impl Default for TransactionConfig {
@@ -149,6 +157,7 @@ impl Default for TransactionConfig {
             checkpoint: CheckpointPolicy::default(),
             wal_format: WalFormat::V1,
             reuse_wal_space: false,
+            verify_on_open: VerifyOnOpen::AfterUncleanShutdown,
         }
     }
 }
@@ -343,7 +352,10 @@ impl Database {
         config: TransactionConfig,
     ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
-        Self::from_tree(WalTree::open(tree, wal, max_pages, start)?, config)
+        Self::from_tree(
+            WalTree::open_with(tree, wal, max_pages, start, config.verify_on_open)?,
+            config,
+        )
     }
 
     /// Repairs a provably unacknowledged WAL tail as part of opening.
@@ -356,7 +368,7 @@ impl Database {
     ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
         Self::from_tree(
-            WalTree::open_repairing_tail(tree, wal, max_pages, start)?,
+            WalTree::open_repairing_tail_with(tree, wal, max_pages, start, config.verify_on_open)?,
             config,
         )
     }
@@ -536,6 +548,15 @@ impl Database {
     pub fn rotate_wal(&self) -> Result<Option<WalStart>, DatabaseError> {
         let (reply, receive) = sync_channel(1);
         self.send(Command::Rotate(reply))?;
+        receive.recv().map_err(|_| DatabaseError::Closed)?
+    }
+
+    /// Runs the whole-file checks that an open after a clean shutdown skips: every page slot
+    /// against the free list, and every tree page. Commits wait while it runs, in admission
+    /// order like a checkpoint; reads continue.
+    pub fn verify(&self) -> Result<(), DatabaseError> {
+        let (reply, receive) = sync_channel(1);
+        self.send(Command::Verify(reply))?;
         receive.recv().map_err(|_| DatabaseError::Closed)?
     }
 
@@ -1743,6 +1764,8 @@ enum Command {
     Rotate(SyncSender<Result<Option<WalStart>, DatabaseError>>),
     /// Shutdown's checkpoint; the last command before the queue closes.
     Final(SyncSender<Result<(), DatabaseError>>),
+    /// The whole-file checks a clean-close open skips.
+    Verify(SyncSender<Result<(), DatabaseError>>),
 }
 
 /// Checkpoint counters shared between the commit worker and [`Database::stats`].
@@ -1757,6 +1780,7 @@ struct CheckpointCounters {
     wal_bytes_appended: AtomicU64,
     automatic_micros: AtomicU64,
     max_micros: AtomicU64,
+    clean_close_failures: AtomicU64,
 }
 
 impl CheckpointCounters {
@@ -1779,6 +1803,7 @@ impl CheckpointCounters {
             wal_bytes_appended: self.wal_bytes_appended.load(Ordering::Relaxed),
             automatic_micros: self.automatic_micros.load(Ordering::Relaxed),
             max_micros: self.max_micros.load(Ordering::Relaxed),
+            clean_close_failures: self.clean_close_failures.load(Ordering::Relaxed),
         }
     }
 }
@@ -1991,9 +2016,24 @@ fn coordinate(
                     let began = Instant::now();
                     let result = maintenance(read, || checkpoint_or_rotate(read, &mut tree));
                     counters.record_duration(began, false);
+                    // Only a checkpoint that left nothing after it may be recorded. A failed
+                    // write costs the next open its fast path, not this shutdown.
+                    if result.is_ok() && tree.write_clean_close().is_err() {
+                        counters
+                            .clean_close_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     result
                 };
                 record_manual(&result, &mut tracker, &tree, counters);
+                let _ = reply.send(result);
+            }
+            Some(Command::Verify(reply)) => {
+                let result = if read.failed.load(Ordering::Acquire) {
+                    Err(DatabaseError::Closed)
+                } else {
+                    tree.verify().map(drop).map_err(DatabaseError::from)
+                };
                 let _ = reply.send(result);
             }
             None => return,

@@ -23,6 +23,7 @@ use crate::{
         BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, NodeCache, Range, ReadCacheStats,
         TreeStats,
     },
+    clean_close::{self, CleanClose},
     file_pager::{FilePager, PreparedStage, StagedPager},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::{PageRef, TreePager},
@@ -183,6 +184,8 @@ pub struct WalTree {
     /// Bytes a retired log may keep for the next generation to overwrite. None truncates it.
     reuse: Option<u64>,
     open_timings: Option<WalTreeOpenTimings>,
+    /// The tree file's path, which names its clean-close record.
+    main_path: PathBuf,
     /// Test-only: the next checkpoint or rotation fails with "storage full" at this step.
     #[cfg(test)]
     pub(crate) fault: Option<CheckpointFault>,
@@ -245,6 +248,21 @@ pub struct WalTreeOpenTimings {
     pub page_slots: u64,
     /// WAL batches replayed.
     pub replayed_batches: u64,
+    /// A clean-close record matched, so `page_scan` and `tree_validate` covered only the
+    /// root page and the free list it recorded.
+    pub fast_path: bool,
+}
+
+/// When [`WalTree`] opens run the whole-file checks: the slot scan that rebuilds the free list
+/// and the walk that validates every tree page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VerifyOnOpen {
+    /// Skip them when a clean-close record written by the last shutdown still matches the
+    /// journal, WAL and tree files exactly; run them after any other close.
+    #[default]
+    AfterUncleanShutdown,
+    /// Run them on every open, as before clean-close records existed.
+    Always,
 }
 
 /// Identifies the committed revision captured by a read snapshot.
@@ -393,7 +411,9 @@ impl WalTree {
             ))
             .into());
         }
-        let mut pager = FilePager::create(main_path, capacity)?;
+        // A record left by an earlier database at this path must not describe the new one.
+        clean_close::remove(main_path.as_ref()).map_err(FilePageError::Io)?;
+        let mut pager = FilePager::create(&main_path, capacity)?;
         pager.allocate(&binding)?;
         let tree = BTree::create(&mut pager)?;
         pager.sync()?;
@@ -410,6 +430,7 @@ impl WalTree {
             standby,
             reuse: None,
             open_timings: None,
+            main_path: main_path.as_ref().to_path_buf(),
             #[cfg(test)]
             fault: None,
         })
@@ -423,7 +444,31 @@ impl WalTree {
         max_pages: usize,
         expected: WalStart,
     ) -> Result<Self, WalTreeError> {
-        Self::open_inner(main_path, wal_path, max_pages, expected, TailPolicy::Reject)
+        Self::open_with(
+            main_path,
+            wal_path,
+            max_pages,
+            expected,
+            VerifyOnOpen::default(),
+        )
+    }
+
+    /// [`Self::open`] with an explicit choice of when to run the whole-file checks.
+    pub fn open_with(
+        main_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        max_pages: usize,
+        expected: WalStart,
+        verify: VerifyOnOpen,
+    ) -> Result<Self, WalTreeError> {
+        Self::open_inner(
+            main_path,
+            wal_path,
+            max_pages,
+            expected,
+            TailPolicy::Reject,
+            verify,
+        )
     }
 
     /// Repairs a compatible incomplete final WAL record, then opens the tree.
@@ -434,12 +479,30 @@ impl WalTree {
         max_pages: usize,
         expected: WalStart,
     ) -> Result<Self, WalTreeError> {
+        Self::open_repairing_tail_with(
+            main_path,
+            wal_path,
+            max_pages,
+            expected,
+            VerifyOnOpen::default(),
+        )
+    }
+
+    /// [`Self::open_repairing_tail`] with an explicit choice of when to run the whole-file checks.
+    pub fn open_repairing_tail_with(
+        main_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        max_pages: usize,
+        expected: WalStart,
+        verify: VerifyOnOpen,
+    ) -> Result<Self, WalTreeError> {
         Self::open_inner(
             main_path,
             wal_path,
             max_pages,
             expected,
             TailPolicy::Inspect,
+            verify,
         )
     }
 
@@ -449,8 +512,15 @@ impl WalTree {
         max_pages: usize,
         expected: WalStart,
         tail: TailPolicy,
+        verify: VerifyOnOpen,
     ) -> Result<Self, WalTreeError> {
         let mut timings = WalTreeOpenTimings::default();
+        let main_path = main_path.as_ref().to_path_buf();
+        // Read before anything can change the files; a missing or invalid record is no record.
+        let candidate = match verify {
+            VerifyOnOpen::AfterUncleanShutdown => clean_close::read(&main_path),
+            VerifyOnOpen::Always => None,
+        };
         let mut mark = Instant::now();
         let mut lap = |slot: &mut Duration| {
             let now = Instant::now();
@@ -460,7 +530,7 @@ impl WalTree {
         let binding =
             encode_generation_header(expected, BINDING_MAGIC).map_err(WalFileError::from)?;
         let capacity = file_capacity(max_pages)?;
-        let (mut store, partial_tail) = FilePageStore::open_for_replay(main_path)?;
+        let (mut store, partial_tail) = FilePageStore::open_for_replay(&main_path)?;
         let stored_binding =
             store.read(PageId::new(BINDING_ID).unwrap(), PageGeneration::INITIAL)?;
         let rotation_enabled = stored_binding == binding;
@@ -510,6 +580,7 @@ impl WalTree {
             capacity: capacity as u64,
         };
         let mut latest = None;
+        let mut batches_after_checkpoint = 0_u64;
         let mut wal = WalFile::inspect_locked(
             active_file,
             active.start,
@@ -522,11 +593,13 @@ impl WalTree {
                 }
                 match record {
                     WalRecord::Batch { batch, .. } => {
+                        batches_after_checkpoint += 1;
                         for frame in batch.frames() {
                             extent.include(frame.id)?;
                         }
                     }
                     WalRecord::Checkpoint(checkpoint) => {
+                        batches_after_checkpoint = 0;
                         if checkpoint.page_count != extent.logical_slots {
                             return Err(FilePageError::Storage(Error::Corruption(
                                 "WAL checkpoint disagrees with tree extent",
@@ -562,18 +635,67 @@ impl WalTree {
         // behind a salted generation always do: a record written among them would let a later
         // recovery read on into a group that was never acknowledged. The checked prefix,
         // journal, and tree extent above establish the cut point.
+        let incomplete_tail = wal.has_incomplete_tail();
         wal.trim_inspected_tail()?;
         lap(&mut timings.wal_inspect);
 
-        // A newer complete batch may have survived an ambiguous commit.
-        // Secure its WAL bytes and journal position before replay can expose it.
-        if let Some(boundary) = latest {
+        // Every check here compares the record with what was just read; any difference means
+        // the files changed after the clean shutdown, so the full checks run.
+        let clean = match candidate {
+            Some(record)
+                if batches_after_checkpoint == 0
+                    && !incomplete_tail
+                    && !partial_tail
+                    && record.matches_files(
+                        expected.identity.database_id,
+                        journal
+                            .selected_fingerprint()
+                            .map_err(WalTreeError::Journal)?,
+                        active,
+                        &wal,
+                        original_slots,
+                    )
+                    && record.root_crc
+                        == crate::format::crc32c(
+                            &store.read_image(PageId::new(ROOT_ID).unwrap())?,
+                        ) =>
+            {
+                Some(record)
+            }
+            _ => None,
+        };
+
+        if clean.is_some() {
+            // The record was written after the shutdown checkpoint had synced the tree, WAL and
+            // journal, and it matches all three, so there is nothing to secure or replay.
+            lap(&mut timings.recovery_sync);
+            lap(&mut timings.replay);
+        } else if let Some(boundary) = latest {
+            // A newer complete batch may have survived an ambiguous commit.
+            // Secure its WAL bytes and journal position before replay can expose it.
             wal.sync_for_recovery()?;
             journal.advance(boundary).map_err(WalTreeError::Journal)?;
         } else {
             // A complete activation seen after an uncertain sync must be
             // made durable even when its successor WAL is still empty.
             journal.sync_selected().map_err(WalTreeError::Journal)?;
+        }
+
+        if let Some(record) = clean {
+            timings.page_slots = store.page_count();
+            timings.fast_path = true;
+            let pager =
+                FilePager::from_clean_close(store, capacity, &record.free, record.live_pages())?;
+            lap(&mut timings.page_scan);
+            let tree = BTree::open(PageRef::from_parts(
+                PageId::new(ROOT_ID).unwrap(),
+                PageGeneration::INITIAL,
+            ));
+            tree.check_root(&pager)?;
+            lap(&mut timings.tree_validate);
+            return Ok(Self::opened(
+                tree, pager, wal, journal, standby, timings, main_path,
+            ));
         }
 
         lap(&mut timings.recovery_sync);
@@ -604,7 +726,21 @@ impl WalTree {
             .into());
         }
         lap(&mut timings.tree_validate);
-        Ok(Self {
+        Ok(Self::opened(
+            tree, pager, wal, journal, standby, timings, main_path,
+        ))
+    }
+
+    fn opened(
+        tree: BTree,
+        pager: FilePager,
+        wal: WalFile,
+        journal: RecoveryJournal,
+        standby: Option<File>,
+        timings: WalTreeOpenTimings,
+        main_path: PathBuf,
+    ) -> Self {
+        Self {
             tree,
             read_cache: NodeCache::new(tree.root()),
             pager,
@@ -613,9 +749,64 @@ impl WalTree {
             standby,
             reuse: None,
             open_timings: Some(timings),
+            main_path,
             #[cfg(test)]
             fault: None,
-        })
+        }
+    }
+
+    /// Writes the clean-close record for the files as they stand. Call only right after a
+    /// checkpoint or rotation that left no batch after the last checkpoint, when the tree, WAL
+    /// and journal are all synced. A free list too long to record skips the write and removes
+    /// any older record; either way the next open stays correct.
+    pub(crate) fn write_clean_close(&self) -> io::Result<()> {
+        let to_io = |error: FilePageError| match error {
+            FilePageError::Io(error) => error,
+            other => io::Error::other(other.to_string()),
+        };
+        let (free, live_pages) = self.pager.allocator_state();
+        if free.len() > clean_close::MAX_FREE_ENTRIES {
+            return clean_close::remove(&self.main_path);
+        }
+        let active = self.journal.active_generation().map_err(to_io)?;
+        let (journal_generation, journal_slot_crc) =
+            self.journal.selected_fingerprint().map_err(to_io)?;
+        let record = CleanClose {
+            database_id: active.start.identity.database_id,
+            journal_generation,
+            journal_slot_crc,
+            wal_epoch: active.start.identity.epoch,
+            wal_first_lsn: active.start.position.first_lsn,
+            wal_commit_sequence: active.start.position.commit_sequence,
+            wal_salt: active.salt.map_or([0; 16], |salt| *salt.bytes()),
+            wal_end: self.wal.end(),
+            checkpoint_sequence: self
+                .wal
+                .last_checkpoint()
+                .map_or(0, |checkpoint| checkpoint.commit_sequence),
+            tree_page_count: self.pager.physical_slots(),
+            live_pages: live_pages as u64,
+            root_crc: self
+                .pager
+                .slot_crc(PageId::new(ROOT_ID).unwrap())
+                .map_err(to_io)?,
+            free,
+        };
+        clean_close::write(&self.main_path, &record)
+    }
+
+    /// Runs the checks a clean-close open skips: reads every slot and compares the free list
+    /// and live count with the allocator, then walks and validates the whole tree.
+    pub fn verify(&self) -> Result<TreeStats, WalTreeError> {
+        self.pager.verify_allocator()?;
+        let stats = self.tree.validate(&self.pager)?;
+        if stats.leaf_pages + stats.interior_pages + 1 != self.pager.allocated_pages() {
+            return Err(FilePageError::Storage(Error::Corruption(
+                "tree file has unreachable live pages",
+            ))
+            .into());
+        }
+        Ok(stats)
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, WalTreeError> {
@@ -745,6 +936,11 @@ impl WalTree {
 
     pub fn validate(&self) -> Result<TreeStats, WalTreeError> {
         Ok(self.tree.validate(&self.pager)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocator_state(&self) -> (Vec<PageRef>, usize) {
+        self.pager.allocator_state()
     }
 
     #[cfg(test)]

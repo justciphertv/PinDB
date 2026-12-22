@@ -1,5 +1,8 @@
 # Startup optimization: keep the integrity checks
 
+> Revised by [ADR 0019](../adr/0019-clean-close-record.md): after a clean shutdown the open now skips both passes when a
+> [clean-close record](CLEAN_CLOSE_RECORD.md) matches the files. After any other close both still run.
+
 P1 performance bottleneck at `39d9b59e447488be8a33ae32f2c92f34afd14cbe`. No engine code changed. This run used `pinprofile startup` on the C: Intel NVMe, nominal 16 MiB pool, three trials per size/state, and 20 deliberately uncheckpointed update batches for each dirty trial. The harness sequentially reads the file before opening it, so these are warm-OS observations on a nearly full drive. The fixture is not the three-index fixture used in the matched SQL comparison; the 1M startup tree occupies roughly 94 MB. It cannot establish a trend against earlier timings from different fixtures or revisions.
 
 | Rows | State | End-to-end open | Slot scan | Tree validation | WAL inspect | WAL replay |
