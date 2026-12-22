@@ -115,6 +115,8 @@ The A/B work directory was on a USB-attached 12 TB hard drive, so its durable-up
 
 A write transaction also keeps the last four tables it opened, so writing the next row needs no catalog read at all. Its snapshot is fixed, so only its own catalog writes can change a name. `WriteTransaction` counts those, savepoint rollbacks included, and a kept table is used only while the count is unchanged. See the [measurements](../benchmarks/raw/resolved-tables/README.md).
 
+It also remembers the snapshot leaf its last single-row insert searched for a duplicate key, with the separators around it. The next key is searched there directly when it falls between them, and from the root otherwise. See the [measurements](../benchmarks/raw/nearby-leaf/README.md).
+
 Four alternating baseline/cache process pairs, three trials each (12 samples per side), were measured on 100,000 rows with a 16 MiB pool on the internal NVMe drive (`env.csv` records the device). The baseline is `65ed75d`. Values are medians per operation.
 
 | Workload | Baseline ns/op | Cached ns/op | Change |

@@ -1,0 +1,24 @@
+# sqlite-idxbench (SQLite counterpart of idxbench)
+# sqlite=3.55.0 journal_mode=wal synchronous=full page_size=8192 cache_mib=16
+# checkpoint_frames=8168
+# rows=100000 trials=3 ops=200 update_ops=300 insert_batches=40x500
+# load_s=0.6
+# footprint_pages=2082 footprint_bytes=17055744
+# plan pk_point: SEARCH items USING INTEGER PRIMARY KEY (rowid=?);
+# plan unique_point: SEARCH items USING INDEX by_email (email=?);
+# plan prefix_eq16: SEARCH items USING COVERING INDEX by_grp_score (grp=?);
+# plan composite_eq_range: SEARCH items USING COVERING INDEX by_grp_score (grp=? AND score<?);
+# plan range32: SEARCH items USING COVERING INDEX by_score (score>? AND score<?);
+# plan range1024: SEARCH items USING COVERING INDEX by_score (score>? AND score<?);
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+# wal_frames_per_commit insert_indexed=40.2 wal_bytes_per_commit insert_indexed=330626
+# wal_frames_per_commit insert_plain=6.5 wal_bytes_per_commit insert_plain=53404
+pk_point,sqlite_prepared,100000,200,4269.7,4040,7170
+unique_point,sqlite_prepared,100000,200,5729.0,5440,10270
+prefix_eq16,sqlite_prepared,100000,200,6372.3,6131,9750
+composite_eq_range,sqlite_prepared,100000,200,4943.9,4800,7179
+range32,sqlite_prepared,100000,200,9434.0,9080,16840
+range1024,sqlite_prepared,100000,20,147704.9,138141,192172
+update_indexed,sqlite_prepared,100000,300,406628.3,392114,651346
+insert_indexed,sqlite_prepared,100000,40,4075.9,3738,5463
+insert_plain,sqlite_prepared,100000,40,1092.7,1009,1719

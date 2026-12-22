@@ -21,7 +21,7 @@ use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
     btree::{
-        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, MAX_KEY_SIZE,
+        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, LeafRange, MAX_KEY_SIZE,
         MAX_VALUE_SIZE, Node, NodeCache, ReadNode, read_node,
     },
     file_pages::{FilePageError, SnapshotFile},
@@ -484,6 +484,7 @@ impl Database {
             undo: Vec::new(),
             savepoints: 0,
             catalog_version: 0,
+            near: None,
         })
     }
 
@@ -1052,6 +1053,8 @@ pub struct WriteTransaction {
     /// included. The snapshot never changes, so catalog reads made at one version stay valid
     /// until the next bump.
     catalog_version: u64,
+    /// The snapshot leaf that the last `contains_near` searched.
+    near: Option<LeafRange>,
 }
 
 /// One recorded overlay change.
@@ -1330,6 +1333,24 @@ impl WriteTransaction {
         }
     }
 
+    /// Whether `key` is visible. Remembers the snapshot leaf it searched, so a run of nearby
+    /// keys descends the tree once per leaf. The snapshot is fixed and the overlay is consulted
+    /// first, so neither this transaction's writes nor later commits make the leaf stale.
+    pub(crate) fn contains_near(&mut self, key: &[u8]) -> Result<bool, DatabaseError> {
+        if let Some(value) = self.writes.get(key) {
+            return Ok(value.is_some());
+        }
+        let pager = &self.read.pager;
+        // A reused leaf skips the root, where a descent makes this check.
+        if pager.read.failed.load(Ordering::Acquire) {
+            return Err(FilePageError::NeedsReopen.into());
+        }
+        Ok(pager
+            .read
+            .btree
+            .contains_near(pager, SnapshotPager::resolve, &mut self.near, key)?)
+    }
+
     /// Merges the private overlay with snapshot rows, returning at most limit.
     /// Prefer the lending read cursor when a write overlay is unnecessary.
     pub fn range(
@@ -1455,8 +1476,11 @@ impl WriteTransaction {
             writes,
             checked,
             ranges,
+            near,
             ..
         } = self;
+        // Publication replaces these nodes; do not keep them alive while waiting for it.
+        drop(near);
         let ReadTransaction { pager, shared } = read;
         let db = Database { shared };
         let (reply, result) = sync_channel(1);

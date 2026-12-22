@@ -2105,3 +2105,79 @@ fn malformed_retained_payload_is_reported_to_its_reader() {
         Err(FilePageError::Storage(Error::StalePage(_)))
     ));
 }
+
+#[test]
+fn nearby_existence_checks_match_full_lookups() {
+    fn next(seed: &mut u64) -> u16 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (*seed >> 48) as u16
+    }
+    // The small pool evicts, and 400 large values give the tree several leaves.
+    let (main, wal, start) = files();
+    let db = missing_reads_database(&main, &wal, start);
+    let mut edit = db.begin_write().unwrap();
+    for index in (0..400).filter(|index| index % 3 == 0) {
+        edit.delete(&miss_key(index)).unwrap();
+    }
+    edit.commit().unwrap();
+
+    let mut seed = 77;
+    let (mut reused, mut moved) = (0, 0);
+    for round in 0..12u16 {
+        let mut tx = db.begin_write().unwrap();
+        let mut at = 0;
+        for step in 0..400u16 {
+            // Runs of nearby keys in both directions, with jumps; past both ends of the tree.
+            at = match next(&mut seed) % 16 {
+                0 => next(&mut seed) % 420,
+                1..=5 => at.saturating_sub(1),
+                _ => (at + 1).min(420),
+            };
+            let key = miss_key(at);
+            let before = tx.near.as_ref().is_some_and(|near| near.covers(&key));
+            let staged = tx.writes.contains_key(key.as_slice());
+            let expected = tx.get(&key).unwrap().is_some();
+            assert_eq!(tx.contains_near(&key).unwrap(), expected, "key {at}");
+            match (staged, before) {
+                (true, _) => {}
+                (false, true) => reused += 1,
+                (false, false) => moved += 1,
+            }
+            match next(&mut seed) % 8 {
+                0 => tx.put(&key, b"staged").unwrap(),
+                1 => tx.delete(&key).unwrap(),
+                2 => {
+                    let mut save = tx.savepoint();
+                    save.put(&key, b"undone").unwrap();
+                    drop(save);
+                    assert_eq!(tx.contains_near(&key).unwrap(), expected);
+                }
+                _ => {}
+            }
+            if step % 100 == 50 {
+                // Later commits split, shrink and reuse pages under this snapshot.
+                let mut other = db.begin_write().unwrap();
+                for index in 0..400 {
+                    if (index + round + step / 100) % 3 == 0 {
+                        other.delete(&miss_key(index)).unwrap();
+                    } else {
+                        other.put(&miss_key(index), &[round as u8; 1500]).unwrap();
+                    }
+                }
+                other.commit().unwrap();
+            }
+        }
+        tx.rollback();
+    }
+    assert!(reused > 1000 && moved > 100, "{reused} {moved}");
+}
+
+#[test]
+fn nearby_existence_checks_stop_after_an_engine_failure() {
+    let (main, wal, start) = files();
+    let db = missing_reads_database(&main, &wal, start);
+    let mut tx = db.begin_write().unwrap();
+    assert!(tx.contains_near(&miss_key(7)).unwrap());
+    db.shared.read.failed.store(true, Ordering::Release);
+    assert!(tx.contains_near(&miss_key(7)).is_err());
+}

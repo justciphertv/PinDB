@@ -200,15 +200,46 @@ impl BTree {
                 None => node.leftmost()?,
             };
             let next = load_read_node(pager, cache, resolve, child, true)?;
-            if next.root_entries != 0 {
-                return Err(Error::Corruption("entry count on non-root node").into());
-            }
-            if next.level.checked_add(1) != Some(node.level) {
-                return Err(Error::Corruption("child level mismatch").into());
-            }
+            next.check_parent(&node)?;
             node = next;
         }
         Ok(node)
+    }
+
+    /// Whether `key` is stored, searching the leaf in `near` when it covers the key and
+    /// leaving the leaf that was searched there. Every call with one `near` must read the same
+    /// immutable version of the tree.
+    pub(crate) fn contains_near<P: TreePager>(
+        self,
+        pager: &P,
+        resolve: NodeResolver<P>,
+        near: &mut Option<LeafRange>,
+        key: &[u8],
+    ) -> PagerResult<P, bool> {
+        if let Some(range) = near.as_ref().filter(|range| range.covers(key)) {
+            return Ok(range.leaf.search(key).is_ok());
+        }
+        let mut node = resolve(pager, self.root, true)?.into_shared();
+        let (mut lower, mut upper) = (None, None);
+        while !node.is_leaf() {
+            let index = node.child_index(key);
+            let next = resolve(pager, node.child_at(index)?, true)?.into_shared();
+            next.check_parent(&node)?;
+            if index < node.area.len() {
+                upper = Some((Arc::clone(&node), index));
+            }
+            if let Some(slot) = index.checked_sub(1) {
+                lower = Some((node, slot));
+            }
+            node = next;
+        }
+        let found = node.search(key).is_ok();
+        *near = Some(LeafRange {
+            leaf: node,
+            lower,
+            upper,
+        });
+        Ok(found)
     }
 
     /// Inserts or replaces a value and returns the previous value. Fails with
@@ -1279,6 +1310,34 @@ impl Deref for ReadNode<'_> {
     }
 }
 
+impl ReadNode<'_> {
+    fn into_shared(self) -> Arc<Node> {
+        match self {
+            Self::Owned(node) => Arc::new(node),
+            Self::Shared(node) => node,
+            Self::Root(node) => Arc::clone(node),
+        }
+    }
+}
+
+/// A leaf and the separators around it, each held as its interior node and slot. A missing
+/// separator means the leaf is at that edge of the tree. Keeps at most three nodes alive.
+pub(crate) struct LeafRange {
+    leaf: Arc<Node>,
+    lower: Option<(Arc<Node>, usize)>,
+    upper: Option<(Arc<Node>, usize)>,
+}
+
+impl LeafRange {
+    /// Whether a descent for `key` ends at this leaf: `lower <= key < upper`.
+    pub(crate) fn covers(&self, key: &[u8]) -> bool {
+        let order =
+            |(node, slot): &(Arc<Node>, usize)| compare_keys(record_key(node.record(*slot)), key);
+        self.upper.as_ref().map(order).is_none_or(Ordering::is_gt)
+            && self.lower.as_ref().map(order).is_none_or(Ordering::is_le)
+    }
+}
+
 pub(crate) type NodeResolver<P> = for<'a> fn(&'a P, PageRef, bool) -> PagerResult<P, ReadNode<'a>>;
 
 fn load_read_node<'cache, P: TreePager>(
@@ -1461,6 +1520,17 @@ impl Node {
 
     pub(crate) fn is_leaf(&self) -> bool {
         self.level == 0
+    }
+
+    /// Checks a non-root node against the node that points to it.
+    fn check_parent(&self, parent: &Self) -> Result<()> {
+        if self.root_entries != 0 {
+            return Err(Error::Corruption("entry count on non-root node"));
+        }
+        if self.level.checked_add(1) != Some(parent.level) {
+            return Err(Error::Corruption("child level mismatch"));
+        }
+        Ok(())
     }
 
     fn insert_record(&mut self, slot: usize, key: &[u8], value: &[u8]) -> Result<()> {

@@ -20,7 +20,7 @@ use crate::database::{CommitReceipt, TransactionConfig, WriteTransaction, Writes
 use crate::profile::{self, Phase};
 
 enum WriteHandle<'a> {
-    Owned(WriteTransaction),
+    Owned(Box<WriteTransaction>),
     Borrowed(&'a mut WriteTransaction),
 }
 
@@ -77,7 +77,7 @@ impl RelationalWrite<'static> {
         cache: Arc<DescriptorCache>,
     ) -> Self {
         Self {
-            handle: WriteHandle::Owned(transaction),
+            handle: WriteHandle::Owned(Box::new(transaction)),
             identity,
             config,
             cache,
@@ -1257,7 +1257,11 @@ impl WriteTable<'_> {
         let _scope = profile::scope(Phase::Overlay);
         let (key, value) = self.encode(row)?;
         self.check_row(row)?;
-        if self.has(&key)? {
+        let duplicate = {
+            let _scope = profile::scope(Phase::DupCheck);
+            self.tx.contains_near(&key)?
+        };
+        if duplicate {
             return Err(Error::DuplicateKey);
         }
         let mut writes = Writes::new();

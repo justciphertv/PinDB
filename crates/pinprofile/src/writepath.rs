@@ -6,7 +6,7 @@
 //! Builds the `idxbench` fixture (`items` with three secondary indexes and `plain` with none, 100k
 //! rows by default) and measures, per row, where time and allocations go for: typed native indexed
 //! insert, native batch insert, prepared SQL indexed insert, unprepared SQL insert, plain
-//! insert (SQL and native) and durable indexed update. Inserts commit 500 rows per transaction as
+//! insert (SQL and native, plus SQL with scattered keys) and durable indexed update. Inserts commit 500 rows per transaction as
 //! `idxbench` does. Build with `--features pincore/staging-profile` for the phase columns; without
 //! it only wall time, allocation counts and WAL bytes are produced (the phase instrumentation costs
 //! about 30 ns per scope switch, so compare wall time between the two builds to see its overhead).
@@ -600,6 +600,41 @@ fn workloads(
                 let started = Instant::now();
                 s.execute_prepared(&mut update, &params)?;
                 Ok((nanos(started), 0))
+            },
+        )?;
+    }
+
+    // (f) prepared plain insert with scattered keys: consecutive rows rarely share a leaf.
+    {
+        let mut insert = s.prepare("INSERT INTO plain VALUES ($1, $2, $3, $4, $5)")?;
+        let mut begin = s.prepare("BEGIN")?;
+        let mut commit_stmt = s.prepare("COMMIT")?;
+        let mut next = 0_u64;
+        measure(
+            out,
+            db,
+            receiver,
+            "sql_prepared_plain_scattered",
+            BATCH,
+            warm,
+            units,
+            || {
+                let mut params = prepared_params(next, cfg.rows, groups);
+                for (index, row) in (next..).zip(&mut params) {
+                    // An odd multiplier permutes 40-bit values, so the ids are distinct.
+                    let scattered = index.wrapping_mul(0x9E_3779_B97F) & ((1 << 40) - 1);
+                    row[0] = int((1 << 40) + scattered);
+                }
+                next += BATCH;
+                let started = Instant::now();
+                s.execute_prepared(&mut begin, &[])?;
+                for row in &params {
+                    s.execute_prepared(&mut insert, row)?;
+                }
+                let stmt = nanos(started);
+                let committing = Instant::now();
+                s.execute_prepared(&mut commit_stmt, &[])?;
+                Ok((stmt, nanos(committing)))
             },
         )?;
     }
