@@ -638,6 +638,113 @@ fn a_rotation_without_random_bytes_changes_neither_the_journal_nor_the_retired_l
     assert_visible(&open(&files, false).unwrap(), &model, "reopened");
 }
 
+/// Lengths a file can have when cutting it from `old` to `new` bytes is interrupted.
+fn lengths_between(new: usize, old: usize) -> Vec<usize> {
+    assert!(new < old);
+    let mut lengths: Vec<usize> = (new..old.min(new + 160)).step_by(sampled(1, 23)).collect();
+    lengths.extend((new..old).step_by(sampled(509, 20_011)));
+    lengths.push(old);
+    lengths
+}
+
+/// Recovery cuts old bytes from behind the log. If that cut stops at any length, opening again
+/// must find the same commits and finish it.
+#[test]
+fn an_interrupted_cut_behind_the_log_is_finished_by_the_next_open() {
+    for (format, alternate) in FORMATS.into_iter().zip([false, true, false]) {
+        let source = Files::new();
+        let state = history(&source, format, alternate, Until::Checkpoint);
+        let end = *state.records.last().unwrap();
+        let restored = Files::new();
+        for length in lengths_between(end, state.log().len()) {
+            let case = format!("{format:?} alternate {alternate} length {length}");
+            let mut images = state.images.clone();
+            log_mut(&mut images, alternate).truncate(length);
+            restored.restore(&images);
+            let tree = open(&restored, false).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_visible(&tree, &state.model, &case);
+            drop(tree);
+            assert_eq!(log(&restored.capture(), alternate).len(), end, "{case}");
+        }
+    }
+}
+
+/// The same for the cut that removes a torn record. Until it is complete, strict open may
+/// refuse the file, but only as an incomplete tail and without changing it.
+#[test]
+fn an_interrupted_cut_of_a_torn_record_is_finished_by_the_next_repair() {
+    for (format, alternate) in FORMATS.into_iter().zip([true, false, true]) {
+        let source = Files::new();
+        let before = history(&source, format, alternate, Until::First);
+        let source = Files::new();
+        let after = history(&source, format, alternate, Until::Group);
+        let [_, start, middle, _] = after.records[..] else {
+            panic!("one commit and a group of two");
+        };
+        let mut torn = interrupted(&before, &after);
+        let stale = stale_log(format, &after);
+        // The last page or more of the record never arrived.
+        let cut = start + (middle - start) / 2;
+        *log_mut(&mut torn, alternate) = over_stale(after.log(), &stale, cut);
+        let full = log(&torn, alternate).len();
+        let restored = Files::new();
+        let mut refused = 0;
+        for length in lengths_between(start, full) {
+            let case = format!("{format:?} alternate {alternate} length {length}");
+            let mut images = torn.clone();
+            log_mut(&mut images, alternate).truncate(length);
+            restored.restore(&images);
+            match open(&restored, false) {
+                Ok(tree) => assert_visible(&tree, &before.model, &case),
+                Err(WalTreeError::Wal(WalFileError::IncompleteTail { offset })) => {
+                    refused += 1;
+                    assert_eq!(offset, start as u64, "{case}");
+                    assert!(
+                        restored.capture() == images,
+                        "{case}: refusal changed files"
+                    );
+                }
+                Err(error) => panic!("{case}: {error}"),
+            }
+            restored.restore(&images);
+            let tree = open(&restored, true).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_visible(&tree, &before.model, &case);
+            drop(tree);
+            assert_eq!(log(&restored.capture(), alternate).len(), start, "{case}");
+        }
+        assert!(refused > 0, "no length left a torn record");
+    }
+}
+
+/// A retired log is cut to the limit, or to nothing once reuse is off. The journal has already
+/// selected the other file, so any length must do, and later generations must be able to use it.
+#[test]
+fn an_interrupted_cut_of_a_retired_log_does_not_affect_recovery_or_reuse() {
+    for (alternate, reuse) in [(false, true), (true, false)] {
+        let source = Files::new();
+        let state = history(&source, Some(WalFormat::V1), alternate, Until::Checkpoint);
+        let retired = log(&state.images, !alternate).len();
+        let restored = Files::new();
+        for length in lengths_between(0, retired) {
+            let case = format!("alternate {alternate} reuse {reuse} length {length}");
+            let mut images = state.images.clone();
+            log_mut(&mut images, !alternate).truncate(length);
+            restored.restore(&images);
+            let mut tree = open(&restored, false).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_visible(&tree, &state.model, &case);
+            configure(&mut tree, Some(WalFormat::V1), reuse);
+            tree.insert(900, b"later", b"commit").unwrap();
+            tree.rotate_wal().unwrap().unwrap();
+            tree.insert(901, b"last", b"commit").unwrap();
+            drop(tree);
+            let mut model = state.model.clone();
+            model.insert(b"later".to_vec(), b"commit".to_vec());
+            model.insert(b"last".to_vec(), b"commit".to_vec());
+            assert_visible(&open(&restored, false).unwrap(), &model, &case);
+        }
+    }
+}
+
 #[test]
 fn turning_reuse_off_returns_both_logs_and_the_journal_to_the_old_form() {
     let files = Files::new();
