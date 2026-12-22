@@ -1,0 +1,286 @@
+diff --git a/crates/pincore/src/file_pager.rs b/crates/pincore/src/file_pager.rs
+index 62b08ed..70ce3a4 100644
+--- a/crates/pincore/src/file_pager.rs
++++ b/crates/pincore/src/file_pager.rs
+@@ -337,6 +337,18 @@ impl StagedPager<'_> {
+         Ok(page_frames(&self.store.images))
+     }
+ 
++    /// The frame's image without copying it when it is this stage's current one. Staged images
++    /// are copy-on-write, so a later write in the group leaves a shared image unchanged.
++    pub(crate) fn share_image(&self, frame: &PageFrame<'_>) -> Arc<PageImage> {
++        let images = &self.store.images;
++        match images.binary_search_by_key(&frame.id, |(id, _)| *id) {
++            Ok(index) if std::ptr::eq(images[index].1.as_ref(), frame.image) => {
++                Arc::clone(&images[index].1)
++            }
++            _ => crate::wal::copy_image(frame),
++        }
++    }
++
+     /// Exports only images changed relative to the stage this view forked.
+     pub(crate) fn changed_frames_from<'stage>(
+         &'stage self,
+@@ -867,6 +879,43 @@ mod tests {
+         assert_eq!(branch.allocated_pages(), 3);
+     }
+ 
++    #[test]
++    fn an_image_shared_with_the_log_is_never_edited_by_a_later_write() {
++        let temp = TempFile::new();
++        let mut pager = FilePager::create(&temp.path, 3).unwrap();
++        let mut stage = pager.stage(3).unwrap();
++        let page = stage.allocate(b"logged").unwrap();
++        let share = |stage: &StagedPager<'_>| {
++            let frame = stage.frames().unwrap().next().unwrap();
++            let shared = stage.share_image(&frame);
++            assert!(std::ptr::eq(shared.as_ref(), frame.image), "it was copied");
++            shared
++        };
++        let shared = share(&stage);
++        let logged = *shared;
++
++        // Both write paths, in the stage that logged the image and in a fork of it.
++        stage.write(page, b"rewritten").unwrap();
++        assert_eq!(*shared, logged);
++        let shared = share(&stage);
++        let logged = *shared;
++        let mut branch = stage.fork().unwrap();
++        drop(stage);
++        branch
++            .store
++            .write_node(page, true, 4, |out| out.copy_from_slice(b"node"))
++            .unwrap();
++        assert_eq!(*shared, logged);
++        assert_eq!(branch.read(page).unwrap().as_ref(), b"node");
++
++        // A frame that is not this stage's current image is copied, not mistaken for it.
++        let stale = PageFrame {
++            id: page.id(),
++            image: &logged,
++        };
++        assert_eq!(*branch.share_image(&stale), logged);
++    }
++
+     #[test]
+     fn staged_root_split_reads_its_updates_and_leaves_the_file_unchanged() {
+         use crate::btree::{BTree, MAX_VALUE_SIZE};
+diff --git a/crates/pincore/src/fuzzing.rs b/crates/pincore/src/fuzzing.rs
+index c07b3f8..b93d431 100644
+--- a/crates/pincore/src/fuzzing.rs
++++ b/crates/pincore/src/fuzzing.rs
+@@ -1001,6 +1001,7 @@ fn v2_base_anchors() -> wal_v2::Anchors {
+             image: &base,
+         }],
+         &mut view,
++        crate::wal::copy_image,
+     )
+     .expect("base v2 batch encodes");
+     anchors.commit(view);
+@@ -1406,6 +1407,7 @@ fn wal_v2_seeds() -> Vec<Vec<u8>> {
+                 },
+             ],
+             &mut view,
++            crate::wal::copy_image,
+         )
+         .expect("seed v2 batch encodes");
+         seeds.push(record);
+@@ -1480,8 +1482,14 @@ fn wal_reuse_seeds() -> Vec<Vec<u8>> {
+     seeds.push(full);
+     let mut anchors = wal_v2::Anchors::default();
+     let mut compact = Vec::new();
+-    wal_v2::encode_staged_into(&mut compact, next, &frames, &mut anchors.writer(4))
+-        .expect("seed encodes");
++    wal_v2::encode_staged_into(
++        &mut compact,
++        next,
++        &frames,
++        &mut anchors.writer(4),
++        crate::wal::copy_image,
++    )
++    .expect("seed encodes");
+     anchors.reset();
+     compact.insert(0, 1);
+     seeds.push(compact);
+diff --git a/crates/pincore/src/wal.rs b/crates/pincore/src/wal.rs
+index 305f064..f3678f9 100644
+--- a/crates/pincore/src/wal.rs
++++ b/crates/pincore/src/wal.rs
+@@ -6,6 +6,8 @@
+ //! A valid commit marker binds the batch contents. Determining whether a
+ //! batch reached durable storage belongs to the log writer and recovery.
+ 
++use std::sync::Arc;
++
+ use pindb_types::{Error, PageId, Result};
+ 
+ use crate::format::{PAGE_SIZE, PageImage, crc32c, decode_slot, trusted_slot_state};
+@@ -41,6 +43,10 @@ pub struct PageFrame<'bytes> {
+     pub image: &'bytes PageImage,
+ }
+ 
++pub(crate) fn copy_image(frame: &PageFrame<'_>) -> Arc<PageImage> {
++    Arc::new(*frame.image)
++}
++
+ #[derive(Debug)]
+ pub enum BatchRead<'bytes> {
+     /// The input ends before a complete batch can be verified.
+diff --git a/crates/pincore/src/wal_file.rs b/crates/pincore/src/wal_file.rs
+index 0ea820a..7022bea 100644
+--- a/crates/pincore/src/wal_file.rs
++++ b/crates/pincore/src/wal_file.rs
+@@ -8,12 +8,13 @@ use std::{
+     fs::{File, TryLockError},
+     io::{self, Read, Seek, SeekFrom, Write},
+     path::Path,
++    sync::Arc,
+ };
+ 
+ use pindb_types::Error;
+ 
+ use crate::{
+-    format::crc32c,
++    format::{PageImage, crc32c},
+     recovery_boundary::RecoveryBoundary,
+     wal::{
+         BatchMetadata, BatchRead, DecodedBatch, HEADER_SIZE as BATCH_HEADER_SIZE, MAX_BATCH_PAGES,
+@@ -188,6 +189,7 @@ impl PreparedWalGroup {
+         &mut self,
+         transaction_id: u64,
+         pages: &[PageFrame<'_>],
++        share: impl Fn(&PageFrame<'_>) -> Arc<PageImage>,
+     ) -> Result<(), WalFileError> {
+         if pages.is_empty() {
+             return Ok(());
+@@ -210,7 +212,7 @@ impl PreparedWalGroup {
+         // Group frames are always staged images, encoded straight into the group's buffer.
+         let start = self.bytes.len();
+         if let Some(anchors) = self.v2.as_mut() {
+-            wal_v2::encode_staged_into(&mut self.bytes, metadata, pages, anchors)?;
++            wal_v2::encode_staged_into(&mut self.bytes, metadata, pages, anchors, share)?;
+         } else {
+             encode_staged_batch_into(&mut self.bytes, metadata, pages)?;
+         }
+@@ -943,7 +945,13 @@ impl WalState {
+             crate::wal::validate_frames(metadata, pages)?; // As strict as revision 1.
+             let mut anchors = self.v2_anchors.writer(limit);
+             let mut record = Vec::new();
+-            wal_v2::encode_staged_into(&mut record, metadata, pages, &mut anchors)?;
++            wal_v2::encode_staged_into(
++                &mut record,
++                metadata,
++                pages,
++                &mut anchors,
++                crate::wal::copy_image,
++            )?;
+             self.seal(&mut record);
+             self.write_record(file, &record, sync, WalFileError::CommitUnknown)?;
+             self.v2_anchors.commit(anchors);
+diff --git a/crates/pincore/src/wal_tree.rs b/crates/pincore/src/wal_tree.rs
+index 0e37e6e..077995f 100644
+--- a/crates/pincore/src/wal_tree.rs
++++ b/crates/pincore/src/wal_tree.rs
+@@ -1113,7 +1113,7 @@ impl WalTree {
+                 batch.transaction_id
+             };
+             timed(&STAGE_COUNTERS.frames_ns, Phase::WalFrame, || {
+-                group.push(id, &frames)
++                group.push(id, &frames, |frame| stage.share_image(frame))
+             })?;
+             report(sequence);
+         }
+diff --git a/crates/pincore/src/wal_v2.rs b/crates/pincore/src/wal_v2.rs
+index 6acbd1d..3be0ab4 100644
+--- a/crates/pincore/src/wal_v2.rs
++++ b/crates/pincore/src/wal_v2.rs
+@@ -162,11 +162,15 @@ impl WriterAnchors {
+ /// Appends one v2 batch for staged after-images to `out` and records its anchors in
+ /// `anchors`. The frames must be images this process staged, in ascending page order.
+ /// On error nothing is appended and `anchors` is unchanged.
++///
++/// `share` returns a frame's image for an anchor to keep. It must equal the frame and never
++/// change afterwards: a copy, or a reference to a copy-on-write staged image.
+ pub(crate) fn encode_staged_into(
+     out: &mut Vec<u8>,
+     metadata: BatchMetadata,
+     frames: &[PageFrame<'_>],
+     anchors: &mut WriterAnchors,
++    share: impl Fn(&PageFrame<'_>) -> Arc<PageImage>,
+ ) -> Result<()> {
+     validate_metadata(metadata, frames.len())?;
+     let mut states = Vec::new();
+@@ -243,10 +247,12 @@ pub(crate) fn encode_staged_into(
+                 .to_le_bytes(),
+         );
+         if anchor {
++            let shared = share(frame);
++            debug_assert_eq!(&*shared, image, "anchor differs from its frame");
+             updates.push((
+                 frame.id,
+                 Anchor {
+-                    image: Arc::new(*image),
++                    image: shared,
+                     generation,
+                     live,
+                 },
+diff --git a/crates/pincore/src/wal_v2/tests.rs b/crates/pincore/src/wal_v2/tests.rs
+index a16ac7c..7fa712e 100644
+--- a/crates/pincore/src/wal_v2/tests.rs
++++ b/crates/pincore/src/wal_v2/tests.rs
+@@ -40,7 +40,14 @@ fn round_trip(
+         .collect();
+     let mut view = writer.writer(limit);
+     let mut record = Vec::new();
+-    encode_staged_into(&mut record, meta, &frames, &mut view).unwrap();
++    encode_staged_into(
++        &mut record,
++        meta,
++        &frames,
++        &mut view,
++        crate::wal::copy_image,
++    )
++    .unwrap();
+     writer.commit(view);
+     let header: [u8; HEADER_SIZE] = record[..HEADER_SIZE].try_into().unwrap();
+     let (decoded, count, length) = decode_header(&header, IDENTITY).unwrap();
+@@ -156,6 +163,7 @@ fn writer_views_do_not_leak_until_committed() {
+         metadata(1, 1),
+         &[PageFrame { id, image: &image }],
+         &mut view,
++        crate::wal::copy_image,
+     )
+     .unwrap();
+     drop(view);
+@@ -169,7 +177,14 @@ fn encoded(pages: &[(PageId, PageImage)], anchors: &mut Anchors) -> Vec<u8> {
+         .collect();
+     let mut view = anchors.writer(16);
+     let mut record = Vec::new();
+-    encode_staged_into(&mut record, metadata(2, 2), &frames, &mut view).unwrap();
++    encode_staged_into(
++        &mut record,
++        metadata(2, 2),
++        &frames,
++        &mut view,
++        crate::wal::copy_image,
++    )
++    .unwrap();
+     anchors.commit(view);
+     record
+ }
+@@ -197,6 +212,7 @@ fn missing_wrong_and_damaged_bases_are_corruption() {
+             image: &base.1,
+         }],
+         &mut view,
++        crate::wal::copy_image,
+     )
+     .unwrap();
+     writer.commit(view);
+@@ -251,6 +267,7 @@ fn encoded_first(page: &(PageId, PageImage)) -> Vec<u8> {
+             image: &page.1,
+         }],
+         &mut view,
++        crate::wal::copy_image,
+     )
+     .unwrap();
+     record
