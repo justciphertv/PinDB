@@ -87,3 +87,5 @@ SQLite was faster in all nine medians. PinDB's database took 21,037,056 bytes vs
 [Skipping unseen history](../benchmarks/raw/skip-unseen-history/README.md) reads the pages a commit replaces only when another snapshot can need them. On this VM prepared indexed inserts and indexed updates took about 6% less time end to end; plain inserts did not change measurably. SQLite 3.55.0 still won every write workload in every round: indexed inserts took 2.0 times its time, plain inserts 2.7 and indexed updates 1.7.
 
 A [parent-page shortcut](../benchmarks/raw/parent-page-shortcut/README.md) for sorted inserts was rejected: applying keys to the tree got cheaper, but no end-to-end gain for indexed inserts was repeatable. SQLite was not rerun and no engine code changed.
+
+[Joining consecutive page writes](../benchmarks/raw/page-run-writes/README.md) more than halves the write requests of an insert commit. It gained nothing end to end on this VM and is off on Linux; on Windows prepared indexed inserts took about 2% less time (provisional). SQLite was not rerun.

@@ -203,10 +203,12 @@ pub enum Counter {
     TreeImagesWritten,
     /// Bytes written to the tree file by publication.
     TreeBytesWritten,
+    /// Write requests those images took; consecutive pages share one.
+    TreeWrites,
 }
 
 /// Every counter in order, for reporting.
-pub const COUNTERS: [Counter; 10] = [
+pub const COUNTERS: [Counter; 11] = [
     Counter::Commits,
     Counter::FramesStaged,
     Counter::HistoryCaptured,
@@ -217,6 +219,7 @@ pub const COUNTERS: [Counter; 10] = [
     Counter::HistoryKeys,
     Counter::TreeImagesWritten,
     Counter::TreeBytesWritten,
+    Counter::TreeWrites,
 ];
 
 impl Counter {
@@ -233,6 +236,7 @@ impl Counter {
             Counter::HistoryKeys => "history_keys",
             Counter::TreeImagesWritten => "tree_images_written",
             Counter::TreeBytesWritten => "tree_bytes_written",
+            Counter::TreeWrites => "tree_writes",
         }
     }
 }
@@ -264,7 +268,7 @@ mod active {
     static NANOS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     static ENTRIES: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     static ALLOCS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-    static EVENTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static EVENTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
     static PROBE: OnceLock<fn() -> u64> = OnceLock::new();
 
     thread_local! {

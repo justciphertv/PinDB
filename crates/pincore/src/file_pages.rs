@@ -22,6 +22,10 @@ use pindb_types::{Error, PageGeneration, PageId};
 use crate::format::{PAGE_SIZE, PageImage, decode_page, encode_page};
 
 const FILE_PAGE_SIZE: u64 = PAGE_SIZE as u64;
+/// Consecutive pages joined into one tree-file write. On Windows the copy is much cheaper than
+/// the requests it saves. Linux showed no end-to-end gain, so it keeps one request per page.
+/// Measurements: `benchmarks/raw/page-run-writes`.
+const MAX_RUN_PAGES: usize = if cfg!(windows) { 8 } else { 1 };
 pub(crate) const MAX_FILE_PAGES: u64 = i64::MAX as u64 / FILE_PAGE_SIZE;
 
 #[derive(Debug)]
@@ -286,6 +290,28 @@ impl FilePageStore {
         )
     }
 
+    /// Writes images checked like those of [`Self::write_image`], joining up to
+    /// [`MAX_RUN_PAGES`] consecutive pages into one request. Returns the number of requests. After an error any prefix of the
+    /// images may have reached the file, and the store must be reopened.
+    pub(crate) fn write_images<'image>(
+        &mut self,
+        images: impl Iterator<Item = (PageId, &'image PageImage)>,
+    ) -> Result<u64, FilePageError> {
+        #[cfg(any(unix, windows))]
+        if !self.direct {
+            return self
+                .state
+                .write_images(&mut Positioned(&self.file), images, MAX_RUN_PAGES);
+        }
+        // Direct handles take one aligned page per request.
+        let mut writes = 0;
+        for (id, image) in images {
+            self.write_image(id, image)?;
+            writes += 1;
+        }
+        Ok(writes)
+    }
+
     /// Requests synchronization of file content and metadata.
     pub fn sync(&mut self) -> Result<(), FilePageError> {
         let file = &self.file;
@@ -334,7 +360,7 @@ fn read_exact_positioned(
 /// Whole-page transfers at an explicit file offset.
 trait PageAccess {
     fn read_at(&mut self, image: &mut PageImage, offset: u64) -> io::Result<()>;
-    fn write_at(&mut self, image: &PageImage, offset: u64) -> io::Result<()>;
+    fn write_at(&mut self, pages: &[u8], offset: u64) -> io::Result<()>;
 }
 
 /// Cursor-based access. Used for direct journal handles, which are never shared with
@@ -345,9 +371,9 @@ impl<T: Read + Write + Seek> PageAccess for T {
         self.read_exact(image)
     }
 
-    fn write_at(&mut self, image: &PageImage, offset: u64) -> io::Result<()> {
+    fn write_at(&mut self, pages: &[u8], offset: u64) -> io::Result<()> {
         self.seek(SeekFrom::Start(offset))?;
-        self.write_all(image)
+        self.write_all(pages)
     }
 }
 
@@ -363,19 +389,19 @@ impl PageAccess for Positioned<'_> {
         read_page_at(self.0, image, offset)
     }
 
-    fn write_at(&mut self, image: &PageImage, offset: u64) -> io::Result<()> {
-        write_page_at(self.0, image, offset)
+    fn write_at(&mut self, pages: &[u8], offset: u64) -> io::Result<()> {
+        write_pages_at(self.0, pages, offset)
     }
 }
 
 #[cfg(unix)]
-fn write_page_at(file: &File, buffer: &PageImage, offset: u64) -> io::Result<()> {
+fn write_pages_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(buffer, offset)
 }
 
 #[cfg(windows)]
-fn write_page_at(file: &File, buffer: &PageImage, offset: u64) -> io::Result<()> {
+fn write_pages_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     write_all_positioned(buffer, offset, |remaining, position| {
         file.seek_write(remaining, position)
@@ -556,6 +582,59 @@ impl PageFileState {
         self.record_write_result(file.write_at(image, offset))?;
         self.page_count = self.page_count.max(id.get());
         self.completed_writes = self.completed_writes.wrapping_add(1);
+        Ok(())
+    }
+
+    /// See [`FilePageStore::write_images`].
+    fn write_images<'image>(
+        &mut self,
+        file: &mut impl PageAccess,
+        images: impl Iterator<Item = (PageId, &'image PageImage)>,
+        max_run: usize,
+    ) -> Result<u64, FilePageError> {
+        let follows = |last: PageId, id: PageId| last.get().checked_add(1) == Some(id.get());
+        let mut images = images.peekable();
+        let mut run = Vec::new();
+        let mut writes = 0;
+        while let Some((first, image)) = images.next() {
+            writes += 1;
+            run.clear();
+            // Joining is only an optimization: without room for a run, write page by page.
+            if max_run < 2
+                || !images.peek().is_some_and(|(id, _)| follows(first, *id))
+                || run.try_reserve_exact(max_run * PAGE_SIZE).is_err()
+            {
+                self.write_image(file, first, image)?;
+                continue;
+            }
+            run.extend_from_slice(image);
+            let mut last = first;
+            while run.len() < max_run * PAGE_SIZE
+                && let Some((id, image)) = images.next_if(|(id, _)| follows(last, *id))
+            {
+                run.extend_from_slice(image);
+                last = id;
+            }
+            self.write_run(file, first, last, &run)?;
+        }
+        Ok(writes)
+    }
+
+    /// Writes the consecutive page images `first..=last`.
+    fn write_run(
+        &mut self,
+        file: &mut impl PageAccess,
+        first: PageId,
+        last: PageId,
+        pages: &[u8],
+    ) -> Result<(), FilePageError> {
+        self.ensure_open()?;
+        page_offset(last)?;
+        let offset = self.write_offset(first)?;
+        self.record_write_result(file.write_at(pages, offset))?;
+        self.page_count = self.page_count.max(last.get());
+        let count = last.get() - first.get() + 1;
+        self.completed_writes = self.completed_writes.wrapping_add(count);
         Ok(())
     }
 
@@ -902,6 +981,78 @@ pub(crate) mod tests {
             state.sync(|| panic!("stopped handle called sync")),
             Err(FilePageError::NeedsReopen)
         ));
+    }
+
+    const RUN: usize = 8;
+
+    fn images(ids: impl IntoIterator<Item = u64>, tag: u8) -> Vec<(PageId, PageImage)> {
+        ids.into_iter()
+            .map(|page| {
+                let payload = [tag, page as u8];
+                (id(page), encode_page(id(page), GEN, &payload).unwrap())
+            })
+            .collect()
+    }
+
+    fn borrowed(images: &[(PageId, PageImage)]) -> impl Iterator<Item = (PageId, &PageImage)> {
+        images.iter().map(|(id, image)| (*id, image))
+    }
+
+    #[test]
+    fn consecutive_images_share_a_write_and_leave_the_same_bytes() {
+        let run = RUN as u64;
+        let batches = [
+            (images(1..=2 * run + 1, 1), 3),
+            (images([1, 3, 4, 5, 9, 11, 12], 2), 4),
+            // The last run overwrites the final slot and appends behind it.
+            (images([2, 2 * run + 1, 2 * run + 2, 2 * run + 3], 3), 2),
+            (images([4, 3, 2], 4), 3),
+            (images([], 5), 0),
+        ];
+        let (mut joined, mut single) = (FaultIo::new(4_099), FaultIo::new(usize::MAX));
+        let mut joined_state = PageFileState::new(0).unwrap();
+        let mut single_state = PageFileState::new(0).unwrap();
+        for (batch, writes) in &batches {
+            joined.interrupt_write = true;
+            let done = joined_state.write_images(&mut joined, borrowed(batch), RUN);
+            assert_eq!(done.unwrap(), *writes);
+            let done = single_state.write_images(&mut single, borrowed(batch), 1);
+            assert_eq!(done.unwrap(), batch.len() as u64);
+            assert_eq!(joined.bytes.get_ref(), single.bytes.get_ref());
+            assert_eq!(joined_state.page_count, single_state.page_count);
+            assert_eq!(joined_state.completed_writes, single_state.completed_writes);
+        }
+    }
+
+    #[test]
+    fn a_failed_run_publishes_no_page_of_it_and_requires_reopen() {
+        let batch = images(1..=5, 1);
+        let mut state = PageFileState::new(0).unwrap();
+        let mut io = FaultIo::new(usize::MAX);
+        state
+            .write_images(&mut io, borrowed(&batch[..1]), RUN)
+            .unwrap();
+        io.write_budget = Some(2 * PAGE_SIZE + 7);
+        assert!(matches!(
+            state.write_images(&mut io, borrowed(&batch[1..]), RUN),
+            Err(FilePageError::Io(error)) if error.kind() == io::ErrorKind::WriteZero
+        ));
+        assert_eq!((state.page_count, state.completed_writes), (1, 1));
+        assert!(matches!(
+            state.write_images(&mut io, borrowed(&batch), RUN),
+            Err(FilePageError::NeedsReopen)
+        ));
+    }
+
+    #[test]
+    fn a_run_cannot_leave_a_hole_in_the_file() {
+        let mut state = PageFileState::new(0).unwrap();
+        let mut io = FaultIo::new(usize::MAX);
+        assert!(matches!(
+            state.write_images(&mut io, borrowed(&images([2, 3], 1)), RUN),
+            Err(FilePageError::Storage(Error::PageNotFound(page))) if page == id(2)
+        ));
+        assert!(io.bytes.get_ref().is_empty());
     }
 
     struct FaultIo {

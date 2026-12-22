@@ -190,11 +190,13 @@ impl FilePager {
                 .invalidate(stage.frames().map(|frame| frame.id));
         }
         let write_scope = profile::scope(Phase::PubTreeWrite);
-        for frame in stage.frames() {
-            profile::count(Counter::TreeImagesWritten, 1);
-            profile::count(Counter::TreeBytesWritten, frame.image.len() as u64);
-            self.store.write_image(frame.id, frame.image)?;
-        }
+        let images = stage.images.len() as u64;
+        let writes = self
+            .store
+            .write_images(stage.images.iter().map(|(id, image)| (*id, image.as_ref())))?;
+        profile::count(Counter::TreeImagesWritten, images);
+        profile::count(Counter::TreeBytesWritten, images * PAGE_SIZE as u64);
+        profile::count(Counter::TreeWrites, writes);
         drop(write_scope);
         let _admit_scope = profile::scope(Phase::PubAdmit);
 
