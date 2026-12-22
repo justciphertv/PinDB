@@ -204,11 +204,7 @@ impl Pins {
 
     pub(super) fn pause_if_owned(&self, group_pins: usize) -> Result<bool, FilePageError> {
         let mut shards = self.lock_all()?;
-        let count = shards
-            .iter()
-            .map(|shard| shard.readers + shard.writers)
-            .sum::<usize>();
-        if count != group_pins {
+        if count(&shards) != group_pins {
             return Ok(false);
         }
         for shard in &mut shards {
@@ -224,6 +220,12 @@ impl Pins {
         Ok(())
     }
 
+    /// Whether any pin does not belong to this commit group. Unless admission is paused, one
+    /// can arrive as soon as this returns.
+    pub(super) fn has_outside(&self, group_pins: usize) -> Result<bool, FilePageError> {
+        Ok(count(&self.lock_all()?) != group_pins)
+    }
+
     /// Return whether any pin outside this commit group could see the old boundary.
     /// Count while advancing all shards so an arriving snapshot is either counted
     /// here or starts at the new sequence.
@@ -233,25 +235,29 @@ impl Pins {
         pages: usize,
         group_pins: usize,
     ) -> Result<bool, FilePageError> {
-        let mut pins = 0;
-        // Do not release any shard until all descriptors reflect the new
-        // boundary. Otherwise later begin calls could observe an older view.
-        for shard in &mut self.lock_all()? {
-            pins += shard.readers + shard.writers;
-            debug_assert!(sequence > shard.sequence);
-            // Ordinary admission changes only the current count. The
-            // coordinator creates an older entry only for a live boundary.
-            if shard.current_pins > 0 {
-                let previous = shard.sequence;
-                let count = std::mem::take(&mut shard.current_pins);
-                shard.older_pins.insert(previous, count);
-            }
-            shard.sequence = sequence;
-            shard.pages = pages;
-            shard.paused = false;
-        }
+        let mut shards = self.lock_all()?;
+        let pins = count(&shards);
         debug_assert!(pins >= group_pins);
+        advance(&mut shards, sequence, pages);
         Ok(pins != group_pins)
+    }
+
+    /// Advances the boundary only if no pin outside this commit group exists, so that no
+    /// snapshot can ever need the versions the group replaces. The caller holds the history
+    /// gate and has not yet written any image: a snapshot admitted from here on starts at the
+    /// new sequence and cannot resolve a page before the gate is released.
+    pub(super) fn publish_if_owned(
+        &self,
+        sequence: u64,
+        pages: usize,
+        group_pins: usize,
+    ) -> Result<bool, FilePageError> {
+        let mut shards = self.lock_all()?;
+        let owned = count(&shards) == group_pins;
+        if owned {
+            advance(&mut shards, sequence, pages);
+        }
+        Ok(owned)
     }
 
     fn lock(&self, index: usize) -> Result<MutexGuard<'_, Shard>, FilePageError> {
@@ -265,5 +271,31 @@ impl Pins {
         (0..self.shards.len())
             .map(|index| self.lock(index))
             .collect()
+    }
+}
+
+fn count(shards: &[MutexGuard<'_, Shard>]) -> usize {
+    shards
+        .iter()
+        .map(|shard| shard.readers + shard.writers)
+        .sum()
+}
+
+/// Moves every shard to a new boundary and resumes admission. The caller holds all of them and
+/// does not release any until all descriptors reflect the new boundary. Otherwise later begin
+/// calls could observe an older view.
+fn advance(shards: &mut [MutexGuard<'_, Shard>], sequence: u64, pages: usize) {
+    for shard in shards {
+        debug_assert!(sequence > shard.sequence);
+        // Ordinary admission changes only the current count. The
+        // coordinator creates an older entry only for a live boundary.
+        if shard.current_pins > 0 {
+            let previous = shard.sequence;
+            let count = std::mem::take(&mut shard.current_pins);
+            shard.older_pins.insert(previous, count);
+        }
+        shard.sequence = sequence;
+        shard.pages = pages;
+        shard.paused = false;
     }
 }

@@ -376,6 +376,11 @@ impl PreparedStage {
     pub(crate) fn frames(&self) -> impl ExactSizeIterator<Item = PageFrame<'_>> {
         page_frames(&self.images)
     }
+
+    /// Live pages once this stage is published.
+    pub(crate) fn allocated_pages(&self) -> usize {
+        self.allocator.live_pages
+    }
 }
 
 fn page_frames(

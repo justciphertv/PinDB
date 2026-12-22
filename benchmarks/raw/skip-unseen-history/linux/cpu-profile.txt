@@ -1,0 +1,181 @@
+# perf cpu-clock 4 kHz, pinprofile writepath sql_prepared_indexed, 20,000 rows, 600 commits, 3d769ee
+# percentages are of all samples; children include callees
+== pincore-transac self
+     6.96%  [.] _RNvNtNtCsglBxW7Mx7lW_7pincore6format11accelerated3x86.llvm.4305701478723484331
+     6.60%  [.] 0x00000000001a19d2
+     4.85%  [.] _RNvNtCsglBxW7Mx7lW_7pincore6wal_v218encode_staged_into
+     3.71%  [.] 0x00000000001a197f
+     2.87%  [k] _copy_to_iter
+     2.09%  [k] copy_folio_from_iter_atomic
+     1.72%  [.] 0x00000000000ab3cd
+     1.66%  [.] 0x00000000001986a5
+     1.65%  [.] 0x00000000001a1efa
+     1.53%  [.] _RNvCs1njKG4L9aB3_7___rustc14___rust_dealloc
+     1.02%  [.] cfree
+     0.96%  [k] ext4_block_write_begin
+     0.92%  [k] filemap_get_read_batch
+     0.68%  [.] 0x00000000000ab0f5
+     0.67%  [.] _RINvMs_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_5BTree12insert_entryINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager11StagedPa
+     0.62%  [.] 0x00000000000ab329
+     0.62%  [.] 0x0000000000198680
+== pincore-transac children
+    72.99%     0.00%  [.] 0x00007f1d7b729e8c
+    72.93%     0.00%  [.] _RINvNtNtCs9k3SxhrAWiO_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMs7_NtCsglBxW7Mx7lW_7pincore8databaseN
+    72.93%     0.00%  [.] _RNSNvYNCINvNtNtCs9k3SxhrAWiO_3std6thread9lifecycle15spawn_uncheckedNCNvMs7_NtCsglBxW7Mx7lW_7pincore8databaseNtB1b
+    72.93%     0.00%  [.] _RNvNvMs0_NtNtNtCs9k3SxhrAWiO_3std3sys6thread4unixNtB7_6Thread3new12thread_start
+    72.93%     0.00%  [.] 0x00007f1d7b69cb64
+    72.92%     0.02%  [.] _RNvNtCsglBxW7Mx7lW_7pincore8database10coordinate
+    66.76%     0.23%  [.] _RNvNtCsglBxW7Mx7lW_7pincore8database12commit_group
+    37.80%     0.01%  [.] _RINvMs4_NtCsglBxW7Mx7lW_7pincore8wal_treeNtB6_7WalTree20prepare_shared_groupNCNvNtB8_8database14prepare_commits1_
+    29.27%     0.06%  [.] _RINvXs3_NtCsglBxW7Mx7lW_7pincore10file_pagerNtB6_11StagedPagerNtNtB8_5pager9TreePager14apply_mutationuNCINvNtB8_8
+    21.14%     0.67%  [.] _RINvMs_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_5BTree12insert_entryINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager
+    13.29%     0.00%  [.] _RINvMs4_NtCsglBxW7Mx7lW_7pincore8wal_treeNtB6_7WalTree20publish_shared_groupNCNvNtB8_8database14persist_commits_0
+    11.23%     0.04%  [.] _RINvMNtCsglBxW7Mx7lW_7pincore10file_pagerNtB3_9FilePager12before_imageTNtCskdWz3LSPCNA_11pindb_types14PageGenerat
+    10.34%     0.20%  [.] _RINvMs_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_5BTree7descendINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager11Stag
+     9.28%     0.41%  [.] _RNvXs1_NtCsglBxW7Mx7lW_7pincore10write_backINtB5_10NodeBufferNtNtB7_10file_pager11StagedPagerENtNtB7_5btree9NodeS
+     9.14%     0.02%  [.] _RNCNvNtCsglBxW7Mx7lW_7pincore8database14persist_commits_0B5_
+     8.47%     0.00%  [.] _RNvMs4_NtCsglBxW7Mx7lW_7pincore8wal_fileNtB5_16PreparedWalGroup4push
+     8.21%     1.02%  [.] cfree
+     8.17%     0.09%  [.] _RNvMNtCsglBxW7Mx7lW_7pincore10file_pagerNtB2_9FilePager7publish
+     8.04%     0.00%  [.] 0x00007f1d7b7a19d2
+     7.84%     0.02%  [.] _RINvXs3_NtCsglBxW7Mx7lW_7pincore10file_pagerNtB6_11StagedPagerNtNtB8_5pager9TreePager9read_withNtNtB8_5btree4Node
+     7.72%     0.04%  [.] _RNvMs3_NtCsglBxW7Mx7lW_7pincore10file_pagesNtB5_13FilePageStore10read_image
+     6.96%     6.96%  [.] _RNvNtNtCsglBxW7Mx7lW_7pincore6format11accelerated3x86.llvm.4305701478723484331
+     6.87%     0.05%  [.] _RNvNtCsglBxW7Mx7lW_7pincore10file_pages12read_page_at.llvm.10516966323621151792
+     6.82%     0.17%  [k] vfs_write
+     6.82%     0.05%  [.] _RNvXs5_NtCsglBxW7Mx7lW_7pincore10file_pagesNtB5_10PositionedNtB5_10PageAccess8write_at
+     6.82%     0.03%  [.] _RNvXNtNtNtCs9k3SxhrAWiO_3std2os4unix2fsNtNtB8_2fs4FileNtB2_7FileExt7read_at
+     6.78%     0.18%  [.] _RNvMs0_NtCsglBxW7Mx7lW_7pincore10write_backINtB5_10NodeBufferNtNtB7_10file_pager11StagedPagerE5flushB7_.llvm.3969
+     6.78%     0.03%  [.] _RNvXNtNtNtCs9k3SxhrAWiO_3std2os4unix2fsNtNtB8_2fs4FileNtB2_7FileExt8write_at
+     6.75%     0.29%  [.] __libc_pread
+     6.74%     0.06%  [.] _RINvMs9_NtCsglBxW7Mx7lW_7pincore10file_pagesNtB6_13PageFileState10read_imageNtB6_10PositionedEB8_.llvm.1051696632
+     6.69%     0.31%  [.] __libc_pwrite
+     6.60%     6.60%  [.] 0x00000000001a19d2
+     6.55%     0.09%  [k] ext4_file_write_iter
+     6.22%     0.12%  [k] ext4_buffered_write_iter
+     6.13%     4.85%  [.] _RNvNtCsglBxW7Mx7lW_7pincore6wal_v218encode_staged_into
+     6.02%     0.13%  [k] __x64_sys_pwrite64
+     5.96%     0.13%  [k] __x64_sys_pread64
+     5.79%     0.03%  [.] _RINvYNtNtCsglBxW7Mx7lW_7pincore10file_pages13FilePageStoreNtNtB7_10file_pager10SlotImages9read_withNtNtB7_5btree4
+     5.70%     0.29%  [k] vfs_read
+     5.47%     0.17%  [k] generic_perform_write
+     5.22%     0.12%  [k] ext4_file_read_iter
+     5.11%     0.10%  [.] _RNvXNtNtNtCs6i54tJFfzR_5alloc11collections5btree3mapINtB2_8BTreeMapINtNtB8_3vec3VechEINtNtCsgxBkk5gSRhY_4core6opt
+     5.09%     0.04%  [k] generic_file_read_iter
+     5.04%     0.30%  [.] _RNvXs0_NtCsglBxW7Mx7lW_7pincore10file_pagerNtB5_11StagedPagerNtNtB7_10write_back10StagedView10write_node
+     4.96%     0.15%  [k] filemap_read
+     4.05%     0.43%  [.] _RNvXs1_NtCsglBxW7Mx7lW_7pincore10write_backINtB5_10NodeBufferNtNtB7_10file_pager11StagedPagerENtNtB7_5btree9NodeS
+     3.86%     0.00%  [.] 0x00007f1d7b7a197f
+     3.71%     3.71%  [.] 0x00000000001a197f
+     3.57%     0.03%  [.] _RNvNtCsglBxW7Mx7lW_7pincore6format11decode_slot
+     3.48%     0.00%  [.] _RINvMs5_NtCsglBxW7Mx7lW_7pincore8wal_fileNtB6_7WalFile22append_group_with_syncNCINvMs4_NtB8_8wal_treeNtB1n_7WalTr
+     3.15%     0.87%  [.] _RNvMNtCsglBxW7Mx7lW_7pincore7slottedNtB2_11SlottedPage6decode
+     3.04%     0.00%  [.] 0x00007f1d7b6ab4fa
+     2.98%     0.11%  [k] copy_page_to_iter
+     2.92%     0.07%  [.] _RINvNtCsglBxW7Mx7lW_7pincore6format15write_page_withNCNvXs0_NtB4_10file_pagerNtBW_11StagedPagerNtNtB4_10write_bac
+     2.88%     2.87%  [k] _copy_to_iter
+     2.68%     0.10%  [k] ext4_da_write_begin
+     2.28%     0.03%  [k] __x64_sys_futex
+     2.23%     0.03%  [k] do_futex
+     2.09%     2.09%  [k] copy_folio_from_iter_atomic
+     1.78%     0.00%  [.] _RNvMs2_NtCs9k3SxhrAWiO_3std2fsNtB5_4File8sync_all
+     1.74%     0.03%  [.] fsync
+     1.72%     1.72%  [.] 0x00000000000ab3cd
+     1.72%     0.00%  [.] 0x00007f1d7b6ab3cd
+     1.67%     0.00%  [.] 0x00007f1d7b7986a5
+     1.66%     1.66%  [.] 0x00000000001986a5
+     1.65%     1.65%  [.] 0x00000000001a1efa
+     1.64%     0.96%  [k] ext4_block_write_begin
+     1.53%     1.53%  [.] _RNvCs1njKG4L9aB3_7___rustc14___rust_dealloc
+     1.46%     0.01%  [.] _RINvMs_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_5BTree5splitINtNtB7_10write_back10NodeBufferNtNtB7_10file_pager11Staged
+     1.36%     0.04%  [.] _RNvMs5_NtCs6i54tJFfzR_5alloc7raw_vecNtB5_11RawVecInner11finish_growCsglBxW7Mx7lW_7pincore.llvm.105169663236211517
+     1.36%     0.01%  [k] filemap_get_pages
+     1.31%     0.92%  [k] filemap_get_read_batch
+     1.31%     0.08%  [k] futex_wake
+     1.30%     0.00%  [.] 0x00007f1d7b6ac82d
+     1.21%     0.00%  [.] _RNvNtCsglBxW7Mx7lW_7pincore8wal_tree10timed_sync
+== fp self
+     3.25%  [.] _RNvMs9_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_4Node6search
+     2.44%  [.] _RNvCs1njKG4L9aB3_7___rustc12___rust_alloc
+     1.84%  [.] _RNvMsh_NtCsglBxW7Mx7lW_7pincore8databaseNtB5_16WriteTransaction5apply
+     1.74%  [.] _RNvMNtCsglBxW7Mx7lW_7pincore7slottedNtB2_11SlottedPage4slot
+     1.73%  [k] _raw_spin_unlock_irqrestore
+     1.60%  [.] _RNvMsi_NtNtNtCs6i54tJFfzR_5alloc11collections5btree3mapINtB5_8BTreeMapINtNtBb_3vec3VechEINtNtCsgxBkk5gSRhY_4core6option6Opt
+     0.97%  [.] 0x00000000001986b7
+     0.90%  [k] do_syscall_64
+     0.87%  [.] _RNvMNtCsglBxW7Mx7lW_7pincore7slottedNtB2_11SlottedPage6decode
+     0.85%  [.] malloc
+     0.82%  [.] _RNvMs4_NtNtNtNtCs6i54tJFfzR_5alloc11collections5btree3map5entryINtB5_11VacantEntryINtNtBd_3vec3VechEINtNtCsgxBkk5gSRhY_4cor
+     0.74%  [.] _RINvMsN_NtNtNtCs6i54tJFfzR_5alloc11collections5btree4nodeINtB6_6HandleINtB6_7NodeRefNtNtB6_6marker3MutINtNtBc_3vec3VechEINt
+     0.69%  [k] do_user_addr_fault
+     0.63%  [.] 0x00000000000a9ba3
+== fp children
+    27.00%     0.00%  [.] _RINvNtNtCs9k3SxhrAWiO_3std3sys9backtrace28___rust_begin_short_backtraceFEINtNtCsgxBkk5gSRhY_4core6result6ResultuI
+    27.00%     0.00%  [.] _RNCINvNtCs9k3SxhrAWiO_3std2rt10lang_startINtNtCsgxBkk5gSRhY_4core6result6ResultuINtNtCs6i54tJFfzR_5alloc5boxed3Bo
+    27.00%     0.00%  [.] _RNvCs6qc9XJXQsjB_10pinprofile4main
+    27.00%     0.00%  [.] _RNvNtCs9k3SxhrAWiO_3std2rt19lang_start_internal
+    27.00%     0.00%  [.] _start
+    27.00%     0.00%  [.] main
+    27.00%     0.00%  [.] 0x00007f1d7b62a1ca
+    26.88%     0.00%  [.] _RNvNtCs6qc9XJXQsjB_10pinprofile9writepath3run
+    26.36%     0.00%  [.] __libc_start_main
+    25.01%     0.00%  [.] _RNvNtCs6qc9XJXQsjB_10pinprofile9writepath9workloads
+    25.00%     0.10%  [.] _RNCNvNtCs6qc9XJXQsjB_10pinprofile9writepath9workloads0B5_
+    19.94%     0.04%  [.] _RNvMNtCshCoXGQQYdmu_6pinsql4execNtB2_7Session16execute_prepared
+    19.40%     0.00%  [k] entry_SYSCALL_64_after_hwframe
+    19.35%     0.90%  [k] do_syscall_64
+    18.42%     0.09%  [.] _RINvNtCshCoXGQQYdmu_6pinsql4exec12in_savepointNtB2_11QueryResultNCNvMB2_NtB2_7Session16execute_prepared0EB4_
+    18.36%     0.07%  [k] x64_sys_call
+    18.31%     0.17%  [.] _RINvMs0_NtNtCsglBxW7Mx7lW_7pincore10relational5writeNtB6_15RelationalWrite14with_savepointNtNtCshCoXGQQYdmu_6pins
+    18.11%     0.03%  [.] _RNvNtNtCshCoXGQQYdmu_6pinsql4exec3run5write
+    18.09%     0.37%  [.] _RNvNtNtCshCoXGQQYdmu_6pinsql4exec3dml6insert
+    17.52%     0.14%  [.] _RNvMs1_NtNtCsglBxW7Mx7lW_7pincore10relational5writeNtB5_10WriteTable6insert
+     9.73%     2.44%  [.] _RNvCs1njKG4L9aB3_7___rustc12___rust_alloc
+     6.77%     0.83%  [.] malloc
+     6.67%     1.84%  [.] _RNvMsh_NtCsglBxW7Mx7lW_7pincore8databaseNtB5_16WriteTransaction5apply
+     6.50%     0.25%  [.] _RNvMs1_NtNtCsglBxW7Mx7lW_7pincore10relational5writeNtB5_10WriteTable13stage_indexes
+     4.45%     0.34%  [.] _RNvMsh_NtCsglBxW7Mx7lW_7pincore8databaseNtB5_16WriteTransaction12insert_write
+     4.22%     0.41%  [.] _RNvMs9_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_4Node6decode
+     3.95%     3.25%  [.] _RNvMs9_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_4Node6search
+     3.95%     1.60%  [.] _RNvMsi_NtNtNtCs6i54tJFfzR_5alloc11collections5btree3mapINtB5_8BTreeMapINtNtBb_3vec3VechEINtNtCsgxBkk5gSRhY_4core6
+     3.25%     0.00%  [k] asm_exc_page_fault
+     3.25%     0.00%  [k] exc_page_fault
+     3.19%     0.69%  [k] do_user_addr_fault
+     2.68%     0.30%  [.] _RINvMsh_NtCsglBxW7Mx7lW_7pincore8databaseNtB6_16WriteTransaction10with_valueuNCNvMs1_NtNtB8_10relational5writeNtB
+     2.65%     0.47%  [.] _RINvMs_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_5BTree9read_leafNtNtB7_8database13SnapshotPagerEB7_.llvm.20503107217992
+     2.45%     0.34%  [.] _RINvNtNtCsglBxW7Mx7lW_7pincore10relational5index5entryNCNCNvMs1_NtB4_5writeNtB10_10WriteTable13stage_indexess0_00
+     2.39%     0.14%  [.] _RINvMs_NtCsglBxW7Mx7lW_7pincore5btreeNtB5_5BTree19with_resolved_valueNtNtB7_8database13SnapshotPageruNCNCNvMs0_Nt
+     2.34%     0.10%  [k] handle_mm_fault
+     2.31%     0.82%  [.] _RNvMs4_NtNtNtNtCs6i54tJFfzR_5alloc11collections5btree3map5entryINtB5_11VacantEntryINtNtBd_3vec3VechEINtNtCsgxBkk5
+     2.20%     0.08%  [k] __handle_mm_fault
+     2.10%     0.05%  [k] handle_pte_fault
+     2.00%     0.27%  [.] _RNvMsz_NtNtNtCs6i54tJFfzR_5alloc11collections5btree3mapINtB5_8IntoIterINtNtBb_3vec3VechEINtNtCsgxBkk5gSRhY_4core6
+     1.95%     0.11%  [k] do_anonymous_page
+     1.92%     0.01%  [.] _RNvXNtNtCs6i54tJFfzR_5alloc3vec21spec_from_iter_nestedINtB4_3VecANtNtNtCsglBxW7Mx7lW_7pincore10relational5types5V
+     1.83%     0.10%  [.] _RNvMs1_NtNtCsglBxW7Mx7lW_7pincore10relational5writeNtB5_10WriteTable6encode
+     1.81%     0.15%  [.] _RNvXs1_NtNtNtCsgxBkk5gSRhY_4core4iter8adapters7inspectINtB5_7InspectINtNtB7_3map3MapINtNtNtBb_3ops5range5RangeyEN
+     1.74%     1.74%  [.] _RNvMNtCsglBxW7Mx7lW_7pincore7slottedNtB2_11SlottedPage4slot
+     1.73%     1.73%  [k] _raw_spin_unlock_irqrestore
+     1.71%     0.01%  [k] __x64_sys_fsync
+     1.70%     0.01%  [k] ext4_sync_file
+     1.70%     0.00%  [k] do_fsync
+     1.70%     0.00%  [k] vfs_fsync_range
+     1.67%     0.00%  [.] 0x00007f1d7b7a1efa
+     1.67%     0.01%  [.] _RNvNtCs6qc9XJXQsjB_10pinprofile9writepath4load
+     1.60%     0.04%  [.] _RNvMse_NtCsglBxW7Mx7lW_7pincore8databaseNtB5_13SnapshotPager7resolve
+     1.54%     0.12%  [.] _RNvMse_NtCsglBxW7Mx7lW_7pincore8databaseNtB5_13SnapshotPager4load
+     1.54%     0.16%  [.] __lll_lock_wake_private
+     1.38%     0.00%  [.] 0x00007f1d7b6aae65
+     1.37%     0.05%  [.] _RINvMs1_NtNtCsglBxW7Mx7lW_7pincore10relational5writeNtB6_10WriteTable5batchINtNtNtNtCsgxBkk5gSRhY_4core4iter8adap
+     1.36%     0.05%  [k] alloc_anon_folio
+     1.28%     0.00%  [k] file_write_and_wait_range
+     1.20%     0.74%  [.] _RINvMsN_NtNtNtCs6i54tJFfzR_5alloc11collections5btree4nodeINtB6_6HandleINtB6_7NodeRefNtNtB6_6marker3MutINtNtBc_3ve
+     1.18%     0.29%  [.] _RNvMs_NtNtCsglBxW7Mx7lW_7pincore10relational3rowNtB4_9RowLayout11encode_into
+     1.14%     0.01%  [k] filemap_fdatawrite_wbc
+     1.14%     0.00%  [k] __filemap_fdatawrite_range
+     1.11%     0.09%  [.] _RNvMNtCshCoXGQQYdmu_6pinsql8preparedNtB2_17PreparedStatement10revalidate
+     1.09%     0.51%  [.] _RINvNtCsgxBkk5gSRhY_4core3ptr9drop_glueANtNtNtCsglBxW7Mx7lW_7pincore10relational5types5Valuej5_ECs6qc9XJXQsjB_10p
+     1.08%     0.04%  [k] alloc_pages_mpol
+     1.07%     0.03%  [.] _RNvNvNtCs6i54tJFfzR_5alloc3fmt6format12format_inner
+     1.01%     0.35%  [.] _RNvMsh_NtCsglBxW7Mx7lW_7pincore8databaseNtB5_16WriteTransaction13contains_near
+     1.01%     0.01%  [k] vma_alloc_folio_noprof

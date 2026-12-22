@@ -1,6 +1,6 @@
 # Page-version MVCC
 
-The writer continues to stage complete changed pages with the existing copy-on-write pager. Before a commit overwrites a live slot, the shared manager preserves its immutable before-image in memory. Unchanged pages stay in the current tree file. A snapshot captures a commit sequence and the corresponding allocated-page bound. The root address remains stable, and its version is resolved by the same rule as every descendant and sibling.
+The writer continues to stage complete changed pages with the existing copy-on-write pager. Before a commit overwrites a live slot that another open snapshot may need, the shared manager preserves its immutable before-image in memory. Unchanged pages stay in the current tree file. A snapshot captures a commit sequence and the corresponding allocated-page bound. The root address remains stable, and its version is resolved by the same rule as every descendant and sibling.
 
 For a page and snapshot sequence, select the first retained before-image whose ending sequence is greater than the snapshot sequence. If there is no such image, use the current committed page. The generation stored with the retained image must match the requested allocation generation. A freed or recycled slot can coexist with the old allocation because a reader resolves the saved image rather than applying the new generation to its old address. Newly allocated slots and free before-images need no saved version because they were unreachable in the older tree.
 

@@ -24,6 +24,7 @@ use crate::{
         BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, LeafRange, MAX_KEY_SIZE,
         MAX_VALUE_SIZE, Node, NodeCache, ReadNode, read_node,
     },
+    file_pager::{FilePager, PreparedStage},
     file_pages::{FilePageError, SnapshotFile},
     format::{PAGE_SIZE, decode_page},
     pager::{PageRef, TreePager},
@@ -422,6 +423,12 @@ impl Database {
             #[cfg(test)]
             publication_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
+            gated_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            captures: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_capture: AtomicBool::new(false),
+            #[cfg(test)]
             fail_checkpoint: AtomicBool::new(false),
             #[cfg(test)]
             load_hook: std::sync::Mutex::new(None),
@@ -628,6 +635,16 @@ struct ReadState {
     failed: AtomicBool,
     #[cfg(test)]
     publication_hook: std::sync::Mutex<Option<PublicationHook>>,
+    /// Runs twice while the next publication holds the history gate and has written no image:
+    /// with `false` before it counts snapshots, and with `true` once that is settled.
+    #[cfg(test)]
+    gated_hook: std::sync::Mutex<Option<GatedHook>>,
+    /// Commits that read the versions they replaced.
+    #[cfg(test)]
+    captures: AtomicU64,
+    /// Makes reading the versions a commit replaces fail.
+    #[cfg(test)]
+    fail_capture: AtomicBool,
     /// Makes the next automatic or shutdown checkpoint fail before touching any file.
     #[cfg(test)]
     fail_checkpoint: AtomicBool,
@@ -2078,11 +2095,59 @@ struct PreparedGroup<'a> {
     sequences: Vec<Option<u64>>,
     outcomes: Outcomes,
     wal: crate::wal_file::PreparedWalGroup,
-    stage: crate::file_pager::PreparedStage,
+    stage: PreparedStage,
     end: u64,
     reservation: HistoryReservation<'a>,
-    before: Vec<(PageId, RetainedNode)>,
-    charge: usize,
+    /// The versions this group replaces, read now because another snapshot was already open.
+    /// `None` leaves the decision to publication, which reads them only if one arrives.
+    before: Option<Vec<(PageId, RetainedNode)>>,
+    key_charge: usize,
+}
+
+/// Reads the committed version of every page the stage replaces.
+fn capture_history(
+    read: &ReadState,
+    group: &[WriteRequest],
+    pager: &FilePager,
+    stage: &PreparedStage,
+    end: u64,
+) -> Result<Vec<(PageId, RetainedNode)>, FilePageError> {
+    let _scope = profile::scope(Phase::HistCapture);
+    #[cfg(test)]
+    read.captures.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    if read.fail_capture.load(Ordering::Relaxed) {
+        return Err(FilePageError::Io(std::io::Error::other(
+            "injected capture failure",
+        )));
+    }
+    #[cfg(feature = "staging-profile")]
+    let observers = other_snapshots(read, group);
+    #[cfg(not(feature = "staging-profile"))]
+    let _ = (read, group, end);
+    let mut before = Vec::new();
+    for frame in stage.frames() {
+        let image = pager.before_image(frame.id, |generation, payload| {
+            Ok(RetainedNode::new(generation, payload.into()))
+        })?;
+        if let Some(image) = image {
+            profile::count(Counter::HistoryCaptured, 1);
+            #[cfg(feature = "staging-profile")]
+            {
+                let observable = note_version(frame.id.get(), end, &observers);
+                profile::count(
+                    if observable {
+                        Counter::HistoryObservablePages
+                    } else {
+                        Counter::HistoryUnobservablePages
+                    },
+                    1,
+                );
+            }
+            before.push((frame.id, image));
+        }
+    }
+    Ok(before)
 }
 
 fn commit_group(
@@ -2183,46 +2248,30 @@ fn prepare_commit<'a>(
         sample.history_reservation = lap(clock);
     }
 
-    let mut before = Vec::new();
-    let mut charge = 0usize;
     profile::count(Counter::FramesStaged, page_count as u64);
-    let capture_scope = profile::scope(Phase::HistCapture);
     #[cfg(feature = "staging-profile")]
-    let observers = other_snapshots(read, group);
-    if reservation.retain {
-        for frame in stage.frames() {
-            if let Some((generation, payload)) = tree.shared_before_payload(frame.id)? {
-                charge += PAGE_CHARGE;
-                profile::count(Counter::HistoryCaptured, 1);
-                #[cfg(feature = "staging-profile")]
-                {
-                    let observable = note_version(frame.id.get(), end, &observers);
-                    profile::count(
-                        if observable {
-                            Counter::HistoryObservablePages
-                        } else {
-                            Counter::HistoryUnobservablePages
-                        },
-                        1,
-                    );
-                }
-                before.push((frame.id, RetainedNode::new(generation, payload)));
-            }
-        }
-        // The reservation already validated the full key charge. Keep the
-        // request keys borrowed until publication establishes a need for them.
-        charge += key_charge.ok_or(DatabaseError::HistoryFull)?;
-        #[cfg(feature = "staging-profile")]
-        profile::count(
-            if observers.is_empty() {
-                Counter::HistoryUnobservableCommits
-            } else {
-                Counter::HistoryObservableCommits
-            },
-            1,
-        );
-    }
-    drop(capture_scope);
+    profile::count(
+        if other_snapshots(read, group).is_empty() {
+            Counter::HistoryUnobservableCommits
+        } else {
+            Counter::HistoryObservableCommits
+        },
+        1,
+    );
+    // Most versions are replaced while no other snapshot is open, so nobody can ever read them.
+    // Read them ahead of the flushes only if someone can already see them; otherwise
+    // publication checks again.
+    let before = if reservation.retain && read.pins.has_outside(group.len())? {
+        Some(capture_history(
+            read,
+            group,
+            tree.shared_pager(),
+            &stage,
+            end,
+        )?)
+    } else {
+        None
+    };
     Ok(Prepared::Persist(Box::new(PreparedGroup {
         selected,
         sequences,
@@ -2232,7 +2281,8 @@ fn prepare_commit<'a>(
         end,
         reservation,
         before,
-        charge,
+        // Validated by the reservation, or unused because it retains nothing.
+        key_charge: key_charge.unwrap_or(0),
     })))
 }
 
@@ -2254,8 +2304,8 @@ fn persist_commit(
         stage,
         end,
         mut reservation,
-        before,
-        charge,
+        mut before,
+        key_charge,
     } = prepared;
     let mut io = WalCommitPhaseTimings::default();
     if let Some(sample) = &mut sample {
@@ -2270,6 +2320,15 @@ fn persist_commit(
         let hook = read.publication_hook.lock().unwrap().take();
         #[cfg(test)]
         let fail = hook.is_some_and(|hook| (hook.before)());
+        // A snapshot that arrived during the flushes needs the versions being replaced. Read
+        // them before taking the gate, so that other readers do not wait for it.
+        if before.is_none() && read.pins.has_outside(group.len())? {
+            let started = sample.as_ref().map(|_| Instant::now());
+            before = Some(capture_history(read, group, pager, &stage, end)?);
+            if let (Some(sample), Some(started)) = (&mut sample, started) {
+                sample.history_capture += started.elapsed();
+            }
+        }
         let mut gate_clock = sample.as_ref().map(|_| Instant::now());
         let mut state = {
             let _scope = profile::scope(Phase::PubGate);
@@ -2277,6 +2336,31 @@ fn persist_commit(
         };
         if let Some(sample) = &mut sample {
             sample.publication_gate_wait = lap(&mut gate_clock);
+        }
+        #[cfg(test)]
+        let mut gated = read.gated_hook.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hook) = &mut gated {
+            hook(false);
+        }
+        // Without captured versions, the boundary has to move before any image is written, and
+        // only while no other snapshot exists. One that arrives later starts at the new
+        // boundary and waits for this gate. One that arrived just before it is served by
+        // reading the versions here.
+        let mut advanced = false;
+        if before.is_none() {
+            advanced = {
+                let _scope = profile::scope(Phase::PubPins);
+                read.pins
+                    .publish_if_owned(end, stage.allocated_pages(), group.len())?
+            };
+            if !advanced {
+                before = Some(capture_history(read, group, pager, &stage, end)?);
+            }
+        }
+        #[cfg(test)]
+        if let Some(mut hook) = gated {
+            hook(true);
         }
         // Before any image is written: an unlocked snapshot load overlapping this section
         // sees a different count afterwards, even if the write fails part way.
@@ -2305,7 +2389,7 @@ fn persist_commit(
         // Keep the history write gate until all images and conflict keys are
         // installed. New pins can register, but cannot resolve pages through
         // this gate until publication completes. Group pins never read again.
-        let retain = {
+        let retain = !advanced && {
             let _scope = profile::scope(Phase::PubPins);
             read.pins
                 .publish(end, pager.allocated_pages(), group.len())
@@ -2315,6 +2399,8 @@ fn persist_commit(
         };
         if retain {
             let _history_scope = profile::scope(Phase::PubHistory);
+            let before = before.unwrap_or_default();
+            state.bytes += key_charge + before.len() * PAGE_CHARGE;
             for (id, image) in before {
                 state.prior.insert((id, end), image);
                 state.retired.push_back((end, Retired::Page(id)));
@@ -2329,7 +2415,6 @@ fn persist_commit(
                     }
                 }
             }
-            state.bytes += charge;
         }
         state.pending_bytes = 0;
         state.sequence = end;
@@ -2469,6 +2554,9 @@ impl Drop for HistoryReservation<'_> {
         }
     }
 }
+
+#[cfg(test)]
+type GatedHook = Box<dyn FnMut(bool) + Send>;
 
 #[cfg(test)]
 struct PublicationHook {

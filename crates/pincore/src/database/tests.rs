@@ -2125,6 +2125,200 @@ fn publication_keeps_history_for_snapshots_admitted_during_persistence() {
     assert!(matches!(stale.commit(), Err(DatabaseError::Conflict)));
 }
 
+/// Stops the next publication while it holds the history gate and has written no image:
+/// before it counts snapshots, or after.
+fn stop_in_gate(db: &Database, counted: bool) -> (Receiver<()>, SyncSender<()>) {
+    let (arrived, wait) = sync_channel(1);
+    let (resume, release) = sync_channel(1);
+    *db.shared.read.gated_hook.lock().unwrap() = Some(Box::new(move |settled| {
+        if settled == counted {
+            arrived.send(()).unwrap();
+            release.recv().unwrap();
+        }
+    }));
+    (wait, resume)
+}
+
+/// Replaced versions are read only when a snapshot outside the commit can need them, whenever
+/// that snapshot arrives.
+#[test]
+fn replaced_versions_are_read_only_for_snapshots_that_can_see_them() {
+    use std::time::Duration;
+    const WAIT: Duration = Duration::from_secs(10);
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    let key = |index: usize| format!("k{index:04}").into_bytes();
+    let edit = |byte: u8| {
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..200 {
+            edit.put(&key(index), &[byte; 200]).unwrap();
+        }
+        edit
+    };
+    let captures = || db.shared.read.captures.load(Ordering::Relaxed);
+    let check = |snapshot: &ReadTransaction, byte: u8| {
+        for index in 0..200 {
+            assert_eq!(snapshot.get(&key(index)).unwrap().unwrap(), [byte; 200]);
+        }
+    };
+
+    // Nobody else is there: nothing is read or retained.
+    edit(1).commit().unwrap();
+    edit(2).commit().unwrap();
+    assert_eq!(captures(), 0);
+    assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
+
+    // Open before the commit.
+    let before = db.begin_read().unwrap();
+    edit(3).commit().unwrap();
+    assert_eq!(captures(), 1);
+    check(&before, 2);
+    drop(before);
+
+    // Arrives while the commit is being made durable.
+    let (stopped, resume) = stop_before_publication(&db);
+    let result = submit(&db, edit(4));
+    stopped.recv_timeout(WAIT).unwrap();
+    let during = db.begin_read().unwrap();
+    resume.send(()).unwrap();
+    result.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(captures(), 2);
+    check(&during, 3);
+    drop(during);
+
+    // Arrives after the first count, once the gate is held.
+    let (stopped, resume) = stop_in_gate(&db, false);
+    let result = submit(&db, edit(5));
+    stopped.recv_timeout(WAIT).unwrap();
+    let gated = db.begin_read().unwrap();
+    let stale = db.begin_write().unwrap();
+    resume.send(()).unwrap();
+    result.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(captures(), 3);
+    check(&gated, 4);
+    // The conflict keys were retained with the versions.
+    let mut stale = stale;
+    stale.put(&key(0), b"stale").unwrap();
+    assert!(matches!(stale.commit(), Err(DatabaseError::Conflict)));
+    drop(gated);
+
+    // Arrives after the boundary moved, before any image is written: it starts at the new
+    // boundary, and its reads wait for the images.
+    let (stopped, resume) = stop_in_gate(&db, true);
+    let result = submit(&db, edit(6));
+    stopped.recv_timeout(WAIT).unwrap();
+    let after = db.begin_read().unwrap();
+    std::thread::scope(|scope| {
+        let reading = scope.spawn(|| check(&after, 6));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!reading.is_finished());
+        resume.send(()).unwrap();
+        reading.join().unwrap();
+    });
+    let receipt = result.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(after.commit_sequence(), receipt.commit_sequence.unwrap());
+    assert_eq!(captures(), 3);
+}
+
+/// Failing to read a replaced version rejects the commit before the WAL append. After it, the
+/// commit is durable: it is reported as unknown, and recovery restores it.
+#[test]
+fn capture_failures_reject_before_the_append_and_are_unknown_after_it() {
+    use std::time::Duration;
+    const WAIT: Duration = Duration::from_secs(10);
+    let config = TransactionConfig::default();
+    for gated in [false, true] {
+        let (main, wal, start) = files();
+        let db = Database::create(&main.path, &wal.path, 256, start, config).unwrap();
+        put(&db, b"x", b"one");
+        db.shared.read.fail_capture.store(true, Ordering::Relaxed);
+
+        let reader = db.begin_read().unwrap();
+        let mut edit = db.begin_write().unwrap();
+        edit.put(b"x", b"rejected").unwrap();
+        assert!(matches!(edit.commit(), Err(DatabaseError::Storage(_))));
+        assert_eq!(reader.get(b"x").unwrap().unwrap(), b"one");
+        drop(reader);
+        assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
+
+        // Without another snapshot nothing is read, so the handle still commits.
+        put(&db, b"x", b"two");
+        let (stopped, resume) = if gated {
+            stop_in_gate(&db, false)
+        } else {
+            stop_before_publication(&db)
+        };
+        let mut edit = db.begin_write().unwrap();
+        edit.put(b"x", b"three").unwrap();
+        let result = submit(&db, edit);
+        stopped.recv_timeout(WAIT).unwrap();
+        let late = db.begin_read().unwrap();
+        resume.send(()).unwrap();
+        assert!(matches!(
+            result.recv_timeout(WAIT).unwrap(),
+            Err(DatabaseError::OutcomeUnknown(Some(_)))
+        ));
+        assert!(matches!(db.begin_read(), Err(DatabaseError::Closed)));
+        assert!(late.get(b"x").is_err());
+        drop(late);
+        db.shutdown().unwrap();
+        let reopened = Database::open(&main.path, &wal.path, 256, start, config).unwrap();
+        let now = reopened.begin_read().unwrap();
+        assert_eq!(now.get(b"x").unwrap().unwrap(), b"three");
+    }
+}
+
+/// Snapshots that come and go at any point of a commit see one whole commit, repeatedly.
+#[test]
+fn intermittent_snapshots_see_whole_commits_while_capture_comes_and_goes() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    let key = |index: usize| format!("k{index:04}").into_bytes();
+    let put = |value: u32| {
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..60 {
+            edit.put(&key(index), &value.to_le_bytes().repeat(40))
+                .unwrap();
+        }
+        edit.commit().unwrap();
+    };
+    put(0);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for reader in 0..3u64 {
+            let (db, done, key) = (&db, &done, &key);
+            scope.spawn(move || {
+                let (mut turn, mut newest) = (reader, 0);
+                while !done.load(Ordering::Acquire) {
+                    let snapshot = db.begin_read().unwrap();
+                    let seen = snapshot.get(&key(0)).unwrap().unwrap();
+                    let value = u32::from_le_bytes(seen[..4].try_into().unwrap());
+                    assert!(value >= newest, "a later snapshot went back in time");
+                    newest = value;
+                    for _ in 0..2 {
+                        for index in (0..60).step_by(7) {
+                            assert_eq!(snapshot.get(&key(index)).unwrap().unwrap(), seen);
+                        }
+                    }
+                    drop(snapshot);
+                    turn = turn.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    std::thread::sleep(std::time::Duration::from_micros((turn >> 40) % 3000));
+                }
+            });
+        }
+        for value in 1..=150 {
+            put(value);
+        }
+        done.store(true, Ordering::Release);
+    });
+    let captures = db.shared.read.captures.load(Ordering::Relaxed);
+    assert!(captures <= 151);
+    db.reclaim_versions(usize::MAX).unwrap();
+    assert_eq!(db.stats().unwrap().accounted_history_bytes, 0);
+}
+
 /// Replaced versions are kept undecoded until a snapshot reads them, then share one node.
 #[test]
 fn retained_versions_decode_on_first_historical_read() {
