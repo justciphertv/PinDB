@@ -486,6 +486,110 @@ pub(crate) fn visit_primary<'k>(
     Ok(primary)
 }
 
+/// Most components of an entry [`IntegerEntries`] decodes.
+pub(crate) const MAX_INTEGER_PARTS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct IntegerPart {
+    kind: DataType,
+    /// Carries the NULL / non-NULL tag.
+    tagged: bool,
+}
+
+/// Decodes format-2 entries made only of integers, with everything the descriptor decides
+/// resolved once per scan. It accepts a subset of what [`visit_primary`] and
+/// [`Components::primary`] accept, with equal values; any other entry, valid or damaged, is
+/// left to them.
+pub(crate) struct IntegerEntries {
+    namespace: Vec<u8>,
+    parts: [IntegerPart; MAX_INTEGER_PARTS],
+    columns: usize,
+    len: usize,
+    unique: bool,
+}
+
+impl IntegerEntries {
+    /// `None` when the entries need the general decoder.
+    pub(crate) fn new(index: &Index, table: &TableDefinition) -> Option<Self> {
+        let columns = index.columns().len();
+        let len = columns + table.primary_key().len();
+        if table.key_format() != KeyFormat::V2 || len > MAX_INTEGER_PARTS {
+            return None;
+        }
+        let mut parts = [IntegerPart {
+            kind: DataType::Int64,
+            tagged: false,
+        }; MAX_INTEGER_PARTS];
+        let positions = index.columns().iter().chain(table.primary_key());
+        for (ordinal, (part, &position)) in parts.iter_mut().zip(positions).enumerate() {
+            let column = &table.columns()[position];
+            let kind = column.data_type();
+            if !matches!(
+                kind,
+                DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt64
+            ) {
+                return None;
+            }
+            *part = IntegerPart {
+                kind,
+                tagged: ordinal < columns && column.is_nullable(),
+            };
+        }
+        Some(Self {
+            namespace: prefix(KeyFormat::V2, index.id),
+            parts,
+            columns,
+            len,
+            unique: index.is_unique(),
+        })
+    }
+
+    /// Fills `values` with the index columns, then the primary key. `None`, with `values` in
+    /// any state, sends the entry to the general decoder.
+    #[inline]
+    pub(crate) fn decode<'v>(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        values: &'v mut [ValueRef<'static>; MAX_INTEGER_PARTS],
+    ) -> Option<&'v [ValueRef<'static>]> {
+        let mut rest = key.strip_prefix(self.namespace.as_slice())?;
+        for (ordinal, (slot, part)) in values
+            .iter_mut()
+            .zip(&self.parts)
+            .take(self.len)
+            .enumerate()
+        {
+            if ordinal == self.columns && self.unique {
+                // A unique entry without NULLs stores its primary key as the value.
+                if !rest.is_empty() {
+                    return None;
+                }
+                rest = value;
+            }
+            if part.tagged {
+                // A NULL changes where a unique entry keeps its primary key.
+                rest = rest.strip_prefix(&[PRESENT])?;
+            }
+            if part.kind == DataType::UInt64 {
+                let (value, after) = key::take_uvar(rest).ok()?;
+                *slot = ValueRef::UInt64(value);
+                rest = after;
+                continue;
+            }
+            let (value, after) = key::take_svar(rest).ok()?;
+            *slot = match part.kind {
+                DataType::Int16 => ValueRef::Int16(value.try_into().ok()?),
+                DataType::Int32 => ValueRef::Int32(value.try_into().ok()?),
+                _ => ValueRef::Int64(value),
+            };
+            rest = after;
+        }
+        // Bytes left over are for the general decoder to judge.
+        (rest.is_empty() && (self.unique || value.is_empty())).then(|| &values[..self.len])
+    }
+}
+
 /// Encoded bounds selecting the entries whose leading components equal `equal`, further
 /// restricted on the next column by `lower` and `upper`.
 ///

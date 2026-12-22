@@ -102,6 +102,7 @@ fn svar_tag(value: i64) -> u8 {
 
 /// Decode a length-checked big-endian body. Fixed-width loads avoid a
 /// variable-size copy for short namespace IDs and integer index components.
+#[inline]
 fn varint_bits(body: &[u8], pad: u8) -> u64 {
     let bytes = match body {
         [] => [pad; 8],
@@ -119,6 +120,7 @@ fn varint_bits(body: &[u8], pad: u8) -> u64 {
 }
 
 /// Decodes a canonical `put_uvar` encoding, returning the value and the bytes after it.
+#[inline]
 pub(crate) fn take_uvar(bytes: &[u8]) -> Result<(u64, &[u8])> {
     let (&n, rest) = bytes
         .split_first()
@@ -137,6 +139,7 @@ pub(crate) fn take_uvar(bytes: &[u8]) -> Result<(u64, &[u8])> {
 }
 
 /// Decodes a canonical `put_svar` encoding.
+#[inline]
 pub(crate) fn take_svar(bytes: &[u8]) -> Result<(i64, &[u8])> {
     let (&tag, rest) = bytes
         .split_first()

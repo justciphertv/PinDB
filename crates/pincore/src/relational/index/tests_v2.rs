@@ -498,3 +498,111 @@ fn varints_leave_following_components_intact_at_every_width() {
         }
     }
 }
+
+/// What `IndexCursor::next_covered_values` reads through the general decoder.
+fn general<'k>(
+    index: &Index,
+    table: &TableDefinition,
+    key: &'k [u8],
+    value: &'k [u8],
+) -> Result<Vec<Component<'k>>> {
+    let mut parts = Vec::new();
+    let primary = visit_primary(index, table, key, value, |part| parts.push(part))?;
+    for part in Components::primary(table, primary) {
+        parts.push(part?);
+    }
+    Ok(parts)
+}
+
+#[test]
+fn integer_entries_decode_as_the_general_decoder_does() {
+    let mut rng = Rng(0x1e7);
+    let table = table();
+    // Integer columns that format 2 stores as varints, nullable and NOT NULL.
+    let integers = [2, 3, 4, 8, 10, 11, 12, 16];
+    let (mut direct, mut refused) = (0, 0);
+    for round in 0..400 {
+        let width = 1 + rng.below(3) as usize;
+        let start = rng.below(8) as usize;
+        let columns: Vec<usize> = (0..width).map(|n| integers[(start + n * 3) % 8]).collect();
+        let index = index(columns.clone(), round % 2 == 0);
+        let decoder = IntegerEntries::new(&index, &table).expect("integer index");
+        let rows: Vec<_> = (0..8)
+            .map(|_| {
+                let id = int_probe(&mut rng, i64::MIN, i64::MAX);
+                row(&mut rng, &table, id)
+            })
+            .collect();
+        for (row, (key, value)) in rows.iter().zip(entries(&index, &table, &rows)) {
+            let mut slots = [ValueRef::Null; MAX_INTEGER_PARTS];
+            let null = columns.iter().any(|&column| row[column] == Value::Null);
+            let decoded = decoder.decode(&key, &value, &mut slots);
+            assert_eq!(
+                decoded.is_none(),
+                null,
+                "only NULLs need the general decoder"
+            );
+            if let Some(values) = decoded {
+                let expected = columns
+                    .iter()
+                    .chain([&0])
+                    .map(|&column| row[column].as_ref());
+                assert!(values.iter().copied().eq(expected));
+            }
+            if value.is_empty() {
+                // Both decoders refuse a value on an entry that keeps its key in the key.
+                let mut slots = [ValueRef::Null; MAX_INTEGER_PARTS];
+                assert!(decoder.decode(&key, &[0x80], &mut slots).is_none());
+                assert!(general(&index, &table, &key, &[0x80]).is_err());
+            }
+            // Damaged entries: whatever is accepted, the general decoder reads the same.
+            for _ in 0..40 {
+                let (mut key, mut value) = (key.clone(), value.clone());
+                let target = if value.is_empty() || rng.below(3) != 0 {
+                    &mut key
+                } else {
+                    &mut value
+                };
+                let at = rng.below(target.len() as u64) as usize;
+                match rng.below(4) {
+                    0 => target[at] ^= 1 << rng.below(8),
+                    1 => target.truncate(at),
+                    2 => target.push(rng.next() as u8),
+                    _ => target.insert(at, rng.next() as u8),
+                }
+                let mut slots = [ValueRef::Null; MAX_INTEGER_PARTS];
+                let Some(values) = decoder.decode(&key, &value, &mut slots) else {
+                    refused += 1;
+                    continue;
+                };
+                direct += 1;
+                let parts = general(&index, &table, &key, &value)
+                    .expect("the general decoder accepts the entry");
+                assert!(
+                    parts
+                        .into_iter()
+                        .eq(values.iter().map(|&value| Component::Value(value))),
+                    "{key:02x?} {value:02x?}"
+                );
+            }
+        }
+    }
+    assert!(direct > 1000 && refused > 1000, "{direct} {refused}");
+}
+
+#[test]
+fn integer_entries_leave_other_shapes_to_the_general_decoder() {
+    let v2 = table();
+    // INT8, BOOLEAN, TEXT and BLOB, alone and after an integer.
+    for column in [1, 5, 6, 7, 9, 13, 14, 15] {
+        assert!(IntegerEntries::new(&index(vec![column], false), &v2).is_none());
+        assert!(IntegerEntries::new(&index(vec![16, column], true), &v2).is_none());
+    }
+    let v1 = table().with_key_format(KeyFormat::V1);
+    assert!(IntegerEntries::new(&index(vec![16], false), &v1).is_none());
+    // The widest entry that fits, and one component more.
+    let fits = vec![2, 3, 4, 8, 10, 11, 12];
+    assert!(IntegerEntries::new(&index(fits.clone(), false), &v2).is_some());
+    let wide = [fits, vec![16]].concat();
+    assert!(IntegerEntries::new(&index(wide, false), &v2).is_none());
+}

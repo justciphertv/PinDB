@@ -38,6 +38,9 @@ Review of page encoding, joined writes, positioned I/O and the publication gate 
 disk or hardware error, and 48 repeats of the same workload on the same drive, in four concurrent lanes, were clean.
 None of that rules out an engine defect.
 
+Including those 48, 136 repeats of the load completed without a failure (128 on the NVMe drive, 8 on the hard disk),
+using a build that saves a bad page. The cause is still unknown and the issue stays open.
+
 ## Cache placement
 
 Direct mapping, the opt-in four-way pool and SQLite in rotated order, old decoder. Six rounds at 100,000 rows, four at

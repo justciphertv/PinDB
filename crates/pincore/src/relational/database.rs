@@ -651,6 +651,7 @@ impl ReadTable<'_> {
             index,
             transaction: self.transaction,
             row_key,
+            integers: index::IntegerEntries::new(index, definition),
         }))
     }
 
@@ -722,6 +723,7 @@ pub struct IndexCursor<'a> {
     index: &'a Index,
     transaction: &'a ReadTransaction,
     row_key: Vec<u8>,
+    integers: Option<index::IntegerEntries>,
 }
 
 impl IndexCursor<'_> {
@@ -756,6 +758,12 @@ impl IndexCursor<'_> {
         let Some((key, value)) = self.cursor.next_entry()? else {
             return Ok(None);
         };
+        if let Some(integers) = &self.integers {
+            let mut values = [ValueRef::Null; index::MAX_INTEGER_PARTS];
+            if let Some(values) = integers.decode(key, value, &mut values) {
+                return covered(state, values).map(Some);
+            }
+        }
         let definition = self.table.layout.definition();
         let width = self.index.columns().len() + definition.primary_key().len();
         let mut inline = [ValueRef::Null; 8];
