@@ -28,10 +28,11 @@
 //! only). Every read checks every returned row inside the timed loop.
 //!
 //! Usage: `idxbench [--rows N] [--trials T] [--ops N] [--update-ops N] [--insert-batches N]
-//! [--cache-mib N] [--wal 1|2] [--key-format 1|2] [--row-format 1|3]` (buffer pool size, default 16; WAL record revision, default 1).
+//! [--cache-mib N] [--cache-ways 1|4] [--wal 1|2] [--key-format 1|2] [--row-format 1|3]` (buffer pool size, default 16; WAL record revision, default 1).
 //! Output as in `sqlbench`: a `#` header (including the `EXPLAIN` of each read), then
 //! `workload,path,rows,ops,ns_per_op,p50_ns,p99_ns` medians on stdout and per-trial rows on
-//! stderr. The work directory comes from `PINBENCH_WORK_DIR`.
+//! stderr, along with `pool,` rows: buffer-pool hits, misses, internal and leaf loads of each
+//! read trial. The work directory comes from `PINBENCH_WORK_DIR`.
 
 use std::{
     env, error::Error, fs, ops::ControlFlow, path::PathBuf, process::Command, time::Instant,
@@ -39,7 +40,7 @@ use std::{
 };
 
 use pincore::{
-    btree::BufferPoolConfig,
+    btree::{BufferPoolConfig, BufferPoolPolicy},
     database::TransactionConfig,
     relational::{KeyFormat, RelationalDatabase, RowFormat, Value, ValueRef},
     wal::WalIdentity,
@@ -116,6 +117,7 @@ struct Config {
     update_ops: usize,
     insert_batches: usize,
     cache_mib: usize,
+    cache_policy: BufferPoolPolicy,
     wal: u64,
     key_format: u64,
     row_format: u64,
@@ -129,6 +131,7 @@ fn parse_args() -> BenchResult<Config> {
         update_ops: 200,
         insert_batches: 5,
         cache_mib: DEFAULT_CACHE_MIB,
+        cache_policy: BufferPoolPolicy::default(),
         wal: 1,
         key_format: 1,
         row_format: 1,
@@ -146,6 +149,13 @@ fn parse_args() -> BenchResult<Config> {
             "--update-ops" => config.update_ops = value.try_into()?,
             "--insert-batches" => config.insert_batches = value.try_into()?,
             "--cache-mib" => config.cache_mib = value.try_into()?,
+            "--cache-ways" => {
+                config.cache_policy = match value {
+                    1 => BufferPoolPolicy::Direct,
+                    4 => BufferPoolPolicy::Associative,
+                    _ => return Err("--cache-ways must be 1 or 4".into()),
+                }
+            }
             "--wal" if matches!(value, 1 | 2) => config.wal = value,
             "--key-format" if matches!(value, 1 | 2) => config.key_format = value,
             "--row-format" if matches!(value, 1 | 3) => config.row_format = value,
@@ -381,6 +391,7 @@ fn database(
     dir: &PathBuf,
     rows: u64,
     cache_mib: usize,
+    policy: BufferPoolPolicy,
     wal: u64,
     key_format: u64,
     row_format: u64,
@@ -399,7 +410,7 @@ fn database(
     let config = TransactionConfig {
         buffer_pool: BufferPoolConfig {
             memory_budget_bytes: cache_mib << 20,
-            ..BufferPoolConfig::default()
+            policy,
         },
         wal_format: if wal == 2 {
             WalFormat::V2_DEFAULT
@@ -511,6 +522,7 @@ fn run_reads(
                     (params, expect)
                 })
                 .collect();
+            let before = db.stats()?.buffer_pool;
             let mut lat = time_ops(read.ops, |i| {
                 let (params, expect) = &ops[i];
                 let QueryResult::Select { rows, .. } = s.execute_prepared(&mut stmt, params)?
@@ -530,6 +542,15 @@ fn run_reads(
                 read.ops,
                 trial,
                 summarize(&mut lat),
+            );
+            let after = db.stats()?.buffer_pool;
+            eprintln!(
+                "pool,{},{trial},{},{},{},{}",
+                read.name,
+                after.reads.hits - before.reads.hits,
+                after.reads.misses - before.reads.misses,
+                after.internal_loads - before.internal_loads,
+                after.leaf_loads - before.leaf_loads,
             );
 
             let mut lat = time_ops(read.ops, |i| {
@@ -717,6 +738,7 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
         &scratch.join("db"),
         config.rows,
         config.cache_mib,
+        config.cache_policy,
         config.wal,
         config.key_format,
         config.row_format,
@@ -729,13 +751,14 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
     println!("# key_format={}", config.key_format);
     println!("# row_format={}", config.row_format);
     println!(
-        "# rows={} trials={} ops={} update_ops={} insert_batches={}x{INSERT_BATCH} cache_mib={}",
+        "# rows={} trials={} ops={} update_ops={} insert_batches={}x{INSERT_BATCH} cache_mib={} cache_policy={:?}",
         config.rows,
         config.trials,
         config.ops,
         config.update_ops,
         config.insert_batches,
-        config.cache_mib
+        config.cache_mib,
+        config.cache_policy
     );
     println!("# load_s={:.1}", started.elapsed().as_secs_f64());
     let tree = fs::metadata(scratch.join("db").join("tree"))?.len();
