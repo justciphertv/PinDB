@@ -3,7 +3,7 @@
 # Copyright 2026 Hive Foundry LLC
 """Release-gate scoreboard from a benchmarks/gate/run.sh output directory.
 
-Usage: summary.py <run directory>   (writes Markdown to stdout)
+Usage: summary.py <run directory> [output.md]   (Markdown, to stdout without a second argument)
 
 Every metric is reported as PinDB's advantage: how many times faster, higher or smaller PinDB is
 than SQLite in the same round (SQLite time / PinDB time, PinDB rate / SQLite rate, SQLite bytes /
@@ -35,7 +35,8 @@ TARGET_SQLITE = "3.55.0"
 
 def read_env(run):
     env = {}
-    with open(os.path.join(run, "env.txt"), encoding="utf-8") as f:
+    # utf-8-sig: run.ps1 may write the file with a byte-order mark.
+    with open(os.path.join(run, "env.txt"), encoding="utf-8-sig") as f:
         for line in f:
             key, _, value = line.rstrip("\n").partition("=")
             env[key] = value
@@ -45,9 +46,9 @@ def read_env(run):
 def read_csv(path):
     """Data rows as dicts (skipping `#` lines) and the `#` header lines."""
     rows, notes, header = [], [], None
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         for line in f:
-            line = line.rstrip("\n")
+            line = line.rstrip("\r\n")
             if not line:
                 continue
             if line.startswith("#"):
@@ -245,11 +246,24 @@ def collect(run):
         values = [float(row["peak_rss_kib"]) for row in data[0] if row.get("peak_rss_kib")]
         return max(values) if values else None
 
-    m = metric(
-        "Memory consumption", "peak RSS over the concurrency cells, 16 MiB cache",
-        "Lower", "20–30% lower", "KiB", True,
-    )
-    paired(m, p_conc, s_conc, peak, peak)
+    def process_peak(data):
+        return note(data[1], r"process_peak_rss_kib=(\d+)")
+
+    # Linux: the highest per-cell VmHWM. Windows (run.ps1): the whole process's peak working
+    # set, fixture load included, sampled by the runner for both engines alike.
+    cells = all(peak(d) is not None for d in list(p_conc.values()) + list(s_conc.values()))
+    if cells or not p_conc:
+        m = metric(
+            "Memory consumption", "peak RSS over the concurrency cells, 16 MiB cache",
+            "Lower", "20–30% lower", "KiB", True,
+        )
+        paired(m, p_conc, s_conc, peak, peak)
+    else:
+        m = metric(
+            "Memory consumption", "process peak working set, concbench, 16 MiB cache",
+            "Lower", "20–30% lower", "KiB", True,
+        )
+        paired(m, p_conc, s_conc, process_peak, process_peak)
     return metrics
 
 
@@ -288,6 +302,8 @@ def qualification(env, version):
 
 def main():
     run = sys.argv[1] if len(sys.argv) > 1 else "."
+    if len(sys.argv) > 2:
+        sys.stdout = open(sys.argv[2], "w", encoding="utf-8", newline="\n")
     env = read_env(run)
     version = sqlite_version(run)
     reasons = qualification(env, version)

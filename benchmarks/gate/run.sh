@@ -3,8 +3,7 @@
 # Copyright 2026 Hive Foundry LLC
 #
 # Release-gate run (docs/COMPETITIVE_PERFORMANCE_REQUIREMENTS.md): every matched PinDB/SQLite pair
-# in alternating order, then one scoreboard. Linux only for now (the concurrency harness uses
-# pthreads and /proc); the Windows twin is open work.
+# in alternating order, then one scoreboard. Linux; benchmarks/gate/run.ps1 is the Windows twin.
 #
 # Usage: benchmarks/gate/run.sh <empty output directory> [rounds]   (default 4 rounds)
 #
@@ -12,7 +11,8 @@
 #   SQLITE_AMALGAMATION  directory with sqlite3.c and sqlite3.h. The gate's target is SQLite
 #                        3.55.0. Without it the system libsqlite3 is used and every row is
 #                        reported Provisional.
-#   PINBENCH_WORK_DIR    scratch directory on the measured device (default <out>/scratch).
+#   PINBENCH_WORK_DIR    existing directory on the measured device (default <out>/scratch). The
+#                        run works in a new subdirectory of it and removes only that.
 #   GATE_ROWS            idxbench fixture sizes (default "100000 1000000").
 #   GATE_THREADS         concbench thread counts (default 1,4,8,16).
 #   GATE_PINDB_FORMATS   PinDB format flags (default "--key-format 2 --row-format 3 --wal 2").
@@ -28,8 +28,11 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 if [ -n "$(ls -A "$out")" ]; then echo "error: $out is not empty" >&2; exit 1; fi
-export PINBENCH_WORK_DIR=${PINBENCH_WORK_DIR:-$out/scratch}
-mkdir -p "$PINBENCH_WORK_DIR" "$out/bin"
+work_root=${PINBENCH_WORK_DIR:-$out/scratch}
+mkdir -p "$work_root" "$out/bin"
+work_root=$(cd "$work_root" && pwd)
+export PINBENCH_WORK_DIR="$work_root/gate-$(date +%Y%m%d-%H%M%S)-$$"
+mkdir "$PINBENCH_WORK_DIR"
 
 rows_list=${GATE_ROWS:-100000 1000000}
 threads=${GATE_THREADS:-1,4,8,16}
@@ -119,6 +122,7 @@ for round in $(seq 1 "$rounds"); do
   done
   echo "round $round done after $((SECONDS - started)) s"
 done
-rm -rf "$PINBENCH_WORK_DIR"
+# Only the subdirectory this run made, never the directory it was given.
+case "$PINBENCH_WORK_DIR" in "$work_root"/gate-*) rm -rf -- "$PINBENCH_WORK_DIR" ;; esac
 python3 "$repo/benchmarks/gate/summary.py" "$out" > "$out/scoreboard.md"
 echo "wrote $out/scoreboard.md"

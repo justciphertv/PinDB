@@ -19,24 +19,44 @@
 // Linux, with SQLite development headers:
 //   gcc -O2 -std=c17 -Wall -Wextra -Werror benchmarks/sqlite-concbench.c -lsqlite3 -lpthread
 //       -o sqlite-concbench
-// Or against an amalgamation: add -DPINBENCH_SQLITE_AMALGAMATION -I<dir> <dir>/sqlite3.c -ldl.
+// Windows (MinGW-w64), against an amalgamation, as benchmarks/gate/run.ps1 builds it:
+//   gcc -O2 -std=c17 -Wall -Wextra -Werror -DPINBENCH_SQLITE_AMALGAMATION -I<dir>
+//       benchmarks/sqlite-concbench.c <dir>/sqlite3.c -o sqlite-concbench.exe
+// Without -DPINBENCH_SQLITE_AMALGAMATION, Windows builds use the SDK's winsqlite3 (link
+// winsqlite3.lib), whose version is the operating system's.
 // Run: PINBENCH_WORK_DIR=<dir> sqlite-concbench [--rows N] [--threads 1,4,8,16] [--read-ops N]
 //      [--update-ops N] [--cache-mib N] [--cache-split 0|1] [--checkpoint-frames N]
 //      [--startup-trials N]
-// POSIX only: it uses pthreads, clock_gettime and /proc for the peak RSS.
+// The per-cell peak RSS comes from /proc on Linux and is left empty on Windows, where
+// benchmarks/gate/run.ps1 records each process's peak working set instead.
 
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602 /* Windows 8: synchronization barriers */
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define PATH_SEP "\\"
+#else
 #define _POSIX_C_SOURCE 200809L
-#include <inttypes.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#define PATH_SEP "/"
+#endif
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 
+#if defined(PINBENCH_SQLITE_AMALGAMATION) || !defined(_WIN32)
 #include "sqlite3.h"
+#else
+#include <winsqlite/winsqlite3.h>
+#endif
 
 enum { LOAD_BATCH = 800, MAX_THREADS = 256, MAX_COUNTS = 16 };
 
@@ -78,10 +98,53 @@ static sqlite3_stmt *prepare(sqlite3 *db, const char *sql) {
 }
 
 static uint64_t now_ns(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER frequency;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return (uint64_t)((double)counter.QuadPart * 1e9 / (double)frequency.QuadPart);
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+#endif
 }
+
+/* Threads and a start barrier, on both platforms. */
+#ifdef _WIN32
+typedef HANDLE Thread;
+typedef SYNCHRONIZATION_BARRIER Barrier;
+static void barrier_init(Barrier *b, unsigned count) {
+    if (!InitializeSynchronizationBarrier(b, (LONG)count, -1)) die("barrier", NULL);
+}
+static void barrier_wait(Barrier *b) { (void)EnterSynchronizationBarrier(b, 0); }
+static void barrier_destroy(Barrier *b) { (void)DeleteSynchronizationBarrier(b); }
+static DWORD WINAPI thread_entry(LPVOID arg);
+static void thread_start(Thread *t, void *arg) {
+    *t = CreateThread(NULL, 0, thread_entry, arg, 0, NULL);
+    if (!*t) die("thread", NULL);
+}
+static void thread_join(Thread t) {
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+static unsigned long process_id(void) { return (unsigned long)GetCurrentProcessId(); }
+#else
+typedef pthread_t Thread;
+typedef pthread_barrier_t Barrier;
+static void barrier_init(Barrier *b, unsigned count) {
+    if (pthread_barrier_init(b, NULL, count) != 0) die("barrier", NULL);
+}
+static void barrier_wait(Barrier *b) { (void)pthread_barrier_wait(b); }
+static void barrier_destroy(Barrier *b) { (void)pthread_barrier_destroy(b); }
+static void *thread_entry(void *arg);
+static void thread_start(Thread *t, void *arg) {
+    if (pthread_create(t, NULL, thread_entry, arg) != 0) die("thread", NULL);
+}
+static void thread_join(Thread t) { pthread_join(t, NULL); }
+static unsigned long process_id(void) { return (unsigned long)getpid(); }
+#endif
 
 // The idxbench PRNG (xorshift64*), seeded with `seed | 1`.
 static uint64_t below(uint64_t *state, uint64_t bound) {
@@ -152,11 +215,13 @@ static void load(void) {
 }
 
 static void reset_peak_rss(void) {
+#ifndef _WIN32
     FILE *f = fopen("/proc/self/clear_refs", "w");
     if (f) {
         fputs("5", f);
         fclose(f);
     }
+#endif
 }
 
 static void peak_rss_kib(char *out, size_t size) {
@@ -183,24 +248,19 @@ typedef struct {
     uint64_t conflicts, finished_ns;
 } Worker;
 
-static pthread_barrier_t barrier;
-static pthread_mutex_t score_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t next_score;
+static Barrier barrier;
+static atomic_uint_fast64_t next_score;
 
-static void *run_worker(void *arg) {
+static void run_worker(void *arg) {
     Worker *w = arg;
     sqlite3 *db = connect(w->cache_kib);
     sqlite3_stmt *stmt = prepare(db, w->reader ? "SELECT id, score FROM items WHERE id = ?1"
                                                : "UPDATE items SET score = ?2 WHERE id = ?1");
-    pthread_barrier_wait(&barrier);
+    barrier_wait(&barrier);
     for (unsigned i = 0; i < w->count; i++) {
         const uint64_t id = w->ids[i];
         uint64_t score = 0;
-        if (!w->reader) {
-            pthread_mutex_lock(&score_lock);
-            score = next_score++;
-            pthread_mutex_unlock(&score_lock);
-        }
+        if (!w->reader) score = (uint64_t)atomic_fetch_add(&next_score, 1);
         const uint64_t started = now_ns();
         sqlite3_bind_int64(stmt, 1, (int64_t)id);
         if (w->reader) {
@@ -227,8 +287,19 @@ static void *run_worker(void *arg) {
     w->finished_ns = now_ns();
     sqlite3_finalize(stmt);
     check(db, sqlite3_close(db), SQLITE_OK, "close worker");
+}
+
+#ifdef _WIN32
+static DWORD WINAPI thread_entry(LPVOID arg) {
+    run_worker(arg);
+    return 0;
+}
+#else
+static void *thread_entry(void *arg) {
+    run_worker(arg);
     return NULL;
 }
+#endif
 
 static int compare_u64(const void *a, const void *b) {
     const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
@@ -267,7 +338,7 @@ static void cell(unsigned readers, unsigned writers, uint64_t seed, const char *
                  unsigned threads) {
     const unsigned total = readers + writers;
     Worker workers[MAX_THREADS];
-    pthread_t handles[MAX_THREADS];
+    Thread handles[MAX_THREADS];
     const unsigned cache_kib = config.cache_mib * 1024u / (config.cache_split ? total : 1u);
     for (unsigned t = 0; t < total; t++) {
         Worker *w = &workers[t];
@@ -280,13 +351,12 @@ static void cell(unsigned readers, unsigned writers, uint64_t seed, const char *
         w->conflicts = 0;
     }
     reset_peak_rss();
-    if (pthread_barrier_init(&barrier, NULL, total + 1) != 0) die("barrier", NULL);
-    for (unsigned t = 0; t < total; t++)
-        if (pthread_create(&handles[t], NULL, run_worker, &workers[t]) != 0) die("thread", NULL);
-    pthread_barrier_wait(&barrier);
+    barrier_init(&barrier, total + 1);
+    for (unsigned t = 0; t < total; t++) thread_start(&handles[t], &workers[t]);
+    barrier_wait(&barrier);
     const uint64_t started = now_ns();
-    for (unsigned t = 0; t < total; t++) pthread_join(handles[t], NULL);
-    pthread_barrier_destroy(&barrier);
+    for (unsigned t = 0; t < total; t++) thread_join(handles[t]);
+    barrier_destroy(&barrier);
     char rss[32];
     peak_rss_kib(rss, sizeof rss);
     if (readers && writers) {
@@ -364,8 +434,8 @@ int main(int argc, char **argv) {
         die("--read-ops, --update-ops and --startup-trials (at most 64) must be positive", NULL);
     const char *work = getenv("PINBENCH_WORK_DIR");
     if (!work) die("set PINBENCH_WORK_DIR", NULL);
-    (void)snprintf(path, sizeof path, "%s/concbench-sqlite-%ld-%" PRIu64 ".db", work, (long)getpid(),
-                   now_ns());
+    (void)snprintf(path, sizeof path, "%s" PATH_SEP "concbench-sqlite-%lu-%" PRIu64 ".db", work,
+                   process_id(), now_ns());
     if (!sqlite3_threadsafe()) die("SQLite was built without thread support", NULL);
 
     printf("# concbench engine=sqlite version=%s rows=%" PRIu64 " threads=", sqlite3_libversion(),
@@ -378,7 +448,7 @@ int main(int argc, char **argv) {
     printf("mode,threads,ops,per_s,p50_ns,p99_ns,peak_rss_kib,conflicts\n");
     load();
     startup();
-    next_score = config.rows;
+    atomic_store(&next_score, config.rows);
     for (unsigned index = 0; index < config.thread_count; index++) {
         const unsigned n = config.threads[index];
         const uint64_t seed = 0xC00000u + (uint64_t)index * 7;
@@ -391,7 +461,7 @@ int main(int argc, char **argv) {
     const char *suffixes[] = {"", "-wal", "-shm"};
     for (int k = 0; k < 3; k++) {
         (void)snprintf(extra, sizeof extra, "%s%s", path, suffixes[k]);
-        (void)unlink(extra);
+        (void)remove(extra);
     }
     return 0;
 }

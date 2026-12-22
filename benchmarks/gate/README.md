@@ -10,11 +10,25 @@ PINBENCH_WORK_DIR=/path/on/the/measured/device \
   benchmarks/gate/run.sh /path/to/empty/output 4
 ```
 
-`run.sh` builds the PinDB harnesses (latency profile) and their SQLite twins, records the
-machine in `env.txt`, and runs every pair in alternating order for the given number of rounds:
-PinDB first in odd rounds, SQLite first in even ones. Every step stops the run on failure. It
-then calls `summary.py`, which writes `scoreboard.md`. Linux only for now. The concurrency
-harness uses pthreads and `/proc`, and a PowerShell twin is open work.
+On Windows, with the pinned Rust toolchain, MinGW-w64 `gcc` and Python 3 on `PATH`:
+
+```powershell
+$env:SQLITE_AMALGAMATION = 'D:\sqlite-amalgamation-3550000'
+$env:PINBENCH_WORK_DIR   = 'C:\pindb-gate-scratch'   # on the measured device
+pwsh -NoProfile -File benchmarks/gate/run.ps1 -Out D:\pindb-build\gate-run -Rounds 4
+```
+
+Both runners build the PinDB harnesses (latency profile) and their SQLite twins, record the
+machine in `env.txt`, and run every pair in alternating order for the given number of rounds:
+PinDB first in odd rounds, SQLite first in even ones. Every step stops the run on failure. They
+then call `summary.py`, which writes `scoreboard.md`.
+
+`run.ps1` also saves `bench-env.ps1`'s `env.csv`, and refuses to start when the work volume has
+less than `-MinFreeGiB` free (default 4). It needs the amalgamation, because the SDK's
+`winsqlite3` is whatever version the operating system ships. It honors `CARGO_TARGET_DIR`.
+Windows has no per-cell memory high-water mark, so `run.ps1` samples each `concbench`
+process's peak working set every 50 ms, for both engines alike. The scoreboard's memory row then
+compares whole processes, fixture load included, and says so.
 
 Settings: `GATE_ROWS` (fixture sizes for `idxbench`, default `100000 1000000`), `GATE_THREADS`
 (default `1,4,8,16`) and `GATE_PINDB_FORMATS` (default `--key-format 2 --row-format 3 --wal 2`).
@@ -56,6 +70,8 @@ frames on the SQLite side, as `docs/LINUX_SQLITE_COMPARISON.md` explains.
   connection the whole budget. The CSV header records which.
 - SQLite's checkpoints run through `wal_autocheckpoint` on each connection, at the same 8,168
   frames, because the WAL hook that `sqlite-idxbench.c` uses is not thread-safe.
+- Threads start on one barrier (POSIX barriers on Linux, synchronization barriers on Windows 8
+  and later).
 
 ## Reading the scoreboard
 

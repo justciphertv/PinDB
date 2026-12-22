@@ -36,7 +36,8 @@ PinBench writes CSV to stdout, and WAL mode writes cumulative read-cache counts 
 `benchmarks/gate/run.sh <empty output dir> [rounds]` runs every release-gate row against SQLite
 in alternating order: `idxbench`, `sqlbench`, and the concurrency, startup and memory pair
 `concbench` / `benchmarks/sqlite-concbench.c`. It records the machine in `env.txt` and writes
-`scoreboard.md` through `benchmarks/gate/summary.py`. It is Linux only for now. Set
+`scoreboard.md` through `benchmarks/gate/summary.py`. `benchmarks/gate/run.ps1` is its Windows
+twin. Set
 `SQLITE_AMALGAMATION` to the SQLite 3.55.0 amalgamation, or every row is reported provisional.
 Workload mapping and matching rules: [benchmarks/gate/README.md](../benchmarks/gate/README.md).
 
