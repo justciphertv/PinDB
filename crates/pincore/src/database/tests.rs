@@ -1369,6 +1369,102 @@ fn nested_savepoints_restore_exactly_what_an_overlay_copy_would() {
     }
 }
 
+/// One step for `single_row_apply_matches_apply`: what to do, a key, a value and a check key.
+type RowStep = (u64, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Runs `steps`, rows through `apply_row` or `apply`, and reports which were refused.
+fn run_row_steps(tx: &mut WriteTransaction, steps: &[RowStep], single: bool) -> Vec<bool> {
+    steps
+        .iter()
+        .map(|(roll, key, value, check)| {
+            let result = match roll {
+                0 => tx.set(key, None),
+                1 => tx.check_key(key.clone()),
+                _ if single => tx.apply_row(key.clone(), value.clone(), check),
+                _ => tx.apply(
+                    Writes::from([(key.clone(), Some(value.clone()))]),
+                    Some(check.clone()),
+                ),
+            };
+            assert!(matches!(result, Ok(()) | Err(DatabaseError::WriteLimit)));
+            result.is_err()
+        })
+        .collect()
+}
+
+/// `apply_row` must leave exactly what `apply` leaves for the same row, limits, overlapping
+/// check keys, deletes and savepoint rollback included.
+#[test]
+fn single_row_apply_matches_apply() {
+    // Each limit is the binding one in turn.
+    compare_row_applies(12, 4096);
+    compare_row_applies(1000, 400);
+}
+
+fn compare_row_applies(max_write_keys: usize, max_write_bytes: usize) {
+    let (main, wal, start) = files();
+    let config = TransactionConfig {
+        max_write_keys,
+        max_write_bytes,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 256, start, config).unwrap();
+    let (mut refused, mut undone) = (0, 0);
+    for round in 0..300u64 {
+        let mut seed = round * 11 + 3;
+        let mut next = |limit: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % limit
+        };
+        let mut single = db.begin_write().unwrap();
+        let mut batch = db.begin_write().unwrap();
+        for _ in 0..16 {
+            let steps: Vec<RowStep> = (0..next(5))
+                .map(|_| {
+                    (
+                        next(8),
+                        // A long key that is only checked is charged without a value.
+                        vec![b'k'; 1 + next(26) as usize],
+                        vec![next(250) as u8; next(20) as usize],
+                        // Check keys sometimes collide with row keys.
+                        vec![if next(2) == 0 { b'k' } else { b'c' }; 1 + next(3) as usize],
+                    )
+                })
+                .collect();
+            let before = overlay_state(&single);
+            let mode = next(3);
+            let mut outcomes = Vec::new();
+            for (tx, one) in [(&mut single, true), (&mut batch, false)] {
+                if mode == 0 {
+                    outcomes.push(run_row_steps(tx, &steps, one));
+                    continue;
+                }
+                let mut save = tx.savepoint();
+                outcomes.push(run_row_steps(save.transaction_mut(), &steps, one));
+                if mode == 1 {
+                    save.release();
+                }
+            }
+            assert_eq!(outcomes[0], outcomes[1], "round {round}");
+            refused += outcomes[0].iter().filter(|refused| **refused).count();
+            assert!(
+                overlay_state(&single) == overlay_state(&batch),
+                "round {round}"
+            );
+            if mode == 2 {
+                assert!(overlay_state(&single) == before, "round {round}");
+                undone += usize::from(!steps.is_empty());
+            }
+            assert_eq!(single.key_count(), single.recount());
+            assert_eq!(batch.key_count(), batch.recount());
+            assert!(single.undo.is_empty() && single.undo_keys.is_empty());
+        }
+    }
+    assert!(refused > 100 && undone > 100, "{refused} {undone}");
+}
+
 #[test]
 fn savepoint_cost_does_not_grow_with_the_overlay() {
     let (main, wal, start) = files();

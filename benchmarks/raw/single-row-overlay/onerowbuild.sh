@@ -1,0 +1,3 @@
+. ~/.cargo/env; mkdir -p ~/onerow/bin ~/onerow/scratch && cd ~/onerow && tar xzf ~/onerow.tgz || exit 1; find base cand -name '*.rs' -exec sed -i 's/\r$//' {} + ; find base cand -name '*.rs' -exec touch {} +
+b(){ (cd $1 && export CARGO_TARGET_DIR=~/leaf/t-$2 CARGO_BUILD_JOBS=2 && cargo build -q --release --locked -p pinprofile && cp ~/leaf/t-$2/release/pinprofile ../bin/raw-$1 && cargo build -q --release --locked -p pinsql --example idxbench && cp ~/leaf/t-$2/release/examples/idxbench ../bin/idx-$1 && echo BUILT $1 || echo FAIL $1); }
+b base base & b cand leaf & wait; cp bin/raw-base bin/raw-same; cp ~/leaf/bin/sql bin/sql; ls -la bin

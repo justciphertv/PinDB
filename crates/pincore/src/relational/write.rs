@@ -1264,6 +1264,11 @@ impl WriteTable<'_> {
         if duplicate {
             return Err(Error::DuplicateKey);
         }
+        if self.table.indexes.is_empty() && self.table.constraints.foreign_keys.is_empty() {
+            let mut check = [TABLE_TAG; 9];
+            check[1..].copy_from_slice(&self.table.id.0.to_be_bytes());
+            return Ok(self.tx.apply_row(key, value, &check)?);
+        }
         let mut writes = Writes::new();
         self.stage_indexes(&mut writes, None, Some((&key, row)))?;
         writes.insert(key, Some(value));

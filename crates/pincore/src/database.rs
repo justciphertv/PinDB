@@ -4,7 +4,7 @@
 //! Transactional access to one WAL tree, with volatile page before-images.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map},
     fmt,
     ops::Bound,
     path::Path,
@@ -482,6 +482,7 @@ impl Database {
             ranges: Vec::new(),
             bytes: 0,
             undo: Vec::new(),
+            undo_keys: Vec::new(),
             savepoints: 0,
             catalog_version: 0,
             near: None,
@@ -1047,6 +1048,9 @@ pub struct WriteTransaction {
     /// Overlay changes made while a savepoint is open, oldest first; empty otherwise. Rolling
     /// a savepoint back undoes the entries recorded after it opened, newest first.
     undo: Vec<Undo>,
+    /// The keys of the `undo` entries, concatenated in the same order. One buffer, so recording
+    /// a change does not allocate for its key.
+    undo_keys: Vec<u8>,
     /// Open savepoints. Changes are recorded in `undo` only while this is non-zero.
     savepoints: usize,
     /// Bumped whenever a catalog record in `writes` is set or removed, savepoint rollback
@@ -1057,13 +1061,22 @@ pub struct WriteTransaction {
     near: Option<LeafRange>,
 }
 
-/// One recorded overlay change.
-enum Undo {
-    /// `writes[key]` was set; the value is the entry it replaced (`None`: the key was absent).
-    Write(Vec<u8>, Option<Option<Vec<u8>>>),
-    /// The key was added to `checked`.
-    Checked(Vec<u8>),
+/// One recorded overlay change. Its key is the last `key_len` bytes of `undo_keys` once every
+/// later entry has been popped.
+struct Undo {
+    key_len: usize,
+    change: Change,
 }
+
+enum Change {
+    /// `writes[key]` was set; the value is the entry it replaced (`None`: the key was absent).
+    Write(Option<Option<Vec<u8>>>),
+    /// The key was added to `checked`.
+    Checked,
+}
+
+/// Undo key buffer kept between savepoints; a larger one is released when they close.
+const UNDO_KEYS_KEPT: usize = 64 * 1024;
 
 /// A half-open key range `[lower, upper)` validated at commit: the commit fails with
 /// `Conflict` if any key in it was committed after this transaction's snapshot.
@@ -1204,8 +1217,13 @@ impl WriteTransaction {
         if self.savepoints == 0 {
             self.insert_write(key, value.map(<[u8]>::to_vec));
         } else {
-            let prior = self.insert_write(key.clone(), value.map(<[u8]>::to_vec));
-            self.undo.push(Undo::Write(key, prior));
+            self.undo_keys.extend_from_slice(&key);
+            let key_len = key.len();
+            let prior = self.insert_write(key, value.map(<[u8]>::to_vec));
+            self.undo.push(Undo {
+                key_len,
+                change: Change::Write(prior),
+            });
         }
         self.bytes = bytes;
         Ok(())
@@ -1257,17 +1275,88 @@ impl WriteTransaction {
             }
         } else {
             for (key, value) in writes {
-                let prior = self.insert_write(key.clone(), value);
-                self.undo.push(Undo::Write(key, prior));
+                self.undo_keys.extend_from_slice(&key);
+                let key_len = key.len();
+                let prior = self.insert_write(key, value);
+                self.undo.push(Undo {
+                    key_len,
+                    change: Change::Write(prior),
+                });
             }
-            if let Some(key) = check
-                && self.insert_checked(key.clone())
-            {
-                self.undo.push(Undo::Checked(key));
+            if let Some(key) = check {
+                self.record_checked(&key);
+                self.insert_checked(key);
             }
         }
         self.bytes = bytes;
         Ok(())
+    }
+
+    /// `apply` for one row with no index entries: same limits, charges, conflict check and undo,
+    /// without building a map for the row or searching the overlay more than once.
+    pub(crate) fn apply_row(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        check: &[u8],
+    ) -> Result<(), DatabaseError> {
+        // Only a transaction's first write to a table adds the check key.
+        if !self.checked.contains(check) {
+            return self.apply(Writes::from([(key, Some(value))]), Some(check.to_vec()));
+        }
+        if key.len() > MAX_KEY_SIZE || value.len() > MAX_VALUE_SIZE {
+            return Err(DatabaseError::WriteLimit);
+        }
+        let config = self.read.shared.config;
+        let count = self.key_count();
+        let key_len = key.len();
+        let checked = self.checked.contains(&key);
+        self.note_catalog_change(&key);
+        let entry = self.writes.entry(key);
+        let old = match &entry {
+            btree_map::Entry::Occupied(entry) => key_len + entry.get().as_ref().map_or(0, Vec::len),
+            btree_map::Entry::Vacant(_) if checked => key_len,
+            btree_map::Entry::Vacant(_) if count >= config.max_write_keys => {
+                return Err(DatabaseError::WriteLimit);
+            }
+            btree_map::Entry::Vacant(_) => 0,
+        };
+        let bytes = (self.bytes - old)
+            .checked_add(key_len + value.len())
+            .ok_or(DatabaseError::WriteLimit)?;
+        if bytes > config.max_write_bytes {
+            return Err(DatabaseError::WriteLimit);
+        }
+        if self.savepoints > 0 {
+            self.undo_keys.extend_from_slice(entry.key());
+        }
+        let prior = match entry {
+            btree_map::Entry::Occupied(mut entry) => Some(entry.insert(Some(value))),
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(Some(value));
+                if checked {
+                    self.checked_only -= 1;
+                }
+                None
+            }
+        };
+        if self.savepoints > 0 {
+            self.undo.push(Undo {
+                key_len,
+                change: Change::Write(prior),
+            });
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Records that `key`, not yet in `checked`, is about to be added to it.
+    fn record_checked(&mut self, key: &[u8]) {
+        self.undo_keys.extend_from_slice(key);
+        self.undo.push(Undo {
+            key_len: key.len(),
+            change: Change::Checked,
+        });
     }
 
     /// Registers `key` as a commit-time read dependency: the commit fails with `Conflict` if a
@@ -1286,7 +1375,7 @@ impl WriteTransaction {
             return Err(DatabaseError::WriteLimit);
         }
         if self.savepoints > 0 {
-            self.undo.push(Undo::Checked(key.clone()));
+            self.record_checked(&key);
         }
         self.insert_checked(key);
         self.bytes = bytes;
@@ -1426,6 +1515,8 @@ impl WriteTransaction {
         self.savepoints -= 1;
         if self.savepoints == 0 {
             self.undo.clear();
+            self.undo_keys.clear();
+            self.undo_keys.shrink_to(UNDO_KEYS_KEPT);
         }
     }
 
@@ -1434,21 +1525,23 @@ impl WriteTransaction {
         // Newest first. Popping keeps the log borrow short so each undo can use the helpers.
         while self.undo.len() > mark.undo {
             let entry = self.undo.pop().expect("undo entry above the mark");
-            match entry {
-                Undo::Write(key, Some(prior)) => {
+            let key = self
+                .undo_keys
+                .split_off(self.undo_keys.len() - entry.key_len);
+            match entry.change {
+                Change::Write(Some(prior)) => {
                     self.insert_write(key, prior);
                 }
-                Undo::Write(key, None) => {
-                    self.remove_write(&key);
-                }
-                Undo::Checked(key) => {
-                    self.remove_checked(&key);
-                }
+                Change::Write(None) => self.remove_write(&key),
+                Change::Checked => self.remove_checked(&key),
             }
         }
         self.ranges.truncate(mark.ranges);
         self.bytes = mark.bytes;
         self.savepoints -= 1;
+        if self.savepoints == 0 {
+            self.undo_keys.shrink_to(UNDO_KEYS_KEPT);
+        }
     }
 
     /// Keeps savepoint changes on success and rolls them back on error or unwind.

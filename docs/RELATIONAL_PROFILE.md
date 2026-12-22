@@ -117,6 +117,8 @@ A write transaction also keeps the last four tables it opened, so writing the ne
 
 It also remembers the snapshot leaf its last single-row insert searched for a duplicate key, with the separators around it. The next key is searched there directly when it falls between them, and from the root otherwise. See the [measurements](../benchmarks/raw/nearby-leaf/README.md).
 
+A single-row insert into a table with no secondary indexes or foreign keys stages its row with one overlay search and no temporary map. See the [measurements](../benchmarks/raw/single-row-overlay/README.md).
+
 Four alternating baseline/cache process pairs, three trials each (12 samples per side), were measured on 100,000 rows with a 16 MiB pool on the internal NVMe drive (`env.csv` records the device). The baseline is `65ed75d`. Values are medians per operation.
 
 | Workload | Baseline ns/op | Cached ns/op | Change |

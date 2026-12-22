@@ -77,3 +77,5 @@ SQLite was faster in all nine medians. PinDB's database took 21,037,056 bytes vs
 [Resolved tables](../benchmarks/raw/resolved-tables/README.md) stops write transactions from looking up the same table twice per row. Prepared plain inserts took about 30% less time on Linux and 15% less on Windows. SQLite 3.55.0 was rerun on the same VM and still wins every workload; plain inserts are now at 2.1 times its time, from 2.7.
 
 [Nearby leaf](../benchmarks/raw/nearby-leaf/README.md) lets a duplicate-key check reuse the leaf it searched last. Prepared plain insert statements took 16–19% less time for keys inserted in order; commit time did not change. Scattered keys gained nothing. SQLite still wins every workload; plain inserts took 2.6 times its time in this run.
+
+[Single-row overlay](../benchmarks/raw/single-row-overlay/README.md) stages a plain row without a temporary map. Plain insert statements took about a third less time, but the end-to-end benchmark did not resolve a gain. SQLite still wins every workload; plain inserts took about 3 times its time in this run.
