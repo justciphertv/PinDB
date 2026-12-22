@@ -785,7 +785,16 @@ pub(crate) mod tests {
         store.sync().unwrap();
         drop(store);
 
-        let mut store = FilePageStore::open(&temp.path).unwrap();
+        // On Unix a child that another test is starting shares this lock until it calls exec.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut store = loop {
+            match FilePageStore::open(&temp.path) {
+                Err(FilePageError::Busy) if cfg!(unix) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert_eq!(store.page_count(), 2);
         assert_eq!(store.read(id(2), GEN).unwrap(), b"two");
         assert_eq!(store.read(id(1), GEN).unwrap(), b"updated");
