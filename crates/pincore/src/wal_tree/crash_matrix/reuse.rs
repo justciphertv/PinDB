@@ -586,6 +586,59 @@ fn failed_rotation_steps_with_reuse_recover_and_rotate_again() {
 }
 
 #[test]
+fn a_rotation_without_random_bytes_changes_neither_the_journal_nor_the_retired_log() {
+    let files = Files::new();
+    let mut tree = WalTree::create(&files.tree.path, &files.wal.path, PAGES, START).unwrap();
+    configure(&mut tree, Some(WalFormat::V1), true);
+    let mut model = Model::new();
+    for turn in 0..3_u8 {
+        tree.insert(u64::from(turn) + 1, &[turn], &[turn; 700])
+            .unwrap();
+        model.insert(vec![turn], vec![turn; 700]);
+        if turn < 2 {
+            tree.rotate_wal().unwrap().unwrap();
+        }
+    }
+    drop(tree);
+    // Windows locks the logs of an open tree, so every capture is of closed files. Opening
+    // once first leaves nothing for the next open to write.
+    drop(open(&files, false).unwrap());
+    // Two rotations in, the primary file is active and the alternate file is retired.
+    let before = files.capture();
+    let mut tree = open(&files, false).unwrap();
+    configure(&mut tree, Some(WalFormat::V1), true);
+    tree.fault = Some(CheckpointFault::Salt);
+    assert!(tree.rotate_wal().is_err());
+    assert!(tree.fault.is_none(), "the rotation asked for a salt");
+    drop(tree);
+    let after = files.capture();
+    assert!(before.journal == after.journal, "the journal changed");
+    assert!(
+        !after.alternate.is_empty(),
+        "the retired log keeps its bytes"
+    );
+    assert!(
+        before.alternate == after.alternate,
+        "the retired log changed"
+    );
+
+    // A tree that hit the failure still commits, and rotates once random bytes are back.
+    let mut tree = open(&files, false).unwrap();
+    configure(&mut tree, Some(WalFormat::V1), true);
+    assert_visible(&tree, &model, "reopened after the failure");
+    tree.insert(4, b"later", b"commit").unwrap();
+    model.insert(b"later".to_vec(), b"commit".to_vec());
+    tree.fault = Some(CheckpointFault::Salt);
+    assert!(tree.rotate_wal().is_err());
+    tree.insert(5, b"last", b"commit").unwrap();
+    model.insert(b"last".to_vec(), b"commit".to_vec());
+    tree.rotate_wal().unwrap().unwrap();
+    assert_visible(&tree, &model, "after a retried rotation");
+    drop(tree);
+    assert_visible(&open(&files, false).unwrap(), &model, "reopened");
+}
+
+#[test]
 fn turning_reuse_off_returns_both_logs_and_the_journal_to_the_old_form() {
     let files = Files::new();
     let state = history(&files, Some(WalFormat::V1), false, Until::Group);

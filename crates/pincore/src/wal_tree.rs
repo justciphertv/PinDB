@@ -204,6 +204,9 @@ pub(crate) enum CheckpointFault {
     JournalActivate,
     /// Clearing the retired generation, after the switch.
     Retire,
+    /// Drawing the successor's salt, before the successor is written. Not in [`Self::ALL`]:
+    /// only rotations that reuse WAL space draw one.
+    Salt,
 }
 
 #[cfg(test)]
@@ -852,7 +855,11 @@ impl WalTree {
             .then(|| FilePageError::Io(storage_full()));
         #[cfg(not(test))]
         let injected: Option<FilePageError> = None;
-        // Without random bytes the rotation stops here, before anything names the successor.
+        #[cfg(test)]
+        if self.reuse.is_some() && self.take_fault(CheckpointFault::Salt) {
+            return Err(WalFileError::Io(io::Error::other("injected: no random bytes")).into());
+        }
+        // Without random bytes the rotation stops here, before the successor is written.
         let salt = match self.reuse {
             Some(_) => Some(Salt::fresh().map_err(WalFileError::Io)?),
             None => None,

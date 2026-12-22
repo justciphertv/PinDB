@@ -53,10 +53,10 @@ with salt bytes before the record bytes: header and checkpoint checksums use byt
 bytes 8–15. Record layouts and lengths do not change. Page checksums do not change. If no random bytes are
 available, rotation fails before activation; it never falls back to a fixed salt.
 
-The prototype has no dependencies and no `unsafe`, so it takes the salt from the standard library: a new
-thread's `RandomState`, whose keys come from the system's random source, hashes two constants. That seeding
-is how the library works today, not a documented guarantee. Decide on a direct source before this becomes
-the default.
+The salt comes from `getrandom`, which calls the documented random source of each system: `getrandom(2)` on
+Linux and `ProcessPrng` on Windows. See [ADR 0018](../adr/0018-os-random-source.md). The first prototype
+hashed constants under the standard library's `RandomState` keys, whose seeding is not a documented guarantee.
+Only the way the bytes are drawn changed, so files written by it stay valid.
 
 The journal must name the salt as well as the epoch, so that a header from another history of the same
 database is rejected. This adds 16 bytes to the journal's generation fields, distinguished by payload length

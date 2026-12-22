@@ -9,11 +9,7 @@
 //! records: [`Salt::seal`] and [`Salt::unseal`] rewrite only the checksum fields. See
 //! `docs/research/WAL_SPACE_REUSE.md`.
 
-use std::{
-    fmt,
-    hash::{BuildHasher, RandomState},
-    io, thread,
-};
+use std::{fmt, io};
 
 use crate::{format::crc32c_extend, wal_delta, wal_v2};
 
@@ -31,18 +27,10 @@ impl fmt::Debug for Salt {
 }
 
 impl Salt {
-    /// Draws a salt from the operating system. The standard library seeds `RandomState` from
-    /// the system's random source once per thread, and panics when there is none, so a new
-    /// thread gives new keys or an error. The salt is keyed-hash output under those keys.
+    /// Draws a salt from the operating system's random source, or fails. There is no fallback.
     pub(crate) fn fresh() -> io::Result<Self> {
-        let keys = thread::Builder::new()
-            .name("pindb-wal-salt".into())
-            .spawn(RandomState::new)?
-            .join()
-            .map_err(|_| io::Error::other("no random bytes for a WAL salt"))?;
         let mut bytes = [0; SALT_SIZE];
-        bytes[..8].copy_from_slice(&keys.hash_one(0_u64).to_le_bytes());
-        bytes[8..].copy_from_slice(&keys.hash_one(1_u64).to_le_bytes());
+        getrandom::fill(&mut bytes)?;
         Self::from_bytes(bytes).ok_or_else(|| io::Error::other("the WAL salt is zero"))
     }
 

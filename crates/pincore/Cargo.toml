@@ -23,6 +23,8 @@ force-portable-crc32c = []
 staging-profile = []
 
 [dependencies]
+# Operating-system random bytes for WAL salts. See docs/adr/0018-os-random-source.md.
+getrandom = { version = "0.4.3", features = ["std"] }
 pindb-types = { path = "../pindb-types" }
 
 [lints.rust]
