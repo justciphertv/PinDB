@@ -12,6 +12,9 @@ does not satisfy the gate. See also [AGENTS.md](../AGENTS.md).
 - Each status is one of **Passed**, **Failed**, **Provisional**, **Blocked by hardware**,
   **Not yet measured**. An unmeasured requirement is never Passed.
 - Storage-sensitive results on a drive with less than 15–20% free space are Provisional.
+- [`benchmarks/gate/run.sh`](../benchmarks/gate/README.md) measures every row below in one
+  alternating-order run and marks each status provisional unless the run qualifies. Its
+  scoreboard does not change a status here by itself; record qualified results in this table.
 - When a requirement fails: find the bottleneck, quantify it, prototype the best alternative,
   validate correctness, benchmark against the current implementation, keep or reject on
   evidence, and record what remains.

@@ -11,6 +11,7 @@
 // Both run in autocommit mode with journal_mode=WAL and synchronous=FULL, so each UPDATE commits
 // durably. Each path gets a freshly built fixture.
 //
+// Linux: gcc -O2 -std=c17 -Wall -Wextra -Werror benchmarks/sqlite-sqlbench.c -lsqlite3 -o sqlite-sqlbench
 // Build (MinGW-w64, Windows SDK SQLite):
 //   gcc -O2 -std=c17 -Wall -Wextra -Werror -I"%WindowsSdkInclude%\um" benchmarks/sqlite-sqlbench.c
 //       "%WindowsSdkLib%\um\x64\winsqlite3.lib" -o sqlite-sqlbench.exe
@@ -19,11 +20,22 @@
 //                       [--device-label TEXT]
 // stdout: `#` header lines and the median CSV. stderr: per-trial rows. See docs/SQL_BENCHMARKS.md.
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#define PATH_SEP "\\"
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#define PATH_SEP "/"
+#define MAX_PATH 4096
+#endif
 /* Build against the Windows SDK's winsqlite3 by default, or against a SQLite amalgamation with
- * -DPINBENCH_SQLITE_AMALGAMATION -I<amalgamation dir> and sqlite3.c on the command line. */
-#ifdef PINBENCH_SQLITE_AMALGAMATION
+ * -DPINBENCH_SQLITE_AMALGAMATION -I<amalgamation dir> and sqlite3.c on the command line.
+ * Linux and other POSIX systems always use sqlite3.h (system library or amalgamation). */
+#if defined(PINBENCH_SQLITE_AMALGAMATION) || !defined(_WIN32)
 #include "sqlite3.h"
 #else
 #include <winsqlite/winsqlite3.h>
@@ -56,7 +68,9 @@ typedef struct {
 
 static Result results[8];
 static unsigned result_count;
+#ifdef _WIN32
 static LONGLONG frequency;
+#endif
 
 static void die(const char *message, const char *detail) {
     fprintf(stderr, "error: %s%s%s\n", message, detail ? ": " : "", detail ? detail : "");
@@ -116,9 +130,15 @@ static int64_t update_balance(unsigned trial, unsigned index) {
 }
 
 static uint64_t now_ns(void) {
+#ifdef _WIN32
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
     return (uint64_t)((double)counter.QuadPart * 1e9 / (double)frequency);
+#else
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) die("clock_gettime", NULL);
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+#endif
 }
 
 // Whether `got` (length `len`) equals name_of(id). Formats digits by hand, as sqlbench does, so
@@ -366,7 +386,7 @@ static void remove_fixture(const char *db_path) {
     char file[MAX_PATH + 48];
     for (unsigned i = 0; i < 3; i++) {
         (void)snprintf(file, sizeof file, "%s%s", db_path, suffixes[i]);
-        DeleteFileA(file);
+        remove(file);
     }
 }
 
@@ -385,19 +405,31 @@ int main(int argc, char **argv) {
     if (config.rows <= READ_SPAN) die("--rows must exceed the range span", NULL);
     if (config.trials > 64) die("--trials must be at most 64", NULL);
     const char *work_dir = getenv("PINBENCH_WORK_DIR");
+#ifdef _WIN32
     DWORD attributes = work_dir ? GetFileAttributesA(work_dir) : INVALID_FILE_ATTRIBUTES;
     if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
         die("PINBENCH_WORK_DIR must name an existing directory", work_dir);
     LARGE_INTEGER qpf;
     QueryPerformanceFrequency(&qpf);
     frequency = qpf.QuadPart;
+    unsigned long pid = GetCurrentProcessId();
+#else
+    struct stat st;
+    if (!work_dir || stat(work_dir, &st) || !S_ISDIR(st.st_mode))
+        die("PINBENCH_WORK_DIR must name an existing directory", work_dir);
+    unsigned long pid = (unsigned long)getpid();
+#endif
 
     char scratch[MAX_PATH];
-    const int scratch_length = snprintf(scratch, sizeof scratch, "%s\\sqlite-sqlbench-%lu-%llu", work_dir,
-                   GetCurrentProcessId(), (unsigned long long)now_ns());
+    const int scratch_length = snprintf(scratch, sizeof scratch, "%s" PATH_SEP "sqlite-sqlbench-%lu-%llu",
+                                        work_dir, pid, (unsigned long long)now_ns());
     if (scratch_length < 0 || scratch_length >= MAX_PATH - 32)
         die("PINBENCH_WORK_DIR is too long", work_dir);
+#ifdef _WIN32
     if (!CreateDirectoryA(scratch, NULL)) die("cannot create scratch directory", scratch);
+#else
+    if (mkdir(scratch, 0700)) die("cannot create scratch directory", scratch);
+#endif
 
     printf("# sqlite-sqlbench (SQLite counterpart of sqlbench)\n");
     printf("# sqlite=%s source_id=%s\n", sqlite3_libversion(), sqlite3_sourceid());
@@ -410,7 +442,7 @@ int main(int argc, char **argv) {
 
     for (int prepared_mode = 0; prepared_mode < 2; prepared_mode++) {
         char db_path[MAX_PATH + 32];
-        const int length = snprintf(db_path, sizeof db_path, "%s\\fixture-%d.db", scratch,
+        const int length = snprintf(db_path, sizeof db_path, "%s" PATH_SEP "fixture-%d.db", scratch,
                                     prepared_mode);
         if (length < 0 || length >= MAX_PATH) die("fixture path is too long", scratch);
         sqlite3 *db = open_fixture(db_path, &config);
@@ -418,7 +450,11 @@ int main(int argc, char **argv) {
         expect(db, sqlite3_close(db), SQLITE_OK, "close");
         remove_fixture(db_path);
     }
+#ifdef _WIN32
     RemoveDirectoryA(scratch);
+#else
+    rmdir(scratch);
+#endif
     for (unsigned i = 0; i < result_count; i++) print_median(&results[i], config.rows);
     return 0;
 }
