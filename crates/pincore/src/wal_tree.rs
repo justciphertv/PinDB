@@ -438,6 +438,13 @@ impl WalTree {
 
     /// Checks the bound files against the expected identity and initial position,
     /// validates the entire WAL, then applies batches after the last checkpoint.
+    ///
+    /// An incomplete final WAL record is cut off first, but only one that recovery can prove
+    /// was never acknowledged: every complete record and the journaled commit must validate,
+    /// and the torn bytes must lie after them. A process killed mid-commit on Linux can leave
+    /// such a record, because the kernel may stop one `write` call part way. Anything else
+    /// that fails validation is still refused. [`Self::open_strict`] refuses the torn record
+    /// too and leaves every file unchanged.
     pub fn open(
         main_path: impl AsRef<Path>,
         wal_path: impl AsRef<Path>,
@@ -466,20 +473,20 @@ impl WalTree {
             wal_path,
             max_pages,
             expected,
-            TailPolicy::Reject,
+            TailPolicy::Inspect,
             verify,
         )
     }
 
-    /// Repairs a compatible incomplete final WAL record, then opens the tree.
-    /// Every complete record and the journaled commit must validate first.
-    pub fn open_repairing_tail(
+    /// Like [`Self::open`], but an incomplete final WAL record is returned as
+    /// [`WalFileError::IncompleteTail`] and no file is changed.
+    pub fn open_strict(
         main_path: impl AsRef<Path>,
         wal_path: impl AsRef<Path>,
         max_pages: usize,
         expected: WalStart,
     ) -> Result<Self, WalTreeError> {
-        Self::open_repairing_tail_with(
+        Self::open_strict_with(
             main_path,
             wal_path,
             max_pages,
@@ -488,8 +495,8 @@ impl WalTree {
         )
     }
 
-    /// [`Self::open_repairing_tail`] with an explicit choice of when to run the whole-file checks.
-    pub fn open_repairing_tail_with(
+    /// [`Self::open_strict`] with an explicit choice of when to run the whole-file checks.
+    pub fn open_strict_with(
         main_path: impl AsRef<Path>,
         wal_path: impl AsRef<Path>,
         max_pages: usize,
@@ -501,9 +508,31 @@ impl WalTree {
             wal_path,
             max_pages,
             expected,
-            TailPolicy::Inspect,
+            TailPolicy::Reject,
             verify,
         )
+    }
+
+    /// The same as [`Self::open`], which now repairs a provably unacknowledged torn tail
+    /// itself. Kept so existing callers keep compiling.
+    pub fn open_repairing_tail(
+        main_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        max_pages: usize,
+        expected: WalStart,
+    ) -> Result<Self, WalTreeError> {
+        Self::open(main_path, wal_path, max_pages, expected)
+    }
+
+    /// The same as [`Self::open_with`].
+    pub fn open_repairing_tail_with(
+        main_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        max_pages: usize,
+        expected: WalStart,
+        verify: VerifyOnOpen,
+    ) -> Result<Self, WalTreeError> {
+        Self::open_with(main_path, wal_path, max_pages, expected, verify)
     }
 
     fn open_inner(
@@ -2565,7 +2594,7 @@ mod tests {
         torn.extend_from_slice(b"PNW");
         fs::write(&log.path, &torn).unwrap();
         assert!(matches!(
-            WalTree::open(&main.path, &log.path, 4, START),
+            WalTree::open_strict(&main.path, &log.path, 4, START),
             Err(WalTreeError::Wal(WalFileError::IncompleteTail { .. }))
         ));
         assert_eq!(fs::read(&log.path).unwrap(), torn);
@@ -2886,7 +2915,7 @@ mod tests {
         incomplete.extend_from_slice(b"PNW");
         fs::write(&log.path, &incomplete).unwrap();
         assert!(matches!(
-            WalTree::open(&main.path, &log.path, 4, START),
+            WalTree::open_strict(&main.path, &log.path, 4, START),
             Err(WalTreeError::Wal(WalFileError::IncompleteTail { .. }))
         ));
         assert_eq!(fs::read(&main.path).unwrap(), main_before);

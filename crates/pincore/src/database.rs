@@ -344,6 +344,8 @@ impl Database {
         Self::from_tree(WalTree::create(tree, wal, max_pages, start)?, config)
     }
 
+    /// Opens and recovers the files. A torn final WAL record that recovery can prove was never
+    /// acknowledged is cut off first; see [`WalTree::open`]. [`Self::open_strict`] refuses it.
     pub fn open(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -358,7 +360,23 @@ impl Database {
         )
     }
 
-    /// Repairs a provably unacknowledged WAL tail as part of opening.
+    /// Like [`Self::open`], but refuses an incomplete final WAL record instead of repairing
+    /// it, and changes no file. See [`WalTree::open_strict`].
+    pub fn open_strict(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+    ) -> Result<Self, DatabaseError> {
+        validate_config(config)?;
+        Self::from_tree(
+            WalTree::open_strict_with(tree, wal, max_pages, start, config.verify_on_open)?,
+            config,
+        )
+    }
+
+    /// The same as [`Self::open`], which repairs a provably unacknowledged WAL tail itself.
     pub fn open_repairing_tail(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,

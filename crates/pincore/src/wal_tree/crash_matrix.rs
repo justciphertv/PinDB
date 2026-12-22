@@ -61,7 +61,7 @@ impl Files {
         if repair {
             WalTree::open_repairing_tail(&self.tree.path, &self.wal.path, CAPACITY, START)
         } else {
-            WalTree::open(&self.tree.path, &self.wal.path, CAPACITY, START)
+            WalTree::open_strict(&self.tree.path, &self.wal.path, CAPACITY, START)
         }
     }
 

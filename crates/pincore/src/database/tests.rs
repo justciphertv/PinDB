@@ -2843,3 +2843,90 @@ fn verify_finds_a_leaked_page_that_a_clean_open_trusts() {
     assert!(tree.open_timings().unwrap().fast_path);
     assert!(tree.verify().is_err());
 }
+
+mod torn_tail_open {
+    use super::*;
+
+    const PAGES: usize = 256;
+
+    fn commit(db: &Database, key: &[u8]) {
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..12_u8 {
+            edit.put(&[key, &[index]].concat(), &[9; 500]).unwrap();
+        }
+        edit.commit().unwrap();
+    }
+
+    fn manual() -> TransactionConfig {
+        TransactionConfig {
+            checkpoint: CheckpointPolicy::MANUAL,
+            ..TransactionConfig::default()
+        }
+    }
+
+    #[test]
+    fn plain_open_cuts_off_an_unacknowledged_torn_record() {
+        let (main, wal, start) = files();
+        let others =
+            ["pages.pin.boundary", "pages.pin.alternate"].map(|name| wal.path.with_file_name(name));
+        let snapshot = || {
+            [&main.path, &wal.path, &others[0], &others[1]].map(|path| std::fs::read(path).unwrap())
+        };
+        let db = Database::create(&main.path, &wal.path, PAGES, start, manual()).unwrap();
+        commit(&db, b"kept");
+        db.shutdown().unwrap();
+        let before = snapshot();
+        let db = Database::open(&main.path, &wal.path, PAGES, start, manual()).unwrap();
+        commit(&db, b"lost");
+        db.shutdown().unwrap();
+        let after = snapshot();
+        assert!(after[1].len() > before[1].len() + 1500);
+
+        // A process killed while writing the second group, before its sync: the first part of
+        // that record reached the file, and nothing else changed.
+        let torn = after[1][..before[1].len() + 1500].to_vec();
+        for (path, bytes) in [&main.path, &wal.path, &others[0], &others[1]]
+            .into_iter()
+            .zip([&before[0], &torn, &before[2], &before[3]])
+        {
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        assert!(matches!(
+            Database::open_strict(&main.path, &wal.path, PAGES, start, manual()),
+            Err(DatabaseError::Storage(error))
+                if matches!(*error, WalTreeError::Wal(WalFileError::IncompleteTail { .. }))
+        ));
+        assert_eq!(std::fs::read(&wal.path).unwrap(), torn);
+
+        let db = Database::open(&main.path, &wal.path, PAGES, start, manual()).unwrap();
+        let read = db.begin_read().unwrap();
+        assert!(read.get(b"kept\x00").unwrap().is_some());
+        assert!(read.get(b"lost\x00").unwrap().is_none());
+        drop(read);
+        assert_eq!(std::fs::read(&wal.path).unwrap(), before[1]);
+        commit(&db, b"after");
+        db.shutdown().unwrap();
+        let db = Database::open_strict(&main.path, &wal.path, PAGES, start, manual()).unwrap();
+        let read = db.begin_read().unwrap();
+        assert!(
+            read.get(b"kept\x00").unwrap().is_some() && read.get(b"after\x00").unwrap().is_some()
+        );
+    }
+
+    #[test]
+    fn plain_open_still_refuses_a_cut_acknowledged_record() {
+        let (main, wal, start) = files();
+        let db = Database::create(&main.path, &wal.path, PAGES, start, manual()).unwrap();
+        commit(&db, b"first");
+        let middle = std::fs::metadata(&wal.path).unwrap().len();
+        commit(&db, b"second");
+        db.shutdown().unwrap();
+        let complete = std::fs::read(&wal.path).unwrap();
+        // The journal recorded the second commit, so cutting it is lost data, not a torn tail.
+        let cut = middle as usize + (complete.len() - middle as usize) / 2;
+        std::fs::write(&wal.path, &complete[..cut]).unwrap();
+        assert!(Database::open(&main.path, &wal.path, PAGES, start, manual()).is_err());
+        assert_eq!(std::fs::read(&wal.path).unwrap(), &complete[..cut]);
+    }
+}

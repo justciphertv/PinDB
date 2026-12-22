@@ -256,6 +256,7 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
     } else {
         0
     };
+    let mut repaired_cycles = 0_u32;
     for cycle in 1..=cycles {
         state ^= state << 13;
         state ^= state >> 7;
@@ -305,7 +306,14 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             return Ok(false);
         }
         let marks = ledger::read(&ledger_path)?;
-        let report = verify::verify(&dir, &marks, 1, verify::OpenMode::Strict);
+        let report = verify::verify(&dir, &marks, 1, verify::OpenMode::AfterKill);
+        if report
+            .lines
+            .iter()
+            .any(|line| line == "storage.open=tail-repaired")
+        {
+            repaired_cycles += 1;
+        }
         let acked: u64 = marks.values().map(|m| m.acked).sum();
         let summary = report
             .lines
@@ -333,6 +341,7 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         }
         previous_acked = acked;
     }
+    println!("repaired_cycles={repaired_cycles}");
     println!("verdict=PASS");
     Ok(true)
 }
