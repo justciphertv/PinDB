@@ -739,7 +739,12 @@ fn main() -> BenchResult<()> {
     let scratch = base.join(format!("idxbench-{}-{nonce}", std::process::id()));
     fs::create_dir(&scratch)?;
     let outcome = run(&config, &scratch);
-    let _ = fs::remove_dir_all(&scratch);
+    if outcome.is_ok() {
+        let _ = fs::remove_dir_all(&scratch);
+    } else {
+        // The database may be the only evidence of what went wrong.
+        eprintln!("failed; database kept in {}", scratch.display());
+    }
     outcome
 }
 
