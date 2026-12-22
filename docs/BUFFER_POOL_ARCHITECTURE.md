@@ -11,9 +11,11 @@ The configured budget covers estimated capacity for decoded buffers, cache entri
 | Policy | Role |
 | --- | --- |
 | Direct indexing | Default. One candidate per set. Preserves the smallest lookup and admission path. |
-| Four-way FIFO with internal-node preference | Experimental. Evicts an unpinned leaf before an internal node when both are available. The root remains dedicated and internal-node residency stays bounded. |
+| Four-way LRU with internal-node preference | Experimental. Evicts the least recently used unpinned leaf of a set, or an internal node when no leaf can go. The root remains dedicated and internal-node residency stays bounded. |
 
 At 4 MiB with four readers and a 100,000-row fixture, direct indexing led four-way placement in the mixed, hot/cold, and sequential workloads. The larger-budget runs tested the experimental four-way policy separately. [Capacity sweep and policy measurements](LARGE_DATABASE_PERFORMANCE.md)
+
+Four-way placement originally evicted in admission order. Tracking recency kept its gains when the data overflows the pool and cut its loss on a working set slightly larger than the pool from 21% to 4%. That remaining loss is why direct indexing stays the default. [Cache, WAL and staging measurements](../benchmarks/raw/windows-cache-ways/README.md)
 
 The measured workload did not justify a background prefetch queue, timed batching, or a second production eviction policy. One-pass scans can now choose low-impact admission without changing the cache policy for other readers. [Read-side decision](adr/0004-buffer-pool-and-positional-reads.md)
 

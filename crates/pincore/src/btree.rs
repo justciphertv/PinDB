@@ -863,7 +863,8 @@ const CACHE_PAGE_CHARGE: usize =
 pub enum BufferPoolPolicy {
     #[default]
     Direct,
-    /// Experimental four-way placement with FIFO and internal-node preference.
+    /// Experimental four-way placement. Evicts the least recently used unpinned leaf of a
+    /// set, or an internal node when no leaf can go.
     Associative,
 }
 
@@ -921,6 +922,23 @@ struct CacheState {
     slots: Vec<Option<CacheEntry>>,
     next_stamp: u64,
     stats: BufferPoolStats,
+}
+
+impl CacheState {
+    /// The resident node for exactly `page` within its set. A set with several ways records
+    /// the use, so its stamps order by recency.
+    fn resident(&mut self, set: std::ops::Range<usize>, page: PageRef) -> Option<Arc<Node>> {
+        let recency = set.len() > 1;
+        let entry = self.slots[set]
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.page == page)?;
+        if recency {
+            entry.stamp = self.next_stamp;
+            self.next_stamp = self.next_stamp.wrapping_add(1);
+        }
+        Some(Arc::clone(&entry.node))
+    }
 }
 
 struct CacheEntry {
@@ -1045,11 +1063,7 @@ impl NodeCache {
         let (shard, set) = self.index(page.id());
         let mut state = lock_cache(&self.shards[shard].resident);
         let start = set * self.ways;
-        let found = state.slots[start..start + self.ways]
-            .iter()
-            .flatten()
-            .find(|entry| entry.page == page)
-            .map(|entry| Arc::clone(&entry.node));
+        let found = state.resident(start..start + self.ways, page);
         if found.is_some() {
             state.stats.reads.hits += 1;
         } else {
@@ -1077,11 +1091,7 @@ impl NodeCache {
         let (shard, set) = self.index(page.id());
         let mut state = lock_cache(&self.shards[shard].resident);
         let start = set * self.ways;
-        let found = state.slots[start..start + self.ways]
-            .iter()
-            .flatten()
-            .find(|entry| entry.page == page)
-            .map(|entry| Arc::clone(&entry.node));
+        let found = state.resident(start..start + self.ways, page);
         if found.is_some() {
             state.stats.coalesced_loads += 1;
         }
@@ -1181,16 +1191,9 @@ impl NodeCache {
         let shard = &self.shards[shard];
         let start = set * self.ways;
         let slots = start..start + self.ways;
-        let lookup = |state: &CacheState| {
-            state.slots[slots.clone()]
-                .iter()
-                .flatten()
-                .find(|entry| entry.page == page)
-                .map(|entry| Arc::clone(&entry.node))
-        };
         {
             let mut state = lock_cache(&shard.resident);
-            if let Some(node) = lookup(&state) {
+            if let Some(node) = state.resident(slots.clone(), page) {
                 state.stats.reads.hits += 1;
                 return Ok(ReadNode::Shared(node));
             }
@@ -1205,7 +1208,7 @@ impl NodeCache {
         let _load = lock_cache(&shard.loading[set]);
         {
             let mut state = lock_cache(&shard.resident);
-            if let Some(node) = lookup(&state) {
+            if let Some(node) = state.resident(slots.clone(), page) {
                 state.stats.coalesced_loads += 1;
                 return Ok(ReadNode::Shared(node));
             }
@@ -2734,6 +2737,49 @@ mod tests {
             cache.details().accounted_capacity_bytes
                 <= size_of::<NodeCache>() + 17 * CACHE_PAGE_CHARGE
         );
+    }
+
+    #[test]
+    fn four_way_sets_evict_the_least_recently_used_leaf() {
+        let mut pager = MemoryPager::new(200).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let leaf = Node::new(0, None).unwrap().encode();
+        let pages: Vec<_> = (0..97).map(|_| pager.allocate(&leaf).unwrap()).collect();
+        // One set per shard, so every sixteenth page shares a set.
+        let cache = NodeCache::with_config(
+            tree.root(),
+            BufferPoolConfig {
+                memory_budget_bytes: size_of::<NodeCache>() + 65 * CACHE_PAGE_CHARGE,
+                policy: BufferPoolPolicy::Associative,
+            },
+        )
+        .unwrap();
+        for index in [0, 16, 32, 48] {
+            drop(cache.load(&pager, pages[index]).unwrap());
+        }
+        // Both hit paths refresh the two oldest admissions.
+        drop(cache.load(&pager, pages[0]).unwrap());
+        assert!(cache.lookup(pages[16]).is_some());
+        drop(cache.load(&pager, pages[64]).unwrap());
+        drop(cache.load(&pager, pages[80]).unwrap());
+        for (index, resident) in [
+            (0, true),
+            (16, true),
+            (32, false),
+            (48, false),
+            (64, true),
+            (80, true),
+        ] {
+            assert_eq!(cache.lookup(pages[index]).is_some(), resident, "{index}");
+        }
+        assert_eq!(cache.details().evictions, 2);
+        // A pinned node survives further admissions.
+        let held = cache.load(&pager, pages[0]).unwrap();
+        for index in [32, 48, 96, 16] {
+            drop(cache.load(&pager, pages[index]).unwrap());
+        }
+        assert!(held.is_leaf());
+        assert!(cache.lookup(pages[0]).is_some());
     }
 
     #[test]
