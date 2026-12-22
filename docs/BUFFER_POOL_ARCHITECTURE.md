@@ -17,6 +17,8 @@ At 4 MiB with four readers and a 100,000-row fixture, direct indexing led four-w
 
 Four-way placement originally evicted in admission order. Tracking recency kept its gains when the data overflows the pool and cut its loss on a working set slightly larger than the pool from 21% to 4%. That remaining loss is why direct indexing stays the default. [Cache, WAL and staging measurements](../benchmarks/raw/windows-cache-ways/README.md)
 
+Validating a loaded page got cheaper for records packed in slot order, which made small-cache lookups and short ranges 3–7% faster on Windows (provisional). SQLite is still faster on most reads once the data overflows the pool. One run in that study hit an unexplained page checksum failure, which is open. [Page decode and placement against SQLite](../benchmarks/raw/page-decode/README.md)
+
 The measured workload did not justify a background prefetch queue, timed batching, or a second production eviction policy. One-pass scans can now choose low-impact admission without changing the cache policy for other readers. [Read-side decision](adr/0004-buffer-pool-and-positional-reads.md)
 
 ## One-pass scans

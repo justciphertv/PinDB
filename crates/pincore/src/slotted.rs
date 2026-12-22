@@ -69,16 +69,30 @@ impl SlottedPage {
         // so sorting one `u32` orders by offset. One allocation; no per-gap list.
         let mut extents: Vec<u32> = Vec::with_capacity(page.len());
         let mut sorted = true;
+        // Records pushed in slot order fill the heap downwards without gaps. `packed_from` is
+        // where such a run has reached, and stays valid only while every record continues it.
+        let mut packed_from = Some(bytes.len());
         for slot in 0..page.len() {
             let (offset, length) = page.slot(slot);
             if offset < heap_start || offset + length > bytes.len() {
                 return Err(Error::Corruption("record out of bounds"));
             }
+            packed_from = packed_from
+                .filter(|&from| length == 0 || offset + length == from)
+                .map(|from| if length == 0 { from } else { offset });
             if length > 0 {
                 let extent = (offset as u32) << 16 | length as u32;
                 sorted &= extents.last().is_none_or(|&last| last <= extent);
                 extents.push(extent);
             }
+        }
+        if packed_from == Some(heap_start) {
+            // The records tile the heap exactly: no overlap and no gap to check.
+            return if all_zero(&bytes[directory_end..heap_start]) {
+                Ok(page)
+            } else {
+                Err(Error::Corruption("nonzero slotted free space"))
+            };
         }
         if !sorted {
             extents.sort_unstable();
@@ -514,6 +528,127 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decoder_checks_packed_and_unpacked_records_alike() {
+        let mut packed = SlottedPage::new(64).unwrap();
+        for record in [b"first".as_slice(), b"", b"second", b"3"] {
+            packed.push(record).unwrap();
+        }
+        assert_eq!(SlottedPage::decode(packed.as_bytes()).unwrap(), packed);
+
+        // A nonzero byte in the gap below a fully packed heap.
+        let mut bytes = packed.as_bytes().to_vec();
+        bytes[packed.heap_start() - 1] = 1;
+        assert_eq!(
+            SlottedPage::decode(&bytes),
+            Err(Error::Corruption("nonzero slotted free space"))
+        );
+
+        // Packed records under a heap start that claims one more byte, which is nonzero.
+        let mut low = packed.clone();
+        let start = low.heap_start() - 1;
+        low.set_heap_start(start);
+        low.bytes[start] = 1;
+        assert_eq!(
+            SlottedPage::decode(low.as_bytes()),
+            Err(Error::Corruption("nonzero slotted free space"))
+        );
+
+        // The last record repeats the first one's bytes, so the heap is no longer tiled.
+        let mut overlap = packed.clone();
+        let (offset, length) = overlap.slot(0);
+        overlap.set_slot(3, offset, length);
+        assert_eq!(
+            SlottedPage::decode(overlap.as_bytes()),
+            Err(Error::Corruption("overlapping records"))
+        );
+
+        // Records inserted out of slot order are packed too, but not in slot order.
+        let mut shuffled = SlottedPage::new(64).unwrap();
+        shuffled.push(b"b").unwrap();
+        shuffled.insert(0, b"aa").unwrap();
+        shuffled.push(b"ccc").unwrap();
+        assert_eq!(SlottedPage::decode(shuffled.as_bytes()).unwrap(), shuffled);
+    }
+
+    /// The layout rules checked byte by byte, without the decoder's shortcuts.
+    fn valid_by_definition(bytes: &[u8]) -> bool {
+        let field = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        let (count, heap) = (field(0), field(2));
+        let directory_end = HEADER_SIZE + count * SLOT_SIZE;
+        if bytes[4..HEADER_SIZE] != [0; 4] || heap < directory_end || heap > bytes.len() {
+            return false;
+        }
+        let mut used = vec![false; bytes.len()];
+        used[..directory_end].fill(true);
+        for slot in 0..count {
+            let at = HEADER_SIZE + slot * SLOT_SIZE;
+            let (offset, length) = (field(at), field(at + 2));
+            if offset < heap || offset + length > bytes.len() {
+                return false;
+            }
+            for byte in &mut used[offset..offset + length] {
+                if std::mem::replace(byte, true) {
+                    return false;
+                }
+            }
+        }
+        bytes
+            .iter()
+            .zip(&used)
+            .all(|(&byte, &used)| used || byte == 0)
+    }
+
+    #[test]
+    fn decoder_accepts_exactly_the_valid_layouts() {
+        let mut state = 0xdec0_de5e_u64;
+        let mut next = move |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            usize::try_from((state >> 33) % bound as u64).unwrap()
+        };
+        let (mut accepted, mut rejected) = (0, 0);
+        for round in 0..20_000 {
+            let mut page = SlottedPage::new(96).unwrap();
+            for _ in 0..next(7) {
+                let record = vec![1 + next(255) as u8; next(12)];
+                // Half the rounds stay packed in slot order; the rest are shuffled.
+                let slot = if round % 2 == 0 {
+                    page.len()
+                } else {
+                    next(page.len() + 1)
+                };
+                let _ = page.insert(slot, &record);
+            }
+            if round % 4 == 3 && !page.is_empty() {
+                page.delete(next(page.len())).unwrap();
+            }
+            let mut bytes = page.as_bytes().to_vec();
+            // Damage the header, the directory or any byte, up to three times.
+            for _ in 0..next(4) {
+                let end = if next(3) == 0 {
+                    bytes.len()
+                } else {
+                    page.directory_end()
+                };
+                let at = next(end);
+                bytes[at] = if next(2) == 0 {
+                    next(97) as u8
+                } else {
+                    bytes[at] ^ (1 << next(8))
+                };
+            }
+            let valid = valid_by_definition(&bytes);
+            assert_eq!(SlottedPage::decode(&bytes).is_ok(), valid, "{bytes:?}");
+            if valid { accepted += 1 } else { rejected += 1 }
+        }
+        assert!(
+            accepted > 4_000 && rejected > 4_000,
+            "{accepted} {rejected}"
+        );
     }
 
     #[test]

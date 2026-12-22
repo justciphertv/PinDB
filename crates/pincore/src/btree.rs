@@ -1487,7 +1487,7 @@ impl Node {
             if !valid {
                 return Err(Error::Corruption("malformed node record"));
             }
-            if previous.is_some_and(|previous| previous >= key) {
+            if previous.is_some_and(|previous| compare_keys(previous, key).is_ge()) {
                 return Err(Error::Corruption("node keys out of order"));
             }
             previous = Some(key);
