@@ -89,3 +89,5 @@ SQLite was faster in all nine medians. PinDB's database took 21,037,056 bytes vs
 A [parent-page shortcut](../benchmarks/raw/parent-page-shortcut/README.md) for sorted inserts was rejected: applying keys to the tree got cheaper, but no end-to-end gain for indexed inserts was repeatable. SQLite was not rerun and no engine code changed.
 
 [Joining consecutive page writes](../benchmarks/raw/page-run-writes/README.md) more than halves the write requests of an insert commit. It gained nothing end to end on this VM and is off on Linux; on Windows prepared indexed inserts took about 2% less time (provisional). SQLite was not rerun.
+
+[Handing cached pages to the commit](../benchmarks/raw/cached-page-handover/README.md) instead of copying them was rejected: indexed inserts allocated about 20% fewer bytes, but no end-to-end gain was confirmed and native indexed inserts leaned slower on this VM. SQLite was not rerun and no engine code changed.
