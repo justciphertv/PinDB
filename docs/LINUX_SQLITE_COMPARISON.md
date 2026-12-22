@@ -71,3 +71,5 @@ SQLite was faster in all nine medians. PinDB's database took 21,037,056 bytes vs
 [WAL and group staging](../benchmarks/raw/linux-wal-stage/README.md) reduced allocated bytes per indexed update by 6.2% in the WAL 2 profiler. Prepared indexed insert timing was mixed. The offline compression estimate applies only to the synthetic fixtures. SQLite still leads on writes.
 
 [Committed node reuse](../benchmarks/raw/linux-reuse/README.md) cut history capture time in the profiler but lost all four longer insert comparisons. The experiment was removed. Correlate journal, sync and capture timings with the actual slow operations in idxbench next.
+
+[Deferred history decoding](../benchmarks/raw/deferred-history-decode/README.md) roughly halves capture time by leaving replaced pages undecoded until a snapshot reads them. Prepared indexed inserts took about 7% less time end to end on Linux and Windows. SQLite was not rerun.

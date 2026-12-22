@@ -241,6 +241,9 @@ pub struct WalTreeOpenTimings {
     pub replayed_batches: u64,
 }
 
+/// The generation and payload of a page about to be replaced.
+pub(crate) type BeforePayload = (pindb_types::PageGeneration, Box<[u8]>);
+
 /// Identifies the committed revision captured by a read snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalReadRevision {
@@ -1106,13 +1109,15 @@ impl WalTree {
         self.pager.physical_slots()
     }
 
-    pub(crate) fn shared_before_node(
+    /// The committed payload of a page, with its checksum and header verified. The node
+    /// inside is not decoded.
+    pub(crate) fn shared_before_payload(
         &self,
         id: pindb_types::PageId,
-    ) -> Result<Option<(pindb_types::PageGeneration, crate::btree::Node)>, WalTreeError> {
-        Ok(self.pager.before_image(id, |generation, payload| {
-            Ok((generation, crate::btree::Node::decode(payload)?))
-        })?)
+    ) -> Result<Option<BeforePayload>, WalTreeError> {
+        Ok(self
+            .pager
+            .before_image(id, |generation, payload| Ok((generation, payload.into())))?)
     }
 
     pub(crate) fn publish_shared_group(

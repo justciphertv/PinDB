@@ -2028,3 +2028,80 @@ fn publication_keeps_history_for_snapshots_admitted_during_persistence() {
     stale.put(b"x", b"four").unwrap();
     assert!(matches!(stale.commit(), Err(DatabaseError::Conflict)));
 }
+
+/// Replaced versions are kept undecoded until a snapshot reads them, then share one node.
+#[test]
+fn retained_versions_decode_on_first_historical_read() {
+    let (main, wal, start) = files();
+    let config = TransactionConfig::default();
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    let key = |index: usize| format!("k{index:04}").into_bytes();
+    let put = |byte: u8| {
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..400 {
+            edit.put(&key(index), &[byte; 200]).unwrap();
+        }
+        edit.commit().unwrap();
+    };
+    let decoded = || {
+        let state = db.shared.read.read().unwrap();
+        let count =
+            |node: &&RetainedNode| matches!(&*node.image.lock().unwrap(), RetainedImage::Node(_));
+        (
+            state.prior.values().filter(count).count(),
+            state.prior.len(),
+        )
+    };
+    put(1);
+    let first = db.begin_read().unwrap();
+    put(2);
+    let second = db.begin_read().unwrap();
+    put(3);
+    let (nodes, retained) = decoded();
+    assert_eq!(nodes, 0);
+    assert!(retained > 20, "retained {retained}");
+    let charged = db.stats().unwrap().accounted_history_bytes;
+
+    assert_eq!(first.get(&key(7)).unwrap().unwrap(), [1; 200]);
+    let after_one = decoded().0;
+    assert!((1..=4).contains(&after_one), "decoded {after_one}");
+
+    // Concurrent readers of one snapshot, and an older and a newer one, agree on every row.
+    std::thread::scope(|scope| {
+        for (snapshot, byte) in [(&first, 1), (&first, 1), (&second, 2), (&second, 2)] {
+            scope.spawn(move || {
+                let mut cursor = snapshot.scan(Unbounded, Unbounded).unwrap();
+                let mut rows = 0;
+                while let Some((_, value)) = cursor.next_entry().unwrap() {
+                    assert_eq!(value, [byte; 200]);
+                    rows += 1;
+                }
+                assert_eq!(rows, 400);
+            });
+        }
+    });
+    assert!(decoded().0 > after_one);
+    assert_eq!(db.stats().unwrap().accounted_history_bytes, charged);
+    assert_eq!(
+        db.begin_read().unwrap().get(&key(7)).unwrap().unwrap(),
+        [3; 200]
+    );
+}
+
+/// A malformed retained payload is an error for the snapshot that needs it, every time.
+#[test]
+fn malformed_retained_payload_is_reported_to_its_reader() {
+    let page = PageRef::from_parts(PageId::new(3).unwrap(), PageGeneration::new(1).unwrap());
+    let node = RetainedNode::new(page.generation(), vec![0xff; 64].into());
+    for _ in 0..2 {
+        assert!(matches!(
+            node.node(page),
+            Err(FilePageError::Storage(Error::Corruption(_)))
+        ));
+    }
+    let stale = PageRef::from_parts(page.id(), PageGeneration::new(2).unwrap());
+    assert!(matches!(
+        node.node(stale),
+        Err(FilePageError::Storage(Error::StalePage(_)))
+    ));
+}

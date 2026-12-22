@@ -4,7 +4,7 @@ The writer continues to stage complete changed pages with the existing copy-on-w
 
 For a page and snapshot sequence, select the first retained before-image whose ending sequence is greater than the snapshot sequence. If there is no such image, use the current committed page. The generation stored with the retained image must match the requested allocation generation. A freed or recycled slot can coexist with the old allocation because a reader resolves the saved image rather than applying the new generation to its old address. Newly allocated slots and free before-images need no saved version because they were unreachable in the older tree.
 
-Current pages share the established decoded buffer pool. Before publication, the manager checksum-validates and decodes the previous page image once. Historical readers share that immutable decoded node. The snapshot keeps its first resolved decoded root for the rest of its lifetime. The lending cursor pins its decoded leaf while a row is borrowed. An eviction or a later commit cannot alter the bytes behind that reference.
+Current pages share the established decoded buffer pool. Before the WAL append, the manager validates the previous image's checksum and header and keeps its payload. The first historical reader decodes the payload, and later readers share that immutable node. The snapshot keeps its first resolved decoded root for the rest of its lifetime. The lending cursor pins its decoded leaf while a row is borrowed. An eviction or a later commit cannot alter the bytes behind that reference.
 
 ## Alternatives
 

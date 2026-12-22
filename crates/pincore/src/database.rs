@@ -658,17 +658,43 @@ struct History {
     reclaimed: u64,
 }
 
+/// A replaced page version. Most are never read, so the payload is kept as the pager
+/// verified it and decoded by the first snapshot that resolves it.
 struct RetainedNode {
     generation: PageGeneration,
-    image: Arc<Node>,
+    image: Mutex<RetainedImage>,
+}
+
+/// Holds one form at a time, so a version never exceeds its `PAGE_CHARGE`.
+enum RetainedImage {
+    Payload(Box<[u8]>),
+    Node(Arc<Node>),
 }
 
 impl RetainedNode {
-    fn node(&self, page: PageRef) -> Result<&Arc<Node>, FilePageError> {
+    fn new(generation: PageGeneration, payload: Box<[u8]>) -> Self {
+        Self {
+            generation,
+            image: Mutex::new(RetainedImage::Payload(payload)),
+        }
+    }
+
+    fn node(&self, page: PageRef) -> Result<Arc<Node>, FilePageError> {
         if self.generation != page.generation() {
             return Err(Error::StalePage(page.id()).into());
         }
-        Ok(&self.image)
+        // The payload is only replaced after a successful decode, so a poisoned lock still
+        // guards a complete image.
+        let mut image = self
+            .image
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let node = match &*image {
+            RetainedImage::Node(node) => return Ok(Arc::clone(node)),
+            RetainedImage::Payload(payload) => Arc::new(Node::decode(payload)?),
+        };
+        *image = RetainedImage::Node(Arc::clone(&node));
+        Ok(node)
     }
 }
 
@@ -881,7 +907,7 @@ impl SnapshotPager {
             self.read.load_retries.fetch_add(1, Ordering::Relaxed);
             if let Some(prior) = state.prior(page, self.pin.sequence) {
                 self.read.historical_reads.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::clone(prior.node(page)?));
+                return prior.node(page);
             }
             if let Some(node) = state.cache.coalesced(page) {
                 return Ok(node);
@@ -894,7 +920,7 @@ impl SnapshotPager {
         }
         if let Some(prior) = state.prior(page, self.pin.sequence) {
             self.read.historical_reads.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(prior.node(page)?));
+            return prior.node(page);
         }
         if let Some(node) = state.cache.coalesced(page) {
             return Ok(node);
@@ -913,7 +939,7 @@ impl SnapshotPager {
         }
         if let Some(prior) = state.prior(page, self.pin.sequence) {
             self.read.historical_reads.fetch_add(1, Ordering::Relaxed);
-            return Ok(Visible::Node(Arc::clone(prior.node(page)?)));
+            return prior.node(page).map(Visible::Node);
         }
         let cached = if recheck {
             state.cache.coalesced(page)
@@ -2017,7 +2043,7 @@ fn prepare_commit<'a>(
     let observers = other_snapshots(read, group);
     if reservation.retain {
         for frame in stage.frames() {
-            if let Some((generation, node)) = tree.shared_before_node(frame.id)? {
+            if let Some((generation, payload)) = tree.shared_before_payload(frame.id)? {
                 charge += PAGE_CHARGE;
                 profile::count(Counter::HistoryCaptured, 1);
                 #[cfg(feature = "staging-profile")]
@@ -2032,13 +2058,7 @@ fn prepare_commit<'a>(
                         1,
                     );
                 }
-                before.push((
-                    frame.id,
-                    RetainedNode {
-                        generation,
-                        image: Arc::new(node),
-                    },
-                ));
+                before.push((frame.id, RetainedNode::new(generation, payload)));
             }
         }
         // The reservation already validated the full key charge. Keep the
