@@ -4,6 +4,8 @@
 `WalTree::set_wal_space_reuse`). It changes the on-disk log, so it needs the owner's separate approval before
 it becomes the default. [Engine results](../../benchmarks/raw/wal-space-reuse/engine/README.md): on Linux
 plain inserts took 19% and indexed updates 30% less time; on Windows there was no useful gain.
+[At the default 64 MiB threshold](../../benchmarks/raw/wal-space-reuse/default-threshold/README.md) the Linux
+gain holds (19% and 39% with record revision 1), but only after the first logs have rotated.
 
 ## Why
 
@@ -104,6 +106,7 @@ counts as a clean end; today ordinary `open` refuses that case too.
 
 ## Costs
 
+- No benefit until both alternating log files have been filled once, about 128 MiB of log by default.
 - Up to two full log files stay on disk, about 128 MiB at the default threshold, instead of one.
 - Deleted data stays readable in the retired log until it is overwritten. An option to truncate must remain.
 - Open reads each record checksum of a version 2 generation twice, and each commit computes it twice.
@@ -117,9 +120,10 @@ log byte is written twice, p99 rose from 762 to 1,273 µs, and Windows gained no
 
 ## Qualification
 
-Items 1, 2, 3 and 7 are covered. Item 4 is covered except for a crash inside the truncation itself. Item 5
-covers downgrade, mixed record revisions and rejection by an older build; version 1 fixtures run only with
-the option off. Item 6 ran for four CPU-minutes of fuzzing and 440 kill cycles, so longer runs are still due.
+Items 1, 2, 3 and 7 are covered, item 7 at both 8 and 64 MiB checkpoints. Item 4 is covered except for a crash
+inside the truncation itself. Item 5 covers downgrade, mixed record revisions and rejection by an older build;
+version 1 fixtures run only with the option off. Item 6 ran for four CPU-minutes of fuzzing and 440 kill
+cycles, so longer runs are still due.
 
 1. Crash matrix with old-generation bytes behind the log: cuts at every header byte, each frame boundary and
    the marker, for WAL revisions 1 and 2, groups, checkpoint records and both rotation directions.

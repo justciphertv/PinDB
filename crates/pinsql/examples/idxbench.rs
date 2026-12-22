@@ -595,6 +595,7 @@ fn run_writes(
     let mut s = Session::new(db);
     let mut update = s.prepare("UPDATE items SET score = $2 WHERE id = $1")?;
     let mut next_score = fx.rows;
+    let before = db.stats()?.checkpoint;
     for trial in 0..config.trials {
         let ids = draws(0x0B_0000 + trial as u64, fx.rows, config.update_ops);
         let mut lat = time_ops(config.update_ops, |i| {
@@ -614,6 +615,15 @@ fn run_writes(
         );
     }
 
+    // Automatic checkpoints show whether a workload ran long enough to rotate the log.
+    let after = db.stats()?.checkpoint;
+    println!(
+        "# wal_bytes_per_commit update_indexed={} checkpoints={}",
+        (after.wal_bytes_appended - before.wal_bytes_appended)
+            / (config.trials * config.update_ops).max(1) as u64,
+        after.automatic - before.automatic
+    );
+
     let mut next_id = fx.rows * 2;
     for table in ["items", "plain"] {
         let mut insert = s.prepare(&format!("INSERT INTO {table} VALUES ($1, $2, $3, $4, $5)"))?;
@@ -621,8 +631,8 @@ fn run_writes(
             "insert_{}",
             if table == "items" { "indexed" } else { "plain" }
         );
-        let (wal_before, commits) = (db.stats()?.checkpoint.wal_bytes_appended, 0_u64);
-        let mut commits = commits;
+        let before = db.stats()?.checkpoint;
+        let mut commits = 0_u64;
         let mut commit_ns = Vec::new();
         let staging_before = pincore::staging_counters();
         drain_samples(false);
@@ -659,10 +669,11 @@ fn run_writes(
             );
         }
         // WAL bytes per durable insert transaction (checkpoint records are 64 bytes each).
-        let logged = db.stats()?.checkpoint.wal_bytes_appended - wal_before;
+        let after = db.stats()?.checkpoint;
         println!(
-            "# wal_bytes_per_commit {workload}={}",
-            logged / commits.max(1)
+            "# wal_bytes_per_commit {workload}={} checkpoints={}",
+            (after.wal_bytes_appended - before.wal_bytes_appended) / commits.max(1),
+            after.automatic - before.automatic
         );
         // Staging phases per commit; zero unless built with `pincore/staging-profile`.
         let (now, then) = (pincore::staging_counters(), staging_before);

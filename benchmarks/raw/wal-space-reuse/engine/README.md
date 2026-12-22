@@ -6,7 +6,8 @@ The opt-in prototype (`TransactionConfig::reuse_wal_space`, off by default) of
 100,000 rows, 16 MiB cache, key format 2, row format 3, prepared statements, 500-row insert commits, one
 process per variant and round in rotated order. Checkpoints are every **8 MiB, not the default 64**, so that
 both log files have been written before timing starts. `off` and `same` are identical runs with reuse off;
-their difference is noise. Ratios are medians of paired per-round means. Summaries: `python summary.py linux w2 off`.
+their difference is noise. Ratios are medians of paired per-round means. The default threshold is measured
+[separately](../default-threshold/README.md). Summaries: `python summary.py linux w2 off`.
 
 ## Linux: 4-CPU VM, ext4 on virtio, 50% full
 
