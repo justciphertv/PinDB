@@ -31,7 +31,7 @@ CPU samples understate this: the commit thread sleeps during a flush. A first pr
 
 Most of the WAL flush pays for growing the file, not for the data. Both flushes stay in every variant. This is a file-level probe on one virtual disk, not an engine result. Earlier Windows NVMe tests found [no gain from preallocation](../../../docs/research/DURABLE_COMMIT_ARCHITECTURE.md), so do not assume it carries over.
 
-Overwriting would need the log to hold already-written space after its last record. That changes the file's tail and the recovery rules for it, so it needs a specification, crash tests and the owner's approval first.
+The follow-up probe and proposed design are in [wal-space-reuse](../wal-space-reuse/README.md). Overwriting would need the log to hold already-written space after its last record. That changes the file's tail and the recovery rules for it, so it needs a specification, crash tests and the owner's approval first.
 
 ## `sync_data` in the engine
 

@@ -1,0 +1,120 @@
+# WAL space reuse: proposed specification
+
+**Status: proposed. Not implemented and not approved.** It changes the on-disk log, so it needs the owner's
+approval before engine work, and separate approval before it becomes the default.
+
+## Why
+
+On Linux a plain-insert commit of 500 rows takes about 697 µs, 359 µs of it the WAL flush
+([profile](../../benchmarks/raw/commit-flush-cost/README.md)). Most of that flush pays for growing the file.
+In a [file-level probe](../../benchmarks/raw/wal-space-reuse/README.md), overwriting space written earlier
+cut the I/O of a commit to 0.45 of today's on Linux (12/12 rounds) and 0.92 on Windows (10/12, provisional,
+control 1.03). Both flushes stay. The engine gain is **not measured**.
+
+## Proposal
+
+Rotation stops truncating the retired WAL. The next rotation writes the new generation over it.
+
+1. `retire` leaves the file alone. A retired file longer than the checkpoint threshold plus one maximum
+   commit group is truncated to that size.
+2. `prepare_successor` overwrites the header in place, without `set_len(0)`, and syncs as today.
+3. Appends, both flushes, the journal and checkpoint order are unchanged.
+
+The first generation in each file still grows, so a database that has rotated fewer than two times, or
+that was just reopened (see *Opening*), gains nothing yet.
+
+## Two hazards that truncation prevents today
+
+**Resurrected transactions.** A group writes records A and B together. A crash tears A but leaves B whole.
+Recovery ends the log before A. A later commit writes a record the same length as A, with the same frame
+count, and B again sits at the right offset with the right epoch, LSN and sequence. After another crash,
+recovery would replay B, which was never acknowledged and was built on state that no longer exists.
+*Rule:* recovery always truncates at the end of the log and syncs before the first append.
+
+**Forged records.** Old log bytes contain page images, and those contain values chosen by applications. A
+value could hold bytes that form a valid record for a later epoch. Epochs and positions are predictable and
+CRC32C has no key. If those bytes sit exactly where the log ends, recovery would replay them.
+*Rule:* each generation gets a salt that did not exist when the old bytes were written.
+
+## Format
+
+WAL generation header, version 2, 68 bytes, little-endian:
+
+| Offset | Bytes | Field |
+|---:|---:|---|
+| 0 | 48 | As version 1, with version `2` |
+| 48 | 16 | Salt from the operating system's random source, new for every generation |
+| 64 | 4 | CRC32C of bytes 0–63 |
+
+In a version 2 generation, every record checksum (batch header, commit marker, checkpoint record) starts
+with salt bytes before the record bytes: header and checkpoint checksums use bytes 0–7, commit markers use
+bytes 8–15. Record layouts and lengths do not change. Page checksums do not change. If no random bytes are
+available, rotation fails before activation; it never falls back to a fixed salt.
+
+The journal must name the salt as well as the epoch, so that a header from another history of the same
+database is rejected. This adds 16 bytes to the journal's generation fields, distinguished by payload length
+as the existing extension is.
+
+## Finding the end of the log
+
+Only for version 2 generations. At the offset after the last good record:
+
+| Bytes found | Meaning |
+|---|---|
+| End of file | End of log |
+| Header checksum fails | End of log |
+| Valid header, exact next position, body or marker fails | Torn record: `IncompleteTail`, as today |
+| Valid header, any other position | Corruption |
+| Valid record | Continue |
+
+The journal check does not change: the exact batch it names must be in the accepted prefix, or open fails
+and no file is modified. Damage to an acknowledged commit is therefore still detected.
+
+What gets weaker: damage to a complete but **unacknowledged** record past the journal's boundary is reported
+as corruption today and would now look like the end of the log or a torn record. No acknowledged commit is
+affected. A lost checkpoint record at the end only means more replay, because the tree was synced first.
+
+## Opening
+
+After all current checks pass, open truncates the active file at the end of the log and syncs, before the
+journal advances or the tree is written. That gives up the active file's spare space until it is next
+reused. Keeping it would require proving that no record of the current generation lies beyond the end.
+
+This changes ordinary `open`, which never trims the log today. In a version 2 generation it would trim
+bytes after a clean end of log. It would still refuse a torn record with `IncompleteTail`, and only
+`open_repairing_tail` would remove one. An append cut inside its header cannot be told from old bytes, so it
+counts as a clean end; today ordinary `open` refuses that case too.
+
+## Compatibility
+
+- This build reads both header versions. Version 1 generations keep today's rules exactly.
+- Existing files are not rewritten. With the option on, the next rotation creates a version 2 generation.
+- Older builds stop at open with a header mismatch and change nothing. They report it as corruption rather
+  than an unsupported version.
+- Downgrade: turn the option off, rotate, and shut down with a checkpoint. The active generation and the
+  journal record are then in the old form.
+
+## Costs
+
+- Up to two full log files stay on disk, about 128 MiB at the default threshold, instead of one.
+- Deleted data stays readable in the retired log until it is overwritten. An option to truncate must remain.
+- Copy-on-write filesystems probably gain nothing.
+
+## Alternative: write zeros ahead
+
+Zeroing 1 MiB ahead as the log grows needs no salt, because no old bytes are ever exposed, and helps from
+the first commit. It still needs the truncation and end-of-log rules. The probe gave 0.51 on Linux, but every
+log byte is written twice, p99 rose from 762 to 1,273 µs, and Windows gained nothing. Reuse is preferred.
+
+## Qualification before approval as an option
+
+1. Crash matrix with old-generation bytes behind the log: cuts at every header byte, each frame boundary and
+   the marker, for WAL revisions 1 and 2, groups, checkpoint records and both rotation directions.
+2. One test per hazard above, each shown to fail when its rule is disabled.
+3. Every acknowledged commit damaged in turn: open must fail and leave the files unchanged.
+4. Interrupted rotation at each step, interrupted truncation at open, and repeated recovery.
+5. Version 1 fixtures, mixed versions, downgrade, and rejection by an older build.
+6. A fuzz target for stale bytes, and `pinpower kill-cycles` on Windows and Linux.
+7. Paired engine benchmarks on both systems, over enough commits to reuse both files, including p99.
+
+Physical power loss is **not tested** for today's log or for this design.
