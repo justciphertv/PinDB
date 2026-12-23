@@ -390,7 +390,7 @@ thread_local! {
 
 /// The descriptor this thread validated for `schema.name`, if no catalog change has been
 /// committed between that validation and this snapshot.
-fn recent_table(
+pub(super) fn recent_table(
     instance: u64,
     schema: &str,
     name: &str,
@@ -409,7 +409,13 @@ fn recent_table(
         .flatten()
 }
 
-fn remember_table(instance: u64, schema: &str, name: &str, sequence: u64, table: &Arc<Table>) {
+pub(super) fn remember_table(
+    instance: u64,
+    schema: &str,
+    name: &str,
+    sequence: u64,
+    table: &Arc<Table>,
+) {
     let _ = RECENT.try_with(|recent| {
         let Ok(mut recent) = recent.try_borrow_mut() else {
             return;

@@ -817,6 +817,54 @@ fn a_recent_table_is_never_used_across_a_catalog_change() {
 }
 
 #[test]
+fn a_write_never_reuses_a_recent_table_across_a_catalog_change() {
+    fn columns(tx: &mut crate::relational::RelationalWrite<'_>) -> usize {
+        let table = tx.open_table("public", "items").unwrap();
+        table.definition().layout().definition().columns().len()
+    }
+    let extra = |name: &str| Column::new(name, DataType::Int16).with_default(Value::Int16(7));
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let mut first = db.begin_write().unwrap();
+    assert_eq!(columns(&mut first), 2);
+    first.commit().unwrap();
+    // A write that began before the change keeps its snapshot's descriptor.
+    let mut old = db.begin_write().unwrap();
+    let mut ddl = db.begin_write().unwrap();
+    ddl.add_column("public", "items", extra("a")).unwrap();
+    ddl.commit().unwrap();
+    let mut new = db.begin_write().unwrap();
+    assert_eq!(columns(&mut new), 3);
+    assert_eq!(columns(&mut old), 2);
+    drop(old);
+    new.commit().unwrap();
+    // Two writes with no catalog commit between them share the descriptor.
+    let mut a = db.begin_write().unwrap();
+    let shared = Arc::clone(a.open_table("public", "items").unwrap().descriptor());
+    a.commit().unwrap();
+    let mut b = db.begin_write().unwrap();
+    assert!(Arc::ptr_eq(
+        b.open_table("public", "items").unwrap().descriptor(),
+        &shared
+    ));
+    // Its own catalog write is seen at once.
+    b.add_column("public", "items", extra("b")).unwrap();
+    assert_eq!(columns(&mut b), 4);
+    b.commit().unwrap();
+    let mut c = db.begin_write().unwrap();
+    assert_eq!(columns(&mut c), 4);
+    c.rename_table("public", "items", "renamed").unwrap();
+    c.commit().unwrap();
+    assert!(
+        db.begin_write()
+            .unwrap()
+            .open_table("public", "items")
+            .is_err()
+    );
+}
+
+#[test]
 fn write_ddl_edits_an_owned_copy_of_a_shared_descriptor() {
     let (tree, wal, start) = catalog_files();
     let db = catalog_database(&tree, &wal, start);

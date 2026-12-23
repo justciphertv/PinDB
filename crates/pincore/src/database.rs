@@ -1272,6 +1272,12 @@ impl WriteTransaction {
         self.read.commit_sequence()
     }
 
+    /// [`ReadTransaction::catalog_changed`] for this transaction's snapshot. It says nothing
+    /// about this transaction's own catalog writes; see [`Self::catalog_version`].
+    pub(crate) fn catalog_changed(&self) -> (u64, u64) {
+        self.read.catalog_changed()
+    }
+
     /// Distinct keys held by the overlay or a commit-time check, each counted once.
     fn key_count(&self) -> usize {
         self.writes.len() + self.ranges.len() + self.checked_only

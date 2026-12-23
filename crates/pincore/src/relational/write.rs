@@ -415,7 +415,27 @@ impl RelationalWrite<'_> {
         let table = match self.resolved.get(version, schema, name) {
             Some(table) => table,
             None => {
-                let table = self.table(schema, name)?;
+                // With no catalog write of its own, this transaction sees its snapshot's catalog,
+                // so a descriptor this thread validated with no catalog commit since still holds.
+                let sequence = self.tx().snapshot_sequence();
+                let (changed, instance) = self.tx().catalog_changed();
+                let recent = (version == 0)
+                    .then(|| {
+                        super::database::recent_table(instance, schema, name, sequence, changed)
+                    })
+                    .flatten();
+                let table = match recent {
+                    Some(table) => table,
+                    None => {
+                        let table = self.table(schema, name)?;
+                        if version == 0 {
+                            super::database::remember_table(
+                                instance, schema, name, sequence, &table,
+                            );
+                        }
+                        table
+                    }
+                };
                 self.resolved.remember(version, schema, &table);
                 table
             }
