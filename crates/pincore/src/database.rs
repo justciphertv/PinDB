@@ -457,7 +457,9 @@ impl Database {
         let read = Arc::new(ReadState {
             btree,
             file,
-            epoch: Epoch(AtomicU64::new(0)),
+            epoch: Epoch {
+                publications: AtomicU64::new(0),
+            },
             reader_cache_pages: config.reader_cache_pages,
             historical_reads: AtomicU64::new(0),
             unlocked_loads: AtomicU64::new(0),
@@ -716,7 +718,10 @@ struct ReadState {
 
 /// On a cache line of its own: every reader loads it, and only a publication writes it.
 #[repr(align(128))]
-struct Epoch(AtomicU64);
+struct Epoch {
+    /// `History::publications`.
+    publications: AtomicU64,
+}
 
 impl ReadState {
     fn read(&self) -> Result<RwLockReadGuard<'_, History>, FilePageError> {
@@ -1040,7 +1045,7 @@ impl SnapshotPager {
             return None;
         }
         let version = Version {
-            epoch: self.read.epoch.0.load(Ordering::Acquire),
+            epoch: self.read.epoch.publications.load(Ordering::Acquire),
             sequence: self.pin.sequence,
         };
         READER_CACHE
@@ -1053,9 +1058,12 @@ impl SnapshotPager {
     /// the latest commit (so no older version can apply to it). The caller holds the history
     /// read lock that `state` came from.
     fn keep(&self, state: &History, page: PageRef, node: &Node) {
+        // Leaves are many and each is rarely read twice in a row by one thread, so copying them
+        // costs a page copy per miss for few hits. Interior nodes and the root are on every path.
         if self.read.reader_cache_pages == 0 || self.pin.sequence != state.sequence {
             return;
         }
+        let second_touch = node.is_leaf() && page != self.read.btree.root();
         let version = Version {
             epoch: state.publications,
             sequence: state.sequence,
@@ -1068,6 +1076,7 @@ impl SnapshotPager {
                     self.read.reader_cache_pages,
                     page,
                     node,
+                    second_touch,
                 );
             }
         });
@@ -2551,7 +2560,9 @@ fn persist_commit(
         // Before any image is written: an unlocked snapshot load overlapping this section
         // sees a different count afterwards, even if the write fails part way.
         state.publications = state.publications.wrapping_add(1);
-        read.epoch.0.store(state.publications, Ordering::Release);
+        read.epoch
+            .publications
+            .store(state.publications, Ordering::Release);
         {
             let _scope = profile::scope(Phase::PubInvalidate);
             state.cache.invalidate(stage.frames().map(|frame| frame.id));

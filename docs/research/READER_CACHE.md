@@ -26,6 +26,9 @@ sequence it was taken at:
   and the snapshot's sequence is the one the copies were taken at. A reader that loads the epoch just before a
   publication bumps it belongs to a snapshot that began before that commit, so the pre-commit copy is exactly what it
   must see. Any other case falls through to the existing path, which is unchanged.
+- Interior nodes and the root are copied on their first miss. A leaf is copied only on its second miss in the
+  same slot: leaves are many, and copying each one (an 8 KiB copy) on every miss cost a single reader about 12% of
+  its time for few hits. With this rule one thread read 13% faster and four and eight threads were unchanged.
 - The first copy taken at a new epoch drops all of that thread's older copies for the database. Each slot holds its
   own `Arc<Node>`, so a hit changes no reference count another thread uses.
 - Copies of a database that has been dropped are freed the next time that thread takes a copy.

@@ -19,3 +19,10 @@ Median reads per second:
 Mixed-mode writes stayed at 2k to 4k per second for every build. Peak RSS during the readers runs, median: 21, 33
 and 52 MiB for main at 1, 4 and 8 threads; 24, 43 and 68 MiB with the cache (about 2 MiB per reading thread, the
 default 256 pages); SQLite 17, 34 and 54 MiB.
+
+## Leaf admission (follow-up)
+
+`leaf-admission-ab.csv` (build, round, threads, reads/s): nine alternating rounds of d339982 (`d33`, every node
+copied on its first miss), interior nodes only (`int`), leaves copied on their second miss (`st`) and SQLite, readers
+only, `--read-ops 150000`. Medians: 1 thread 507k, 634k, 572k and 711k; 4 threads 959k, 876k, 993k and 656k;
+8 threads 995k, 904k, 997k and 965k. The second-miss rule was kept.

@@ -45,6 +45,8 @@ struct Local<T> {
     owner: Weak<T>,
     version: Version,
     slots: Box<[Option<Slot>]>,
+    /// Per slot, the last page that missed there without being copied.
+    seen: Box<[Option<PageRef>]>,
 }
 
 impl<T> Local<T> {
@@ -94,6 +96,7 @@ impl<T> ReaderCache<T> {
         capacity: usize,
         page: PageRef,
         node: &Node,
+        second_touch: bool,
     ) {
         let slots = match capacity {
             0 => return,
@@ -111,6 +114,7 @@ impl<T> ReaderCache<T> {
                     owner: Arc::downgrade(owner),
                     version,
                     slots: (0..slots).map(|_| None).collect(),
+                    seen: vec![None; slots].into_boxed_slice(),
                 });
                 self.locals.len() - 1
             }
@@ -119,8 +123,13 @@ impl<T> ReaderCache<T> {
         if local.version != version || local.slots.len() != slots {
             local.version = version;
             local.slots = (0..slots).map(|_| None).collect();
+            local.seen = vec![None; slots].into_boxed_slice();
         }
         let slot = local.index(page);
+        if second_touch && local.seen[slot] != Some(page) {
+            local.seen[slot] = Some(page);
+            return;
+        }
         local.slots[slot] = Some(Slot {
             page,
             // A copy of its own, so this thread's hits never touch the shared node's count.
@@ -174,13 +183,13 @@ mod tests {
         let owner = Arc::new(());
         let mut cache = ReaderCache::default();
         assert!(cache.get(&owner, V1, page(3, 1)).is_none());
-        cache.insert(&owner, V1, 16, page(3, 1), &node());
+        cache.insert(&owner, V1, 16, page(3, 1), &node(), false);
         assert!(cache.get(&owner, V1, page(3, 1)).is_some());
         // Another generation of the slot, or another version of the database, is a miss.
         assert!(cache.get(&owner, V1, page(3, 2)).is_none());
         assert!(cache.get(&owner, V2, page(3, 1)).is_none());
         // A new version drops every older copy.
-        cache.insert(&owner, V2, 16, page(4, 1), &node());
+        cache.insert(&owner, V2, 16, page(4, 1), &node(), false);
         assert!(cache.get(&owner, V2, page(3, 1)).is_none());
         assert_eq!(cache.len(&owner), 1);
         // A copy is private: holding it does not share the inserted node's count.
@@ -189,16 +198,30 @@ mod tests {
     }
 
     #[test]
+    fn a_second_touch_page_is_copied_on_its_second_miss() {
+        let owner = Arc::new(());
+        let mut cache = ReaderCache::default();
+        cache.insert(&owner, V1, 16, page(5, 1), &node(), true);
+        assert!(cache.get(&owner, V1, page(5, 1)).is_none());
+        // Another page missing in the same slot in between resets the count.
+        cache.insert(&owner, V1, 16, page(21, 1), &node(), true);
+        cache.insert(&owner, V1, 16, page(5, 1), &node(), true);
+        assert!(cache.get(&owner, V1, page(5, 1)).is_none());
+        cache.insert(&owner, V1, 16, page(5, 1), &node(), true);
+        assert!(cache.get(&owner, V1, page(5, 1)).is_some());
+    }
+
+    #[test]
     fn capacity_bounds_copies_and_zero_disables() {
         let owner = Arc::new(());
         let mut cache = ReaderCache::default();
         for id in 1..=100 {
-            cache.insert(&owner, V1, 20, page(id, 1), &node());
+            cache.insert(&owner, V1, 20, page(id, 1), &node(), false);
         }
         // Rounded down to 16 direct-mapped slots.
         assert_eq!(cache.len(&owner), 16);
         let other = Arc::new(());
-        cache.insert(&other, V1, 0, page(1, 1), &node());
+        cache.insert(&other, V1, 0, page(1, 1), &node(), false);
         assert_eq!(cache.len(&other), 0);
         assert!(cache.get(&other, V1, page(1, 1)).is_none());
     }
@@ -208,14 +231,14 @@ mod tests {
         let mut cache = ReaderCache::default();
         let owners: Vec<_> = (0..6).map(|_| Arc::new(())).collect();
         for owner in &owners {
-            cache.insert(owner, V1, 4, page(1, 1), &node());
+            cache.insert(owner, V1, 4, page(1, 1), &node(), false);
         }
         assert_eq!(cache.databases(), DATABASES);
         assert!(cache.get(&owners[0], V1, page(1, 1)).is_none());
         assert!(cache.get(&owners[5], V1, page(1, 1)).is_some());
         drop(owners);
         let fresh = Arc::new(());
-        cache.insert(&fresh, V1, 4, page(1, 1), &node());
+        cache.insert(&fresh, V1, 4, page(1, 1), &node(), false);
         assert_eq!(cache.databases(), 1);
     }
 }
