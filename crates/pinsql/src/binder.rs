@@ -20,7 +20,7 @@ pub use catalog::{Catalog, MemoryCatalog};
 pub use types::{
     AggregateFunction, BoundAggregate, BoundAggregation, BoundAssignment, BoundColumn,
     BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex, BoundDropTable, BoundExpr,
-    BoundExprKind, BoundIndex, BoundInsert, BoundOrder, BoundProjection, BoundSelect,
+    BoundExprKind, BoundIndex, BoundInsert, BoundJoin, BoundOrder, BoundProjection, BoundSelect,
     BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId, ParameterSlot,
     SchemaStamp, SqlType,
 };

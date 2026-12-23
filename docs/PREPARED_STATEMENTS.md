@@ -235,7 +235,9 @@ may stay dropped.
   slot, is rejected.
 - Prepared statements hold no locks and no storage handles. Executing a plan is the executor's job
   and is not part of this document.
-- Anything the parser or binder rejects as unsupported (joins, subqueries,
+- A prepared join guards the stamp of every table it reads, so DDL on any joined table replans it
+  or, when a table is gone, fails it with the table error.
+- Anything the parser or binder rejects as unsupported (`RIGHT`, `FULL` and `NATURAL` joins, subqueries,
   `BETWEEN`, `IN`, `LIKE`, `CAST`, functions other than the aggregates) cannot be prepared. `SELECT` without `FROM` is a
   syntax error. See [SQL_GRAMMAR.md](SQL_GRAMMAR.md).
 

@@ -28,7 +28,9 @@ rows that survive, and needs no change to `pincore`.
 
 Pull-based execution would also let an index nested-loop join probe the inner table while the
 outer scan is open. With push, the scan holds the store for the whole visit, so Phase 14D
-materializes the outer rows under the statement budget before probing.
+materializes the outer rows under the statement budget before probing. (Phase 14D kept that only
+for write transactions; on a read snapshot the join streams through two shared handles, see
+[ADR 0023](0023-join-execution.md).)
 
 ## Consequences
 

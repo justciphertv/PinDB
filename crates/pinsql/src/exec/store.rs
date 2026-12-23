@@ -59,6 +59,13 @@ pub(crate) trait Store {
         covering: bool,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()>;
+
+    /// The read snapshot behind this store, when one may be shared: snapshot reads borrow it
+    /// immutably, so a join can probe it while another scan of it is still open. A write
+    /// transaction's reads need it mutably and return `None`.
+    fn shared_read(&self) -> Option<&RelationalRead> {
+        None
+    }
 }
 
 /// The storage id of a bound index in the snapshot's descriptor. The plan was validated against
@@ -192,14 +199,18 @@ pub(crate) fn primary_key(table: &BoundTableRef, row: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-impl Store for RelationalRead {
-    fn visit_point(
-        &mut self,
+/// The snapshot reads behind both read-store implementations. Each takes the snapshot by shared
+/// reference.
+mod read {
+    use super::*;
+
+    pub(super) fn visit_point(
+        snapshot: &RelationalRead,
         table: &BoundTableRef,
         key: &[ValueRef<'_>],
         visit: &mut dyn FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
-        let handle = self.open_table(&table.schema, &table.name)?;
+        let handle = snapshot.open_table(&table.schema, &table.name)?;
         if let Some(step) = handle.with_row(key, |row| Ok(visit(ScanRow::Borrowed(row))))? {
             // One row at most: whether it asked to stop changes nothing.
             let _ = step?;
@@ -207,14 +218,14 @@ impl Store for RelationalRead {
         Ok(())
     }
 
-    fn visit_range(
-        &mut self,
+    pub(super) fn visit_range(
+        snapshot: &RelationalRead,
         table: &BoundTableRef,
         lower: Bound<&[ValueRef<'_>]>,
         upper: Bound<&[ValueRef<'_>]>,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
-        let handle = self.open_table(&table.schema, &table.name)?;
+        let handle = snapshot.open_table(&table.schema, &table.name)?;
         let mut cursor = handle.scan(unbounded_as_empty(lower), unbounded_as_empty(upper))?;
         while let Some(row) = cursor.next_row()? {
             if visit(ScanRow::Borrowed(row))?.is_break() {
@@ -224,8 +235,9 @@ impl Store for RelationalRead {
         Ok(())
     }
 
-    fn visit_index(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn visit_index(
+        snapshot: &RelationalRead,
         table: &BoundTableRef,
         index: &BoundIndex,
         equal: &[ValueRef<'_>],
@@ -234,7 +246,7 @@ impl Store for RelationalRead {
         covering: bool,
         visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
-        let handle = self.open_table(&table.schema, &table.name)?;
+        let handle = snapshot.open_table(&table.schema, &table.name)?;
         let id = index_id(handle.definition(), index)?;
         let Some(mut cursor) = handle.scan_index(id, equal, lower, upper)? else {
             return Ok(());
@@ -267,6 +279,56 @@ impl Store for RelationalRead {
         }
         Ok(())
     }
+}
+
+macro_rules! read_store {
+    ($self_:ident => $snapshot:expr) => {
+        fn visit_point(
+            &mut $self_,
+            table: &BoundTableRef,
+            key: &[ValueRef<'_>],
+            visit: &mut dyn FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+        ) -> Result<()> {
+            read::visit_point($snapshot, table, key, visit)
+        }
+
+        fn visit_range(
+            &mut $self_,
+            table: &BoundTableRef,
+            lower: Bound<&[ValueRef<'_>]>,
+            upper: Bound<&[ValueRef<'_>]>,
+            visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+        ) -> Result<()> {
+            read::visit_range($snapshot, table, lower, upper, visit)
+        }
+
+        fn visit_index(
+            &mut $self_,
+            table: &BoundTableRef,
+            index: &BoundIndex,
+            equal: &[ValueRef<'_>],
+            lower: Bound<ValueRef<'_>>,
+            upper: Bound<ValueRef<'_>>,
+            covering: bool,
+            visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
+        ) -> Result<()> {
+            read::visit_index($snapshot, table, index, equal, lower, upper, covering, visit)
+        }
+
+        fn shared_read(&$self_) -> Option<&RelationalRead> {
+            Some($snapshot)
+        }
+    };
+}
+
+impl Store for RelationalRead {
+    read_store!(self => self);
+}
+
+/// A shared snapshot is a store too, so two operators of one statement (a join's outer scan
+/// and its probes) can each hold one.
+impl Store for &RelationalRead {
+    read_store!(self => *self);
 }
 
 impl Store for RelationalWrite<'_> {

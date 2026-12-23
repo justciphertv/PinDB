@@ -146,5 +146,21 @@ call       = ident '(' ( '*' | [ DISTINCT ] [ expr { ',' expr } ] ) ')'
 
 A call is a primary. Its arguments are expressions parsed under the same depth limit. The
 parser accepts any name; the binder accepts only the aggregates `COUNT`, `SUM`, `AVG`, `MIN` and
-`MAX` and reports any other name as unsupported. `BETWEEN`, `IN`, `LIKE`, `CAST`, subqueries and
-joins are recognized and rejected as unsupported.
+`MAX` and reports any other name as unsupported. `BETWEEN`, `IN`, `LIKE`, `CAST` and subqueries
+are recognized and rejected as unsupported.
+
+Phase 14D adds joins. `table` above becomes a FROM clause:
+
+```
+from       = table_name [ [ AS ] ident ] { join }
+join       = [ INNER ] JOIN table_name [ [ AS ] ident ] ON expr
+           | LEFT [ OUTER ] JOIN table_name [ [ AS ] ident ] ON expr
+           | CROSS JOIN table_name [ [ AS ] ident ]
+```
+
+A table alias is an identifier. Written without `AS`, it cannot be one of the words that start
+a join or an unsupported clause (`left`, `right`, `inner`, `outer`, `cross`, `natural`, `full`,
+`using`, `union`, `intersect`, `except`, `with`, `returning` and the like); with `AS` it can.
+`RIGHT`, `FULL` and `NATURAL` joins, `USING` and comma joins (`FROM t, u`) are recognized and
+rejected as unsupported. A column reference may be qualified as `table.column` or
+`alias.column` anywhere in the statement.

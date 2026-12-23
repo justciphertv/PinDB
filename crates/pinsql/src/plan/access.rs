@@ -6,7 +6,9 @@
 //! 1. Split the WHERE clause into its top-level AND conjuncts.
 //! 2. A conjunct is a *key comparison* when it is `column op value`, in either operand order,
 //!    where `op` is `=`, `<`, `<=`, `>` or `>=`, the column side is a bare column, and the
-//!    value side is a non-NULL literal or a parameter whose type equals the column's type.
+//!    value side is a non-NULL literal or a parameter whose type equals the column's type. Under
+//!    a join, an expression of the outer row's columns (with literals and parameters) also
+//!    counts as a value: it is evaluated once per outer row.
 //!    Everything else is not a key comparison: `<>`, OR, NOT, IS NULL, arithmetic, column-to-
 //!    column comparisons, comparisons with NULL, and mismatched or widened types.
 //! 3. Equalities on the primary key are consumed in key order while they match. If they cover
@@ -104,7 +106,8 @@ fn comparison(expr: &BoundExpr, table: &BoundTableRef) -> Option<Comparison> {
     let usable = match &value.kind {
         BoundExprKind::Literal(literal) => !matches!(literal, Value::Null),
         BoundExprKind::Parameter(_) => true,
-        _ => false,
+        // An expression of a join's outer row is one value per probe, like a parameter.
+        _ => per_probe(value),
     };
     if !usable || value.ty != SqlType::Known(column_type) {
         return None;
@@ -116,8 +119,30 @@ fn comparison(expr: &BoundExpr, table: &BoundTableRef) -> Option<Comparison> {
     })
 }
 
+/// Whether `expr` reads the outer row of a join and nothing of the scanned table: it then has
+/// one value per probe. Only join planning produces such expressions.
+fn per_probe(expr: &BoundExpr) -> bool {
+    fn walk(expr: &BoundExpr, outer: &mut bool) -> bool {
+        match &expr.kind {
+            BoundExprKind::OuterColumn(_) => {
+                *outer = true;
+                true
+            }
+            BoundExprKind::Literal(_) | BoundExprKind::Parameter(_) => true,
+            BoundExprKind::Column(_) | BoundExprKind::Aggregate(_) => false,
+            BoundExprKind::Not(inner)
+            | BoundExprKind::Negate(inner)
+            | BoundExprKind::Widen(inner)
+            | BoundExprKind::IsNull { operand: inner, .. } => walk(inner, outer),
+            BoundExprKind::Binary { left, right, .. } => walk(left, outer) && walk(right, outer),
+        }
+    }
+    let mut outer = false;
+    walk(expr, &mut outer) && outer
+}
+
 /// Splits a predicate into its top-level AND conjuncts, left to right.
-fn split_conjuncts(expr: BoundExpr, out: &mut Vec<BoundExpr>) {
+pub(super) fn split_conjuncts(expr: BoundExpr, out: &mut Vec<BoundExpr>) {
     match expr.kind {
         BoundExprKind::Binary {
             op: BinaryOp::And,

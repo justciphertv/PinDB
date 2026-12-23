@@ -36,7 +36,7 @@ pub(super) fn eval_from<'row>(
     match &expr.kind {
         BoundExprKind::Literal(value) => own_value(value.as_ref(), max_payload, expr.span),
         BoundExprKind::Parameter(index) => parameter(expr, *index, params, max_payload),
-        BoundExprKind::Column(position) => {
+        BoundExprKind::Column(position) | BoundExprKind::OuterColumn(position) => {
             let value = column(*position)?.ok_or_else(|| {
                 internal(
                     expr.span,

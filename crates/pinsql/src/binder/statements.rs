@@ -12,17 +12,17 @@ use super::Binder;
 use super::DEFAULT_SCHEMA;
 use super::aggregate::{equivalent, group_space};
 use super::check_name;
-use super::expr::{Pre, Scope, type_name};
+use super::expr::{Pre, Scope, ScopeTable, type_name};
 use super::types::{
     BoundAggregation, BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete,
-    BoundDropIndex, BoundDropTable, BoundExpr, BoundExprKind, BoundInsert, BoundOrder,
+    BoundDropIndex, BoundDropTable, BoundExpr, BoundExprKind, BoundInsert, BoundJoin, BoundOrder,
     BoundProjection, BoundSelect, BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId,
     SqlType,
 };
 use crate::ast::{
     BinaryOp, ConstraintKind, CreateIndex, CreateTable, Delete, DropIndex, DropTable, Expr,
-    ExprKind, ForeignKeyClause, Ident, Insert, Literal, ReferentialAction, Select, SelectItem,
-    Statement, TableName, TypeName, UnaryOp, Update,
+    ExprKind, ForeignKeyClause, Ident, Insert, JoinKind, Literal, ReferentialAction, Select,
+    SelectItem, Statement, TableName, TypeName, UnaryOp, Update,
 };
 use crate::{Error, ErrorKind, Result, Span};
 
@@ -239,6 +239,7 @@ impl Binder<'_> {
                         expr,
                         Scope {
                             table: Some(&table),
+                            ..Scope::NONE
                         },
                     )?;
                     let bound = self.default_pre(pre)?;
@@ -488,7 +489,7 @@ impl Binder<'_> {
                 "DEFAULT must be a literal constant",
             ));
         }
-        let pre = self.expr(expr, Scope { table: None })?;
+        let pre = self.expr(expr, Scope::NONE)?;
         let bound = self.coerce(pre, data_type)?;
         match bound.kind {
             BoundExprKind::Literal(Value::Null) if !nullable => Err(Error::at(
@@ -649,7 +650,7 @@ impl Binder<'_> {
                 .take(table.columns.len())
                 .collect();
             for (&position, expr) in positions.iter().zip(row) {
-                let pre = self.expr(expr, Scope { table: None })?;
+                let pre = self.expr(expr, Scope::NONE)?;
                 values[position] = Some(self.column_value(pre, &table.columns[position])?);
             }
             let mut bound = Vec::with_capacity(values.len());
@@ -666,9 +667,68 @@ impl Binder<'_> {
 
     fn select(&mut self, select: &Select) -> Result<BoundSelect> {
         let table = self.resolve_table(&select.from)?;
+        let mut joined = Vec::with_capacity(select.joins.len());
+        for join in &select.joins {
+            joined.push(self.resolve_table(&join.table)?);
+        }
+        // A join, or an alias, is bound through a multi-table scope; a plain single table keeps
+        // the single-table one.
+        let mut entries: Vec<ScopeTable<'_>> = Vec::new();
+        if !select.joins.is_empty() || select.from_alias.is_some() {
+            let first = ScopeTable {
+                name: select
+                    .from_alias
+                    .as_ref()
+                    .map_or(table.name.as_str(), |alias| alias.name.as_str()),
+                table: &table,
+                offset: 0,
+                padded: false,
+            };
+            let mut offset = table.columns.len();
+            entries.push(first);
+            for (join, bound) in select.joins.iter().zip(&joined) {
+                let name = join
+                    .alias
+                    .as_ref()
+                    .map_or(bound.name.as_str(), |alias| alias.name.as_str());
+                if entries.iter().any(|entry| entry.name == name) {
+                    return Err(Error::at(
+                        ErrorKind::Semantic,
+                        join.alias
+                            .as_ref()
+                            .map_or(join.table.span, |alias| alias.span),
+                        format!("table name `{name}` appears twice in FROM; give one an alias"),
+                    ));
+                }
+                entries.push(ScopeTable {
+                    name,
+                    table: bound,
+                    offset,
+                    padded: join.kind == JoinKind::Left,
+                });
+                offset += bound.columns.len();
+            }
+        }
         let scope = Scope {
             table: Some(&table),
+            tables: &entries,
         };
+        // Each ON sees the tables joined so far. Aggregates are not allowed there.
+        let mut conditions = Vec::with_capacity(select.joins.len());
+        for (index, join) in select.joins.iter().enumerate() {
+            let on = match &join.on {
+                None => None,
+                Some(expr) => {
+                    let visible = Scope {
+                        table: Some(&table),
+                        tables: &entries[..index + 2],
+                    };
+                    let pre = self.expr(expr, visible)?;
+                    Some(self.coerce(pre, DataType::Boolean)?)
+                }
+            };
+            conditions.push(on);
+        }
         // WHERE is bound first so that a parameter it types can be used in the select list.
         // Aggregates are not allowed in WHERE or GROUP BY.
         let filter = self.filter(select.filter.as_ref(), scope)?;
@@ -725,8 +785,21 @@ impl Binder<'_> {
             .as_ref()
             .map(|expr| self.row_count(expr))
             .transpose()?;
+        // The scope's borrows end here, so the tables move into the statement.
+        let joins = select
+            .joins
+            .iter()
+            .zip(joined)
+            .zip(conditions)
+            .map(|((join, table), on)| BoundJoin {
+                kind: join.kind,
+                table,
+                on,
+            })
+            .collect();
         Ok(BoundSelect {
             table,
+            joins,
             projection,
             filter,
             aggregation: grouped.then_some(BoundAggregation {
@@ -754,22 +827,35 @@ impl Binder<'_> {
         // an ORDER BY, so a plain SELECT allocates nothing for it.
         let ordered = !select.order_by.is_empty();
         let mut aliases: Vec<Option<String>> = Vec::new();
+        let single = [ScopeTable {
+            name: &table.name,
+            table,
+            offset: 0,
+            padded: false,
+        }];
+        let tables = if scope.tables.is_empty() {
+            &single[..]
+        } else {
+            scope.tables
+        };
         for item in &select.items {
             match item {
                 SelectItem::Wildcard { span } => {
-                    for (position, column) in table.columns.iter().enumerate() {
-                        if ordered {
-                            aliases.push(None);
+                    for entry in tables {
+                        for (position, column) in entry.table.columns.iter().enumerate() {
+                            if ordered {
+                                aliases.push(None);
+                            }
+                            projection.push(BoundProjection {
+                                name: column.name.clone(),
+                                expr: BoundExpr {
+                                    kind: BoundExprKind::Column(entry.offset + position),
+                                    ty: SqlType::Known(column.data_type),
+                                    nullable: column.nullable || entry.padded,
+                                    span: *span,
+                                },
+                            });
                         }
-                        projection.push(BoundProjection {
-                            name: column.name.clone(),
-                            expr: BoundExpr {
-                                kind: BoundExprKind::Column(position),
-                                ty: SqlType::Known(column.data_type),
-                                nullable: column.nullable,
-                                span: *span,
-                            },
-                        });
                     }
                 }
                 SelectItem::Expr { expr, alias } => {
@@ -777,9 +863,12 @@ impl Binder<'_> {
                     let bound = self.default_pre(pre)?;
                     let name = match (alias, &bound.kind) {
                         (Some(alias), _) => alias.name.clone(),
-                        (None, BoundExprKind::Column(position)) => {
-                            table.columns[*position].name.clone()
-                        }
+                        (None, BoundExprKind::Column(position)) => tables
+                            .iter()
+                            .rev()
+                            .find(|entry| entry.offset <= *position)
+                            .and_then(|entry| entry.table.columns.get(*position - entry.offset))
+                            .map_or_else(String::new, |column| column.name.clone()),
                         (None, _) => String::new(),
                     };
                     if ordered {
@@ -820,7 +909,7 @@ impl Binder<'_> {
 
     /// `LIMIT` and `OFFSET` take a non-negative integer literal or a parameter, typed UInt64.
     fn row_count(&mut self, expr: &Expr) -> Result<BoundExpr> {
-        let pre = self.expr(expr, Scope { table: None })?;
+        let pre = self.expr(expr, Scope::NONE)?;
         match pre {
             Pre::Int { value, span } => {
                 let count = u64::try_from(value).map_err(|_| {
@@ -864,6 +953,7 @@ impl Binder<'_> {
         let table = self.resolve_table(&update.table)?;
         let scope = Scope {
             table: Some(&table),
+            ..Scope::NONE
         };
         let mut assignments: Vec<BoundAssignment> = Vec::with_capacity(update.assignments.len());
         for assignment in &update.assignments {
@@ -893,6 +983,7 @@ impl Binder<'_> {
             delete.filter.as_ref(),
             Scope {
                 table: Some(&table),
+                ..Scope::NONE
             },
         )?;
         Ok(BoundDelete { table, filter })
@@ -1092,7 +1183,7 @@ fn lower_check(expr: &BoundExpr) -> Result<CheckExpr> {
             }
         },
         BoundExprKind::IsNull { operand, negated } => CheckExpr::IsNull(*negated, lower(operand)?),
-        BoundExprKind::Aggregate(_) => {
+        BoundExprKind::Aggregate(_) | BoundExprKind::OuterColumn(_) => {
             return Err(Error::at(
                 ErrorKind::Semantic,
                 expr.span,

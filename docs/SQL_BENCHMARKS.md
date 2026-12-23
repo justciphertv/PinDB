@@ -356,6 +356,18 @@ word against the reserved words with one `match`. A binary search over a sorted 
 made `parse` 12.7% slower (paired, five rounds), so the existing `match` stays. It was
 reverted.
 
+## Joins, aggregates and top-k (Phase 14D, provisional)
+
+`examples/joinbench.rs` and `benchmarks/sqlite-joinbench.c` run the same two-table fixture
+(10,000 customers, 200,000 orders, an index on `orders(cid)`) and the same prepared statements:
+a 1,000-row primary-key join, the same rows read as one range plus 1,000 point reads, a LEFT
+join and a grouped join over 100 customers, a whole-table `GROUP BY`, a top-10 `ORDER BY` and a
+full scan. Both print the sum of every integer they read, so a run checks itself. On the cloud
+VM (6 alternating rounds, SQLite 3.45.1), PinDB was faster at the point-read loop (0.61x) and the
+whole-table `GROUP BY` (0.84x) and slower at the joins (2.5x to 2.7x), top-k (3.8x) and the plain
+full scan (3.5x). Details and raw rows:
+[benchmarks/raw/phase14d-joins](../benchmarks/raw/phase14d-joins/README.md).
+
 ## What these numbers do not show
 
 - **Device.** The update rows measure a durable commit on a USB hard drive. They say nothing about
@@ -368,5 +380,6 @@ reverted.
 - **Fixture size and shape.** One table, 100,000 rows, dense integer keys, 32-row ranges. Larger
   tables, wider rows, random keys, and other query shapes are not measured.
 - **Query features.** No `ORDER BY`, joins, aggregates or filters beyond the primary key. Every
-  workload hits the primary-key access path.
+  workload hits the primary-key access path. `joinbench` (previous section) covers joins,
+  aggregates and top-k.
 - **Setup costs.** Fixture build, checkpoint and reopen are outside the timed loops.

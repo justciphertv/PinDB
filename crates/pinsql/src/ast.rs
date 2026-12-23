@@ -221,6 +221,10 @@ pub struct Select {
     pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub from: TableName,
+    /// `FROM t [AS] alias`.
+    pub from_alias: Option<Ident>,
+    /// `JOIN` clauses after the first table, in source order.
+    pub joins: Vec<Join>,
     pub filter: Option<Expr>,
     /// `GROUP BY` expressions; empty when there is no `GROUP BY`.
     pub group_by: Vec<Expr>,
@@ -230,6 +234,28 @@ pub struct Select {
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
     pub span: Span,
+}
+
+/// `[INNER | LEFT [OUTER] | CROSS] JOIN table [[AS] alias] [ON expr]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: TableName,
+    pub alias: Option<Ident>,
+    /// The join condition. `None` only for `CROSS JOIN`.
+    pub on: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum JoinKind {
+    /// `JOIN`, `INNER JOIN` and `CROSS JOIN`: rows of both sides whose combination satisfies the
+    /// condition.
+    Inner,
+    /// `LEFT [OUTER] JOIN`: every left row, combined with each right row that satisfies the
+    /// condition, or with NULLs when none does.
+    Left,
 }
 
 /// One `ORDER BY` item: `expr [ASC | DESC] [NULLS FIRST | NULLS LAST]`.

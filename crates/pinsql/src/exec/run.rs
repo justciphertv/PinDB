@@ -217,6 +217,7 @@ pub(crate) fn write(
         | PlanNode::Distinct { .. } => select(tx, root, columns, params, limits, cancel),
         PlanNode::Scan { .. }
         | PlanNode::Filter { .. }
+        | PlanNode::Join { .. }
         | PlanNode::Aggregate { .. }
         | PlanNode::Transaction(_)
         | PlanNode::Explain(_) => Err(Error::new(
@@ -273,25 +274,26 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
     table: &BoundTableRef,
     access: &AccessPath,
     params: &[Value],
+    outer: &[Value],
     visit: &mut impl FnMut(ScanRow<'_>) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
     match access {
         AccessPath::PointLookup { key } => {
-            if let Some(key) = key_values(key, params)? {
+            if let Some(key) = key_values(key, outer, params)? {
                 let refs = key.refs();
                 store.visit_point(table, refs.as_slice(), &mut |row| visit(row))?;
             }
         }
         AccessPath::PrefixRange { prefix } => {
-            if let Some(prefix) = key_values(prefix, params)? {
+            if let Some(prefix) = key_values(prefix, outer, params)? {
                 let refs = prefix.refs();
                 let slice = refs.as_slice();
                 store.visit_range(table, Bound::Included(slice), Bound::Included(slice), visit)?;
             }
         }
         AccessPath::Range { lower, upper } => {
-            let lower = key_bound(lower.as_ref(), false, params)?;
-            let upper = key_bound(upper.as_ref(), true, params)?;
+            let lower = key_bound(lower.as_ref(), false, outer, params)?;
+            let upper = key_bound(upper.as_ref(), true, outer, params)?;
             // A NULL bound matches no rows, on either side.
             if let (Some(lower), Some(upper)) = (lower, upper) {
                 let (lower_refs, upper_refs) = (lower.0.refs(), upper.0.refs());
@@ -311,12 +313,12 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
             covering,
         } => {
             // A NULL in the equality prefix or in a bound matches no rows.
-            let Some(equal) = key_values(equal, params)? else {
+            let Some(equal) = key_values(equal, outer, params)? else {
                 return Ok(());
             };
             let (Some(lower), Some(upper)) = (
-                index_bound(lower.as_ref(), false, params)?,
-                index_bound(upper.as_ref(), true, params)?,
+                index_bound(lower.as_ref(), false, outer, params)?,
+                index_bound(upper.as_ref(), true, outer, params)?,
             ) else {
                 return Ok(());
             };
@@ -343,17 +345,23 @@ pub(super) fn visit_scan<S: Store + ?Sized>(
 fn index_bound(
     bound: Option<&IndexBound>,
     upper: bool,
+    outer: &[Value],
     params: &[Value],
 ) -> Result<Option<Bound<Value>>> {
     let Some(bound) = bound else {
         return Ok(Some(Bound::Unbounded));
     };
-    let value = eval(&bound.value, EMPTY, params)?;
+    let value = eval(&bound.value, outer, params)?;
     if matches!(value, Value::Null) {
         return Ok(None);
     }
-    let Some((value, inclusive)) =
-        tightest((value, bound.inclusive), &bound.alternatives, upper, params)?
+    let Some((value, inclusive)) = tightest(
+        (value, bound.inclusive),
+        &bound.alternatives,
+        upper,
+        outer,
+        params,
+    )?
     else {
         return Ok(None);
     };
@@ -372,11 +380,12 @@ fn tightest(
     chosen: (Value, bool),
     alternatives: &[(BoundExpr, bool)],
     upper: bool,
+    outer: &[Value],
     params: &[Value],
 ) -> Result<Option<(Value, bool)>> {
     let mut best = chosen;
     for (expr, inclusive) in alternatives {
-        let value = eval(expr, EMPTY, params)?;
+        let value = eval(expr, outer, params)?;
         if matches!(value, Value::Null) {
             return Ok(None);
         }
@@ -405,10 +414,14 @@ fn value_bound(bound: Bound<&Value>) -> Bound<ValueRef<'_>> {
 
 /// Evaluates a key tuple. `None` when any component is NULL: a comparison with NULL matches no
 /// row, so the whole access path is empty.
-fn key_values(exprs: &[BoundExpr], params: &[Value]) -> Result<Option<Tuple<Value>>> {
+fn key_values(
+    exprs: &[BoundExpr],
+    outer: &[Value],
+    params: &[Value],
+) -> Result<Option<Tuple<Value>>> {
     let mut values = Tuple::filled(exprs.len(), || Value::Null);
     for (slot, expr) in values.as_mut_slice().iter_mut().zip(exprs) {
-        let value = eval(expr, EMPTY, params)?;
+        let value = eval(expr, outer, params)?;
         if matches!(value, Value::Null) {
             return Ok(None);
         }
@@ -422,12 +435,13 @@ fn key_values(exprs: &[BoundExpr], params: &[Value]) -> Result<Option<Tuple<Valu
 fn key_bound(
     bound: Option<&KeyBound>,
     upper: bool,
+    outer: &[Value],
     params: &[Value],
 ) -> Result<Option<(Tuple<Value>, bool)>> {
     match bound {
         None => Ok(Some((Tuple::filled(0, || Value::Null), true))),
         Some(bound) => {
-            let Some(mut values) = key_values(&bound.values, params)? else {
+            let Some(mut values) = key_values(&bound.values, outer, params)? else {
                 return Ok(None);
             };
             if bound.alternatives.is_empty() {
@@ -438,7 +452,8 @@ fn key_bound(
                 .last_mut()
                 .expect("a bound with alternatives has a value");
             let chosen = (std::mem::replace(last, Value::Null), bound.inclusive);
-            let Some((value, inclusive)) = tightest(chosen, &bound.alternatives, upper, params)?
+            let Some((value, inclusive)) =
+                tightest(chosen, &bound.alternatives, upper, outer, params)?
             else {
                 return Ok(None);
             };

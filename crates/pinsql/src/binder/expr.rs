@@ -21,6 +21,30 @@ use crate::{Error, ErrorKind, Result, Span};
 #[derive(Clone, Copy)]
 pub(crate) struct Scope<'a> {
     pub(crate) table: Option<&'a BoundTableRef>,
+    /// The tables of a join, or of one aliased table, in FROM order. When not empty it replaces
+    /// `table`: a column's position is its table's offset in the combined row plus its position
+    /// in the table.
+    pub(crate) tables: &'a [ScopeTable<'a>],
+}
+
+impl Scope<'_> {
+    /// No row at all.
+    pub(crate) const NONE: Scope<'static> = Scope {
+        table: None,
+        tables: &[],
+    };
+}
+
+/// One table of a multi-table scope.
+#[derive(Clone, Copy)]
+pub(crate) struct ScopeTable<'a> {
+    /// The name the statement refers to it by: its alias, or else its table name.
+    pub(crate) name: &'a str,
+    pub(crate) table: &'a BoundTableRef,
+    /// Where its first column sits in the combined row.
+    pub(crate) offset: usize,
+    /// The right side of a LEFT JOIN: every column may be NULL in the combined row.
+    pub(crate) padded: bool,
 }
 
 /// An expression whose type is not yet fixed.
@@ -647,6 +671,9 @@ fn column_ref(
     column: &Ident,
     span: Span,
 ) -> Result<BoundExpr> {
+    if !scope.tables.is_empty() {
+        return joined_column_ref(scope.tables, qualifier, column, span);
+    }
     let table = scope.table.ok_or_else(|| {
         Error::at(
             ErrorKind::UnknownColumn,
@@ -675,6 +702,70 @@ fn column_ref(
         kind: BoundExprKind::Column(position),
         ty: SqlType::Known(definition.data_type),
         nullable: definition.nullable,
+        span,
+    })
+}
+
+/// A column of a join: `table.column` names one table by its alias or name; a bare `column`
+/// must belong to exactly one table.
+fn joined_column_ref(
+    tables: &[ScopeTable<'_>],
+    qualifier: Option<&Ident>,
+    column: &Ident,
+    span: Span,
+) -> Result<BoundExpr> {
+    let mut found: Option<(&ScopeTable<'_>, usize)> = None;
+    if let Some(qualifier) = qualifier {
+        let entry = tables
+            .iter()
+            .find(|entry| entry.name == qualifier.name)
+            .ok_or_else(|| {
+                Error::at(
+                    ErrorKind::UnknownTable,
+                    qualifier.span,
+                    format!("no table `{}` in the FROM clause", qualifier.name),
+                )
+            })?;
+        let position = entry.table.column_position(&column.name).ok_or_else(|| {
+            Error::at(
+                ErrorKind::UnknownColumn,
+                column.span,
+                format!(
+                    "column `{}` does not exist in `{}`",
+                    column.name, entry.name
+                ),
+            )
+        })?;
+        found = Some((entry, position));
+    } else {
+        for entry in tables {
+            if let Some(position) = entry.table.column_position(&column.name) {
+                if found.is_some() {
+                    return Err(Error::at(
+                        ErrorKind::Semantic,
+                        column.span,
+                        format!(
+                            "column `{}` is ambiguous; qualify it with its table",
+                            column.name
+                        ),
+                    ));
+                }
+                found = Some((entry, position));
+            }
+        }
+    }
+    let (entry, position) = found.ok_or_else(|| {
+        Error::at(
+            ErrorKind::UnknownColumn,
+            column.span,
+            format!("column `{}` does not exist", column.name),
+        )
+    })?;
+    let definition = &entry.table.columns[position];
+    Ok(BoundExpr {
+        kind: BoundExprKind::Column(entry.offset + position),
+        ty: SqlType::Known(definition.data_type),
+        nullable: definition.nullable || entry.padded,
         span,
     })
 }

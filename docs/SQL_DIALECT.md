@@ -40,6 +40,8 @@ with an `Unsupported` or `Syntax` error, so none of the later columns apply.
 | `EXPLAIN` of other statements, `EXPLAIN ANALYZE`, `EXPLAIN QUERY PLAN` | Yes | No | No | No | Yes |
 | `INSERT INTO t [(cols)] VALUES (...), ...` | Yes | Yes | Yes | No | No |
 | `SELECT [DISTINCT \| ALL] list FROM t [WHERE e] [GROUP BY ...] [HAVING e] [ORDER BY ...] [LIMIT e [OFFSET e]]` | Yes | Yes | Yes | No | No |
+| `FROM t [[AS] a] [[INNER] JOIN u [[AS] b] ON e \| LEFT [OUTER] JOIN u [[AS] b] ON e \| CROSS JOIN u [[AS] b]] ...` | Yes | Yes | Yes | No | No |
+| `RIGHT`, `FULL` and `NATURAL` joins, `JOIN ... USING`, comma joins (`FROM t, u`) | No | No | No | No | Rejected (unsupported) |
 | Aggregates `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, each with optional `DISTINCT` | Yes | Yes | Yes | No | No |
 | `ORDER BY e [ASC \| DESC] [NULLS FIRST \| NULLS LAST], ...`; output alias or column number | Yes | Yes | Yes | No | No |
 | `SELECT` list: `*`, expressions, `AS alias` | Yes | Yes | Yes | No | No |
@@ -53,7 +55,7 @@ with an `Unsupported` or `Syntax` error, so none of the later columns apply.
 | `RELEASE [SAVEPOINT] s` | Yes | Yes | No | No | Yes (`Unsupported` at execution) |
 | `ROLLBACK [TRANSACTION] TO [SAVEPOINT] s` | Yes | Yes | No | No | Yes (`Unsupported` at execution) |
 | `Session::prepare` / `execute_prepared` | Yes | Yes | Yes | Yes | No |
-| `INSERT ... SELECT`, `ALTER`, joins, functions other than the aggregates | No | No | No | No | Rejected (unsupported) |
+| `INSERT ... SELECT`, `ALTER`, functions other than the aggregates | No | No | No | No | Rejected (unsupported) |
 
 `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are "parsed and bound but not executable". Their
 `pincore` counterpart, `WriteTransaction::with_savepoint`, is scoped to a single closure and cannot
@@ -152,6 +154,15 @@ PinSQL is not SQLite-compatible. These are deliberate:
   converts). `COUNT(NULL)` is a bind error, because a bare NULL has no type.
 - **`DISTINCT` treats NULLs as equal**, as SQLite does. With `SELECT DISTINCT`, every `ORDER BY`
   key must be an output column (SQLite allows any expression).
+- **Joins name every table once.** Each table in `FROM` needs a distinct name, its own or its
+  alias (an aliased table is known only by the alias), as in PostgreSQL. A column name found in
+  more than one table must be qualified. `*` expands every table's columns in `FROM` order. A
+  LEFT JOIN's `ON` decides which right rows match and never removes a left row; a `WHERE`
+  condition on the right table filters after padding, so `WHERE b.x IS NULL` finds left rows
+  with no match. Columns of a LEFT JOIN's right table are nullable. `CROSS JOIN` takes no `ON`.
+- **Join output order follows the left table.** Without `ORDER BY`, each row of the first table
+  comes out with its matches in turn, in the order of each side's access path; a hash join keeps
+  that order too. SQLite may reorder the tables; PinSQL joins them in the written order.
 - **Without `ORDER BY`, row order follows the access path.** A scan by primary key, or a
   full scan, returns rows in primary-key order. A scan through a secondary index returns them in
   index order (rows with equal index values in primary-key order). Which path is used is decided
@@ -272,7 +283,8 @@ Excluded, with the reason for each:
 | Bare integer as a predicate (`WHERE 1`) | Type error | Truthy | Intentional difference. Not generated. |
 | Savepoints (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`) | `Unsupported` | Supported | PinSQL does not execute them. Not generated. |
 | Bound parameters | Supported | Supported | The generator emits SQL scripts with literal values. |
-| Joins, `IN`, `BETWEEN`, `LIKE`, scalar functions | Unsupported | Supported | Outside the generated workload. |
+| `IN`, `BETWEEN`, `LIKE`, scalar functions | Unsupported | Supported | Outside the generated workload. |
+| Joins | Written table order | May reorder tables | The `query` profile generates inner, LEFT and CROSS joins of two and three tables (self-joins included) with a total `ORDER BY`. |
 | Ungrouped columns in a grouped query | Bind error | Any row's value | Intentional difference. The `query` profile selects only group columns and aggregates. |
 | `ORDER BY` with a constant key | Sorts by the constant | Same, except an integer constant is a column number | The `query` profile generates column, expression, number and alias keys. |
 | Concurrent sessions and isolation | Snapshot isolation | Serializable by default | One connection only. |

@@ -175,7 +175,8 @@ pub(crate) fn equivalent(a: &BoundExpr, b: &BoundExpr) -> bool {
         (BoundExprKind::Literal(x), BoundExprKind::Literal(y)) => x == y,
         (BoundExprKind::Parameter(x), BoundExprKind::Parameter(y)) => x == y,
         (BoundExprKind::Column(x), BoundExprKind::Column(y)) => x == y,
-        (BoundExprKind::Aggregate(x), BoundExprKind::Aggregate(y)) => x == y,
+        (BoundExprKind::Aggregate(x), BoundExprKind::Aggregate(y))
+        | (BoundExprKind::OuterColumn(x), BoundExprKind::OuterColumn(y)) => x == y,
         (BoundExprKind::Not(x), BoundExprKind::Not(y))
         | (BoundExprKind::Negate(x), BoundExprKind::Negate(y))
         | (BoundExprKind::Widen(x), BoundExprKind::Widen(y)) => equivalent(x, y),
@@ -230,7 +231,9 @@ pub(crate) fn group_space(expr: BoundExpr, groups: &[BoundExpr]) -> Result<Bound
                 "a column outside an aggregate must appear in GROUP BY",
             ));
         }
-        kind @ (BoundExprKind::Literal(_) | BoundExprKind::Parameter(_)) => kind,
+        kind @ (BoundExprKind::Literal(_)
+        | BoundExprKind::Parameter(_)
+        | BoundExprKind::OuterColumn(_)) => kind,
         BoundExprKind::Not(inner) => BoundExprKind::Not(rewrite(inner)?),
         BoundExprKind::Negate(inner) => BoundExprKind::Negate(rewrite(inner)?),
         BoundExprKind::Widen(inner) => BoundExprKind::Widen(rewrite(inner)?),

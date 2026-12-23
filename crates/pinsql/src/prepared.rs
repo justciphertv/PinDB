@@ -324,7 +324,10 @@ fn guards_for_kind(
         BoundStatementKind::Insert(insert) => {
             vec![TableGuard::present_ignoring_indexes(&insert.table)]
         }
-        BoundStatementKind::Select(select) => vec![TableGuard::present(&select.table)],
+        BoundStatementKind::Select(select) => std::iter::once(&select.table)
+            .chain(select.joins.iter().map(|join| &join.table))
+            .map(TableGuard::present)
+            .collect(),
         BoundStatementKind::Update(update) => vec![TableGuard::present(&update.table)],
         BoundStatementKind::Delete(delete) => vec![TableGuard::present(&delete.table)],
         BoundStatementKind::CreateTable(create) => {

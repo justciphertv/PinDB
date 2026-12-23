@@ -28,7 +28,7 @@ use crate::exec::context::ExecContext;
 use crate::exec::eval::{self, eval};
 use crate::exec::run;
 use crate::exec::store::{ScanRow, Store};
-use crate::exec::{aggregate, order};
+use crate::exec::{aggregate, join, order};
 use crate::plan::{AccessPath, PlanNode};
 use crate::{Error, ErrorKind, Result};
 
@@ -89,6 +89,26 @@ pub(crate) fn produce<S: Store + ?Sized>(
             strategy,
         } => aggregate::aggregate(store, input, group_by, aggregates, *strategy, ctx, sink),
         PlanNode::Distinct { input } => aggregate::distinct(store, input, ctx, sink),
+        PlanNode::Join {
+            kind,
+            left,
+            right,
+            strategy,
+            condition,
+            right_width,
+            right_used,
+        } => join::join(
+            store,
+            *kind,
+            left,
+            right,
+            strategy,
+            condition,
+            *right_width,
+            right_used,
+            ctx,
+            sink,
+        ),
         PlanNode::Limit {
             input,
             count,
@@ -247,7 +267,7 @@ fn scan<S: Store + ?Sized>(
     let width = table.columns.len();
     let mut buffer: Vec<Value> = Vec::with_capacity(width);
     let mut stopped = false;
-    run::visit_scan(store, table, access, ctx.params, &mut |row| {
+    run::visit_scan(store, table, access, ctx.params, &[], &mut |row| {
         ctx.cancel.tick()?;
         let value_at = |position| row.value(position);
         for predicate in predicates {

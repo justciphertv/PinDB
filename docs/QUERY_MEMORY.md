@@ -231,7 +231,15 @@ rows (at least 64) and releases the rest, so its memory does not grow with the i
 `HashAggregate` charges each group when it first appears (its key encoding, its values and its
 aggregate states, plus 64 bytes of table overhead), and each value a `DISTINCT` aggregate
 remembers. `OrderedAggregate` holds one group and releases it once emitted. `SELECT DISTINCT`
-charges each distinct row it remembers. Joins follow the same rule.
+charges each distinct row it remembers.
+
+Joins charge the side they hold. A hash join charges every right row and its key encoding (plus
+64 bytes per entry) before it reads the first left row; a nested-loop join charges every right
+row. An index nested loop on a read snapshot holds nothing: each left row is probed as it
+arrives, through a second handle on the same snapshot. Inside `BEGIN` the transaction cannot be
+probed while one of its own scans is open, so the index nested loop first collects the left
+rows, charged like a sort's input, then probes. A statement that does not fit fails with
+`LimitExceeded` and returns no partial result.
 
 [`Rows`]: ../crates/pinsql/src/exec/rows.rs
 [`MAX_THREAD_CHUNKS`]: ../crates/pinsql/src/exec/chunk_cache.rs

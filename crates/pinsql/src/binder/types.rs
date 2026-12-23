@@ -11,7 +11,7 @@ use pincore::relational::{
 };
 
 use crate::Span;
-use crate::ast::BinaryOp;
+use crate::ast::{BinaryOp, JoinKind};
 
 /// A catalog object identifier.
 ///
@@ -408,6 +408,10 @@ pub enum BoundExprKind {
     /// produces it, and it rewrites every occurrence to a column of the aggregation's output row
     /// before the statement leaves the binder, so no plan contains one.
     Aggregate(usize),
+    /// A column of the outer row of an index nested-loop join, by position in that row. The
+    /// planner puts it only in the key expressions and bounds of a join's inner access path,
+    /// which are evaluated once per outer row.
+    OuterColumn(usize),
 }
 
 impl BoundExpr {
@@ -416,7 +420,8 @@ impl BoundExpr {
         match &self.kind {
             BoundExprKind::Literal(_)
             | BoundExprKind::Parameter(_)
-            | BoundExprKind::Aggregate(_) => {}
+            | BoundExprKind::Aggregate(_)
+            | BoundExprKind::OuterColumn(_) => {}
             BoundExprKind::Column(position) => visit(*position),
             BoundExprKind::Not(operand)
             | BoundExprKind::Negate(operand)
@@ -532,6 +537,9 @@ pub struct BoundInsert {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundSelect {
     pub table: BoundTableRef,
+    /// The joined tables after `table`, in FROM order. With joins, every expression reads the
+    /// combined row: `table`'s columns, then each joined table's, in order.
+    pub joins: Vec<BoundJoin>,
     pub projection: Vec<BoundProjection>,
     pub filter: Option<BoundExpr>,
     pub aggregation: Option<BoundAggregation>,
@@ -545,6 +553,16 @@ pub struct BoundSelect {
     pub limit: Option<BoundExpr>,
     /// Typed `UInt64`: a literal or a parameter.
     pub offset: Option<BoundExpr>,
+}
+
+/// One joined table and its condition, which reads the combined row of the tables up to and
+/// including this one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundJoin {
+    pub kind: JoinKind,
+    pub table: BoundTableRef,
+    /// `None` for `CROSS JOIN`.
+    pub on: Option<BoundExpr>,
 }
 
 /// The aggregate functions.

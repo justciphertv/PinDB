@@ -14,9 +14,11 @@ use std::fmt::{self, Write};
 use pincore::relational::{DataType, Value};
 
 use super::{
-    AccessPath, AggregateStrategy, IndexBound, KeyBound, LogicalPlan, PlanNode, TransactionControl,
+    AccessPath, AggregateStrategy, IndexBound, JoinStrategy, KeyBound, LogicalPlan, PlanNode,
+    TransactionControl,
 };
 use crate::ast::BinaryOp;
+use crate::ast::JoinKind;
 use crate::binder::{
     AggregateFunction, BoundAggregate, BoundExpr, BoundExprKind, BoundIndex, BoundTableRef, SqlType,
 };
@@ -207,6 +209,57 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
             writeln!(f, "{pad}Distinct")?;
             write_node(f, input, child)
         }
+        PlanNode::Join {
+            kind,
+            left,
+            right,
+            strategy,
+            condition,
+            ..
+        } => {
+            let names = names_of(node);
+            let left_names = names_of(left).unwrap_or_default();
+            let right_names = names_of(right);
+            let kind = match kind {
+                JoinKind::Inner => "Join",
+                JoinKind::Left => "LeftJoin",
+            };
+            let mut line = match strategy {
+                JoinStrategy::IndexNestedLoop => format!("{pad}{kind} index_nested_loop"),
+                JoinStrategy::NestedLoop => format!("{pad}{kind} nested_loop"),
+                JoinStrategy::Hash {
+                    left_keys,
+                    right_keys,
+                } => {
+                    let pairs: Vec<String> = left_keys
+                        .iter()
+                        .zip(right_keys)
+                        .map(|(l, r)| {
+                            format!(
+                                "{} = {}",
+                                expression(l, Some(&left_names)),
+                                expression(r, right_names.as_deref())
+                            )
+                        })
+                        .collect();
+                    format!("{pad}{kind} hash [{}]", pairs.join(", "))
+                }
+            };
+            if !condition.is_empty() {
+                let text: Vec<String> = condition
+                    .iter()
+                    .map(|conjunct| expression(conjunct, names.as_deref()))
+                    .collect();
+                let _ = write!(line, " on {}", text.join(" AND "));
+            }
+            writeln!(f, "{line}")?;
+            write_node(f, left, child)?;
+            // The right side's keys read the left row: name its columns while it renders.
+            let saved = OUTER_NAMES.with(|outer| outer.replace(left_names));
+            let rendered = write_node(f, right, child);
+            OUTER_NAMES.with(|outer| outer.replace(saved));
+            rendered
+        }
         PlanNode::Limit {
             input,
             count,
@@ -275,12 +328,23 @@ pub(crate) fn render(node: &PlanNode) -> String {
     Node(node).to_string()
 }
 
+thread_local! {
+    /// The left row's column names while a join's right side renders, for `outer.` references.
+    static OUTER_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The names of the columns a node produces, for rendering the expressions of the node above it:
 /// table columns for a scan, output names for a projection, group expressions and aggregate
 /// calls for an aggregation. `None` where a node produces no rows.
 fn names_of(node: &PlanNode) -> Option<Vec<String>> {
     match node {
         PlanNode::Scan { table, .. } | PlanNode::Update { table, .. } => Some(table_names(table)),
+        // Join outputs qualify every column with its table, since names repeat across tables.
+        PlanNode::Join { left, right, .. } => {
+            let mut names = qualified_names(left);
+            names.extend(qualified_names(right));
+            Some(names)
+        }
         PlanNode::Filter { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Distinct { input }
@@ -320,6 +384,19 @@ fn names_of(node: &PlanNode) -> Option<Vec<String>> {
             )
         }
         _ => None,
+    }
+}
+
+/// `table.column` for every column of a join side.
+fn qualified_names(node: &PlanNode) -> Vec<String> {
+    match node {
+        PlanNode::Scan { table, .. } => table
+            .columns
+            .iter()
+            .map(|column| format!("{}.{}", table.name, column.name))
+            .collect(),
+        PlanNode::Filter { input, .. } => qualified_names(input),
+        other => names_of(other).unwrap_or_default(),
     }
 }
 
@@ -494,6 +571,18 @@ fn expression(expr: &BoundExpr, table: Option<&[String]>) -> String {
             .and_then(|names| names.get(*position))
             .map_or_else(|| format!("#{position}"), Clone::clone),
         BoundExprKind::Aggregate(index) => format!("aggregate#{index}"),
+        BoundExprKind::OuterColumn(position) => OUTER_NAMES.with(|names| {
+            names.borrow().get(*position).map_or_else(
+                || format!("outer#{position}"),
+                |name| {
+                    if name.contains('.') {
+                        name.clone()
+                    } else {
+                        format!("outer.{name}")
+                    }
+                },
+            )
+        }),
         BoundExprKind::Not(inner) => format!("NOT {}", expression(inner, table)),
         BoundExprKind::Negate(inner) => format!("-{}", expression(inner, table)),
         BoundExprKind::Binary { op, left, right } => format!(

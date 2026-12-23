@@ -12,7 +12,9 @@
 //! results compare exactly (no `--unordered`), `LIMIT` and `OFFSET` included: plain SELECTs end
 //! their keys with the primary key, grouped ones order by every group column, and `DISTINCT`
 //! ones by every output column. It also generates aggregates without `GROUP BY` (one row), and
-//! `HAVING`, `COUNT(DISTINCT ...)` and `AVG`, whose DOUBLE results print with six decimals.
+//! `HAVING`, `COUNT(DISTINCT ...)` and `AVG`, whose DOUBLE results print with six decimals, and
+//! inner, LEFT and CROSS joins of two and three tables (self-joins, text keys, range
+//! conditions), ordered by every table's primary key.
 //!
 //! The `indexed` profile adds secondary indexes (`CREATE INDEX IF NOT EXISTS`, including a
 //! composite one) and UNIQUE and CHECK constraints, so queries run through index access paths and
@@ -428,11 +430,12 @@ fn select(rng: &mut Rng) -> String {
 /// primary-key column, so the order is total and `LIMIT`/`OFFSET` pick the same rows in both
 /// engines. Keys are columns, expressions, output column numbers or aliases.
 fn query_select(rng: &mut Rng) -> String {
-    match rng.range(0, 9) {
-        0..=4 => {}
-        5 | 6 => return grouped_select(rng),
-        7 => return total_select(rng),
-        _ => return distinct_select(rng),
+    match rng.range(0, 11) {
+        0..=3 => {}
+        4 | 5 => return grouped_select(rng),
+        6 => return total_select(rng),
+        7 => return distinct_select(rng),
+        _ => return join_select(rng),
     }
     let table = *rng.pick(&TABLES);
     let count = rng.range(1, 3);
@@ -593,6 +596,129 @@ fn distinct_select(rng: &mut Rng) -> String {
         items.join(", "),
         table.name,
         maybe_where(rng, table),
+        order.join(", ")
+    )
+}
+
+/// A join of two or three tables (profile `query`), ordered by every primary-key column of
+/// every table so the order is total; a LEFT JOIN's padded rows sort by their NULL keys.
+fn join_select(rng: &mut Rng) -> String {
+    // FROM clause; primary-key columns of every table, in order; columns to select from; WHERE
+    // clauses that name only tables in this FROM clause.
+    type Shape = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    const T1_T3: &[&str] = &[
+        "",
+        " WHERE t1.id > 3",
+        " WHERE t3.k <> 5",
+        " WHERE t3.s IS NOT NULL",
+    ];
+    let shapes: &[Shape] = &[
+        (
+            "t1 JOIN t3 ON t3.k = t1.v",
+            &["t1.id", "t3.k"],
+            &["t1.id", "t1.v", "t1.name", "t3.k", "t3.s"],
+            T1_T3,
+        ),
+        (
+            "t1 LEFT JOIN t3 ON t3.k = t1.v",
+            &["t1.id", "t3.k"],
+            &["t1.id", "t1.name", "t3.k", "t3.s"],
+            T1_T3,
+        ),
+        (
+            "t1 LEFT JOIN t2 ON t2.a = t1.id AND t2.n > 0",
+            &["t1.id", "t2.a", "t2.b"],
+            &["t1.id", "t1.v", "t2.b", "t2.n", "t2.c"],
+            &["", " WHERE t1.id > 3", " WHERE t2.n IS NULL"],
+        ),
+        (
+            "t2 JOIN t1 ON t1.id = t2.b",
+            &["t2.a", "t2.b", "t1.id"],
+            &["t2.a", "t2.n", "t1.v", "t1.name"],
+            &["", " WHERE t1.id > 3", " WHERE t2.n IS NULL"],
+        ),
+        (
+            "t1 x JOIN t1 y ON y.v = x.v",
+            &["x.id", "y.id"],
+            &["x.id", "y.id", "x.v", "y.name"],
+            &["", " WHERE x.v > 0", " WHERE y.name IS NOT NULL"],
+        ),
+        (
+            "t3 JOIN t1 ON t1.name = t3.s",
+            &["t3.k", "t1.id"],
+            &["t3.k", "t3.s", "t1.id", "t1.v"],
+            T1_T3,
+        ),
+        (
+            "t1 JOIN t3 ON t3.k < t1.v AND t3.k > t1.v - 4",
+            &["t1.id", "t3.k"],
+            &["t1.id", "t1.v", "t3.k"],
+            T1_T3,
+        ),
+        (
+            "t1 JOIN t2 ON t2.a = t1.id LEFT JOIN t3 ON t3.k = t2.n",
+            &["t1.id", "t2.a", "t2.b", "t3.k"],
+            &["t1.id", "t2.b", "t2.n", "t3.k", "t3.s"],
+            &[
+                "",
+                " WHERE t1.id > 3",
+                " WHERE t3.k <> 5",
+                " WHERE t2.n IS NULL",
+            ],
+        ),
+        (
+            "t3 LEFT JOIN t1 ON t1.v = t3.k + 1 LEFT JOIN t2 ON t2.a = t1.id AND t2.b = t3.k",
+            &["t3.k", "t1.id", "t2.a", "t2.b"],
+            &["t3.k", "t1.id", "t1.v", "t2.c"],
+            &[
+                "",
+                " WHERE t1.id > 3",
+                " WHERE t3.k <> 5",
+                " WHERE t2.n IS NULL",
+            ],
+        ),
+        (
+            "t3 CROSS JOIN t2",
+            &["t3.k", "t2.a", "t2.b"],
+            &["t3.k", "t2.a", "t2.b", "t2.n"],
+            &["", " WHERE t3.k <> 5", " WHERE t2.n IS NULL"],
+        ),
+    ];
+    let (from, keys, columns, filters) = *rng.pick(shapes);
+    let filter = *rng.pick(filters);
+    if rng.chance(25) {
+        // Aggregated: count the right side per left key.
+        let group = keys[0];
+        let counted = keys[keys.len() - 1];
+        return format!(
+            "SELECT {group}, COUNT(*), COUNT({counted}) FROM {from}{filter} GROUP BY {group} \
+             ORDER BY {group}"
+        );
+    }
+    let mut items: Vec<&str> = Vec::new();
+    for _ in 0..rng.range(1, 3) {
+        let column = *rng.pick(columns);
+        if !items.contains(&column) {
+            items.push(column);
+        }
+    }
+    let order: Vec<String> = keys
+        .iter()
+        .map(|key| format!("{key}{}", if rng.chance(30) { " DESC" } else { "" }))
+        .collect();
+    let limit = if rng.chance(30) {
+        format!(" LIMIT {}", rng.range(0, 8))
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {} FROM {from}{filter} ORDER BY {}{limit}",
+        items.join(", "),
         order.join(", ")
     )
 }

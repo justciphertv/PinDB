@@ -770,9 +770,10 @@ fn savepoint_and_release_forms() {
 
 #[test]
 fn unsupported_query_clauses() {
-    assert_unsupported("SELECT a FROM t JOIN u ON t.a = u.a", "JOIN", "JOIN");
-    assert_unsupported("SELECT a FROM t LEFT JOIN u ON t.a = u.a", "JOIN", "LEFT");
-    assert_unsupported("SELECT a FROM t CROSS JOIN u", "JOIN", "CROSS");
+    assert_unsupported("SELECT a FROM t RIGHT JOIN u ON t.a = u.a", "JOIN", "RIGHT");
+    assert_unsupported("SELECT a FROM t FULL JOIN u ON t.a = u.a", "JOIN", "FULL");
+    assert_unsupported("SELECT a FROM t NATURAL JOIN u", "JOIN", "NATURAL");
+    assert_unsupported("SELECT a FROM t JOIN u USING (a)", "USING", "USING");
     assert_unsupported("SELECT a FROM t, u", "comma join", ",");
     assert_unsupported("SELECT a FROM t UNION SELECT b FROM u", "UNION", "UNION");
     assert_unsupported(
@@ -843,7 +844,7 @@ fn unknown_statements_are_syntax_errors() {
 
 #[test]
 fn trailing_input_is_an_error() {
-    assert_syntax("SELECT a FROM t extra");
+    assert_syntax("SELECT a FROM t AS");
     assert_syntax("SELECT a FROM t;;");
     assert_syntax("SELECT a FROM t; SELECT b FROM u");
     assert_syntax("BEGIN; COMMIT");

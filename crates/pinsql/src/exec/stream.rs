@@ -131,7 +131,7 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
     }
     let positions = bare.then_some(positions);
     let mut delivered = 0;
-    run::visit_scan(store, table, access, params, &mut |row| {
+    run::visit_scan(store, table, access, params, &[], &mut |row| {
         cancel.tick()?;
         let value_at = |position| row.value(position);
         for predicate in predicates {

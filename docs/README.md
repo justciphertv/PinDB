@@ -20,7 +20,7 @@
 
 ## Overview
 
-PinCore is a dependency-free Rust library for local data. It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. PinSQL adds single-table SQL and prepared statements over that API. [Relational API](RELATIONAL_API.md) · [SQL dialect](SQL_DIALECT.md)
+PinCore is a dependency-free Rust library for local data. It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. PinSQL adds SQL (joins, aggregates and ORDER BY included) and prepared statements over that API. [Relational API](RELATIONAL_API.md) · [SQL dialect](SQL_DIALECT.md)
 
 ## Getting started
 
@@ -180,9 +180,9 @@ The shared database handle provides repeatable snapshots and private write trans
 | Performance | Implemented | Bounded node cache, borrowed reads, group commit, and PinBench. |
 | Windows direct journal | Experimental | Opt-in aligned, unbuffered journal writes on Windows. |
 | Native relational API | Implemented | Catalog, typed tables, transactional DDL, binary rows, composite primary keys and range scans. |
-| SQL and query execution | Implemented subset | Single-table CREATE/DROP, INSERT, SELECT, UPDATE and DELETE. Primary-key point, prefix and range reads and full scans. ORDER BY with top-k and sort elision. Aggregates, GROUP BY, HAVING and DISTINCT. |
+| SQL and query execution | Implemented subset | CREATE/DROP, INSERT, SELECT, UPDATE and DELETE. Primary-key point, prefix and range reads and full scans. ORDER BY with top-k and sort elision. Aggregates, GROUP BY, HAVING and DISTINCT. Inner, LEFT and CROSS joins. |
 | SQL sessions | Implemented subset | Autocommit, BEGIN/COMMIT/ROLLBACK, and reusable prepared statements with snapshot-aware schema checks. |
-| Broader SQL operators | In progress (Phase 14) | ORDER BY and aggregation are in; joins and executable named savepoints are open. |
+| Broader SQL operators | In progress (Phase 14) | ORDER BY, aggregation and joins (14A to 14D) are in; cost-based planning, subqueries, set operations and executable named savepoints are open. |
 | Platform support | Unverified | Windows runtime checks passed locally. Linux and macOS cross-target checks passed. Native runtime verification remains open on those platforms. |
 
 ## Reliability and validation
@@ -247,7 +247,7 @@ PinDB is in active development. The storage and native relational APIs are avail
 | Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
 | Transaction isolation | **Implemented for key-value, relational and SQL transactions.** Qualify snapshot isolation under sustained histories. |
 | Relational foundation | **Implemented and audited.** Native tables, typed data, and snapshot-visible schema changes. The [Phase 10 audit](PHASE10_AUDIT.md) found no critical issue; composite-key prefix scans, the raw-API catalog guard and recovery of an interrupted `create` (`open_completing_bootstrap`) are now in place. |
-| SQL execution and query optimization | **Implemented for single-table SQL with secondary indexes, constraints and `EXPLAIN`.** Access paths use fixed rules. Joins, aggregates, `ORDER BY` and cost-based planning are [Phase 14](PHASE14_PROPOSAL.md). |
+| SQL execution and query optimization | **Implemented with secondary indexes, constraints, `EXPLAIN`, `ORDER BY`, aggregates and inner and left joins.** Access paths and join strategies use fixed rules; tables join in written order. Cost-based planning is a later stage of [Phase 14](PHASE14_PROPOSAL.md). |
 | Production qualification | **Unverified.** Physical power-loss testing (procedure and `pinpower` harness ready, not yet run) and a macOS runtime suite remain open; the Linux suite and fuzzing run on a VM. A developer preview also needs the items in the [checklist](DEVELOPER_PREVIEW_CHECKLIST.md). Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
 | Developer ecosystem | **Planned.** Stabilize the native API and develop tooling and language bindings. |
 

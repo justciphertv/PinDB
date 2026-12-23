@@ -34,10 +34,15 @@ further. A plain scan, residual filter, projection and limit run through the fus
 described above; every other plan runs through the operator tree. Both give the same rows in the
 same order.
 
+A join node reads its right side once per left row (index nested loop), or holds it in a hash
+table or a list (hash and nested-loop joins), and pushes each joined row to its parent. On a read
+snapshot both sides read the same snapshot through two shared handles, so the left side streams.
+The strategies and their choice are in [INDEX_QUERY_PLANNING.md](INDEX_QUERY_PLANNING.md#joins).
+
 Every operator of one statement shares one memory meter, which starts at
 `Limits::max_result_bytes`. An operator that holds rows (collected results, UPDATE and DELETE
-targets, and the sort buffers, hash tables and join sides of later stages) charges them there and
-fails with `LimitExceeded` once the budget is spent. It never returns a partial result.
+targets, sort buffers, aggregation and DISTINCT tables, and the held side of a join) charges
+them there and fails with `LimitExceeded` once the budget is spent. It never returns a partial result.
 
 `Session::set_cancel_token` makes a session watch a `CancelToken`. Calling `cancel` on any clone
 of the token, from any thread, stops the running statement with `ErrorKind::Cancelled`, and every

@@ -1,14 +1,14 @@
 # Phase 14 proposal: relational query execution and cost-based planning
 
-Status: **in progress.** The owner authorized Phase 14 on Dec 23, 2026, for stages 14A to 14D
-first. Nothing here changes the on-disk format, the WAL, or the default two-flush commit protocol.
+Status: **14A to 14D done.** The owner authorized Phase 14 on Dec 23, 2026, for stages 14A to
+14D first; the later stages wait for the owner's decision. Nothing here changes the on-disk format, the WAL, or the default two-flush commit protocol.
 
 | Stage | State |
 |---|---|
 | 14A Operator framework | Done. The tree is push-based, not pull-based ([ADR 0022](adr/0022-push-based-operator-tree.md)); results below |
 | 14B `ORDER BY` | Done: in-memory sort, bounded top-k, sort elision, and an index read for `ORDER BY ... LIMIT` over a full scan |
 | 14C Aggregation | Done: aggregates with NULL semantics and checked overflow, hash and ordered `GROUP BY`, `HAVING`, `DISTINCT` and `DISTINCT` aggregates |
-| 14D | Not started |
+| 14D Joins | Done: inner, LEFT and CROSS joins in written table order; index nested loop, hash and nested-loop strategies by fixed rule; predicate placement that keeps LEFT JOIN meaning |
 
 14A results (cloud VM, provisional): `sqlbench`, 8 alternating rounds of 5 trials against
 fe210a2: prepared point read 0.996x, prepared 32-row range 0.980x, streamed 32-row range
@@ -29,6 +29,19 @@ rows). `tests/aggregate.rs` covers NULL groups, empty input, overflow, both stra
 reference model, and budgets: a hash aggregation of about 10,000 groups fails in a 256 KiB budget
 while the same grouping read in index order succeeds. Raw results:
 `benchmarks/raw/phase14c-aggregation/`.
+
+14D results (cloud VM, provisional): the `query` differential profile now also generates
+inner, LEFT and CROSS joins of two and three tables, self-joins included; seeds 1 to 60 match
+SQLite exactly (1,751 join statements in one run, 389 returning rows). `tests/join.rs` checks
+two- to four-table joins with NULL keys and LEFT padding against a reference model, all three
+strategies against each other, joins inside `BEGIN`, budgets and prepared replanning. The
+acceptance row: a 1,000-row join on the customers' primary key took 0.965 of the time of the
+same rows read by N prepared point reads (median of 6 rounds, the join faster in 4). Against
+SQLite 3.45.1 on the same VM, PinDB is faster at point-read loops and whole-table `GROUP BY`
+and 2.5x to 3.8x slower at joins, top-k and plain scans; most of that gap is the storage point
+read and scan beneath the operators, which Phase 14 does not change. `sqlbench` against
+fe210a2, 8 rounds: prepared point read 0.980x, prepared range 0.995x, borrowed range visit
+0.990x; unprepared point read 1.021x. Raw results: `benchmarks/raw/phase14d-joins/`.
 
 ## 1. Starting point
 

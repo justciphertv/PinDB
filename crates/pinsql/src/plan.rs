@@ -11,11 +11,13 @@
 
 mod access;
 mod display;
+mod join;
 mod order;
 pub(crate) use display::render;
 #[cfg(test)]
 mod tests;
 
+use crate::ast::JoinKind;
 use crate::binder::{
     BoundAggregate, BoundAggregation, BoundAssignment, BoundCreateIndex, BoundCreateTable,
     BoundDelete, BoundDropIndex, BoundDropTable, BoundExpr, BoundIndex, BoundOrder,
@@ -88,6 +90,24 @@ pub enum PlanNode {
         aggregates: Vec<BoundAggregate>,
         strategy: AggregateStrategy,
     },
+    /// Combines each row of `left` with the rows of `right` (a scan of one table, in that
+    /// table's own column space) that satisfy `condition`. The output row is the left row
+    /// followed by the right row; a LEFT join pads with NULLs a left row that matched nothing.
+    /// Rows come out in left order, and for each left row in right order.
+    Join {
+        kind: JoinKind,
+        left: Box<PlanNode>,
+        right: Box<PlanNode>,
+        strategy: JoinStrategy,
+        /// Conjuncts over the combined row, tested on every candidate pair. Conjuncts the
+        /// strategy enforces itself (index keys, hash keys) are not repeated here.
+        condition: Vec<BoundExpr>,
+        /// The number of right columns, for NULL padding.
+        right_width: usize,
+        /// For an index nested loop, which right columns the statement reads above the join;
+        /// the others are left NULL instead of copied out of the row. Empty: all of them.
+        right_used: Vec<bool>,
+    },
     /// Drops every row equal to an earlier one (NULL equal to NULL), keeping the first.
     Distinct {
         input: Box<PlanNode>,
@@ -111,6 +131,23 @@ pub enum PlanNode {
         table: BoundTableRef,
     },
     Transaction(TransactionControl),
+}
+
+/// How a [`PlanNode::Join`] finds the right rows for a left row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinStrategy {
+    /// The right scan's access path reads the left row: its key expressions hold
+    /// [`OuterColumn`](crate::binder::BoundExprKind::OuterColumn) references, evaluated once
+    /// per left row, so each left row costs one index or primary-key lookup.
+    IndexNestedLoop,
+    /// The right side is read once into a hash table keyed by `right_keys` (right column space);
+    /// each left row probes it with `left_keys` (combined space). A NULL key matches nothing.
+    Hash {
+        left_keys: Vec<BoundExpr>,
+        right_keys: Vec<BoundExpr>,
+    },
+    /// The right side is read once and every pair is tested against the condition.
+    NestedLoop,
 }
 
 /// How a [`PlanNode::Aggregate`] finds the groups.
@@ -283,6 +320,7 @@ fn plan_kind(kind: BoundStatementKind) -> PlanNode {
 fn plan_select(select: BoundSelect) -> PlanNode {
     let BoundSelect {
         table,
+        joins,
         projection,
         filter,
         aggregation,
@@ -292,7 +330,11 @@ fn plan_select(select: BoundSelect) -> PlanNode {
         limit,
         offset,
     } = select;
-    let mut node = scan_with_filter(table, filter);
+    let mut node = if joins.is_empty() {
+        scan_with_filter(table, filter)
+    } else {
+        join::plan_from(table, joins, filter)
+    };
     let mut sorted = order_by.is_empty();
     match aggregation {
         Some(BoundAggregation {
@@ -312,6 +354,7 @@ fn plan_select(select: BoundSelect) -> PlanNode {
             } else {
                 AggregateStrategy::Hash
             };
+            join::mark_used(&mut node, used.iter().copied());
             mark_covering(&mut node, used.into_iter());
             node = PlanNode::Aggregate {
                 input: Box::new(node),
@@ -330,11 +373,14 @@ fn plan_select(select: BoundSelect) -> PlanNode {
             if !distinct && !sorted {
                 sorted = order::provide(&mut node, &order_by, limit.is_some());
             }
-            let used = projection
-                .iter()
-                .map(|column| &column.expr)
-                .chain(order_by.iter().map(|key| &key.expr).filter(|_| !distinct));
-            mark_covering(&mut node, used);
+            let used = || {
+                projection
+                    .iter()
+                    .map(|column| &column.expr)
+                    .chain(order_by.iter().map(|key| &key.expr).filter(|_| !distinct))
+            };
+            join::mark_used(&mut node, used());
+            mark_covering(&mut node, used());
         }
     }
     let top = || {

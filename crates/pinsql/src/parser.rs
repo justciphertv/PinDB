@@ -17,8 +17,9 @@ use std::fmt::Display;
 
 use crate::ast::{
     Assignment, ColumnDef, ConstraintKind, CreateIndex, CreateTable, Delete, DropIndex, DropTable,
-    Expr, ExprKind, ForeignKeyClause, Ident, Insert, Literal, OrderItem, ParsedStatement,
-    ReferentialAction, Select, SelectItem, Statement, TableConstraint, TableName, TypeName, Update,
+    Expr, ExprKind, ForeignKeyClause, Ident, Insert, Join, JoinKind, Literal, OrderItem,
+    ParsedStatement, ReferentialAction, Select, SelectItem, Statement, TableConstraint, TableName,
+    TypeName, Update,
 };
 use crate::lexer::{Keyword, Token, TokenKind, identifier_text, tokenize};
 use crate::{Error, ErrorKind, Limits, Result, Span};
@@ -708,6 +709,18 @@ impl<'a> Parser<'a> {
         };
         self.expect_kw(Keyword::From)?;
         let from = self.table_name()?;
+        let from_alias = self.table_alias()?;
+        let mut joins = Vec::new();
+        while let Some(join) = self.join()? {
+            if joins.len() >= self.limits.max_list_items {
+                return Err(Error::at(
+                    ErrorKind::LimitExceeded,
+                    join.span,
+                    "too many joined tables",
+                ));
+            }
+            joins.push(join);
+        }
         if self.peek_kind() == Some(TokenKind::Comma) {
             return Err(unsupported_at(self.current_span(), "a comma join"));
         }
@@ -736,6 +749,8 @@ impl<'a> Parser<'a> {
             distinct,
             items,
             from,
+            from_alias,
+            joins,
             filter,
             group_by,
             having,
@@ -744,6 +759,60 @@ impl<'a> Parser<'a> {
             offset,
             span: self.span_from(start),
         })))
+    }
+
+    /// `[AS] alias` after a table name. A bare word that begins a clause PinSQL recognizes
+    /// (`LEFT`, `INNER`, `CROSS`, ...) is not an alias.
+    fn table_alias(&mut self) -> Result<Option<Ident>> {
+        if self.eat_kw(Keyword::As) || self.is_bare_alias() {
+            return Ok(Some(self.ident()?));
+        }
+        Ok(None)
+    }
+
+    /// One join clause, if one starts here. `RIGHT`, `FULL`, `NATURAL` and `USING` are
+    /// unsupported.
+    fn join(&mut self) -> Result<Option<Join>> {
+        let start = self.current_span();
+        let kind = if self.eat_kw(Keyword::Join) {
+            Some((JoinKind::Inner, true))
+        } else if self.is_word_at(0, "inner") {
+            self.advance();
+            self.expect_kw(Keyword::Join)?;
+            Some((JoinKind::Inner, true))
+        } else if self.is_word_at(0, "left") {
+            self.advance();
+            self.eat_word("outer");
+            self.expect_kw(Keyword::Join)?;
+            Some((JoinKind::Left, true))
+        } else if self.is_word_at(0, "cross") {
+            self.advance();
+            self.expect_kw(Keyword::Join)?;
+            Some((JoinKind::Inner, false))
+        } else {
+            None
+        };
+        let Some((kind, needs_on)) = kind else {
+            return Ok(None);
+        };
+        let table = self.table_name()?;
+        let alias = self.table_alias()?;
+        let on = if needs_on {
+            if self.is_word_at(0, "using") {
+                return Err(unsupported_at(self.current_span(), "USING"));
+            }
+            self.expect_kw(Keyword::On)?;
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(Some(Join {
+            kind,
+            table,
+            alias,
+            on,
+            span: self.span_from(start),
+        }))
     }
 
     /// `[ORDER BY item, ...]`.

@@ -121,6 +121,33 @@ a time. Otherwise it runs as `HashAggregate`, which holds every group. A full sc
 through a secondary index instead when that index's leading columns are exactly the group
 columns and it covers every column the query reads, so the scan reads index entries only.
 
+## Joins
+
+Joins form a left-deep tree in `FROM` order; tables are never reordered (`plan/join.rs`). Each
+conjunct of `WHERE` and of an inner join's `ON` goes to the lowest place that keeps its meaning:
+a conjunct over one table goes to that table's scan, where it can choose the access path, unless
+that table is the right side of a LEFT JOIN; a `WHERE` conjunct that reads a LEFT JOIN's right
+side stays in a filter above that join, since below it a removed row would become a padded one;
+anything else goes to the join that brings in the last table it reads. A LEFT JOIN's own `ON`
+conjuncts that read only its right table go to the right scan; the rest stay at that join.
+
+The strategy of each join is a fixed rule, in this order:
+
+1. **Index nested loop** when the right table's access path, chosen by the rules above over its
+   own conjuncts plus the join conditions with left columns read as per-row values, uses a left
+   column in a key or bound. Each left row runs one point lookup, prefix, range or index scan.
+   The probe copies out of each right row only the columns the statement reads above the join.
+2. **Hash join** when the condition holds equalities between an expression of the left tables
+   and one of the right table, of one type or two integer types. The right rows are read once
+   into a hash table keyed by the right expressions.
+3. **Nested loop** otherwise: the right rows are read once and every pair is tested.
+
+Conjuncts the strategy does not enforce stay in the join's condition and are tested on every
+candidate pair. On a read snapshot the left side streams; inside `BEGIN` an index nested loop
+reads the left rows first ([query memory](QUERY_MEMORY.md)). Covering scans and sort elision
+apply to a single-table `SELECT` only; a join's result is sorted in memory when it has
+`ORDER BY`.
+
 ## Covering scans
 
 A `SELECT` through an index is *covering* when every column it projects or filters on is an
@@ -165,6 +192,24 @@ Scan lines name the path:
 | `UniqueIndex name [c: v]` | a unique index; one row when every column is listed |
 | `Index name [c: v] next>=x next<y` | equalities on the index prefix, then an optional range on the next column |
 | `... covering` | index path answered from index entries without reading rows |
+| `Join index_nested_loop` | inner join, one probe of the right scan per left row |
+| `LeftJoin hash [l = r]` | LEFT JOIN through a hash table on the right keys |
+| `Join nested_loop` | inner join testing every pair |
+
+A join line has its left input, then its right input, indented under it. Conditions it tests
+on each pair follow the strategy as ` on ...`. A right scan's key that reads the left row shows
+as `outer.column` (qualified with its table when the left side is itself a join). Above the join,
+columns are qualified with their table.
+
+```
+EXPLAIN SELECT o.id, c.name FROM o JOIN c ON c.id = o.cid WHERE o.amount > 900
+
+Project [o.id AS id, c.name AS name]
+  Join index_nested_loop
+    Filter (amount > 900)
+      Scan public.o FullScan
+    Scan public.c PointLookup [id: outer.cid]
+```
 
 A `Filter` line holds the residual predicates. A prepared `EXPLAIN` is replanned whenever the
 plan it shows could change, indexes included, and inside a transaction it shows the plan as
