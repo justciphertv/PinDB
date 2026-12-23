@@ -2586,6 +2586,37 @@ mod clean_close_open {
     }
 
     #[test]
+    fn wal_space_reuse_keeps_the_fast_open_across_reuse_rotations() {
+        let config = TransactionConfig {
+            reuse_wal_space: true,
+            ..TransactionConfig::default()
+        };
+        let (main, wal, start) = files();
+        let mut db = Database::create(&main.path, &wal.path, PAGES, start, config).unwrap();
+        for cycle in 1..=5_u64 {
+            // Two rotations per cycle, so every cycle writes a generation over a retired log
+            // that still holds the bytes of a longer one.
+            churn(&db, cycle, 30);
+            db.rotate_wal().unwrap();
+            churn(&db, cycle + 100, 6);
+            db.rotate_wal().unwrap();
+            churn(&db, cycle + 200, 3);
+            db.shutdown().unwrap();
+
+            // Fast open first: a full open would cut the old bytes itself and hide the case.
+            let tree = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+            assert!(fast(&tree), "cycle {cycle} took the full path");
+            let found = (tree.allocator_state(), contents(&tree));
+            tree.verify().unwrap();
+            drop(tree);
+            let full = open(&main, &wal, start, VerifyOnOpen::Always);
+            assert_eq!((full.allocator_state(), contents(&full)), found);
+            db = Database::from_tree(full, config).unwrap();
+        }
+        db.shutdown().unwrap();
+    }
+
+    #[test]
     fn clean_shutdown_restores_the_scanned_allocator_exactly() {
         for seed in 1..=6 {
             let (main, wal, start) = files();

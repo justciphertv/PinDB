@@ -787,12 +787,20 @@ impl WalTree {
     /// Writes the clean-close record for the files as they stand. Call only right after a
     /// checkpoint or rotation that left no batch after the last checkpoint, when the tree, WAL
     /// and journal are all synced. A free list too long to record skips the write and removes
-    /// any older record; either way the next open stays correct.
-    pub(crate) fn write_clean_close(&self) -> io::Result<()> {
+    /// any older record; either way the next open stays correct. With WAL space reuse, the
+    /// bytes an older log left behind the active one are cut first, as the next open would.
+    pub(crate) fn write_clean_close(&mut self) -> io::Result<()> {
         let to_io = |error: FilePageError| match error {
             FilePageError::Io(error) => error,
             other => io::Error::other(other.to_string()),
         };
+        if let Err(error) = self.wal.trim_old_bytes() {
+            clean_close::remove(&self.main_path)?;
+            return Err(match error {
+                WalFileError::Io(error) => error,
+                other => io::Error::other(other.to_string()),
+            });
+        }
         let (free, live_pages) = self.pager.allocator_state();
         if free.len() > clean_close::MAX_FREE_ENTRIES {
             return clean_close::remove(&self.main_path);

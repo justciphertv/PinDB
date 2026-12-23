@@ -94,6 +94,9 @@ bytes after a clean end of log. It would still refuse a torn record with `Incomp
 `open_repairing_tail` would remove one. An append cut inside its header cannot be told from old bytes, so it
 counts as a clean end; today ordinary `open` refuses that case too.
 
+A clean shutdown makes the same cut before it writes the clean-close record, so the next open finds nothing to
+trim and can take the fast path ([CLEAN_CLOSE_RECORD.md](CLEAN_CLOSE_RECORD.md)).
+
 ## Compatibility
 
 - This build reads both header versions. Version 1 generations keep today's rules exactly.

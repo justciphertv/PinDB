@@ -31,4 +31,5 @@ SQLite's 0.08 ms. With the record it is 0.2 to 0.3 ms at every size measured.
   reads is found by `verify()` or the next unclean open, not at open time. Damaged pages still fail their reads.
 - No existing format changes. Older builds ignore the file; their writes make it stale.
 - Shutdown takes about 1 ms longer.
-- Databases with `reuse_wal_space` on lose the fast path after their first reuse rotation, for now.
+- With `reuse_wal_space` on, shutdown cuts the old log bytes behind the active WAL before writing the record, so
+  those databases keep the fast path. (Until 2026-12-23 they lost it after their first reuse rotation.)

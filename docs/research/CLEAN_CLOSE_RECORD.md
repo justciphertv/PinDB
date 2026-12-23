@@ -127,9 +127,12 @@ after an older build's clean close that left an old record in place, and every o
 - Older builds ignore `<tree>.clean`. Their writes make the record stale through 4.5.
 - A newer build ignores a record with an unknown revision.
 - No upgrade or downgrade step. The first clean shutdown writes the record.
-- With `reuse_wal_space` on, a rotation that writes over a retired log leaves its older bytes behind the new one,
-  which the next open must trim, so once that happens those databases take the full path. Tested: the first
-  reopen was fast, the next three were not.
+- With `reuse_wal_space` on, a rotation that writes over a retired log leaves its older bytes behind the new one.
+  The next open would have to trim them and take the full path, so a clean shutdown now cuts them and syncs the
+  WAL before it writes the record, exactly as open would. Only bytes past the end of the last record of the active
+  generation are cut, after the shutdown checkpoint, under the WAL lock. If the cut fails, no record is written.
+  Tested over five shutdowns, each after two reuse rotations: every reopen took the fast path and matched a full
+  open. Before this, the first reopen was fast and the next three were not.
 - Copying a database should copy or drop the record. A copied record only matches identical files.
 
 ## 6. Tests
