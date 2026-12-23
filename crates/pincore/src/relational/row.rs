@@ -71,6 +71,13 @@ pub struct RowLayout {
     elides: bool,
     /// Row Format 3 codec, when the database uses it.
     compact: Option<Plan>,
+    /// Null bitmap masks of the columns that may not be NULL in a format 1 row (NOT NULL
+    /// columns) and in a format 2 row (also the key-derived ones): one AND per byte decides that
+    /// a row has no forbidden NULL.
+    forbidden: Vec<u8>,
+    forbidden_packed: Vec<u8>,
+    /// Positions of the variable-width columns, ascending.
+    variables: Vec<usize>,
 }
 
 /// Width of a primary-key component with a static key offset.
@@ -150,6 +157,24 @@ impl RowLayout {
         let packed = build_slots(columns, &skipped);
         let compact = (definition.row_format() == RowFormat::V3)
             .then(|| Plan::new(&definition, &versions, false));
+        let mut forbidden = vec![0u8; columns.len().div_ceil(8)];
+        let mut forbidden_packed = forbidden.clone();
+        for (index, column) in columns.iter().enumerate() {
+            let bit = 1 << (index % 8);
+            if !column.is_nullable() {
+                forbidden[index / 8] |= bit;
+                forbidden_packed[index / 8] |= bit;
+            }
+            if elided[index].is_some() {
+                forbidden_packed[index / 8] |= bit;
+            }
+        }
+        let variables = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.variable)
+            .map(|(index, _)| index)
+            .collect();
         Self {
             definition,
             versions,
@@ -159,6 +184,9 @@ impl RowLayout {
             key_len,
             elides,
             compact,
+            forbidden,
+            forbidden_packed,
+            variables,
         }
     }
 
@@ -318,22 +346,31 @@ impl RowLayout {
         if unused != 0 && nulls[nulls.len() - 1] >> unused != 0 {
             return Err(Error::Corrupt("reserved null bits"));
         }
+        let forbidden = if packed {
+            &self.forbidden_packed
+        } else {
+            &self.forbidden
+        };
+        // Bits past `count` are reserved and were checked zero above.
+        if nulls
+            .iter()
+            .zip(forbidden)
+            .any(|(&byte, &mask)| byte & mask != 0)
+        {
+            // Report the first fault in column order, as a full check finds it.
+            return Err(self.first_fault(slots, nulls, fixed, payload, packed, count));
+        }
         let mut prior = 0;
-        for (index, slot) in slots[..count].iter().enumerate() {
+        for &index in &self.variables {
+            if index >= count {
+                break;
+            }
             let null = nulls[index / 8] & (1 << (index % 8)) != 0;
-            if null && packed && self.elided[index].is_some() {
-                return Err(Error::Corrupt("NULL in key-derived column"));
+            let end = offset(fixed, slots[index].offset);
+            if end < prior || end > payload.len() || (null && end != prior) {
+                return Err(Error::Corrupt("out-of-bounds variable offset"));
             }
-            if null && !self.definition.columns[index].is_nullable() {
-                return Err(Error::Corrupt("NULL in required column"));
-            }
-            if slot.variable {
-                let end = offset(fixed, slot.offset);
-                if end < prior || end > payload.len() || (null && end != prior) {
-                    return Err(Error::Corrupt("out-of-bounds variable offset"));
-                }
-                prior = end;
-            }
+            prior = end;
         }
         if prior != payload.len() {
             return Err(Error::Corrupt("trailing row bytes"));
@@ -351,6 +388,40 @@ impl RowLayout {
                 payload,
             }),
         })
+    }
+}
+
+impl RowLayout {
+    /// The first fault of a row whose null bitmap has a forbidden NULL, checking each column in
+    /// order: a NULL key-derived column, a NULL required column, then its variable offset.
+    #[cold]
+    fn first_fault(
+        &self,
+        slots: &[Slot],
+        nulls: &[u8],
+        fixed: &[u8],
+        payload: &[u8],
+        packed: bool,
+        count: usize,
+    ) -> Error {
+        let mut prior = 0;
+        for (index, slot) in slots[..count].iter().enumerate() {
+            let null = nulls[index / 8] & (1 << (index % 8)) != 0;
+            if null && packed && self.elided[index].is_some() {
+                return Error::Corrupt("NULL in key-derived column");
+            }
+            if null && !self.definition.columns[index].is_nullable() {
+                return Error::Corrupt("NULL in required column");
+            }
+            if slot.variable {
+                let end = offset(fixed, slot.offset);
+                if end < prior || end > payload.len() || (null && end != prior) {
+                    return Error::Corrupt("out-of-bounds variable offset");
+                }
+                prior = end;
+            }
+        }
+        Error::Corrupt("NULL in required column")
     }
 }
 
