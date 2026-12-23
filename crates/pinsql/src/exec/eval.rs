@@ -69,12 +69,119 @@ pub(super) fn eval_from<'row>(
             "an aggregate placeholder reached the executor",
         )),
         BoundExprKind::Binary { op, left, right } => {
+            // A comparison of two plain operands (columns, literals, parameters) reads them
+            // without copying. The result, the errors and their order are those of the general
+            // path below.
+            if is_comparison(*op) && is_leaf(left) && is_leaf(right) {
+                let l = leaf_ref(left, column, params, max_payload)?;
+                let r = leaf_ref(right, column, params, max_payload)?;
+                if matches!(l, ValueRef::Null) || matches!(r, ValueRef::Null) {
+                    return Ok(Value::Null);
+                }
+                let ordering = ordering_ref(l, r, left.span.to(right.span))?;
+                return Ok(Value::Boolean(holds(*op, ordering)));
+            }
             // Both operands are evaluated before the operator applies.
             let l = eval_from(left, column, params, max_payload)?;
             let r = eval_from(right, column, params, max_payload)?;
             binary(expr, *op, &l, &r, left.span.to(right.span), max_payload)
         }
     }
+}
+
+fn is_comparison(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+    )
+}
+
+/// A column, literal or parameter, or a lossless widening of one.
+fn is_leaf(expr: &BoundExpr) -> bool {
+    match &expr.kind {
+        BoundExprKind::Column(_)
+        | BoundExprKind::OuterColumn(_)
+        | BoundExprKind::Literal(_)
+        | BoundExprKind::Parameter(_) => true,
+        BoundExprKind::Widen(inner) => is_leaf(inner),
+        _ => false,
+    }
+}
+
+/// The value of a leaf operand, borrowed, after the checks [`eval_from`] makes when it copies
+/// one. An integer parameter or widening keeps its own width: comparisons read integers by value.
+fn leaf_ref<'v, 'row: 'v>(
+    expr: &'v BoundExpr,
+    column: &impl Fn(usize) -> Result<Option<ValueRef<'row>>>,
+    params: &'v [Value],
+    max_payload: usize,
+) -> Result<ValueRef<'v>> {
+    let value = match &expr.kind {
+        BoundExprKind::Literal(value) => value.as_ref(),
+        BoundExprKind::Parameter(index) => params
+            .get(*index as usize)
+            .ok_or_else(|| {
+                Error::at(
+                    ErrorKind::Parameter,
+                    expr.span,
+                    format!("parameter {} has no value", index + 1),
+                )
+            })?
+            .as_ref(),
+        BoundExprKind::Column(position) | BoundExprKind::OuterColumn(position) => {
+            column(*position)?.ok_or_else(|| {
+                internal(
+                    expr.span,
+                    format!("column {position} is outside the input row"),
+                )
+            })?
+        }
+        BoundExprKind::Widen(inner) => {
+            let value = leaf_ref(inner, column, params, max_payload)?;
+            return Ok(match (value, known_type(expr)?) {
+                (ValueRef::Null, _) => ValueRef::Null,
+                (ValueRef::Float32(v), DataType::Float64) => ValueRef::Float64(f64::from(v)),
+                (value, target) if is_integer(target) && integer_ref(value).is_some() => value,
+                _ => return Err(type_error(expr.span, "a lossless widening")),
+            });
+        }
+        _ => return Err(internal(expr.span, "not a leaf operand")),
+    };
+    if payload_size(value) > max_payload {
+        return Err(memory_limit(expr.span));
+    }
+    Ok(value)
+}
+
+fn integer_ref(value: ValueRef<'_>) -> Option<i128> {
+    Some(match value {
+        ValueRef::Int8(v) => i128::from(v),
+        ValueRef::Int16(v) => i128::from(v),
+        ValueRef::Int32(v) => i128::from(v),
+        ValueRef::Int64(v) => i128::from(v),
+        ValueRef::UInt64(v) => i128::from(v),
+        _ => return None,
+    })
+}
+
+/// [`ordering`] over borrowed values.
+fn ordering_ref(l: ValueRef<'_>, r: ValueRef<'_>, span: Span) -> Result<Option<Ordering>> {
+    if let (Some(a), Some(b)) = (integer_ref(l), integer_ref(r)) {
+        return Ok(Some(a.cmp(&b)));
+    }
+    Ok(match (l, r) {
+        (ValueRef::Boolean(a), ValueRef::Boolean(b)) => Some(a.cmp(&b)),
+        (ValueRef::Float32(a), ValueRef::Float32(b)) => a.partial_cmp(&b),
+        (ValueRef::Float64(a), ValueRef::Float64(b)) => a.partial_cmp(&b),
+        (ValueRef::Text(a), ValueRef::Text(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+        (ValueRef::Blob(a), ValueRef::Blob(b)) => Some(a.cmp(b)),
+        _ => return Err(type_error(span, "operands of one type family")),
+    })
 }
 
 /// Reads a bare column reference without copying it. `None` when `expr` is not a bare column, so
