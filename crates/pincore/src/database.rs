@@ -1819,9 +1819,12 @@ impl WriteTransaction {
             reply,
             submitted: db.shared.profiled.then(Instant::now),
         }))?;
-        result
+        let (outcome, spent) = result
             .recv()
-            .map_err(|_| DatabaseError::OutcomeUnknown(None))?
+            .map_err(|_| DatabaseError::OutcomeUnknown(None))?;
+        // Freed here, on the thread that allocated it; see `CommitReply`.
+        drop(spent);
+        outcome
     }
 }
 
@@ -1882,8 +1885,43 @@ struct WriteRequest {
     writes: Writes,
     checked: BTreeSet<Vec<u8>>,
     ranges: Vec<CheckedRange>,
-    reply: SyncSender<Result<CommitReceipt, DatabaseError>>,
+    reply: SyncSender<CommitReply>,
     submitted: Option<Instant>,
+}
+
+/// A commit's outcome, with the write set handed back so that the committing thread frees it.
+/// Its keys and values were allocated there; freeing them on the commit worker contends with
+/// that thread's next allocations for the allocator's lock.
+type CommitReply = (Result<CommitReceipt, DatabaseError>, Option<Spent>);
+
+struct Spent {
+    _writes: Writes,
+    _checked: BTreeSet<Vec<u8>>,
+}
+
+impl WriteRequest {
+    /// Releases the snapshot, then sends the outcome and hands the write set back.
+    fn answer(
+        self,
+        outcome: Result<CommitReceipt, DatabaseError>,
+        sample: Option<&mut CommitGroupSample>,
+    ) {
+        let Self {
+            snapshot,
+            writes,
+            checked,
+            reply,
+            ..
+        } = self;
+        release_snapshot(snapshot, sample);
+        let spent = Spent {
+            _writes: writes,
+            _checked: checked,
+        };
+        if let Err(std::sync::mpsc::SendError((_, spent))) = reply.send((outcome, Some(spent))) {
+            drop(spent);
+        }
+    }
 }
 
 enum Command {
@@ -2056,20 +2094,15 @@ fn coordinate(
                     Ok(outcomes) => {
                         let _tail = profile::scope(Phase::CommitTail);
                         for (request, outcome) in group.into_iter().zip(outcomes) {
-                            let WriteRequest {
-                                snapshot, reply, ..
-                            } = request;
                             if outcome.is_ok() {
                                 tracker.commits += 1;
                             }
-                            release_snapshot(snapshot, sample.as_mut());
-                            let _ = reply.send(outcome);
+                            request.answer(outcome, sample.as_mut());
                         }
                     }
                     Err(NotPersisted(error)) if group.len() == 1 => {
                         let request = group.pop().expect("single request");
-                        release_snapshot(request.snapshot, sample.as_mut());
-                        let _ = request.reply.send(Err(error));
+                        request.answer(Err(error), sample.as_mut());
                     }
                     Err(NotPersisted(_)) => {
                         // The failed attempt did not append WAL. Resolve each
@@ -2090,8 +2123,7 @@ fn coordinate(
                             if outcome.is_ok() {
                                 tracker.commits += 1;
                             }
-                            release_snapshot(request.snapshot, sample.as_mut());
-                            let _ = request.reply.send(outcome);
+                            request.answer(outcome, sample.as_mut());
                         }
                     }
                 }

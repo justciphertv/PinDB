@@ -358,7 +358,19 @@ fn compact_wal_recovers_torn_root_without_snapshot_history() {
     reopened.rotate_wal().unwrap();
 }
 
-fn submit(db: &Database, edit: WriteTransaction) -> Receiver<Result<CommitReceipt, DatabaseError>> {
+/// A submitted commit's reply, without the write set it hands back.
+struct Submitted(Receiver<CommitReply>);
+
+impl Submitted {
+    fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Result<CommitReceipt, DatabaseError>, std::sync::mpsc::RecvTimeoutError> {
+        self.0.recv_timeout(timeout).map(|(outcome, _)| outcome)
+    }
+}
+
+fn submit(db: &Database, edit: WriteTransaction) -> Submitted {
     let (reply, result) = sync_channel(1);
     db.send(Command::Write(WriteRequest {
         snapshot: edit.read.pager,
@@ -370,7 +382,7 @@ fn submit(db: &Database, edit: WriteTransaction) -> Receiver<Result<CommitReceip
         submitted: None,
     }))
     .unwrap();
-    result
+    Submitted(result)
 }
 
 fn stop_before_publication(db: &Database) -> (Receiver<()>, SyncSender<()>) {
@@ -513,6 +525,49 @@ fn post_wal_group_failure_reports_every_member_unknown_without_retry() {
     assert_eq!(now.get(b"first").unwrap().unwrap(), b"1");
     // The WAL append completed, so recovery restores the unknown member exactly once.
     assert_eq!(now.get(b"a").unwrap().unwrap(), b"in group");
+}
+
+#[test]
+fn every_commit_reply_hands_the_write_set_back() {
+    use std::time::Duration;
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut edit = db.begin_write().unwrap();
+    edit.put(b"key", b"value").unwrap();
+    let (outcome, spent) = submit(&db, edit)
+        .0
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    outcome.unwrap();
+    let spent = spent.expect("a committed write set comes back");
+    assert_eq!(
+        spent._writes.get(&b"key"[..]),
+        Some(&Some(b"value".to_vec()))
+    );
+    // A conflicting commit is answered with its write set too.
+    let mut first = db.begin_write().unwrap();
+    let mut second = db.begin_write().unwrap();
+    first.put(b"key", b"one").unwrap();
+    second.get(b"key").unwrap();
+    second.put(b"key", b"two").unwrap();
+    first.commit().unwrap();
+    let (outcome, spent) = submit(&db, second)
+        .0
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(DatabaseError::Conflict)),
+        "{outcome:?}"
+    );
+    assert!(spent.is_some());
+    db.shutdown().unwrap();
 }
 
 #[test]
