@@ -16,8 +16,12 @@
 //! * Isolation is snapshot isolation. Nothing here provides serializability.
 
 mod chunk_cache;
+mod context;
 mod dml;
 mod eval;
+mod ops;
+#[cfg(test)]
+mod ops_tests;
 mod point;
 mod rows;
 mod run;
@@ -32,6 +36,7 @@ use std::sync::Arc;
 use pincore::relational::{RelationalDatabase, RelationalWrite, Value, ValueRef};
 
 pub use chunk_cache::{MAX_THREAD_CHUNKS, result_cache_retained_bytes, trim_result_cache};
+pub use context::{CANCEL_CHECK_ROWS, CancelToken};
 pub use rows::{IntoIter as RowsIntoIter, Iter as RowsIter, Rows};
 
 use crate::ast::Statement;
@@ -69,6 +74,7 @@ pub struct Session<'db> {
     db: &'db RelationalDatabase,
     limits: Limits,
     explicit: Option<RelationalWrite<'static>>,
+    cancel: Option<CancelToken>,
 }
 
 impl<'db> Session<'db> {
@@ -82,7 +88,21 @@ impl<'db> Session<'db> {
             db,
             limits,
             explicit: None,
+            cancel: None,
         }
+    }
+
+    /// Watches `token` while statements run: once it is cancelled, the running statement and
+    /// every later one fail with [`ErrorKind::Cancelled`] until the token is reset. `None`
+    /// stops watching. A cancelled write statement leaves no effects; a cancelled statement
+    /// inside `BEGIN` leaves the transaction open, as any failed statement does.
+    pub fn set_cancel_token(&mut self, token: Option<CancelToken>) {
+        self.cancel = token;
+    }
+
+    /// The token this session watches, if any.
+    pub fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel.as_ref()
     }
 
     /// Whether a `BEGIN` transaction is open.
@@ -118,6 +138,7 @@ impl<'db> Session<'db> {
                 statement.shared_columns(),
                 params,
                 &self.limits,
+                self.cancel.as_ref(),
             );
         }
         let mut stmt = if let Some(tx) = self.explicit.as_mut() {
@@ -146,6 +167,7 @@ impl<'db> Session<'db> {
         }
         let select = is_select(&stmt.plan().root);
         let limits = self.limits;
+        let cancel = self.cancel.as_ref();
 
         if let Some(tx) = self.explicit.as_mut() {
             stmt.validated_plan(&mut *tx)?;
@@ -153,10 +175,10 @@ impl<'db> Session<'db> {
             let root = &stmt.plan().root;
             let columns = stmt.shared_columns();
             return if select {
-                run::select(&mut *tx, root, columns, params, &limits)
+                run::select(&mut *tx, root, columns, params, &limits, cancel)
             } else {
                 in_savepoint(tx, |inner| {
-                    run::write(inner, root, columns, params, &limits)
+                    run::write(inner, root, columns, params, &limits, cancel)
                 })
             };
         }
@@ -174,6 +196,7 @@ impl<'db> Session<'db> {
                 stmt.shared_columns(),
                 params,
                 &limits,
+                cancel,
             );
         }
         let mut tx = self.db.begin_write()?;
@@ -185,6 +208,7 @@ impl<'db> Session<'db> {
             stmt.shared_columns(),
             params,
             &limits,
+            cancel,
         )?;
         tx.commit()?;
         Ok(result)
@@ -237,11 +261,28 @@ impl<'db> Session<'db> {
         mut visit: impl FnMut(&[ResultColumn], &[Value]) -> ControlFlow<()>,
     ) -> Result<u64> {
         require_select(statement)?;
+        let (limits, cancel) = (self.limits, self.cancel.as_ref());
         if let Some(tx) = self.explicit.as_mut() {
-            return stream::visit_owned(tx, statement, params, max_row_bytes, &mut visit);
+            return stream::visit_owned(
+                tx,
+                statement,
+                params,
+                max_row_bytes,
+                &limits,
+                cancel,
+                &mut visit,
+            );
         }
         let mut read = self.db.begin_read()?;
-        stream::visit_owned(&mut read, statement, params, max_row_bytes, &mut visit)
+        stream::visit_owned(
+            &mut read,
+            statement,
+            params,
+            max_row_bytes,
+            &limits,
+            cancel,
+            &mut visit,
+        )
     }
 
     /// Visits a prepared SELECT with borrowed values: no TEXT or BLOB value is copied.
@@ -273,11 +314,28 @@ impl<'db> Session<'db> {
         mut visit: impl FnMut(&[ResultColumn], &[ValueRef<'_>]) -> ControlFlow<()>,
     ) -> Result<u64> {
         require_select(statement)?;
+        let (limits, cancel) = (self.limits, self.cancel.as_ref());
         if let Some(tx) = self.explicit.as_mut() {
-            return stream::visit(tx, statement, params, max_row_bytes, &mut visit);
+            return stream::visit(
+                tx,
+                statement,
+                params,
+                max_row_bytes,
+                &limits,
+                cancel,
+                &mut visit,
+            );
         }
         let mut read = self.db.begin_read()?;
-        stream::visit(&mut read, statement, params, max_row_bytes, &mut visit)
+        stream::visit(
+            &mut read,
+            statement,
+            params,
+            max_row_bytes,
+            &limits,
+            cancel,
+            &mut visit,
+        )
     }
 
     fn control(&mut self, control: TransactionControl) -> Result<QueryResult> {

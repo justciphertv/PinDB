@@ -46,6 +46,8 @@ pub enum ErrorKind {
     Transaction,
     /// An error from the relational engine.
     Engine,
+    /// The statement was stopped through its session's [`CancelToken`](crate::CancelToken).
+    Cancelled,
 }
 
 /// A PinSQL error with an optional source span.

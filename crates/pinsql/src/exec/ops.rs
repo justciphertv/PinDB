@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! The operator tree: one operator per [`PlanNode`], composed as the plan is.
+//!
+//! Operators are push-based. [`produce`] runs a node and hands each of its output rows to a sink
+//! (the parent operator, or the caller collecting the result); the sink answers
+//! `ControlFlow::Break` when it needs no more rows, and that stop travels down to the scan so it
+//! reads nothing further. Storage only offers visitor scans whose rows borrow the snapshot for one
+//! callback, so a pull-based `next()` would have to copy every row the scan reads before its
+//! parent could look at it. Pushing lets a filter test the borrowed row first and copy only the
+//! rows that survive. See `docs/SQL_EXECUTION.md` and ADR 0022.
+//!
+//! Every operator shares one [`ExecContext`]: the parameter values, the statement's
+//! [`MemoryMeter`](super::context::MemoryMeter) and the cancellation check, which each scan
+//! ticks once per row it reads.
+//!
+//! The fused pipeline in `stream` remains the executor for a plain scan, filter, projection and
+//! limit: it is the same operator chain specialized so that a projected row borrows the scanned
+//! row instead of copying it. Plans with any other node run here.
+
+use std::ops::ControlFlow;
+
+use pincore::relational::{Value, ValueRef};
+
+use crate::binder::BoundTableRef;
+use crate::exec::context::ExecContext;
+use crate::exec::eval::{self, eval};
+use crate::exec::run;
+use crate::exec::store::{ScanRow, Store};
+use crate::plan::{AccessPath, PlanNode};
+use crate::{Error, ErrorKind, Result};
+
+/// Where an operator delivers its rows. A row is valid for the call only.
+pub(crate) type Sink<'s> = dyn FnMut(&[Value]) -> Result<ControlFlow<()>> + 's;
+
+/// Runs `node` and passes every row it produces to `sink`, until the sink stops or the rows run
+/// out. Returns `Break` when the sink stopped.
+pub(crate) fn produce<S: Store + ?Sized>(
+    store: &mut S,
+    node: &PlanNode,
+    ctx: &ExecContext<'_>,
+    sink: &mut Sink<'_>,
+) -> Result<ControlFlow<()>> {
+    match node {
+        PlanNode::Scan { table, access } => scan(store, table, access, &[], ctx, sink),
+        PlanNode::Filter { input, predicates } => {
+            if let PlanNode::Scan { table, access } = input.as_ref() {
+                // Predicates are tested against the borrowed row; only passing rows are copied.
+                return scan(store, table, access, predicates, ctx, sink);
+            }
+            produce(store, input, ctx, &mut |row| {
+                for predicate in predicates {
+                    if !eval::passes(predicate, row, ctx.params)? {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                }
+                sink(row)
+            })
+        }
+        PlanNode::Project { input, columns } => {
+            let mut out: Vec<Value> = Vec::with_capacity(columns.len());
+            produce(store, input, ctx, &mut |row| {
+                out.clear();
+                for column in columns {
+                    out.push(eval(&column.expr, row, ctx.params)?);
+                }
+                sink(&out)
+            })
+        }
+        PlanNode::Limit {
+            input,
+            count,
+            offset,
+        } => {
+            let mut skip = match offset {
+                Some(expr) => run::row_count(expr, ctx.params)?,
+                None => 0,
+            };
+            let take = match count {
+                Some(expr) => run::row_count(expr, ctx.params)?,
+                None => u64::MAX,
+            };
+            if take == 0 {
+                return Ok(ControlFlow::Break(()));
+            }
+            let mut delivered = 0u64;
+            let flow = produce(store, input, ctx, &mut |row| {
+                if skip != 0 {
+                    skip -= 1;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                delivered += 1;
+                if sink(row)?.is_break() || delivered == take {
+                    return Ok(ControlFlow::Break(()));
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+            Ok(flow)
+        }
+        _ => Err(Error::new(
+            ErrorKind::Semantic,
+            "internal error: plan node does not produce rows",
+        )),
+    }
+}
+
+/// Runs `node` and keeps every row it produces, charging each against the statement's meter as
+/// [`run::row_cost`] prices it. This is the row source of UPDATE and DELETE, which hold every target row
+/// before writing any.
+pub(crate) fn collect<S: Store + ?Sized>(
+    store: &mut S,
+    node: &PlanNode,
+    ctx: &ExecContext<'_>,
+) -> Result<Vec<Vec<Value>>> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let _ = produce(store, node, ctx, &mut |row| {
+        ctx.meter
+            .charge(run::row_cost(row.len(), row.iter().map(Value::as_ref))?)?;
+        rows.try_reserve(1)
+            .map_err(|_| super::context::memory_limit())?;
+        rows.push(row.to_vec());
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(rows)
+}
+
+/// A scan with its residual predicates. Each row read ticks the cancellation check; a row that
+/// passes every predicate is copied into one reused buffer, one value per table column, and
+/// passed on.
+fn scan<S: Store + ?Sized>(
+    store: &mut S,
+    table: &BoundTableRef,
+    access: &AccessPath,
+    predicates: &[crate::binder::BoundExpr],
+    ctx: &ExecContext<'_>,
+    sink: &mut Sink<'_>,
+) -> Result<ControlFlow<()>> {
+    ctx.cancel.check()?;
+    let width = table.columns.len();
+    let mut buffer: Vec<Value> = Vec::with_capacity(width);
+    let mut stopped = false;
+    run::visit_scan(store, table, access, ctx.params, &mut |row| {
+        ctx.cancel.tick()?;
+        let value_at = |position| row.value(position);
+        for predicate in predicates {
+            let value = eval::eval_from(predicate, &value_at, ctx.params, usize::MAX)?;
+            if eval::truth(&value, predicate.span)? != Some(true) {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
+        buffer.clear();
+        fill_row(&row, width, &mut buffer)?;
+        let flow = sink(&buffer)?;
+        stopped = flow.is_break();
+        Ok(flow)
+    })?;
+    Ok(if stopped {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    })
+}
+
+/// Copies a scanned row into `out`, one value per table column. A covering row holds only the
+/// index and primary-key columns; the planner marks a scan covering only when nothing above it
+/// reads another column, so the others stand as NULL.
+fn fill_row(row: &ScanRow<'_>, width: usize, out: &mut Vec<Value>) -> Result<()> {
+    match row {
+        ScanRow::Covered { slots, values } => {
+            for position in 0..width {
+                let value = match slots.get(position) {
+                    Some(Some(slot)) => values[*slot],
+                    _ => ValueRef::Null,
+                };
+                out.push(value.to_owned());
+            }
+        }
+        row => {
+            for position in 0..width {
+                let value = row.value(position)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Engine,
+                        format!("column {position} is missing from the scanned row"),
+                    )
+                })?;
+                out.push(value.to_owned());
+            }
+        }
+    }
+    Ok(())
+}

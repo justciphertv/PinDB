@@ -22,7 +22,7 @@ pub use parser::{parse, parse_script};
 
 pub use binder::{Catalog, MemoryCatalog, bind};
 pub use error::{Error, ErrorKind, Result};
-pub use exec::{QueryResult, Session};
+pub use exec::{CancelToken, QueryResult, Session};
 pub use limits::Limits;
 pub use plan::{AccessPath, KeyBound, LogicalPlan, PlanNode, TransactionControl, plan};
 pub use prepared::{PreparedStatement, ResultColumn, Revalidation, prepare};

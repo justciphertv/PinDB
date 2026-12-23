@@ -1,0 +1,16 @@
+point_read   raw_autocommit     base=   1236.8 new=   1268.6 ratio=1.026 new_faster_rounds=3/8
+point_read   raw_read_txn       base=   1140.0 new=   1112.8 ratio=0.976 new_faster_rounds=4/8
+point_read   relational_typed   base=   1821.2 new=   1916.7 ratio=1.052 new_faster_rounds=3/8
+point_read   sql_prepared       base=   2101.9 new=   2094.1 ratio=0.996 new_faster_rounds=3/8
+point_read   sql_unprepared     base=   6361.3 new=   6478.4 ratio=1.018 new_faster_rounds=3/8
+range_read   raw_autocommit     base=   2654.1 new=   2606.6 ratio=0.982 new_faster_rounds=3/8
+range_read   raw_read_txn       base=   2579.4 new=   2566.3 ratio=0.995 new_faster_rounds=3/8
+range_read   relational_typed   base=   8629.8 new=   8834.8 ratio=1.024 new_faster_rounds=4/8
+range_read   sql_prepared       base=  12280.0 new=  12038.8 ratio=0.980 new_faster_rounds=4/8
+range_read   sql_unprepared     base=  17512.2 new=  17717.8 ratio=1.012 new_faster_rounds=2/8
+range_read   sql_visit          base=  10476.6 new=  10206.8 ratio=0.974 new_faster_rounds=5/8
+range_read   sql_visit_ref      base=   8754.7 new=   8328.3 ratio=0.951 new_faster_rounds=5/8
+update_one   raw_autocommit     base= 788715.9 new= 877227.0 ratio=1.112 new_faster_rounds=3/8
+update_one   relational_typed   base= 792867.7 new=1219757.4 ratio=1.538 new_faster_rounds=3/8
+update_one   sql_prepared       base= 838442.0 new= 880199.6 ratio=1.050 new_faster_rounds=4/8
+update_one   sql_unprepared     base=1289603.6 new=1219120.9 ratio=0.945 new_faster_rounds=3/8

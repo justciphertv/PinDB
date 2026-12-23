@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Per-statement execution state shared by every operator of one plan: the parameter values,
+//! the memory meter and the cancellation check. See `docs/SQL_EXECUTION.md` (operators).
+
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use pincore::relational::Value;
+
+use crate::{Error, ErrorKind, Result};
+
+/// Rows an operator processes between two looks at the cancellation flag. One relaxed atomic
+/// load per this many rows keeps the check off the per-row path; a full scan of 1M rows checks
+/// the flag about a thousand times.
+pub const CANCEL_CHECK_ROWS: u32 = 1024;
+
+/// A flag that asks running statements to stop.
+///
+/// Clone the token, hand one clone to [`Session::set_cancel_token`](crate::Session::set_cancel_token)
+/// and call [`cancel`](CancelToken::cancel) on another, from any thread. A statement that sees the
+/// flag stops with [`ErrorKind::Cancelled`] and returns no partial result; a write statement's
+/// effects are rolled back as for any other error. The flag stays set until
+/// [`reset`](CancelToken::reset), so every later statement of a session holding the token is
+/// cancelled too.
+///
+/// Operators look at the flag every [`CANCEL_CHECK_ROWS`] rows they read or produce, so the
+/// delay between `cancel` and the error is the time to process that many rows.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks every statement that watches this token to stop.
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    /// Clears the flag so the session can run statements again.
+    pub fn reset(&self) {
+        self.flag.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+/// Counts rows and looks at the cancellation flag every [`CANCEL_CHECK_ROWS`] of them.
+pub(crate) struct CancelCheck<'a> {
+    flag: Option<&'a AtomicBool>,
+    countdown: Cell<u32>,
+}
+
+impl<'a> CancelCheck<'a> {
+    pub(crate) fn new(flag: Option<&'a AtomicBool>) -> Self {
+        Self {
+            flag,
+            countdown: Cell::new(CANCEL_CHECK_ROWS),
+        }
+    }
+
+    /// Notes one row. Every [`CANCEL_CHECK_ROWS`] calls it reads the flag.
+    #[inline]
+    pub(crate) fn tick(&self) -> Result<()> {
+        let left = self.countdown.get() - 1;
+        if left != 0 {
+            self.countdown.set(left);
+            return Ok(());
+        }
+        self.countdown.set(CANCEL_CHECK_ROWS);
+        self.check()
+    }
+
+    /// Reads the flag now.
+    pub(crate) fn check(&self) -> Result<()> {
+        match self.flag {
+            Some(flag) if flag.load(Ordering::Relaxed) => Err(cancelled()),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub(crate) fn cancelled() -> Error {
+    Error::new(ErrorKind::Cancelled, "statement cancelled")
+}
+
+/// The per-statement memory budget. Every operator that holds rows (sort buffers, hash tables,
+/// collected results) charges what it holds here and fails with `LimitExceeded` when the budget
+/// is spent, rather than growing without bound. It starts at
+/// [`Limits::max_result_bytes`](crate::Limits::max_result_bytes).
+pub(crate) struct MemoryMeter {
+    remaining: Cell<usize>,
+}
+
+impl MemoryMeter {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            remaining: Cell::new(budget),
+        }
+    }
+
+    pub(crate) fn charge(&self, bytes: usize) -> Result<()> {
+        let left = self
+            .remaining
+            .get()
+            .checked_sub(bytes)
+            .ok_or_else(memory_limit)?;
+        self.remaining.set(left);
+        Ok(())
+    }
+}
+
+pub(crate) fn memory_limit() -> Error {
+    Error::new(
+        ErrorKind::LimitExceeded,
+        "statement exceeds query result memory limit",
+    )
+}
+
+/// What every operator of one execution shares.
+pub(crate) struct ExecContext<'a> {
+    pub(crate) params: &'a [Value],
+    pub(crate) meter: MemoryMeter,
+    pub(crate) cancel: CancelCheck<'a>,
+}
+
+impl<'a> ExecContext<'a> {
+    pub(crate) fn new(params: &'a [Value], budget: usize, cancel: Option<&'a CancelToken>) -> Self {
+        Self {
+            params,
+            meter: MemoryMeter::new(budget),
+            cancel: CancelCheck::new(cancel.map(CancelToken::flag)),
+        }
+    }
+}

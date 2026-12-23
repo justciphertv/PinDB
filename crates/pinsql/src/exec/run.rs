@@ -14,31 +14,50 @@ use std::sync::Arc;
 use pincore::relational::{RelationalWrite, Value, ValueRef};
 
 use crate::binder::{BoundExpr, BoundTableRef};
-use crate::exec::dml;
-use crate::exec::eval::{eval, passes, payload_size};
+use crate::exec::context::{CancelToken, ExecContext};
+use crate::exec::eval::{eval, payload_size};
 use crate::exec::store::{ScanRow, Store, Tuple};
 use crate::exec::stream;
 use crate::exec::{QueryResult, Rows};
+use crate::exec::{dml, ops};
 use crate::plan::{AccessPath, IndexBound, KeyBound, PlanNode};
 use crate::prepared::ResultColumn;
 use crate::{Error, ErrorKind, Limits, Result};
 
 const EMPTY: &[Value] = &[];
 
-/// Runs a `SELECT` plan (a `Project`, optionally under a `Limit`) against a store and collects
-/// its rows. The collected rows are charged against `limits.max_result_bytes`; their chunks follow
-/// the result-chunk cache bounds of `limits`.
+/// Runs a `SELECT` plan against a store and collects its rows. The collected rows are charged
+/// against `limits.max_result_bytes`, together with whatever the plan's operators hold; their
+/// chunks follow the result-chunk cache bounds of `limits`.
+///
+/// A plain scan, filter, projection and limit runs through the fused pipeline in `stream`;
+/// any other plan runs through the operator tree in `ops`.
 pub(crate) fn select<S: Store + ?Sized>(
     store: &mut S,
     root: &PlanNode,
     columns: &Arc<[ResultColumn]>,
     params: &[Value],
     limits: &Limits,
+    cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let budget = limits.max_result_bytes;
     let mut rows = Rows::with_limits(columns.len(), limits);
+    if !stream::fusable(root) {
+        let ctx = ExecContext::new(params, budget, cancel);
+        let _ = ops::produce(store, root, &ctx, &mut |row| {
+            ctx.meter
+                .charge(row_cost(row.len(), row.iter().map(Value::as_ref))?)?;
+            rows.try_push(row.iter().cloned())
+                .map_err(|_| result_limit())?;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        return Ok(QueryResult::Select {
+            columns: Arc::clone(columns),
+            rows,
+        });
+    }
     let mut remaining = budget;
-    stream::visit_plan(store, root, params, budget, &mut |row, bytes| {
+    stream::visit_plan(store, root, params, budget, cancel, &mut |row, bytes| {
         // Projection already accounted for every slot and variable-length value.
         remaining = remaining
             .checked_sub(bytes)
@@ -54,27 +73,31 @@ pub(crate) fn select<S: Store + ?Sized>(
     })
 }
 
-/// Deducts one held row from a statement budget: its vector header, one `Value` slot per column
-/// and its TEXT and BLOB bytes.
-pub(super) fn charge(remaining: &mut usize, row: &[Value]) -> Result<()> {
-    charge_values(remaining, row.len(), row.iter().map(Value::as_ref))
-}
-
-/// [`charge`] for a row of `columns` values, whatever holds them.
+/// Deducts one held row of `columns` values, whatever holds them, from a statement budget; see
+/// [`row_cost`].
 pub(super) fn charge_values<'v>(
     remaining: &mut usize,
     columns: usize,
-    mut values: impl Iterator<Item = ValueRef<'v>>,
+    values: impl Iterator<Item = ValueRef<'v>>,
 ) -> Result<()> {
+    let cost = row_cost(columns, values)?;
+    *remaining = remaining.checked_sub(cost).ok_or_else(result_limit)?;
+    Ok(())
+}
+
+/// What holding one row of `columns` values costs: its vector header, one `Value` slot per
+/// column and its TEXT and BLOB bytes.
+pub(super) fn row_cost<'v>(
+    columns: usize,
+    mut values: impl Iterator<Item = ValueRef<'v>>,
+) -> Result<usize> {
     let slots = columns
         .checked_mul(size_of::<Value>())
         .and_then(|bytes| bytes.checked_add(size_of::<Vec<Value>>()))
         .ok_or_else(result_limit)?;
-    let cost = values
+    values
         .try_fold(slots, |sum, value| sum.checked_add(payload_size(value)))
-        .ok_or_else(result_limit)?;
-    *remaining = remaining.checked_sub(cost).ok_or_else(result_limit)?;
-    Ok(())
+        .ok_or_else(result_limit)
 }
 
 fn result_limit() -> Error {
@@ -92,6 +115,7 @@ pub(crate) fn write(
     columns: &Arc<[ResultColumn]>,
     params: &[Value],
     limits: &Limits,
+    cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let _scope = pincore::profile::scope(pincore::profile::Phase::SqlEval);
     let budget = limits.max_result_bytes;
@@ -171,7 +195,8 @@ pub(crate) fn write(
             table,
             assignments,
         } => {
-            let mut targets = rows_of(tx, input, params, &mut { budget })?;
+            let ctx = ExecContext::new(params, budget, cancel);
+            let mut targets = ops::collect(tx, input, &ctx)?;
             in_key_order(input, table, &mut targets);
             Ok(QueryResult::Affected(dml::update(
                 tx,
@@ -182,11 +207,12 @@ pub(crate) fn write(
             )?))
         }
         PlanNode::Delete { input, table } => {
-            let targets = rows_of(tx, input, params, &mut { budget })?;
+            let ctx = ExecContext::new(params, budget, cancel);
+            let targets = ops::collect(tx, input, &ctx)?;
             Ok(QueryResult::Affected(dml::delete(tx, table, targets)?))
         }
         PlanNode::Project { .. } | PlanNode::Limit { .. } => {
-            select(tx, root, columns, params, limits)
+            select(tx, root, columns, params, limits, cancel)
         }
         PlanNode::Scan { .. }
         | PlanNode::Filter { .. }
@@ -238,86 +264,6 @@ fn key_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
         _ => std::cmp::Ordering::Equal,
     }
-}
-
-/// Produces the rows of a row-source subtree: scans, filters, projections and limits.
-pub(crate) fn rows_of<S: Store + ?Sized>(
-    store: &mut S,
-    node: &PlanNode,
-    params: &[Value],
-    budget: &mut usize,
-) -> Result<Vec<Vec<Value>>> {
-    match node {
-        PlanNode::Scan { table, access } => scan(store, table, access, params, budget),
-        PlanNode::Filter { input, predicates } => {
-            let mut kept = Vec::new();
-            for row in rows_of(store, input, params, budget)? {
-                let mut keep = true;
-                for predicate in predicates {
-                    if !passes(predicate, &row, params)? {
-                        keep = false;
-                        break;
-                    }
-                }
-                if keep {
-                    kept.push(row);
-                }
-            }
-            Ok(kept)
-        }
-        PlanNode::Project { input, columns } => {
-            let mut out = Vec::new();
-            for row in rows_of(store, input, params, budget)? {
-                let projected = columns
-                    .iter()
-                    .map(|column| eval(&column.expr, &row, params))
-                    .collect::<Result<Vec<Value>>>()?;
-                out.push(projected);
-            }
-            Ok(out)
-        }
-        PlanNode::Limit {
-            input,
-            count,
-            offset,
-        } => {
-            let rows = rows_of(store, input, params, budget)?;
-            let skip = match offset {
-                Some(expr) => row_count(expr, params)?,
-                None => 0,
-            };
-            let take = match count {
-                Some(expr) => row_count(expr, params)?,
-                None => u64::MAX,
-            };
-            let skip = usize::try_from(skip).unwrap_or(usize::MAX);
-            let take = usize::try_from(take).unwrap_or(usize::MAX);
-            Ok(rows.into_iter().skip(skip).take(take).collect())
-        }
-        _ => Err(Error::new(
-            ErrorKind::Semantic,
-            "internal error: plan node does not produce rows",
-        )),
-    }
-}
-
-/// Reads one table through its access path.
-fn scan<S: Store + ?Sized>(
-    store: &mut S,
-    table: &BoundTableRef,
-    access: &AccessPath,
-    params: &[Value],
-    budget: &mut usize,
-) -> Result<Vec<Vec<Value>>> {
-    let mut rows = Vec::new();
-    visit_scan(store, table, access, params, &mut |row| {
-        let row = row.into_owned()?;
-        charge(budget, &row)?;
-        rows.try_reserve(1).map_err(|_| result_limit())?;
-        rows.push(row);
-        Ok(ControlFlow::Continue(()))
-    })?;
-    Ok(rows)
 }
 
 pub(super) fn visit_scan<S: Store + ?Sized>(

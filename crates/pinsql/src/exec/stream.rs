@@ -6,9 +6,10 @@ use std::{mem::size_of, ops::ControlFlow};
 use pincore::relational::{Value, ValueRef};
 
 use crate::binder::{BoundExprKind, Catalog};
-use crate::exec::{eval, run, store::Store, store::Tuple};
+use crate::exec::context::{CancelCheck, CancelToken, ExecContext};
+use crate::exec::{eval, ops, run, store::Store, store::Tuple};
 use crate::plan::PlanNode;
-use crate::{Error, ErrorKind, PreparedStatement, Result, ResultColumn};
+use crate::{Error, ErrorKind, Limits, PreparedStatement, Result, ResultColumn};
 
 /// Visits a prepared SELECT with borrowed values. A value borrows the scanned row or, for a
 /// computed expression, a scratch buffer; either way it lives only for the callback.
@@ -20,18 +21,28 @@ pub(super) fn visit<S: Store + Catalog>(
     statement: &mut PreparedStatement,
     params: &[Value],
     max_row_bytes: usize,
+    limits: &Limits,
+    cancel: Option<&CancelToken>,
     consume: &mut impl FnMut(&[ResultColumn], &[ValueRef<'_>]) -> ControlFlow<()>,
 ) -> Result<u64> {
     statement.validated_plan(store)?;
     statement.check_parameters(params)?;
     let statement = &*statement;
-    visit_plan(
-        store,
-        &statement.plan().root,
-        params,
-        max_row_bytes,
-        &mut |row, _| Ok(consume(statement.result_columns(), row)),
-    )
+    let root = &statement.plan().root;
+    if !fusable(root) {
+        return visit_operators(
+            store,
+            root,
+            params,
+            max_row_bytes,
+            limits.max_result_bytes,
+            cancel,
+            &mut |row, _| Ok(consume(statement.result_columns(), row)),
+        );
+    }
+    visit_plan(store, root, params, max_row_bytes, cancel, &mut |row, _| {
+        Ok(consume(statement.result_columns(), row))
+    })
 }
 
 /// Visits a prepared SELECT with owned values: each row is copied into one reused buffer.
@@ -40,6 +51,8 @@ pub(super) fn visit_owned<S: Store + Catalog>(
     statement: &mut PreparedStatement,
     params: &[Value],
     max_row_bytes: usize,
+    limits: &Limits,
+    cancel: Option<&CancelToken>,
     consume: &mut impl FnMut(&[ResultColumn], &[Value]) -> ControlFlow<()>,
 ) -> Result<u64> {
     let mut owned = Vec::new();
@@ -48,6 +61,8 @@ pub(super) fn visit_owned<S: Store + Catalog>(
         statement,
         params,
         max_row_bytes,
+        limits,
+        cancel,
         &mut |columns, row| {
             owned.clear();
             owned.extend(row.iter().copied().map(ValueRef::to_owned));
@@ -69,8 +84,11 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
     root: &PlanNode,
     params: &[Value],
     max_row_bytes: usize,
+    cancel: Option<&CancelToken>,
     consume: &mut impl FnMut(&[ValueRef<'_>], usize) -> Result<ControlFlow<()>>,
 ) -> Result<u64> {
+    let cancel = CancelCheck::new(cancel.map(CancelToken::flag));
+    cancel.check()?;
     let (project, count, offset) = match root {
         PlanNode::Limit {
             input,
@@ -114,6 +132,7 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
     let positions = bare.then_some(positions);
     let mut delivered = 0;
     run::visit_scan(store, table, access, params, &mut |row| {
+        cancel.tick()?;
         let value_at = |position| row.value(position);
         for predicate in predicates {
             let value = eval::eval_from(predicate, &value_at, params, max_row_bytes)?;
@@ -196,6 +215,68 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
         } else {
             ControlFlow::Continue(())
         })
+    })?;
+    Ok(delivered)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests set this to run every SELECT through the operator tree, so both executors can be
+    /// compared on the same plans.
+    pub(super) static FORCE_OPERATORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `root` is the shape the fused pipeline runs: a projection over a scan, optionally with
+/// a residual filter between them and a limit above.
+pub(super) fn fusable(root: &PlanNode) -> bool {
+    #[cfg(test)]
+    if FORCE_OPERATORS.with(std::cell::Cell::get) {
+        return false;
+    }
+    let project = match root {
+        PlanNode::Limit { input, .. } => input.as_ref(),
+        project => project,
+    };
+    let PlanNode::Project { input, .. } = project else {
+        return false;
+    };
+    let scan = match input.as_ref() {
+        PlanNode::Filter { input, .. } => input.as_ref(),
+        scan => scan,
+    };
+    matches!(scan, PlanNode::Scan { .. })
+}
+
+/// Runs any SELECT plan through the operator tree and hands each output row to `consume` as
+/// borrowed values, with its byte cost as [`visit_plan`] reports it. Each row is checked against
+/// `max_row_bytes`; operator state is charged against `budget`.
+pub(super) fn visit_operators<S: Store + ?Sized>(
+    store: &mut S,
+    root: &PlanNode,
+    params: &[Value],
+    max_row_bytes: usize,
+    budget: usize,
+    cancel: Option<&CancelToken>,
+    consume: &mut impl FnMut(&[ValueRef<'_>], usize) -> Result<ControlFlow<()>>,
+) -> Result<u64> {
+    let ctx = ExecContext::new(params, budget, cancel);
+    let mut delivered = 0;
+    let _ = ops::produce(store, root, &ctx, &mut |row| {
+        let mut bytes = row
+            .len()
+            .checked_mul(size_of::<Value>())
+            .filter(|&slots| slots <= max_row_bytes)
+            .ok_or_else(limit)?;
+        for value in row {
+            bytes = bytes
+                .checked_add(eval::payload_size(value.as_ref()))
+                .filter(|&total| total <= max_row_bytes)
+                .ok_or_else(limit)?;
+        }
+        let view: Vec<ValueRef<'_>> = row.iter().map(Value::as_ref).collect();
+        delivered += 1;
+        let flow = consume(&view, bytes)?;
+        Ok(flow)
     })?;
     Ok(delivered)
 }

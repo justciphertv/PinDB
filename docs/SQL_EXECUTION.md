@@ -24,3 +24,25 @@ and collect the rows, so LIMIT stops their scan too and rows past it are never e
 still return all rows or an error, never a partial result. Collected rows are charged against
 `Limits::max_result_bytes` ([Query memory](QUERY_MEMORY.md)).
 Row visits accept SELECT only. [Execution model decision](adr/0012-snapshot-row-visits.md)
+
+## Operators, memory and cancellation
+
+A SELECT plan runs as a tree of push-based operators, one per plan node
+([decision](adr/0022-push-based-operator-tree.md)). A node hands each row it produces to its
+parent, and a parent that needs no more rows stops the whole tree, so the scan reads nothing
+further. A plain scan, residual filter, projection and limit run through the fused pipeline
+described above; every other plan runs through the operator tree. Both give the same rows in the
+same order.
+
+Every operator of one statement shares one memory meter, which starts at
+`Limits::max_result_bytes`. An operator that holds rows (collected results, UPDATE and DELETE
+targets, and the sort buffers, hash tables and join sides of later stages) charges them there and
+fails with `LimitExceeded` once the budget is spent. It never returns a partial result.
+
+`Session::set_cancel_token` makes a session watch a `CancelToken`. Calling `cancel` on any clone
+of the token, from any thread, stops the running statement with `ErrorKind::Cancelled`, and every
+later statement until `reset`. Scans look at the token every `CANCEL_CHECK_ROWS` (1,024) rows,
+so a full scan stops within the time it takes to read that many rows: 0.26 ms at worst on the
+cloud VM for a 1M-row table (`examples/cancelbench.rs`). A cancelled write statement leaves no
+effects, and inside `BEGIN` the transaction stays open, as after any failed statement. A row
+visit that is cancelled may already have delivered rows, as after any later error.

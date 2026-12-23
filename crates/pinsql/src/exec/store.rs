@@ -106,17 +106,6 @@ impl ScanRow<'_> {
             },
         }
     }
-
-    pub(super) fn into_owned(self) -> Result<Vec<Value>> {
-        match self {
-            Self::Borrowed(row) => Ok(row.to_owned()?),
-            Self::Owned(values) => Ok(values),
-            Self::Covered { .. } => Err(Error::new(
-                ErrorKind::Engine,
-                "a covering scan row has no whole row",
-            )),
-        }
-    }
 }
 
 /// Where each table column sits in a covering entry: index columns first, then primary-key

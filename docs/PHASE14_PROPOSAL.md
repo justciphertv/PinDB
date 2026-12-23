@@ -1,8 +1,18 @@
 # Phase 14 proposal: relational query execution and cost-based planning
 
-Status: **proposal, not started.** Phase 14 begins only after the Phase 13.5 readiness decision in
-[PHASE13_5_REPORT.md](PHASE13_5_REPORT.md#9-phase-14-readiness-decision). Nothing here changes the
-on-disk format, the WAL, or the default two-flush commit protocol.
+Status: **in progress.** The owner authorized Phase 14 on Dec 23, 2026, for stages 14A to 14D
+first. Nothing here changes the on-disk format, the WAL, or the default two-flush commit protocol.
+
+| Stage | State |
+|---|---|
+| 14A Operator framework | Done. The tree is push-based, not pull-based ([ADR 0022](adr/0022-push-based-operator-tree.md)); results below |
+| 14B–14D | Not started |
+
+14A results (cloud VM, provisional): `sqlbench`, 8 alternating rounds of 5 trials against
+fe210a2: prepared point read 0.996x, prepared 32-row range 0.980x, streamed 32-row range
+0.951x of the baseline time. Cancellation stopped a 1M-row full scan within 0.26 ms of the
+request at worst over 20 runs. The SQLite differential (`sqldiff`, both profiles, seeds 1 to 5)
+passes unchanged. Raw results: `benchmarks/raw/phase14a-operators/`.
 
 ## 1. Starting point
 
