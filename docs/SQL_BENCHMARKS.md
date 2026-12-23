@@ -370,7 +370,10 @@ full scan (3.5x). Details and raw rows:
 
 After the scan work that followed (ee6e369), the plain full scan runs in 0.615 of its earlier
 time, 1.95 times SQLite's, and top-k in 0.94; the joins are unchanged
-([benchmarks/raw/scan-speed](../benchmarks/raw/scan-speed/README.md)).
+([benchmarks/raw/scan-speed](../benchmarks/raw/scan-speed/README.md)). Copying only the columns a
+query reads then brought top-k to 0.68 of its time (2.7 times SQLite's) and whole-table grouping
+to 0.81 (0.62 times SQLite's); joins moved to 2.2 to 2.4 times SQLite's
+([benchmarks/raw/copy-fewer-columns](../benchmarks/raw/copy-fewer-columns/README.md)).
 
 ## What these numbers do not show
 
