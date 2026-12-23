@@ -14,13 +14,13 @@ use super::check_name;
 use super::expr::{Pre, Scope, type_name};
 use super::types::{
     BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
-    BoundDropTable, BoundExpr, BoundExprKind, BoundInsert, BoundProjection, BoundSelect,
-    BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId, SqlType,
+    BoundDropTable, BoundExpr, BoundExprKind, BoundInsert, BoundOrder, BoundProjection,
+    BoundSelect, BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId, SqlType,
 };
 use crate::ast::{
     BinaryOp, ConstraintKind, CreateIndex, CreateTable, Delete, DropIndex, DropTable, Expr,
-    ExprKind, ForeignKeyClause, Ident, Insert, ReferentialAction, Select, SelectItem, Statement,
-    TableName, TypeName, UnaryOp, Update,
+    ExprKind, ForeignKeyClause, Ident, Insert, Literal, ReferentialAction, Select, SelectItem,
+    Statement, TableName, TypeName, UnaryOp, Update,
 };
 use crate::{Error, ErrorKind, Result, Span};
 
@@ -670,10 +670,13 @@ impl Binder<'_> {
         // WHERE is bound first so that a parameter it types can be used in the select list.
         let filter = self.filter(select.filter.as_ref(), scope)?;
         let mut projection = Vec::with_capacity(select.items.len());
+        // The explicit alias of each output column, for ORDER BY.
+        let mut aliases: Vec<Option<String>> = Vec::with_capacity(select.items.len());
         for item in &select.items {
             match item {
                 SelectItem::Wildcard { span } => {
                     for (position, column) in table.columns.iter().enumerate() {
+                        aliases.push(None);
                         projection.push(BoundProjection {
                             name: column.name.clone(),
                             expr: BoundExpr {
@@ -695,9 +698,29 @@ impl Binder<'_> {
                         }
                         (None, _) => String::new(),
                     };
+                    aliases.push(alias.as_ref().map(|alias| alias.name.clone()));
                     projection.push(BoundProjection { name, expr: bound });
                 }
             }
+        }
+        let mut order_by = Vec::with_capacity(select.order_by.len());
+        for item in &select.order_by {
+            let expr = match output_reference(&item.expr, &aliases, projection.len())? {
+                Some(index) => {
+                    let mut expr = projection[index].expr.clone();
+                    expr.span = item.expr.span;
+                    expr
+                }
+                None => {
+                    let pre = self.expr(&item.expr, scope)?;
+                    self.default_pre(pre)?
+                }
+            };
+            order_by.push(BoundOrder {
+                expr,
+                descending: item.descending,
+                nulls_first: item.nulls_first.unwrap_or(!item.descending),
+            });
         }
         let limit = select
             .limit
@@ -713,6 +736,7 @@ impl Binder<'_> {
             table,
             projection,
             filter,
+            order_by,
             limit,
             offset,
         })
@@ -800,6 +824,49 @@ impl Binder<'_> {
 }
 
 /// The value of a column that an `INSERT` does not list: its default, else NULL if nullable.
+/// The output column an `ORDER BY` expression names, if it names one: a 1-based column number,
+/// or an unqualified name equal to an explicit alias. Any other expression is evaluated against
+/// the input row. A name that is both an alias and a table column means the alias, as in SQLite.
+/// A negative integer literal is a column number too, and never a valid one, as in SQLite.
+fn output_reference(
+    expr: &Expr,
+    aliases: &[Option<String>],
+    outputs: usize,
+) -> Result<Option<usize>> {
+    match &expr.kind {
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } if matches!(operand.kind, ExprKind::Literal(Literal::Integer(_))) => Err(Error::at(
+            ErrorKind::Semantic,
+            expr.span,
+            format!("ORDER BY column numbers run from 1 to {outputs}"),
+        )),
+        ExprKind::Literal(Literal::Integer(number)) => {
+            let index = usize::try_from(*number)
+                .ok()
+                .filter(|&number| (1..=outputs).contains(&number))
+                .ok_or_else(|| {
+                    Error::at(
+                        ErrorKind::Semantic,
+                        expr.span,
+                        format!(
+                            "ORDER BY column {number} is not in the select list (1 to {outputs})"
+                        ),
+                    )
+                })?;
+            Ok(Some(index - 1))
+        }
+        ExprKind::Column {
+            table: None,
+            column,
+        } => Ok(aliases
+            .iter()
+            .position(|alias| alias.as_deref() == Some(column.name.as_str()))),
+        _ => Ok(None),
+    }
+}
+
 fn omitted_value(column: &super::BoundColumn, span: Span) -> Result<BoundExpr> {
     let value = match (&column.default, column.nullable) {
         (Some(default), _) => default.clone(),

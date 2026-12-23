@@ -8,7 +8,7 @@
 //! balance < 0` (a full scan that matches nothing) on one thread while another thread cancels it
 //! after `--delay-ms` (default 20). It measures from the `cancel` call to the statement's
 //! `Cancelled` error, for the fused pipeline (`execute`) and for the operator tree (the same scan
-//! under `ORDER BY balance`, once Phase 14B lands; until then the fused path only).
+//! under `ORDER BY balance DESC`, which runs through a sort operator).
 //!
 //! Output: one CSV line per run, `path,run,stop_us`, then `path,max_us,p50_us`. The work
 //! directory must come from `PINBENCH_WORK_DIR`. Acceptance (Phase 14A): every stop within 10 ms.
@@ -170,10 +170,16 @@ fn main() -> BenchResult<()> {
     let scratch = Scratch(base.join(format!("cancelbench-{}-{nonce}", std::process::id())));
     fs::create_dir(&scratch.0)?;
     let db = fixture(&scratch, config.rows)?;
-    let paths: &[(&str, &str)] = &[(
-        "fused_scan",
-        "SELECT id, name, balance FROM accounts WHERE balance < 0",
-    )];
+    let paths: &[(&str, &str)] = &[
+        (
+            "fused_scan",
+            "SELECT id, name, balance FROM accounts WHERE balance < 0",
+        ),
+        (
+            "operator_sort",
+            "SELECT id, name, balance FROM accounts WHERE balance < 0 ORDER BY balance DESC",
+        ),
+    ];
     println!("path,run,stop_us");
     let mut summary = Vec::new();
     for (path, sql) in paths {

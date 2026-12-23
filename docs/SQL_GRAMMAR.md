@@ -129,4 +129,11 @@ Level 4 is non-associative as a whole: `a = b = c`, `a = b IS NULL` and `a IS NU
 
 Expression size is bounded by tree height, not only by parenthesis nesting. Every node's height must be at most `Limits::max_expression_depth` (default 128), so a flat chain such as `1+1+…+1` is capped at 128 terms and longer chains return `LimitExceeded`. This keeps every later recursive walk (binder, planner, `Drop`) within a fixed stack budget. The parser itself uses an explicit heap stack, so hitting the limit never overflows the thread stack. `SELECT` without `FROM` is a syntax error.
 
-`LIMIT` and `OFFSET` take an integer literal or a parameter. `BETWEEN`, `IN`, `LIKE`, `CAST`, function calls, subqueries, `ORDER BY`, `GROUP BY`, `DISTINCT` and joins are recognized and rejected as unsupported in Phase 11.
+`LIMIT` and `OFFSET` take an integer literal or a parameter. `ORDER BY` (Phase 14B) comes after `WHERE` and before `LIMIT`:
+
+```
+order_by   = ORDER BY order_item { ',' order_item }
+order_item = expr [ ASC | DESC ] [ NULLS ( FIRST | LAST ) ]
+```
+
+`BETWEEN`, `IN`, `LIKE`, `CAST`, function calls, subqueries, `GROUP BY`, `DISTINCT` and joins are recognized and rejected as unsupported.

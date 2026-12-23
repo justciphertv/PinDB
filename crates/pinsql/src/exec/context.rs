@@ -120,6 +120,12 @@ impl MemoryMeter {
         self.remaining.set(left);
         Ok(())
     }
+
+    /// Returns bytes an operator no longer holds.
+    pub(crate) fn release(&self, bytes: usize) {
+        self.remaining
+            .set(self.remaining.get().saturating_add(bytes));
+    }
 }
 
 pub(crate) fn memory_limit() -> Error {

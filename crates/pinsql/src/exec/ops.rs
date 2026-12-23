@@ -23,9 +23,10 @@ use std::ops::ControlFlow;
 
 use pincore::relational::{Value, ValueRef};
 
-use crate::binder::BoundTableRef;
+use crate::binder::{BoundOrder, BoundTableRef};
 use crate::exec::context::ExecContext;
 use crate::exec::eval::{self, eval};
+use crate::exec::order;
 use crate::exec::run;
 use crate::exec::store::{ScanRow, Store};
 use crate::plan::{AccessPath, PlanNode};
@@ -68,6 +69,19 @@ pub(crate) fn produce<S: Store + ?Sized>(
                 sink(&out)
             })
         }
+        PlanNode::Sort { input, keys, top } => {
+            let keep = match top {
+                None => None,
+                Some(top) => {
+                    let offset = match &top.offset {
+                        Some(expr) => run::row_count(expr, ctx.params)?,
+                        None => 0,
+                    };
+                    Some(run::row_count(&top.count, ctx.params)?.saturating_add(offset))
+                }
+            };
+            sort(store, input, keys, keep, ctx, sink)
+        }
         PlanNode::Limit {
             input,
             count,
@@ -102,6 +116,92 @@ pub(crate) fn produce<S: Store + ?Sized>(
             ErrorKind::Semantic,
             "internal error: plan node does not produce rows",
         )),
+    }
+}
+
+/// One row held by a sort, with its evaluated keys, its input position and what it costs.
+struct Sorted {
+    keys: Vec<Value>,
+    row: Vec<Value>,
+    seq: u64,
+    cost: usize,
+}
+
+/// Sorts the rows of `input` by `keys` and passes them on in order. With `keep`, only the first
+/// `keep` rows of the order are needed: the buffer is cut back to them whenever it reaches twice
+/// that many, so it holds O(keep) rows whatever the input size. Ties keep input order.
+fn sort<S: Store + ?Sized>(
+    store: &mut S,
+    input: &PlanNode,
+    keys: &[BoundOrder],
+    keep: Option<u64>,
+    ctx: &ExecContext<'_>,
+    sink: &mut Sink<'_>,
+) -> Result<ControlFlow<()>> {
+    let keep = keep.map(|keep| usize::try_from(keep).unwrap_or(usize::MAX));
+    if keep == Some(0) {
+        return Ok(ControlFlow::Continue(()));
+    }
+    let order = |a: &Sorted, b: &Sorted| {
+        order::compare_keys(&a.keys, &b.keys, keys).then(a.seq.cmp(&b.seq))
+    };
+    let mut held: Vec<Sorted> = Vec::new();
+    let mut seq = 0u64;
+    let _ = produce(store, input, ctx, &mut |row| {
+        ctx.cancel.tick()?;
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(eval(&key.expr, row, ctx.params)?);
+        }
+        let cost = run::row_cost(row.len(), row.iter().map(Value::as_ref))?
+            .checked_add(run::row_cost(
+                values.len(),
+                values.iter().map(Value::as_ref),
+            )?)
+            .ok_or_else(super::context::memory_limit)?;
+        ctx.meter.charge(cost)?;
+        held.try_reserve(1)
+            .map_err(|_| super::context::memory_limit())?;
+        held.push(Sorted {
+            keys: values,
+            row: row.to_vec(),
+            seq,
+            cost,
+        });
+        seq += 1;
+        if let Some(keep) = keep
+            && held.len() >= keep.saturating_mul(2).max(64)
+        {
+            cut(&mut held, keep, &order, ctx);
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if let Some(keep) = keep {
+        cut(&mut held, keep, &order, ctx);
+    }
+    held.sort_by(order);
+    for entry in &held {
+        ctx.cancel.tick()?;
+        if sink(&entry.row)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// Keeps the `keep` first rows of `held` in sort order and releases the rest.
+fn cut(
+    held: &mut Vec<Sorted>,
+    keep: usize,
+    order: &impl Fn(&Sorted, &Sorted) -> std::cmp::Ordering,
+    ctx: &ExecContext<'_>,
+) {
+    if held.len() <= keep {
+        return;
+    }
+    held.select_nth_unstable_by(keep, order);
+    for dropped in held.drain(keep..) {
+        ctx.meter.release(dropped.cost);
     }
 }
 

@@ -222,8 +222,13 @@ the cache, so the cache's byte limits do not count it. Applications that need re
 to fall after large queries can set the cache limits to zero, call `trim_result_cache()` after
 the work, or stream with `visit_prepared_ref`.
 
-The dialect has no ORDER BY, GROUP BY, DISTINCT or JOIN, so there is no blocking operator
-state to account for. Adding any of them requires charging its retained rows here.
+Blocking operators charge what they hold to the same statement budget (`max_result_bytes`),
+through one per-statement meter that the collected result shares
+([SQL_EXECUTION.md](SQL_EXECUTION.md#operators-memory-and-cancellation)). A full `ORDER BY` sort
+holds every input row and its key values, and fails with `LimitExceeded` when they do not fit; it
+never returns a partial result. Under `LIMIT`, the sort keeps at most `2 * (count + offset)`
+rows (at least 64) and releases the rest, so its memory does not grow with the input. Later
+operators (aggregation, joins) follow the same rule.
 
 [`Rows`]: ../crates/pinsql/src/exec/rows.rs
 [`MAX_THREAD_CHUNKS`]: ../crates/pinsql/src/exec/chunk_cache.rs

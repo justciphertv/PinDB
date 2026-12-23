@@ -11,14 +11,15 @@
 
 mod access;
 mod display;
+mod order;
 pub(crate) use display::render;
 #[cfg(test)]
 mod tests;
 
 use crate::binder::{
     BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
-    BoundDropTable, BoundExpr, BoundIndex, BoundProjection, BoundSelect, BoundStatement,
-    BoundStatementKind, BoundTableRef, BoundUpdate, ParameterSlot, SchemaStamp,
+    BoundDropTable, BoundExpr, BoundIndex, BoundOrder, BoundProjection, BoundSelect,
+    BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate, ParameterSlot, SchemaStamp,
 };
 
 /// A planned statement.
@@ -68,6 +69,15 @@ pub enum PlanNode {
         input: Box<PlanNode>,
         columns: Vec<BoundProjection>,
     },
+    /// Sorts its input by `keys`, most significant first. Rows whose keys compare equal keep
+    /// their input order, so the result is deterministic. With `top`, only the first
+    /// `count + offset` rows are kept while reading (a bounded top-k heap); the `Limit` above
+    /// still skips and cuts.
+    Sort {
+        input: Box<PlanNode>,
+        keys: Vec<BoundOrder>,
+        top: Option<TopK>,
+    },
     /// Skips `offset` rows, then returns at most `count` rows. Both are typed UInt64.
     Limit {
         input: Box<PlanNode>,
@@ -87,6 +97,14 @@ pub enum PlanNode {
         table: BoundTableRef,
     },
     Transaction(TransactionControl),
+}
+
+/// The `LIMIT` and `OFFSET` above a [`PlanNode::Sort`]: the sort needs to keep only its first
+/// `count + offset` rows. Both are typed UInt64, as in [`PlanNode::Limit`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopK {
+    pub count: BoundExpr,
+    pub offset: Option<BoundExpr>,
 }
 
 /// Transaction-control statements. They carry no plan of their own; the session executes them.
@@ -234,17 +252,34 @@ fn plan_kind(kind: BoundStatementKind) -> PlanNode {
     }
 }
 
-/// `Scan`, then `Filter` for the residual, then `Project`, then `Limit` when present.
+/// `Scan`, then `Filter` for the residual, then `Sort` for `ORDER BY` unless the access path
+/// already yields that order, then `Project`, then `Limit` when present.
 fn plan_select(select: BoundSelect) -> PlanNode {
     let BoundSelect {
         table,
         projection,
         filter,
+        order_by,
         limit,
         offset,
     } = select;
     let mut node = scan_with_filter(table, filter);
-    mark_covering(&mut node, &projection);
+    let sorted = order_by.is_empty() || order::provide(&mut node, &order_by, limit.is_some());
+    let used = projection
+        .iter()
+        .map(|column| &column.expr)
+        .chain(order_by.iter().map(|key| &key.expr));
+    mark_covering(&mut node, used);
+    if !sorted {
+        node = PlanNode::Sort {
+            input: Box::new(node),
+            keys: order_by,
+            top: limit.clone().map(|count| TopK {
+                count,
+                offset: offset.clone(),
+            }),
+        };
+    }
     node = PlanNode::Project {
         input: Box::new(node),
         columns: projection,
@@ -281,9 +316,10 @@ fn plan_delete(delete: BoundDelete) -> PlanNode {
 }
 
 /// Marks a SELECT's index path as covering when the index entry holds every column the
-/// statement reads: the projection and the residual predicates. Index entries store the index
-/// columns and the primary key, so those are the columns available without the row.
-fn mark_covering(node: &mut PlanNode, projection: &[BoundProjection]) {
+/// statement reads: `used` (the projection and the sort keys) and the residual predicates. Index
+/// entries store the index columns and the primary key, so those are the columns available
+/// without the row.
+fn mark_covering<'e>(node: &mut PlanNode, used: impl Iterator<Item = &'e BoundExpr>) {
     let (scan, predicates) = match node {
         PlanNode::Filter { input, predicates } => (input.as_mut(), predicates.as_slice()),
         scan => (scan, &[][..]),
@@ -301,11 +337,10 @@ fn mark_covering(node: &mut PlanNode, projection: &[BoundProjection]) {
         index.columns.contains(&position) || table.primary_key.contains(&position)
     };
     let mut all = true;
-    for expr in projection
-        .iter()
-        .map(|column| &column.expr)
-        .chain(predicates)
-    {
+    for expr in used {
+        expr.visit_columns(&mut |position| all &= available(position));
+    }
+    for expr in predicates {
         expr.visit_columns(&mut |position| all &= available(position));
     }
     *covering = all;

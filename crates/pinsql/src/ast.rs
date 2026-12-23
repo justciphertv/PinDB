@@ -219,8 +219,25 @@ pub struct Select {
     pub items: Vec<SelectItem>,
     pub from: TableName,
     pub filter: Option<Expr>,
+    /// `ORDER BY` items in source order; empty when there is no `ORDER BY`.
+    pub order_by: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    pub span: Span,
+}
+
+/// One `ORDER BY` item: `expr [ASC | DESC] [NULLS FIRST | NULLS LAST]`.
+///
+/// `expr` may be an output column's alias or a 1-based output column number; the binder
+/// resolves both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderItem {
+    pub expr: Expr,
+    pub descending: bool,
+    /// `Some(true)` for `NULLS FIRST`, `Some(false)` for `NULLS LAST`, `None` if unspecified:
+    /// NULL then sorts before every value in ascending order and after every value in descending
+    /// order, as in SQLite.
+    pub nulls_first: Option<bool>,
     pub span: Span,
 }
 

@@ -139,6 +139,39 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
             writeln!(f, "{pad}Project [{}]", items.join(", "))?;
             write_node(f, input, child)
         }
+        PlanNode::Sort { input, keys, top } => {
+            let table = scan_table(input);
+            let items: Vec<String> = keys
+                .iter()
+                .map(|key| {
+                    let mut text = expression(&key.expr, table);
+                    text.push_str(if key.descending { " DESC" } else { " ASC" });
+                    if key.nulls_first == key.descending {
+                        text.push_str(if key.nulls_first {
+                            " NULLS FIRST"
+                        } else {
+                            " NULLS LAST"
+                        });
+                    }
+                    text
+                })
+                .collect();
+            match top {
+                None => writeln!(f, "{pad}Sort [{}]", items.join(", "))?,
+                Some(top) => {
+                    let mut line = format!(
+                        "{pad}TopK [{}] count={}",
+                        items.join(", "),
+                        expression(&top.count, None)
+                    );
+                    if let Some(offset) = &top.offset {
+                        let _ = write!(line, " offset={}", expression(offset, None));
+                    }
+                    writeln!(f, "{line}")?;
+                }
+            }
+            write_node(f, input, child)
+        }
         PlanNode::Limit {
             input,
             count,
@@ -210,6 +243,7 @@ fn scan_table(node: &PlanNode) -> Option<&BoundTableRef> {
         PlanNode::Scan { table, .. } | PlanNode::Update { table, .. } => Some(table),
         PlanNode::Filter { input, .. }
         | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. } => scan_table(input),
         _ => None,
     }

@@ -18,7 +18,7 @@ use pincore::relational::DataType;
 pub use catalog::{Catalog, MemoryCatalog};
 pub use types::{
     BoundAssignment, BoundColumn, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
-    BoundDropTable, BoundExpr, BoundExprKind, BoundIndex, BoundInsert, BoundProjection,
+    BoundDropTable, BoundExpr, BoundExprKind, BoundIndex, BoundInsert, BoundOrder, BoundProjection,
     BoundSelect, BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId,
     ParameterSlot, SchemaStamp, SqlType,
 };

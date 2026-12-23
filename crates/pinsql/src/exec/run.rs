@@ -216,6 +216,7 @@ pub(crate) fn write(
         }
         PlanNode::Scan { .. }
         | PlanNode::Filter { .. }
+        | PlanNode::Sort { .. }
         | PlanNode::Transaction(_)
         | PlanNode::Explain(_) => Err(Error::new(
             ErrorKind::Semantic,

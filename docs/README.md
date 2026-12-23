@@ -180,9 +180,9 @@ The shared database handle provides repeatable snapshots and private write trans
 | Performance | Implemented | Bounded node cache, borrowed reads, group commit, and PinBench. |
 | Windows direct journal | Experimental | Opt-in aligned, unbuffered journal writes on Windows. |
 | Native relational API | Implemented | Catalog, typed tables, transactional DDL, binary rows, composite primary keys and range scans. |
-| SQL and query execution | Implemented subset | Single-table CREATE/DROP, INSERT, SELECT, UPDATE and DELETE. Primary-key point, prefix and range reads and full scans. |
+| SQL and query execution | Implemented subset | Single-table CREATE/DROP, INSERT, SELECT, UPDATE and DELETE. Primary-key point, prefix and range reads and full scans. ORDER BY with top-k and sort elision. |
 | SQL sessions | Implemented subset | Autocommit, BEGIN/COMMIT/ROLLBACK, and reusable prepared statements with snapshot-aware schema checks. |
-| Broader SQL operators | Open | Joins, aggregates, ORDER BY and executable named savepoints. |
+| Broader SQL operators | In progress (Phase 14) | ORDER BY is in; aggregates, joins and executable named savepoints are open. |
 | Platform support | Unverified | Windows runtime checks passed locally. Linux and macOS cross-target checks passed. Native runtime verification remains open on those platforms. |
 
 ## Reliability and validation

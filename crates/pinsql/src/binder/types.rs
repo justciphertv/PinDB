@@ -524,10 +524,23 @@ pub struct BoundSelect {
     pub table: BoundTableRef,
     pub projection: Vec<BoundProjection>,
     pub filter: Option<BoundExpr>,
+    /// `ORDER BY` keys, evaluated against the input row like the projection. An output alias or
+    /// column number is replaced by the projection's expression.
+    pub order_by: Vec<BoundOrder>,
     /// Typed `UInt64`: a literal or a parameter.
     pub limit: Option<BoundExpr>,
     /// Typed `UInt64`: a literal or a parameter.
     pub offset: Option<BoundExpr>,
+}
+
+/// One sort key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundOrder {
+    pub expr: BoundExpr,
+    pub descending: bool,
+    /// Whether NULL sorts before every value. Resolved from `NULLS FIRST`/`NULLS LAST`, or else
+    /// true for ascending and false for descending keys, as in SQLite.
+    pub nulls_first: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

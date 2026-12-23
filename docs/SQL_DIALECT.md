@@ -39,7 +39,8 @@ with an `Unsupported` or `Syntax` error, so none of the later columns apply.
 | `EXPLAIN` of `SELECT`/`INSERT`/`UPDATE`/`DELETE` | Yes | Yes | Yes | No | No |
 | `EXPLAIN` of other statements, `EXPLAIN ANALYZE`, `EXPLAIN QUERY PLAN` | Yes | No | No | No | Yes |
 | `INSERT INTO t [(cols)] VALUES (...), ...` | Yes | Yes | Yes | No | No |
-| `SELECT list FROM t [WHERE e] [LIMIT e [OFFSET e]]` | Yes | Yes | Yes | No | No |
+| `SELECT list FROM t [WHERE e] [ORDER BY ...] [LIMIT e [OFFSET e]]` | Yes | Yes | Yes | No | No |
+| `ORDER BY e [ASC \| DESC] [NULLS FIRST \| NULLS LAST], ...`; output alias or column number | Yes | Yes | Yes | No | No |
 | `SELECT` list: `*`, expressions, `AS alias` | Yes | Yes | Yes | No | No |
 | `SELECT` without `FROM` | Yes | No | No | No | Rejected (syntax) |
 | `UPDATE t SET c = e, ... [WHERE e]` | Yes | Yes | Yes | No | No |
@@ -51,7 +52,7 @@ with an `Unsupported` or `Syntax` error, so none of the later columns apply.
 | `RELEASE [SAVEPOINT] s` | Yes | Yes | No | No | Yes (`Unsupported` at execution) |
 | `ROLLBACK [TRANSACTION] TO [SAVEPOINT] s` | Yes | Yes | No | No | Yes (`Unsupported` at execution) |
 | `Session::prepare` / `execute_prepared` | Yes | Yes | Yes | Yes | No |
-| `INSERT ... SELECT`, `ALTER`, `ORDER BY`, `GROUP BY`, `HAVING`, `DISTINCT`, joins | No | No | No | No | Rejected (unsupported) |
+| `INSERT ... SELECT`, `ALTER`, `GROUP BY`, `HAVING`, `DISTINCT`, joins | No | No | No | No | Rejected (unsupported) |
 
 `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are "parsed and bound but not executable". Their
 `pincore` counterpart, `WriteTransaction::with_savepoint`, is scoped to a single closure and cannot
@@ -132,7 +133,13 @@ PinSQL is not SQLite-compatible. These are deliberate:
 - **Savepoints are not executable.** SQLite supports them.
 - **Snapshot isolation, not serializable.** Write skew is possible. Conflicting commits fail at
   `COMMIT` with `ErrorKind::Engine`, and the transaction is gone. SQLite's default is serializable.
-- **Row order follows the access path.** There is no `ORDER BY`. A scan by primary key, or a
+- **`ORDER BY` sorts as SQLite does.** NULL sorts first in ascending order and last in
+  descending order unless `NULLS FIRST` or `NULLS LAST` says otherwise. TEXT and BLOB sort
+  byte-wise (SQLite's `BINARY` collation). An integer literal is a 1-based output column number,
+  and a negative one is an error, as in SQLite. An unqualified name that is an output alias means
+  that output column. Floats sort with `-0.0` equal to `0.0` and NaN after every number (SQLite
+  has no NaN). Rows whose keys are equal keep the order of the access path.
+- **Without `ORDER BY`, row order follows the access path.** A scan by primary key, or a
   full scan, returns rows in primary-key order. A scan through a secondary index returns them in
   index order (rows with equal index values in primary-key order). Which path is used is decided
   by the fixed rules in INDEX_QUERY_PLANNING.md, so `CREATE INDEX` or `DROP INDEX` can change the
@@ -233,7 +240,7 @@ Harness adjustments on the SQLite side. None of them changes what the statement 
 | Adjustment | Reason |
 | --- | --- |
 | `BIGINT` written as `INTEGER`, and `STRICT` appended to CREATE TABLE | STRICT tables do not accept `BIGINT`. |
-| `ORDER BY <primary key>` added to every SELECT, before any `LIMIT` | PinSQL returns primary-key order. SQLite gives no order without `ORDER BY`. |
+| `ORDER BY <primary key>` added to every SELECT that has no `ORDER BY`, before any `LIMIT` | PinSQL returns primary-key order. SQLite gives no order without `ORDER BY`. |
 
 Excluded, with the reason for each:
 
@@ -252,7 +259,8 @@ Excluded, with the reason for each:
 | Bare integer as a predicate (`WHERE 1`) | Type error | Truthy | Intentional difference. Not generated. |
 | Savepoints (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`) | `Unsupported` | Supported | PinSQL does not execute them. Not generated. |
 | Bound parameters | Supported | Supported | The generator emits SQL scripts with literal values. |
-| `ORDER BY`, joins, aggregates, `IN`, `BETWEEN`, `LIKE`, functions | Unsupported | Supported | Outside the generated workload. |
+| Joins, aggregates, `IN`, `BETWEEN`, `LIKE`, functions | Unsupported | Supported | Outside the generated workload. |
+| `ORDER BY` with a constant key | Sorts by the constant | Same, except an integer constant is a column number | The `query` profile generates column, expression, number and alias keys. |
 | Concurrent sessions and isolation | Snapshot isolation | Serializable by default | One connection only. |
 
 Error comparison is by class only: `constraint` (duplicate key, NOT NULL violation), `no_table`

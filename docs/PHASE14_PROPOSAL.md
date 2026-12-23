@@ -6,13 +6,20 @@ first. Nothing here changes the on-disk format, the WAL, or the default two-flus
 | Stage | State |
 |---|---|
 | 14A Operator framework | Done. The tree is push-based, not pull-based ([ADR 0022](adr/0022-push-based-operator-tree.md)); results below |
-| 14B–14D | Not started |
+| 14B `ORDER BY` | Done: in-memory sort, bounded top-k, sort elision, and an index read for `ORDER BY ... LIMIT` over a full scan |
+| 14C–14D | Not started |
 
 14A results (cloud VM, provisional): `sqlbench`, 8 alternating rounds of 5 trials against
 fe210a2: prepared point read 0.996x, prepared 32-row range 0.980x, streamed 32-row range
 0.951x of the baseline time. Cancellation stopped a 1M-row full scan within 0.26 ms of the
 request at worst over 20 runs. The SQLite differential (`sqldiff`, both profiles, seeds 1 to 5)
 passes unchanged. Raw results: `benchmarks/raw/phase14a-operators/`.
+
+14B results: the new `query` differential profile (every SELECT ordered, the primary key last so
+the order is total) matches SQLite exactly on seeds 1 to 40, `LIMIT` and `OFFSET` included,
+without `--unordered`. A full sort over the statement budget returns `LimitExceeded`; under
+`LIMIT` the sort holds at most `2 * (count + offset)` rows (at least 64). Raw results:
+`benchmarks/raw/phase14b-order-by/`.
 
 ## 1. Starting point
 

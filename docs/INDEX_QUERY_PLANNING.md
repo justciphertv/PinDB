@@ -95,8 +95,22 @@ ordering semantics are designed.
 * `UPDATE` targets read through an index are sorted back into primary-key order before the
   first write, so the choice of index never changes whether an `UPDATE` succeeds (writes are
   row-at-a-time and checked immediately). `DELETE` needs no reordering.
-* Without `ORDER BY` (not in the dialect), rows come back in the order of the access path:
-  index order for index paths. See SQL_DIALECT.md.
+* Without `ORDER BY`, rows come back in the order of the access path: index order for index
+  paths. See SQL_DIALECT.md.
+
+## ORDER BY and sort elision
+
+The planner adds a `Sort` (or, under `LIMIT`, a bounded `TopK`) only when the access path does
+not already yield the requested order (`plan/order.rs`). A primary-key path yields primary-key
+order; an index path yields index order, then primary-key order for a non-unique index. Columns
+fixed by equality may appear anywhere among the keys. Each remaining key must be the next column
+of that order, a bare column, ascending, with NULL first (or on a NOT NULL column). A path that
+reads at most one row satisfies any order.
+
+One rewrite is made: `ORDER BY` with `LIMIT` over a full scan, whose keys lead a secondary index,
+reads that index from its start (`Index t_a []` in `EXPLAIN`) so the scan stops after `LIMIT`
+rows. Without `LIMIT` the planner sorts in memory, because a full non-covering index scan reads
+every row a second time. This is a fixed rule, not a cost decision.
 
 ## Covering scans
 

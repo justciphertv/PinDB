@@ -509,6 +509,47 @@ fn select_items_and_aliases() {
 }
 
 #[test]
+fn select_order_by() {
+    let sql = "SELECT a, b FROM t WHERE a > 1 ORDER BY a DESC, 2, b + 1 ASC NULLS LAST, \
+               c NULLS FIRST LIMIT 3";
+    let select = select(sql);
+    let items: Vec<(String, bool, Option<bool>)> = select
+        .order_by
+        .iter()
+        .map(|item| (show(&item.expr), item.descending, item.nulls_first))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("a".to_owned(), true, None),
+            ("2".to_owned(), false, None),
+            ("(+ b 1)".to_owned(), false, Some(false)),
+            ("c".to_owned(), false, Some(true)),
+        ]
+    );
+    assert_eq!(slice(sql, select.order_by[2].span), "b + 1 ASC NULLS LAST");
+    assert_eq!(show(select.limit.as_ref().expect("limit")), "3");
+    assert!(self::select("SELECT a FROM t").order_by.is_empty());
+
+    assert_eq!(
+        parse_err("SELECT a FROM t ORDER a").kind(),
+        ErrorKind::Syntax
+    );
+    assert_eq!(
+        parse_err("SELECT a FROM t ORDER BY").kind(),
+        ErrorKind::Syntax
+    );
+    assert_eq!(
+        parse_err("SELECT a FROM t ORDER BY a NULLS").kind(),
+        ErrorKind::Syntax
+    );
+    assert_eq!(
+        parse_err("SELECT a FROM t LIMIT 1 ORDER BY a").kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[test]
 fn select_where_limit_offset() {
     let sql = "SELECT a FROM t WHERE a = 1 LIMIT 10 OFFSET 20";
     let select = select(sql);
@@ -684,8 +725,6 @@ fn unsupported_query_clauses() {
         "GROUP",
     );
     assert_unsupported("SELECT a FROM t HAVING a > 1", "HAVING", "HAVING");
-    assert_unsupported("SELECT a FROM t ORDER BY a", "ORDER BY", "ORDER");
-    assert_unsupported("SELECT a FROM t ORDER BY a DESC", "ORDER BY", "ORDER");
     assert_unsupported("SELECT DISTINCT a FROM t", "DISTINCT", "DISTINCT");
     assert_unsupported("SELECT ALL a FROM t", "ALL", "ALL");
     assert_unsupported("SELECT a FROM t UNION SELECT b FROM u", "UNION", "UNION");

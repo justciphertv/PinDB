@@ -22,6 +22,7 @@ mod eval;
 mod ops;
 #[cfg(test)]
 mod ops_tests;
+mod order;
 mod point;
 mod rows;
 mod run;

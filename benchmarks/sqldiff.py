@@ -13,8 +13,9 @@ are listed in docs/SQL_DIALECT.md ("SQLite differential scope"):
 
 * `BIGINT` becomes `INTEGER` in CREATE TABLE, because STRICT tables do not accept `BIGINT`.
 * CREATE TABLE gets a `STRICT` suffix.
-* Every SELECT gets `ORDER BY <primary key>` before its LIMIT, because PinSQL returns rows in
-  primary-key order and SQLite does not guarantee that order without ORDER BY.
+* Every SELECT without its own ORDER BY gets `ORDER BY <primary key>` before its LIMIT, because
+  PinSQL returns rows in primary-key order and SQLite does not guarantee that order without
+  ORDER BY. A SELECT that has one (the `query` profile) runs unchanged.
 
 Result lines use the same format as `crates/pinsql/examples/sqldiff.rs`. Errors compare by class
 only: `constraint`, `no_table` or `other`. Exit status is 0 when every line matches, 1 on any
@@ -72,7 +73,7 @@ def sqlite_results(lines):
             elif word == "SELECT":
                 table = re.search(r"FROM (\w+)", sql).group(1)
                 order = ""
-                if table in primary_keys:
+                if table in primary_keys and " ORDER BY " not in sql:
                     order = " ORDER BY " + ", ".join(primary_keys[table])
                 index = sql.find(" LIMIT ")
                 if index >= 0:

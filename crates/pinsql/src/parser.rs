@@ -17,8 +17,8 @@ use std::fmt::Display;
 
 use crate::ast::{
     Assignment, ColumnDef, ConstraintKind, CreateIndex, CreateTable, Delete, DropIndex, DropTable,
-    Expr, ExprKind, ForeignKeyClause, Ident, Insert, Literal, ParsedStatement, ReferentialAction,
-    Select, SelectItem, Statement, TableConstraint, TableName, TypeName, Update,
+    Expr, ExprKind, ForeignKeyClause, Ident, Insert, Literal, OrderItem, ParsedStatement,
+    ReferentialAction, Select, SelectItem, Statement, TableConstraint, TableName, TypeName, Update,
 };
 use crate::lexer::{Keyword, Token, TokenKind, identifier_text, tokenize};
 use crate::{Error, ErrorKind, Limits, Result, Span};
@@ -708,6 +708,7 @@ impl<'a> Parser<'a> {
             return Err(unsupported_at(self.current_span(), "a comma join"));
         }
         let filter = self.optional_where()?;
+        let order_by = self.optional_order_by()?;
         let mut limit = None;
         let mut offset = None;
         if self.eat_kw(Keyword::Limit) {
@@ -720,10 +721,51 @@ impl<'a> Parser<'a> {
             items,
             from,
             filter,
+            order_by,
             limit,
             offset,
             span: self.span_from(start),
         }))
+    }
+
+    /// `[ORDER BY item, ...]`.
+    fn optional_order_by(&mut self) -> Result<Vec<OrderItem>> {
+        if self.peek_kind() != Some(TokenKind::Keyword(Keyword::Order)) {
+            return Ok(Vec::new());
+        }
+        self.advance();
+        self.expect_kw(Keyword::By)?;
+        let max = self.limits.max_list_items;
+        self.comma_list(max, "ORDER BY items", |p| p.order_item())
+    }
+
+    /// `expr [ASC | DESC] [NULLS FIRST | NULLS LAST]`.
+    fn order_item(&mut self) -> Result<OrderItem> {
+        let expr = self.expr()?;
+        let start = expr.span;
+        let descending = if self.eat_kw(Keyword::Desc) {
+            true
+        } else {
+            self.eat_kw(Keyword::Asc);
+            false
+        };
+        let nulls_first = if self.eat_word("nulls") {
+            if self.eat_word("first") {
+                Some(true)
+            } else if self.eat_word("last") {
+                Some(false)
+            } else {
+                return Err(self.unexpected("FIRST or LAST"));
+            }
+        } else {
+            None
+        };
+        Ok(OrderItem {
+            expr,
+            descending,
+            nulls_first,
+            span: self.span_from(start),
+        })
     }
 
     fn select_item(&mut self) -> Result<SelectItem> {

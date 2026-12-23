@@ -6,7 +6,11 @@
 //! script through SQLite and diffs the two result files. See `docs/SQL_DIALECT.md` (SQLite
 //! differential scope) for what the generator leaves out and why.
 //!
-//! Usage: `sqldiff --seed N --count M --out DIR --work DIR [--profile base|indexed]`
+//! Usage: `sqldiff --seed N --count M --out DIR --work DIR [--profile base|indexed|query]`
+//!
+//! The `query` profile uses the `indexed` schema and gives every SELECT an `ORDER BY` whose
+//! last keys are the primary key, so results compare exactly (no `--unordered`), `LIMIT` and
+//! `OFFSET` included.
 //!
 //! The `indexed` profile adds secondary indexes (`CREATE INDEX IF NOT EXISTS`, including a
 //! composite one) and UNIQUE and CHECK constraints, so queries run through index access paths and
@@ -109,8 +113,14 @@ const T3: Table = Table {
 };
 const TABLES: [&Table; 3] = [&T1, &T2, &T3];
 
-/// Set by `--profile indexed`.
+/// Set by `--profile indexed` and `--profile query`.
 static INDEXED: AtomicBool = AtomicBool::new(false);
+/// Set by `--profile query`: SELECTs carry `ORDER BY` (Phase 14).
+static QUERY: AtomicBool = AtomicBool::new(false);
+
+fn query() -> bool {
+    QUERY.load(Ordering::Relaxed)
+}
 
 fn indexed() -> bool {
     INDEXED.load(Ordering::Relaxed)
@@ -375,6 +385,9 @@ fn delete(rng: &mut Rng) -> String {
 }
 
 fn select(rng: &mut Rng) -> String {
+    if query() {
+        return query_select(rng);
+    }
     let table = *rng.pick(&TABLES);
     let items = if rng.chance(30) {
         "*".to_owned()
@@ -407,6 +420,69 @@ fn select(rng: &mut Rng) -> String {
         table.name,
         maybe_where(rng, table)
     )
+}
+
+/// A `SELECT` with `ORDER BY` (profile `query`). Random keys come first, then every
+/// primary-key column, so the order is total and `LIMIT`/`OFFSET` pick the same rows in both
+/// engines. Keys are columns, expressions, output column numbers or aliases.
+fn query_select(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    let count = rng.range(1, 3);
+    let items: Vec<String> = (0..count)
+        .map(|index| match rng.range(0, 3) {
+            0 => (*rng.pick(table.ints)).to_owned(),
+            1 => (*rng.pick(table.texts)).to_owned(),
+            2 => int_expr(rng, table, false),
+            _ => format!("{} AS al{index}", int_expr(rng, table, false)),
+        })
+        .collect();
+    let mut keys = Vec::new();
+    for _ in 0..rng.range(1, 2) {
+        let key = match rng.range(0, 4) {
+            0 => (*rng.pick(table.ints)).to_owned(),
+            1 => (*rng.pick(table.texts)).to_owned(),
+            2 => int_expr(rng, table, false),
+            3 => rng.range(1, items.len() as i64).to_string(),
+            _ => match items.iter().position(|item| item.contains(" AS al")) {
+                Some(index) => format!("al{index}"),
+                None => (*rng.pick(table.ints)).to_owned(),
+            },
+        };
+        keys.push(format!("{key}{}", direction(rng)));
+    }
+    for column in table.key {
+        keys.push(format!(
+            "{column}{}",
+            if rng.chance(30) { " DESC" } else { "" }
+        ));
+    }
+    let limit = if rng.chance(40) {
+        let limit = rng.range(0, 12);
+        if rng.chance(50) {
+            format!(" LIMIT {limit} OFFSET {}", rng.range(0, 5))
+        } else {
+            format!(" LIMIT {limit}")
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {} FROM {}{} ORDER BY {}{limit}",
+        items.join(", "),
+        table.name,
+        maybe_where(rng, table),
+        keys.join(", ")
+    )
+}
+
+fn direction(rng: &mut Rng) -> &'static str {
+    match rng.range(0, 5) {
+        0 => " DESC",
+        1 => " ASC",
+        2 => " DESC NULLS FIRST",
+        3 => " NULLS LAST",
+        _ => "",
+    }
 }
 
 fn ddl(rng: &mut Rng) -> String {
@@ -557,6 +633,10 @@ fn arguments() -> BenchResult<(u64, usize, PathBuf, PathBuf)> {
             "--profile" => match value.as_str() {
                 "base" => {}
                 "indexed" => INDEXED.store(true, Ordering::Relaxed),
+                "query" => {
+                    INDEXED.store(true, Ordering::Relaxed);
+                    QUERY.store(true, Ordering::Relaxed);
+                }
                 other => return Err(format!("unknown profile {other}").into()),
             },
             other => return Err(format!("unknown argument {other}").into()),

@@ -65,7 +65,8 @@ A parameter's type is inferred from its context, exactly like a literal: `id = ?
 - `BEGIN` inside a transaction, or `COMMIT`/`ROLLBACK` outside one, is a transaction-state error.
 - DDL is transactional: `CREATE TABLE` and `DROP TABLE` inside a transaction are invisible to others until commit and are undone by rollback.
 - An `UPDATE` that changes primary-key columns moves the row; it fails if the new key already exists.
-- `SELECT` returns rows in primary-key order. This is a property of the current access paths, not a promise: without `ORDER BY` (not yet supported) SQL does not guarantee order.
+- `ORDER BY` sorts the rows that pass `WHERE` before `LIMIT` and `OFFSET` apply. Keys are evaluated against the input row, so they need not be in the select list; an output alias or a 1-based column number names an output column. NULL sorts first in ascending and last in descending order unless `NULLS FIRST`/`NULLS LAST` is given. Rows with equal keys keep the access path's order. See SQL_DIALECT.md.
+- Without `ORDER BY`, `SELECT` returns rows in the access path's order: primary-key order for key paths, index order for index paths. This is not a promise; SQL does not guarantee order without `ORDER BY`.
 - `LIMIT n OFFSET m` skips `m` qualifying rows and returns at most `n`.
 
 ## Binder decisions
