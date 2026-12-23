@@ -59,25 +59,25 @@ pub(crate) fn type_name(data_type: DataType) -> &'static str {
     }
 }
 
-fn is_integer(data_type: DataType) -> bool {
+pub(crate) fn is_integer(data_type: DataType) -> bool {
     matches!(
         data_type,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt64
     )
 }
 
-fn is_signed(data_type: DataType) -> bool {
+pub(crate) fn is_signed(data_type: DataType) -> bool {
     matches!(
         data_type,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
     )
 }
 
-fn is_float(data_type: DataType) -> bool {
+pub(crate) fn is_float(data_type: DataType) -> bool {
     matches!(data_type, DataType::Float32 | DataType::Float64)
 }
 
-fn is_numeric(data_type: DataType) -> bool {
+pub(crate) fn is_numeric(data_type: DataType) -> bool {
     is_integer(data_type) || is_float(data_type)
 }
 
@@ -145,7 +145,12 @@ fn default_int(value: i128, span: Span) -> Result<DataType> {
     }
 }
 
-fn typed(kind: BoundExprKind, data_type: DataType, nullable: bool, span: Span) -> BoundExpr {
+pub(crate) fn typed(
+    kind: BoundExprKind,
+    data_type: DataType,
+    nullable: bool,
+    span: Span,
+) -> BoundExpr {
     BoundExpr {
         kind,
         ty: SqlType::Known(data_type),
@@ -154,7 +159,7 @@ fn typed(kind: BoundExprKind, data_type: DataType, nullable: bool, span: Span) -
     }
 }
 
-fn known_type(expr: &BoundExpr) -> Result<DataType> {
+pub(crate) fn known_type(expr: &BoundExpr) -> Result<DataType> {
     match expr.ty {
         SqlType::Known(data_type) => Ok(data_type),
         SqlType::Null => Err(Error::at(
@@ -367,6 +372,14 @@ impl Binder<'_> {
                 Ok(Pre::Done(self.is_null(operand, *negated, span, scope)?))
             }
             ExprKind::Nested(inner) => self.expr(inner, scope),
+            ExprKind::Function {
+                name,
+                args,
+                star,
+                distinct,
+            } => Ok(Pre::Done(
+                self.function(name, args, *star, *distinct, span, scope)?,
+            )),
         }
     }
 

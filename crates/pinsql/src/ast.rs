@@ -35,7 +35,8 @@ pub enum Statement {
     CreateIndex(CreateIndex),
     DropIndex(DropIndex),
     Insert(Insert),
-    Select(Select),
+    /// Boxed: with its clauses a SELECT is much larger than every other statement.
+    Select(Box<Select>),
     Update(Update),
     Delete(Delete),
     Begin {
@@ -216,9 +217,14 @@ pub enum SelectItem {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Select {
+    /// `SELECT DISTINCT`. `SELECT ALL` is the default and leaves this false.
+    pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub from: TableName,
     pub filter: Option<Expr>,
+    /// `GROUP BY` expressions; empty when there is no `GROUP BY`.
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
     /// `ORDER BY` items in source order; empty when there is no `ORDER BY`.
     pub order_by: Vec<OrderItem>,
     pub limit: Option<Expr>,
@@ -330,6 +336,15 @@ pub enum ExprKind {
     },
     /// A parenthesized expression, kept so diagnostics can point at the parentheses.
     Nested(Box<Expr>),
+    /// `name(args)`, `name(*)` or `name(DISTINCT arg)`. The binder decides which names exist;
+    /// today only the aggregates `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
+    Function {
+        name: Ident,
+        args: Vec<Expr>,
+        /// `name(*)`; `args` is then empty.
+        star: bool,
+        distinct: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

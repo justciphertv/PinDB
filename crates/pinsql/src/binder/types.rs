@@ -404,13 +404,19 @@ pub enum BoundExprKind {
     },
     /// Lossless widening: signed integer to a wider signed integer, or `REAL` to `DOUBLE`.
     Widen(Box<BoundExpr>),
+    /// The value of aggregate `n` of the statement's [`BoundAggregation`]. Only the binder
+    /// produces it, and it rewrites every occurrence to a column of the aggregation's output row
+    /// before the statement leaves the binder, so no plan contains one.
+    Aggregate(usize),
 }
 
 impl BoundExpr {
     /// Calls `visit` with the position of every column the expression reads.
     pub fn visit_columns(&self, visit: &mut impl FnMut(usize)) {
         match &self.kind {
-            BoundExprKind::Literal(_) | BoundExprKind::Parameter(_) => {}
+            BoundExprKind::Literal(_)
+            | BoundExprKind::Parameter(_)
+            | BoundExprKind::Aggregate(_) => {}
             BoundExprKind::Column(position) => visit(*position),
             BoundExprKind::Not(operand)
             | BoundExprKind::Negate(operand)
@@ -519,18 +525,73 @@ pub struct BoundInsert {
     pub rows: Vec<Vec<BoundExpr>>,
 }
 
+/// A bound SELECT. `filter` reads the table row. Without `aggregation`, `projection` and
+/// `order_by` read the table row too. With `aggregation`, `projection`, `having` and `order_by`
+/// read the aggregation's output row instead. With `distinct`, `order_by` reads the projected
+/// row: every key is an output column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundSelect {
     pub table: BoundTableRef,
     pub projection: Vec<BoundProjection>,
     pub filter: Option<BoundExpr>,
-    /// `ORDER BY` keys, evaluated against the input row like the projection. An output alias or
-    /// column number is replaced by the projection's expression.
+    pub aggregation: Option<BoundAggregation>,
+    pub having: Option<BoundExpr>,
+    /// `SELECT DISTINCT`: duplicate output rows are dropped, the first one kept.
+    pub distinct: bool,
+    /// `ORDER BY` keys. An output alias or column number is replaced by the projection's
+    /// expression.
     pub order_by: Vec<BoundOrder>,
     /// Typed `UInt64`: a literal or a parameter.
     pub limit: Option<BoundExpr>,
     /// Typed `UInt64`: a literal or a parameter.
     pub offset: Option<BoundExpr>,
+}
+
+/// The aggregate functions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AggregateFunction {
+    /// `COUNT(*)` counts rows; `COUNT(e)` counts rows where `e` is not NULL. BIGINT, never NULL.
+    Count,
+    /// The sum of the non-NULL values: BIGINT for signed integers, UBIGINT for UBIGINT, DOUBLE
+    /// for floats. NULL when there is none. Integer sums are exact and fail with
+    /// `NumericOverflow` when the total does not fit.
+    Sum,
+    /// The mean of the non-NULL numeric values as DOUBLE, or NULL when there is none.
+    Avg,
+    /// The smallest non-NULL value, in `ORDER BY` order, or NULL. Same type as the argument.
+    Min,
+    /// The largest non-NULL value, in `ORDER BY` order, or NULL. Same type as the argument.
+    Max,
+}
+
+/// One aggregate call. Its argument is evaluated against the input row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundAggregate {
+    pub function: AggregateFunction,
+    /// `None` for `COUNT(*)`.
+    pub arg: Option<BoundExpr>,
+    /// `DISTINCT`: each distinct non-NULL argument value counts once.
+    pub distinct: bool,
+    /// The result type.
+    pub ty: DataType,
+    pub span: Span,
+}
+
+impl BoundAggregate {
+    /// Whether the result may be NULL: every aggregate but `COUNT` is NULL over no values.
+    pub fn nullable(&self) -> bool {
+        self.function != AggregateFunction::Count
+    }
+}
+
+/// `GROUP BY` and the aggregates of a SELECT. The aggregation's output row is the group-by
+/// values, in order, followed by the aggregate values, in order. Without `GROUP BY` the whole
+/// input is one group, which exists even when the input is empty.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundAggregation {
+    /// Evaluated against the input row.
+    pub group_by: Vec<BoundExpr>,
+    pub aggregates: Vec<BoundAggregate>,
 }
 
 /// One sort key.

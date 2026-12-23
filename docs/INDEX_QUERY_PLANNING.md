@@ -112,6 +112,15 @@ reads that index from its start (`Index t_a []` in `EXPLAIN`) so the scan stops 
 rows. Without `LIMIT` the planner sorts in memory, because a full non-covering index scan reads
 every row a second time. This is a fixed rule, not a cost decision.
 
+## Aggregation strategy
+
+`GROUP BY` runs as `OrderedAggregate` when the access path already delivers equal group values
+together: every group expression is a bare column, and those columns (minus ones fixed by
+equality) are the leading columns of the path's order in any arrangement. It holds one group at
+a time. Otherwise it runs as `HashAggregate`, which holds every group. A full scan is read
+through a secondary index instead when that index's leading columns are exactly the group
+columns and it covers every column the query reads, so the scan reads index entries only.
+
 ## Covering scans
 
 A `SELECT` through an index is *covering* when every column it projects or filters on is an

@@ -34,6 +34,9 @@ def render(value):
         return "NULL"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        # AVG is the only float the workload produces; sqldiff.rs prints six decimals too.
+        return f"{value:.6f}"
     return value
 
 

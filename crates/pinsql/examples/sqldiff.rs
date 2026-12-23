@@ -8,9 +8,11 @@
 //!
 //! Usage: `sqldiff --seed N --count M --out DIR --work DIR [--profile base|indexed|query]`
 //!
-//! The `query` profile uses the `indexed` schema and gives every SELECT an `ORDER BY` whose
-//! last keys are the primary key, so results compare exactly (no `--unordered`), `LIMIT` and
-//! `OFFSET` included.
+//! The `query` profile uses the `indexed` schema and gives every SELECT a total `ORDER BY`, so
+//! results compare exactly (no `--unordered`), `LIMIT` and `OFFSET` included: plain SELECTs end
+//! their keys with the primary key, grouped ones order by every group column, and `DISTINCT`
+//! ones by every output column. It also generates aggregates without `GROUP BY` (one row), and
+//! `HAVING`, `COUNT(DISTINCT ...)` and `AVG`, whose DOUBLE results print with six decimals.
 //!
 //! The `indexed` profile adds secondary indexes (`CREATE INDEX IF NOT EXISTS`, including a
 //! composite one) and UNIQUE and CHECK constraints, so queries run through index access paths and
@@ -426,6 +428,12 @@ fn select(rng: &mut Rng) -> String {
 /// primary-key column, so the order is total and `LIMIT`/`OFFSET` pick the same rows in both
 /// engines. Keys are columns, expressions, output column numbers or aliases.
 fn query_select(rng: &mut Rng) -> String {
+    match rng.range(0, 9) {
+        0..=4 => {}
+        5 | 6 => return grouped_select(rng),
+        7 => return total_select(rng),
+        _ => return distinct_select(rng),
+    }
     let table = *rng.pick(&TABLES);
     let count = rng.range(1, 3);
     let items: Vec<String> = (0..count)
@@ -472,6 +480,120 @@ fn query_select(rng: &mut Rng) -> String {
         table.name,
         maybe_where(rng, table),
         keys.join(", ")
+    )
+}
+
+/// A random aggregate call over `table`. Sums stay small, so they never overflow.
+fn aggregate_call(rng: &mut Rng, table: &Table) -> String {
+    let int = *rng.pick(table.ints);
+    let any = if rng.chance(50) {
+        int
+    } else {
+        *rng.pick(table.texts)
+    };
+    let distinct = if rng.chance(20) { "DISTINCT " } else { "" };
+    match rng.range(0, 6) {
+        0 => "COUNT(*)".to_owned(),
+        1 => format!("COUNT({distinct}{any})"),
+        2 => format!("SUM({distinct}{int})"),
+        3 => format!("MIN({any})"),
+        4 => format!("MAX({any})"),
+        5 => format!("AVG({distinct}{int})"),
+        _ => format!("SUM({})", int_expr(rng, table, false)),
+    }
+}
+
+/// `GROUP BY` one or two columns, optional `HAVING`, ordered by every group column so the order
+/// is total.
+fn grouped_select(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    let columns: Vec<&str> = table.ints.iter().chain(table.texts).copied().collect();
+    let mut groups: Vec<&str> = Vec::new();
+    for _ in 0..rng.range(1, 2) {
+        let column = *rng.pick(&columns);
+        if !groups.contains(&column) {
+            groups.push(column);
+        }
+    }
+    let mut items: Vec<String> = groups.iter().map(|column| (*column).to_owned()).collect();
+    for _ in 0..rng.range(1, 3) {
+        items.push(aggregate_call(rng, table));
+    }
+    let having = if rng.chance(30) {
+        match rng.range(0, 2) {
+            0 => format!(" HAVING COUNT(*) > {}", rng.range(0, 3)),
+            1 => format!(
+                " HAVING SUM({}) > {}",
+                rng.pick(table.ints),
+                rng.range(-20, 20)
+            ),
+            _ => format!(" HAVING MIN({}) IS NOT NULL", rng.pick(&columns)),
+        }
+    } else {
+        String::new()
+    };
+    let order: Vec<String> = groups
+        .iter()
+        .map(|column| format!("{column}{}", direction(rng)))
+        .collect();
+    let limit = if rng.chance(30) {
+        format!(" LIMIT {}", rng.range(0, 6))
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {} FROM {}{} GROUP BY {}{having} ORDER BY {}{limit}",
+        items.join(", "),
+        table.name,
+        maybe_where(rng, table),
+        groups.join(", "),
+        order.join(", ")
+    )
+}
+
+/// Aggregates over the whole (filtered) table: always one row.
+fn total_select(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    let items: Vec<String> = (0..rng.range(1, 3))
+        .map(|_| aggregate_call(rng, table))
+        .collect();
+    format!(
+        "SELECT {} FROM {}{}",
+        items.join(", "),
+        table.name,
+        maybe_where(rng, table)
+    )
+}
+
+/// `SELECT DISTINCT`, ordered by every output column.
+fn distinct_select(rng: &mut Rng) -> String {
+    let table = *rng.pick(&TABLES);
+    let columns: Vec<&str> = table.ints.iter().chain(table.texts).copied().collect();
+    let mut items: Vec<String> = Vec::new();
+    for _ in 0..rng.range(1, 2) {
+        let item = if rng.chance(70) {
+            (*rng.pick(&columns)).to_owned()
+        } else {
+            int_expr(rng, table, false)
+        };
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    let order: Vec<String> = (1..=items.len())
+        .map(|number| format!("{number}{}", direction(rng)))
+        .collect();
+    let limit = if rng.chance(30) {
+        format!(" LIMIT {}", rng.range(0, 6))
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT DISTINCT {} FROM {}{} ORDER BY {}{limit}",
+        items.join(", "),
+        table.name,
+        maybe_where(rng, table),
+        order.join(", ")
     )
 }
 
@@ -543,6 +665,8 @@ fn render(value: &Value) -> String {
         Value::Null => "NULL".to_owned(),
         Value::Int64(number) => number.to_string(),
         Value::Text(text) => text.clone(),
+        // AVG is the only float the workload produces.
+        Value::Float64(number) => format!("{number:.6}"),
         other => panic!("sqldiff generates only INTEGER and TEXT columns, got {other:?}"),
     }
 }

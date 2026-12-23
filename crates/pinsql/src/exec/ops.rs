@@ -26,9 +26,9 @@ use pincore::relational::{Value, ValueRef};
 use crate::binder::{BoundOrder, BoundTableRef};
 use crate::exec::context::ExecContext;
 use crate::exec::eval::{self, eval};
-use crate::exec::order;
 use crate::exec::run;
 use crate::exec::store::{ScanRow, Store};
+use crate::exec::{aggregate, order};
 use crate::plan::{AccessPath, PlanNode};
 use crate::{Error, ErrorKind, Result};
 
@@ -82,6 +82,13 @@ pub(crate) fn produce<S: Store + ?Sized>(
             };
             sort(store, input, keys, keep, ctx, sink)
         }
+        PlanNode::Aggregate {
+            input,
+            group_by,
+            aggregates,
+            strategy,
+        } => aggregate::aggregate(store, input, group_by, aggregates, *strategy, ctx, sink),
+        PlanNode::Distinct { input } => aggregate::distinct(store, input, ctx, sink),
         PlanNode::Limit {
             input,
             count,

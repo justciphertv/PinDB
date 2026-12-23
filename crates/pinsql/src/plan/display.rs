@@ -13,9 +13,13 @@ use std::fmt::{self, Write};
 
 use pincore::relational::{DataType, Value};
 
-use super::{AccessPath, IndexBound, KeyBound, LogicalPlan, PlanNode, TransactionControl};
+use super::{
+    AccessPath, AggregateStrategy, IndexBound, KeyBound, LogicalPlan, PlanNode, TransactionControl,
+};
 use crate::ast::BinaryOp;
-use crate::binder::{BoundExpr, BoundExprKind, BoundIndex, BoundTableRef, SqlType};
+use crate::binder::{
+    AggregateFunction, BoundAggregate, BoundExpr, BoundExprKind, BoundIndex, BoundTableRef, SqlType,
+};
 
 impl fmt::Display for LogicalPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -115,20 +119,20 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
             )
         }
         PlanNode::Filter { input, predicates } => {
-            let table = scan_table(input);
+            let names = names_of(input);
             let text: Vec<String> = predicates
                 .iter()
-                .map(|predicate| expression(predicate, table))
+                .map(|predicate| expression(predicate, names.as_deref()))
                 .collect();
             writeln!(f, "{pad}Filter {}", text.join(" AND "))?;
             write_node(f, input, child)
         }
         PlanNode::Project { input, columns } => {
-            let table = scan_table(input);
+            let names = names_of(input);
             let items: Vec<String> = columns
                 .iter()
                 .map(|column| {
-                    let rendered = expression(&column.expr, table);
+                    let rendered = expression(&column.expr, names.as_deref());
                     if column.name.is_empty() || column.name == rendered {
                         rendered
                     } else {
@@ -140,11 +144,11 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
             write_node(f, input, child)
         }
         PlanNode::Sort { input, keys, top } => {
-            let table = scan_table(input);
+            let names = names_of(input);
             let items: Vec<String> = keys
                 .iter()
                 .map(|key| {
-                    let mut text = expression(&key.expr, table);
+                    let mut text = expression(&key.expr, names.as_deref());
                     text.push_str(if key.descending { " DESC" } else { " ASC" });
                     if key.nulls_first == key.descending {
                         text.push_str(if key.nulls_first {
@@ -170,6 +174,37 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
                     writeln!(f, "{line}")?;
                 }
             }
+            write_node(f, input, child)
+        }
+        PlanNode::Aggregate {
+            input,
+            group_by,
+            aggregates,
+            strategy,
+        } => {
+            let names = names_of(input);
+            let groups: Vec<String> = group_by
+                .iter()
+                .map(|expr| expression(expr, names.as_deref()))
+                .collect();
+            let calls: Vec<String> = aggregates
+                .iter()
+                .map(|aggregate| aggregate_call(aggregate, names.as_deref()))
+                .collect();
+            let kind = match strategy {
+                AggregateStrategy::Hash => "HashAggregate",
+                AggregateStrategy::Ordered => "OrderedAggregate",
+            };
+            writeln!(
+                f,
+                "{pad}{kind} group=[{}] aggregates=[{}]",
+                groups.join(", "),
+                calls.join(", ")
+            )?;
+            write_node(f, input, child)
+        }
+        PlanNode::Distinct { input } => {
+            writeln!(f, "{pad}Distinct")?;
             write_node(f, input, child)
         }
         PlanNode::Limit {
@@ -199,7 +234,10 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
                         || format!("#{}", assignment.position),
                         |column| column.name.clone(),
                     );
-                    format!("{name} = {}", expression(&assignment.value, Some(table)))
+                    format!(
+                        "{name} = {}",
+                        expression(&assignment.value, Some(&table_names(table)))
+                    )
                 })
                 .collect();
             writeln!(
@@ -237,15 +275,78 @@ pub(crate) fn render(node: &PlanNode) -> String {
     Node(node).to_string()
 }
 
-/// The table a node's expressions are evaluated against: the nearest scan below it.
-fn scan_table(node: &PlanNode) -> Option<&BoundTableRef> {
+/// The names of the columns a node produces, for rendering the expressions of the node above it:
+/// table columns for a scan, output names for a projection, group expressions and aggregate
+/// calls for an aggregation. `None` where a node produces no rows.
+fn names_of(node: &PlanNode) -> Option<Vec<String>> {
     match node {
-        PlanNode::Scan { table, .. } | PlanNode::Update { table, .. } => Some(table),
+        PlanNode::Scan { table, .. } | PlanNode::Update { table, .. } => Some(table_names(table)),
         PlanNode::Filter { input, .. }
-        | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
-        | PlanNode::Limit { input, .. } => scan_table(input),
+        | PlanNode::Distinct { input }
+        | PlanNode::Limit { input, .. } => names_of(input),
+        PlanNode::Project { input, columns } => {
+            let names = names_of(input);
+            Some(
+                columns
+                    .iter()
+                    .map(|column| {
+                        if column.name.is_empty() {
+                            expression(&column.expr, names.as_deref())
+                        } else {
+                            column.name.clone()
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        PlanNode::Aggregate {
+            input,
+            group_by,
+            aggregates,
+            ..
+        } => {
+            let names = names_of(input);
+            Some(
+                group_by
+                    .iter()
+                    .map(|expr| expression(expr, names.as_deref()))
+                    .chain(
+                        aggregates
+                            .iter()
+                            .map(|aggregate| aggregate_call(aggregate, names.as_deref())),
+                    )
+                    .collect(),
+            )
+        }
         _ => None,
+    }
+}
+
+fn table_names(table: &BoundTableRef) -> Vec<String> {
+    table
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect()
+}
+
+/// `COUNT(*)`, `SUM(x)`, `COUNT(DISTINCT x)`.
+fn aggregate_call(aggregate: &BoundAggregate, names: Option<&[String]>) -> String {
+    let name = match aggregate.function {
+        AggregateFunction::Count => "COUNT",
+        AggregateFunction::Sum => "SUM",
+        AggregateFunction::Avg => "AVG",
+        AggregateFunction::Min => "MIN",
+        AggregateFunction::Max => "MAX",
+    };
+    match &aggregate.arg {
+        None => format!("{name}(*)"),
+        Some(arg) => format!(
+            "{name}({}{})",
+            if aggregate.distinct { "DISTINCT " } else { "" },
+            expression(arg, names)
+        ),
     }
 }
 
@@ -295,7 +396,11 @@ fn access_path(access: &AccessPath, table: &BoundTableRef) -> String {
                             (true, true) => "<=",
                             (true, false) => "<",
                         };
-                        let _ = write!(text, " {next}{op}{}", expression(value, Some(table)));
+                        let _ = write!(
+                            text,
+                            " {next}{op}{}",
+                            expression(value, Some(&table_names(table)))
+                        );
                     }
                 }
             }
@@ -318,7 +423,13 @@ pub(super) fn index_tuple(
         .iter()
         .filter_map(|&position| table.columns.get(position))
         .zip(values)
-        .map(|(column, value)| format!("{}: {}", column.name, expression(value, Some(table))))
+        .map(|(column, value)| {
+            format!(
+                "{}: {}",
+                column.name,
+                expression(value, Some(&table_names(table)))
+            )
+        })
         .collect();
     format!("[{}]", parts.join(", "))
 }
@@ -343,7 +454,11 @@ fn bound(name: &str, bound: Option<&KeyBound>, upper: bool, table: &BoundTableRe
                     (true, true) => "<=",
                     (true, false) => "<",
                 };
-                let _ = write!(text, " {name}{op}{}", expression(value, Some(table)));
+                let _ = write!(
+                    text,
+                    " {name}{op}{}",
+                    expression(value, Some(&table_names(table)))
+                );
             }
             text
         }
@@ -358,19 +473,27 @@ fn tuple(values: &[BoundExpr], table: &BoundTableRef) -> String {
         .filter_map(|&position| table.columns.get(position));
     let parts: Vec<String> = names
         .zip(values)
-        .map(|(column, value)| format!("{}: {}", column.name, expression(value, Some(table))))
+        .map(|(column, value)| {
+            format!(
+                "{}: {}",
+                column.name,
+                expression(value, Some(&table_names(table)))
+            )
+        })
         .collect();
     format!("[{}]", parts.join(", "))
 }
 
-/// Renders an expression. Columns print by name when a table is given, else by position.
-fn expression(expr: &BoundExpr, table: Option<&BoundTableRef>) -> String {
+/// Renders an expression. Columns print by name when the input's names are given, else by
+/// position.
+fn expression(expr: &BoundExpr, table: Option<&[String]>) -> String {
     match &expr.kind {
         BoundExprKind::Literal(literal) => value(literal),
         BoundExprKind::Parameter(index) => format!("${}", index + 1),
         BoundExprKind::Column(position) => table
-            .and_then(|table| table.columns.get(*position))
-            .map_or_else(|| format!("#{position}"), |column| column.name.clone()),
+            .and_then(|names| names.get(*position))
+            .map_or_else(|| format!("#{position}"), Clone::clone),
+        BoundExprKind::Aggregate(index) => format!("aggregate#{index}"),
         BoundExprKind::Not(inner) => format!("NOT {}", expression(inner, table)),
         BoundExprKind::Negate(inner) => format!("-{}", expression(inner, table)),
         BoundExprKind::Binary { op, left, right } => format!(

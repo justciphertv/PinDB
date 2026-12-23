@@ -5,6 +5,7 @@
 //! parameter types and converts literals to their target types. It implements
 //! `docs/SQL_SEMANTICS.md`. It reads the catalog only and never executes anything.
 
+mod aggregate;
 mod catalog;
 mod expr;
 mod statements;
@@ -17,10 +18,11 @@ use pincore::relational::DataType;
 
 pub use catalog::{Catalog, MemoryCatalog};
 pub use types::{
-    BoundAssignment, BoundColumn, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
-    BoundDropTable, BoundExpr, BoundExprKind, BoundIndex, BoundInsert, BoundOrder, BoundProjection,
-    BoundSelect, BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId,
-    ParameterSlot, SchemaStamp, SqlType,
+    AggregateFunction, BoundAggregate, BoundAggregation, BoundAssignment, BoundColumn,
+    BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex, BoundDropTable, BoundExpr,
+    BoundExprKind, BoundIndex, BoundInsert, BoundOrder, BoundProjection, BoundSelect,
+    BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId, ParameterSlot,
+    SchemaStamp, SqlType,
 };
 
 use crate::ast::{Ident, ParsedStatement};
@@ -38,6 +40,7 @@ pub fn bind(parsed: &ParsedStatement, catalog: &mut dyn Catalog) -> Result<Bound
         catalog,
         params: vec![None; parsed.parameter_count as usize],
         dependencies: Vec::new(),
+        aggregates: None,
     };
     let kind = binder.statement(&parsed.statement)?;
     let parameters = binder.parameter_slots(parsed.statement.span())?;
@@ -54,6 +57,10 @@ pub(crate) struct Binder<'c> {
     /// One slot per parameter index. A slot is filled the first time a typed position fixes it.
     params: Vec<Option<ParamUse>>,
     dependencies: Vec<SchemaStamp>,
+    /// The aggregates found so far while binding a select list, `HAVING` or `ORDER BY`. `None`
+    /// where aggregates are not allowed: `WHERE`, `GROUP BY`, DML, DDL and inside an aggregate's
+    /// own argument.
+    aggregates: Option<Vec<BoundAggregate>>,
 }
 
 #[derive(Clone, Copy, Debug)]

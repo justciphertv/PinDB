@@ -1,0 +1,288 @@
+# file=base-1.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1255.0,1093,2191
+range_read,raw_autocommit,100000,10000,2517.7,2243,4264
+point_read,raw_read_txn,100000,10000,1044.1,919,1823
+range_read,raw_read_txn,100000,10000,2388.6,2179,4272
+update_one,raw_autocommit,100000,300,745999.3,591383,2572860
+point_read,relational_typed,100000,10000,1738.3,1509,3366
+range_read,relational_typed,100000,10000,8506.9,7888,37948
+update_one,relational_typed,100000,300,680682.2,571596,2109593
+point_read,sql_unprepared,100000,10000,4197.3,3821,12624
+range_read,sql_unprepared,100000,10000,11828.4,10752,33373
+update_one,sql_unprepared,100000,300,726601.0,579784,2079646
+point_read,sql_prepared,100000,10000,1351.1,1226,2216
+range_read,sql_prepared,100000,10000,7783.0,7282,24723
+range_read,sql_visit,100000,10000,6845.6,6276,22120
+range_read,sql_visit_ref,100000,10000,5434.5,4997,14652
+update_one,sql_prepared,100000,300,605290.6,533155,1408711
+# file=base-2.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1300.5,1097,2669
+range_read,raw_autocommit,100000,10000,2665.0,2275,5903
+point_read,raw_read_txn,100000,10000,1122.4,952,2240
+range_read,raw_read_txn,100000,10000,2725.8,2391,4896
+update_one,raw_autocommit,100000,300,980531.0,811722,3216383
+point_read,relational_typed,100000,10000,1297.2,1142,2354
+range_read,relational_typed,100000,10000,5622.6,4850,14651
+update_one,relational_typed,100000,300,873333.6,695727,2645981
+point_read,sql_unprepared,100000,10000,4373.6,3983,11832
+range_read,sql_unprepared,100000,10000,11883.8,10884,32874
+update_one,sql_unprepared,100000,300,782112.1,641823,3577138
+point_read,sql_prepared,100000,10000,1910.3,1366,3592
+range_read,sql_prepared,100000,10000,10960.3,10513,43071
+range_read,sql_visit,100000,10000,10221.9,9402,45695
+range_read,sql_visit_ref,100000,10000,8475.9,7771,41100
+update_one,sql_prepared,100000,300,749428.3,679128,2617941
+# file=base-3.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1313.2,1103,2606
+range_read,raw_autocommit,100000,10000,2703.9,2389,5248
+point_read,raw_read_txn,100000,10000,1086.3,931,1965
+range_read,raw_read_txn,100000,10000,2463.5,2176,4362
+update_one,raw_autocommit,100000,300,668268.0,563714,2013832
+point_read,relational_typed,100000,10000,1321.0,1167,2528
+range_read,relational_typed,100000,10000,5484.3,5020,13841
+update_one,relational_typed,100000,300,936790.3,787413,2731234
+point_read,sql_unprepared,100000,10000,4491.1,4090,12313
+range_read,sql_unprepared,100000,10000,13002.7,11570,38390
+update_one,sql_unprepared,100000,300,873567.3,733360,2358355
+point_read,sql_prepared,100000,10000,2096.7,1796,4146
+range_read,sql_prepared,100000,10000,12001.8,10931,47723
+range_read,sql_visit,100000,10000,10120.8,9314,42752
+range_read,sql_visit_ref,100000,10000,8243.8,7480,42104
+update_one,sql_prepared,100000,300,701947.8,598338,2384182
+# file=base-4.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1043.4,884,1978
+range_read,raw_autocommit,100000,10000,2188.4,1941,4197
+point_read,raw_read_txn,100000,10000,905.0,780,1766
+range_read,raw_read_txn,100000,10000,2290.7,1920,4620
+update_one,raw_autocommit,100000,300,707234.9,606477,2201645
+point_read,relational_typed,100000,10000,1320.7,1177,2347
+range_read,relational_typed,100000,10000,5379.6,4914,12846
+update_one,relational_typed,100000,300,915540.7,718307,2995852
+point_read,sql_unprepared,100000,10000,5638.7,4705,19002
+range_read,sql_unprepared,100000,10000,16203.8,14734,54100
+update_one,sql_unprepared,100000,300,870776.2,754904,2438668
+point_read,sql_prepared,100000,10000,1979.0,1738,3705
+range_read,sql_prepared,100000,10000,11241.6,10533,34110
+range_read,sql_visit,100000,10000,9750.3,9165,33095
+range_read,sql_visit_ref,100000,10000,7843.0,7398,28595
+update_one,sql_prepared,100000,300,877156.5,760243,2794632
+# file=base-5.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1198.3,1013,2200
+range_read,raw_autocommit,100000,10000,2539.7,2280,4701
+point_read,raw_read_txn,100000,10000,1000.1,876,1773
+range_read,raw_read_txn,100000,10000,2347.1,2131,3782
+update_one,raw_autocommit,100000,300,820610.8,720267,2670146
+point_read,relational_typed,100000,10000,1421.6,1221,2751
+range_read,relational_typed,100000,10000,6061.8,5147,21545
+update_one,relational_typed,100000,300,902326.4,752821,2481911
+point_read,sql_unprepared,100000,10000,5350.5,4281,23062
+range_read,sql_unprepared,100000,10000,17244.5,15713,56474
+update_one,sql_unprepared,100000,300,988854.2,823050,3043471
+point_read,sql_prepared,100000,10000,1552.0,1405,2759
+range_read,sql_prepared,100000,10000,9212.1,8124,29258
+range_read,sql_visit,100000,10000,7507.0,6618,25464
+range_read,sql_visit_ref,100000,10000,5738.2,5304,15299
+update_one,sql_prepared,100000,300,773705.5,639710,2838412
+# file=base-6.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1497.2,1291,2989
+range_read,raw_autocommit,100000,10000,3364.7,3008,6921
+point_read,raw_read_txn,100000,10000,1175.6,1006,2412
+range_read,raw_read_txn,100000,10000,2627.5,2321,5327
+update_one,raw_autocommit,100000,300,929304.2,750764,3027242
+point_read,relational_typed,100000,10000,2162.8,1711,4164
+range_read,relational_typed,100000,10000,10391.6,9153,49407
+update_one,relational_typed,100000,300,708969.3,552182,2176058
+point_read,sql_unprepared,100000,10000,4980.2,4097,14294
+range_read,sql_unprepared,100000,10000,13391.0,11451,35575
+update_one,sql_unprepared,100000,300,731253.4,617488,2288224
+point_read,sql_prepared,100000,10000,2170.3,1751,4490
+range_read,sql_prepared,100000,10000,12084.4,10758,46084
+range_read,sql_visit,100000,10000,10127.0,9058,39628
+range_read,sql_visit_ref,100000,10000,7542.2,6241,29742
+update_one,sql_prepared,100000,300,925994.7,778837,2663853
+# file=new-1.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,956.8,850,1748
+range_read,raw_autocommit,100000,10000,1760.8,1593,3010
+point_read,raw_read_txn,100000,10000,828.2,739,1527
+range_read,raw_read_txn,100000,10000,1624.5,1479,2751
+update_one,raw_autocommit,100000,300,611863.2,515647,2147212
+point_read,relational_typed,100000,10000,1225.2,1066,2181
+range_read,relational_typed,100000,10000,5038.6,4632,13989
+update_one,relational_typed,100000,300,725774.0,633485,1985478
+point_read,sql_unprepared,100000,10000,4250.9,3910,11320
+range_read,sql_unprepared,100000,10000,11833.7,10880,32735
+update_one,sql_unprepared,100000,300,835300.2,758017,2969695
+point_read,sql_prepared,100000,10000,1481.7,1282,2693
+range_read,sql_prepared,100000,10000,8631.9,7628,28574
+range_read,sql_visit,100000,10000,6800.1,6348,16462
+range_read,sql_visit_ref,100000,10000,5662.8,5171,14085
+update_one,sql_prepared,100000,300,614225.3,528539,1870625
+# file=new-2.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,997.2,892,1785
+range_read,raw_autocommit,100000,10000,1888.9,1655,3698
+point_read,raw_read_txn,100000,10000,902.4,793,1660
+range_read,raw_read_txn,100000,10000,1832.8,1625,3844
+update_one,raw_autocommit,100000,300,642832.6,526459,2116463
+point_read,relational_typed,100000,10000,1835.4,1583,3596
+range_read,relational_typed,100000,10000,8781.0,7905,35598
+update_one,relational_typed,100000,300,820593.4,726633,2271535
+point_read,sql_unprepared,100000,10000,4324.5,3968,11526
+range_read,sql_unprepared,100000,10000,13171.8,11308,36154
+update_one,sql_unprepared,100000,300,1076732.1,976235,2863431
+point_read,sql_prepared,100000,10000,1598.8,1409,3003
+range_read,sql_prepared,100000,10000,8861.8,7746,30293
+range_read,sql_visit,100000,10000,6863.8,6342,22743
+range_read,sql_visit_ref,100000,10000,5590.2,5124,15203
+update_one,sql_prepared,100000,300,716854.7,566566,2102921
+# file=new-3.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1104.3,950,1972
+range_read,raw_autocommit,100000,10000,2455.9,1971,4486
+point_read,raw_read_txn,100000,10000,895.3,784,1663
+range_read,raw_read_txn,100000,10000,1826.8,1634,3420
+update_one,raw_autocommit,100000,300,697092.5,578358,2096082
+point_read,relational_typed,100000,10000,1813.0,1582,3543
+range_read,relational_typed,100000,10000,8791.8,7995,32929
+update_one,relational_typed,100000,300,1067728.8,880098,3335668
+point_read,sql_unprepared,100000,10000,4719.6,4237,13208
+range_read,sql_unprepared,100000,10000,12583.5,11564,34839
+update_one,sql_unprepared,100000,300,1018812.3,858216,2998406
+point_read,sql_prepared,100000,10000,2217.4,1739,4179
+range_read,sql_prepared,100000,10000,11324.5,10387,42118
+range_read,sql_visit,100000,10000,8123.5,6956,30017
+range_read,sql_visit_ref,100000,10000,8425.1,7421,33068
+update_one,sql_prepared,100000,300,1011042.9,819756,3087123
+# file=new-4.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1277.2,1052,2800
+range_read,raw_autocommit,100000,10000,2618.1,2262,7022
+point_read,raw_read_txn,100000,10000,1112.5,941,2112
+range_read,raw_read_txn,100000,10000,2554.9,2137,5970
+update_one,raw_autocommit,100000,300,988961.5,744279,3658565
+point_read,relational_typed,100000,10000,1615.2,1416,2866
+range_read,relational_typed,100000,10000,8582.4,8005,29342
+update_one,relational_typed,100000,300,847230.0,726440,2536276
+point_read,sql_unprepared,100000,10000,5886.6,4731,21961
+range_read,sql_unprepared,100000,10000,17034.1,15148,55158
+update_one,sql_unprepared,100000,300,752760.9,638060,2229262
+point_read,sql_prepared,100000,10000,1555.5,1391,2860
+range_read,sql_prepared,100000,10000,9128.2,7901,28542
+range_read,sql_visit,100000,10000,6996.6,6482,21972
+range_read,sql_visit_ref,100000,10000,5913.8,5263,16470
+update_one,sql_prepared,100000,300,809804.7,678506,2539887
+# file=new-5.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,958.4,854,1742
+range_read,raw_autocommit,100000,10000,1818.1,1631,3978
+point_read,raw_read_txn,100000,10000,867.6,772,1620
+range_read,raw_read_txn,100000,10000,1948.2,1674,3648
+update_one,raw_autocommit,100000,300,660459.8,540383,2222323
+point_read,relational_typed,100000,10000,1851.6,1587,3450
+range_read,relational_typed,100000,10000,7249.3,6600,31335
+update_one,relational_typed,100000,300,916551.8,715936,3839896
+point_read,sql_unprepared,100000,10000,6279.0,4663,29266
+range_read,sql_unprepared,100000,10000,14543.8,12149,48717
+update_one,sql_unprepared,100000,300,868502.9,686102,2615028
+point_read,sql_prepared,100000,10000,1633.4,1401,3196
+range_read,sql_prepared,100000,10000,10507.9,8502,33557
+range_read,sql_visit,100000,10000,7830.8,6765,30244
+range_read,sql_visit_ref,100000,10000,6275.9,5542,24944
+update_one,sql_prepared,100000,300,832887.8,722208,2448447
+# file=new-6.csv
+# sqlbench (PinSQL Phase 11.9)
+# commit=ca6661a
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=5 read_ops=10000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,10000,1215.0,1056,2168
+range_read,raw_autocommit,100000,10000,2011.5,1776,4103
+point_read,raw_read_txn,100000,10000,1001.1,842,1854
+range_read,raw_read_txn,100000,10000,1876.0,1613,3580
+update_one,raw_autocommit,100000,300,799756.3,570724,3432243
+point_read,relational_typed,100000,10000,1835.0,1505,3415
+range_read,relational_typed,100000,10000,6342.1,5559,20382
+update_one,relational_typed,100000,300,925782.6,779838,2607634
+point_read,sql_unprepared,100000,10000,5477.3,5063,17287
+range_read,sql_unprepared,100000,10000,13510.7,11739,35995
+update_one,sql_unprepared,100000,300,841648.7,745613,2444819
+point_read,sql_prepared,100000,10000,2003.3,1738,4117
+range_read,sql_prepared,100000,10000,9923.5,8627,35240
+range_read,sql_visit,100000,10000,8335.5,6994,30565
+range_read,sql_visit_ref,100000,10000,7001.8,6228,28894
+update_one,sql_prepared,100000,300,928568.8,698299,3079579

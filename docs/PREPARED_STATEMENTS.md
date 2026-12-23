@@ -235,8 +235,8 @@ may stay dropped.
   slot, is rejected.
 - Prepared statements hold no locks and no storage handles. Executing a plan is the executor's job
   and is not part of this document.
-- Anything the parser rejects as unsupported (`GROUP BY`, `DISTINCT`, joins, subqueries,
-  `BETWEEN`, `IN`, `LIKE`, `CAST`, function calls) cannot be prepared. `SELECT` without `FROM` is a
+- Anything the parser or binder rejects as unsupported (joins, subqueries,
+  `BETWEEN`, `IN`, `LIKE`, `CAST`, functions other than the aggregates) cannot be prepared. `SELECT` without `FROM` is a
   syntax error. See [SQL_GRAMMAR.md](SQL_GRAMMAR.md).
 
 ## Decisions

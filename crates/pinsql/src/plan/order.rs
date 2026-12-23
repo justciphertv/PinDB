@@ -149,3 +149,89 @@ fn leads(table: &BoundTableRef, index: &BoundIndex, keys: &[BoundOrder]) -> bool
     // A key list that only names primary-key columns is already served by the full scan.
     !keys.is_empty() && follows(table, &order, &[], keys)
 }
+
+/// Whether `node` (a scan, or a residual filter over one) delivers rows with equal `group_by`
+/// values next to each other, so aggregation can stream. True when every group expression is a
+/// bare column and those columns, after the ones the path fixes, are the leading columns of its
+/// order in any arrangement.
+///
+/// A full scan is switched to a secondary index whose leading columns are exactly the group
+/// columns when that index also covers every column the aggregation reads (`used`): the scan
+/// then reads index entries only, and the aggregation holds one group at a time.
+pub(super) fn group_order(
+    node: &mut PlanNode,
+    group_by: &[BoundExpr],
+    used: &[&BoundExpr],
+) -> bool {
+    let mut columns = Vec::with_capacity(group_by.len());
+    for expr in group_by {
+        let BoundExprKind::Column(column) = expr.kind else {
+            return false;
+        };
+        if !columns.contains(&column) {
+            columns.push(column);
+        }
+    }
+    let (scan, predicates) = match node {
+        PlanNode::Filter { input, predicates } => (input.as_mut(), predicates.as_slice()),
+        scan => (scan, &[][..]),
+    };
+    let PlanNode::Scan { table, access } = scan else {
+        return false;
+    };
+    let Some((order, fixed)) = delivered(table, access) else {
+        return true;
+    };
+    if groups_lead(&order, &fixed, &columns) {
+        return true;
+    }
+    if columns.is_empty() || !matches!(**access, AccessPath::FullScan) {
+        return false;
+    }
+    let mut read: Vec<usize> = Vec::new();
+    for expr in used.iter().copied().chain(predicates) {
+        expr.visit_columns(&mut |column| read.push(column));
+    }
+    let candidate = table
+        .indexes
+        .iter()
+        .filter(|index| {
+            let available = |column: &usize| {
+                index.columns.contains(column) || table.primary_key.contains(column)
+            };
+            index.columns.len() >= columns.len()
+                && columns
+                    .iter()
+                    .all(|column| index.columns[..columns.len()].contains(column))
+                && read.iter().all(available)
+        })
+        .min_by_key(|index| (index.columns.len(), index.id));
+    if let Some(index) = candidate {
+        **access = AccessPath::Index {
+            index: index.clone(),
+            equal: Vec::new(),
+            lower: None,
+            upper: None,
+            covering: false,
+        };
+        return true;
+    }
+    false
+}
+
+/// Whether `columns`, minus the `fixed` ones, are the leading columns of `order` (minus the
+/// fixed ones) in some arrangement.
+fn groups_lead(order: &[usize], fixed: &[usize], columns: &[usize]) -> bool {
+    let needed: Vec<usize> = columns
+        .iter()
+        .copied()
+        .filter(|column| !fixed.contains(column))
+        .collect();
+    let leading: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|column| !fixed.contains(column))
+        .take(needed.len())
+        .collect();
+    leading.len() == needed.len() && needed.iter().all(|column| leading.contains(column))
+}

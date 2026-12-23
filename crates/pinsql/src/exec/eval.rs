@@ -64,6 +64,10 @@ pub(super) fn eval_from<'row>(
             let is_null = matches!(value, Value::Null);
             Ok(Value::Boolean(is_null != *negated))
         }
+        BoundExprKind::Aggregate(_) => Err(internal(
+            expr.span,
+            "an aggregate placeholder reached the executor",
+        )),
         BoundExprKind::Binary { op, left, right } => {
             // Both operands are evaluated before the operator applies.
             let l = eval_from(left, column, params, max_payload)?;

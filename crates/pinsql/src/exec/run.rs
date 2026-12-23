@@ -211,12 +211,13 @@ pub(crate) fn write(
             let targets = ops::collect(tx, input, &ctx)?;
             Ok(QueryResult::Affected(dml::delete(tx, table, targets)?))
         }
-        PlanNode::Project { .. } | PlanNode::Limit { .. } => {
-            select(tx, root, columns, params, limits, cancel)
-        }
+        PlanNode::Project { .. }
+        | PlanNode::Limit { .. }
+        | PlanNode::Sort { .. }
+        | PlanNode::Distinct { .. } => select(tx, root, columns, params, limits, cancel),
         PlanNode::Scan { .. }
         | PlanNode::Filter { .. }
-        | PlanNode::Sort { .. }
+        | PlanNode::Aggregate { .. }
         | PlanNode::Transaction(_)
         | PlanNode::Explain(_) => Err(Error::new(
             ErrorKind::Semantic,

@@ -51,7 +51,7 @@ fn create(sql: &str) -> CreateTable {
 
 fn select(sql: &str) -> Select {
     match one(sql) {
-        Statement::Select(select) => select,
+        Statement::Select(select) => *select,
         other => panic!("{sql:?} is not SELECT: {other:?}"),
     }
 }
@@ -122,6 +122,21 @@ fn show(e: &Expr) -> String {
             format!("(IS{not} NULL {})", show(operand))
         }
         ExprKind::Nested(inner) => format!("(paren {})", show(inner)),
+        ExprKind::Function {
+            name,
+            args,
+            star,
+            distinct,
+        } => {
+            let args: Vec<String> = args.iter().map(show).collect();
+            format!(
+                "{}({}{}{})",
+                name.name,
+                if *distinct { "DISTINCT " } else { "" },
+                if *star { "*" } else { "" },
+                args.join(", ")
+            )
+        }
     }
 }
 
@@ -509,6 +524,47 @@ fn select_items_and_aliases() {
 }
 
 #[test]
+fn select_distinct_group_by_having_and_function_calls() {
+    let sql = "SELECT DISTINCT a, count(*), Sum(DISTINCT b + 1), max(c) total FROM t \
+               WHERE a > 0 GROUP BY a, 2 HAVING count(*) > 1 ORDER BY a";
+    let select = select(sql);
+    assert!(select.distinct);
+    let items: Vec<String> = select
+        .items
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr { expr, .. } => show(expr),
+            SelectItem::Wildcard { .. } => "*".to_owned(),
+        })
+        .collect();
+    assert_eq!(items, ["a", "count(*)", "sum(DISTINCT (+ b 1))", "max(c)"]);
+    let groups: Vec<String> = select.group_by.iter().map(show).collect();
+    assert_eq!(groups, ["a", "2"]);
+    assert_eq!(
+        show(select.having.as_ref().expect("having")),
+        "(> count(*) 1)"
+    );
+    assert_eq!(select.order_by.len(), 1);
+    let SelectItem::Expr { expr, .. } = &select.items[1] else {
+        panic!("expression item");
+    };
+    assert_eq!(slice(sql, expr.span), "count(*)");
+
+    let all = self::select("SELECT ALL a FROM t");
+    assert!(!all.distinct);
+    // Calls nest, take several arguments and keep their spans; the binder decides which exist.
+    let call = expr_of("f(a, g(b, 1), (2))");
+    assert_eq!(show(&call), "f(a, g(b, 1), (paren 2))");
+    assert_eq!(show(&expr_of("f()")), "f()");
+    assert_eq!(parse_err("SELECT f(a FROM t").kind(), ErrorKind::Syntax);
+    assert_eq!(parse_err("SELECT f(a,) FROM t").kind(), ErrorKind::Syntax);
+    assert_eq!(
+        parse_err("SELECT a FROM t GROUP a").kind(),
+        ErrorKind::Syntax
+    );
+}
+
+#[test]
 fn select_order_by() {
     let sql = "SELECT a, b FROM t WHERE a > 1 ORDER BY a DESC, 2, b + 1 ASC NULLS LAST, \
                c NULLS FIRST LIMIT 3";
@@ -718,15 +774,6 @@ fn unsupported_query_clauses() {
     assert_unsupported("SELECT a FROM t LEFT JOIN u ON t.a = u.a", "JOIN", "LEFT");
     assert_unsupported("SELECT a FROM t CROSS JOIN u", "JOIN", "CROSS");
     assert_unsupported("SELECT a FROM t, u", "comma join", ",");
-    assert_unsupported("SELECT a FROM t GROUP BY a", "GROUP BY", "GROUP");
-    assert_unsupported(
-        "SELECT a FROM t GROUP BY a HAVING a > 1",
-        "GROUP BY",
-        "GROUP",
-    );
-    assert_unsupported("SELECT a FROM t HAVING a > 1", "HAVING", "HAVING");
-    assert_unsupported("SELECT DISTINCT a FROM t", "DISTINCT", "DISTINCT");
-    assert_unsupported("SELECT ALL a FROM t", "ALL", "ALL");
     assert_unsupported("SELECT a FROM t UNION SELECT b FROM u", "UNION", "UNION");
     assert_unsupported(
         "SELECT a FROM t INTERSECT SELECT b FROM u",
@@ -761,8 +808,6 @@ fn unsupported_expressions() {
     assert_unsupported("SELECT a FROM t WHERE a LIKE 'x%'", "LIKE", "LIKE");
     assert_unsupported("SELECT a FROM t WHERE a NOT LIKE 'x%'", "NOT LIKE", "NOT");
     assert_unsupported("SELECT CAST(a AS INT) FROM t", "CAST", "CAST");
-    assert_unsupported("SELECT count(*) FROM t", "function call", "count");
-    assert_unsupported("SELECT lower(a) FROM t", "function call", "lower");
     assert_unsupported("SELECT (SELECT 1 FROM t) FROM t", "subquery", "SELECT");
     assert_unsupported("SELECT a FROM (SELECT 1 FROM t)", "subquery", "(");
     assert_unsupported("SELECT EXISTS (SELECT 1 FROM t) FROM t", "EXISTS", "EXISTS");
@@ -1352,6 +1397,12 @@ fn check_expr_spans(sql: &str, expr: &Expr) {
         ExprKind::Nested(inner) => {
             assert!(within(inner.span));
             check_expr_spans(sql, inner);
+        }
+        ExprKind::Function { args, .. } => {
+            for arg in args {
+                assert!(within(arg.span));
+                check_expr_spans(sql, arg);
+            }
         }
         ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Column { .. } => {}
     }

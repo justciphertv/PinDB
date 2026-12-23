@@ -17,9 +17,10 @@ pub(crate) use display::render;
 mod tests;
 
 use crate::binder::{
-    BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
-    BoundDropTable, BoundExpr, BoundIndex, BoundOrder, BoundProjection, BoundSelect,
-    BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate, ParameterSlot, SchemaStamp,
+    BoundAggregate, BoundAggregation, BoundAssignment, BoundCreateIndex, BoundCreateTable,
+    BoundDelete, BoundDropIndex, BoundDropTable, BoundExpr, BoundIndex, BoundOrder,
+    BoundProjection, BoundSelect, BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate,
+    ParameterSlot, SchemaStamp,
 };
 
 /// A planned statement.
@@ -78,6 +79,19 @@ pub enum PlanNode {
         keys: Vec<BoundOrder>,
         top: Option<TopK>,
     },
+    /// Groups its input by `group_by` and computes `aggregates` per group. Each output row is the
+    /// group values followed by the aggregate values. Without `group_by` it produces exactly one
+    /// row, even for an empty input. Groups come out in the order their first row arrived.
+    Aggregate {
+        input: Box<PlanNode>,
+        group_by: Vec<BoundExpr>,
+        aggregates: Vec<BoundAggregate>,
+        strategy: AggregateStrategy,
+    },
+    /// Drops every row equal to an earlier one (NULL equal to NULL), keeping the first.
+    Distinct {
+        input: Box<PlanNode>,
+    },
     /// Skips `offset` rows, then returns at most `count` rows. Both are typed UInt64.
     Limit {
         input: Box<PlanNode>,
@@ -97,6 +111,16 @@ pub enum PlanNode {
         table: BoundTableRef,
     },
     Transaction(TransactionControl),
+}
+
+/// How a [`PlanNode::Aggregate`] finds the groups.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AggregateStrategy {
+    /// A hash table holds every group until the input ends. Memory grows with the group count.
+    Hash,
+    /// The input arrives in group order, so each group ends when the next begins and one group
+    /// is held at a time.
+    Ordered,
 }
 
 /// The `LIMIT` and `OFFSET` above a [`PlanNode::Sort`]: the sort needs to keep only its first
@@ -252,38 +276,101 @@ fn plan_kind(kind: BoundStatementKind) -> PlanNode {
     }
 }
 
-/// `Scan`, then `Filter` for the residual, then `Sort` for `ORDER BY` unless the access path
-/// already yields that order, then `Project`, then `Limit` when present.
+/// The SELECT pipeline, bottom up: `Scan`, `Filter` for the residual WHERE, then for a grouped
+/// query `Aggregate` and `Filter` for HAVING. Without DISTINCT: `Sort` for ORDER BY unless the
+/// access path already yields that order, then `Project`. With DISTINCT: `Project`, `Distinct`,
+/// then `Sort` over the output columns. `Limit` last.
 fn plan_select(select: BoundSelect) -> PlanNode {
     let BoundSelect {
         table,
         projection,
         filter,
+        aggregation,
+        having,
+        distinct,
         order_by,
         limit,
         offset,
     } = select;
     let mut node = scan_with_filter(table, filter);
-    let sorted = order_by.is_empty() || order::provide(&mut node, &order_by, limit.is_some());
-    let used = projection
-        .iter()
-        .map(|column| &column.expr)
-        .chain(order_by.iter().map(|key| &key.expr));
-    mark_covering(&mut node, used);
-    if !sorted {
-        node = PlanNode::Sort {
+    let mut sorted = order_by.is_empty();
+    match aggregation {
+        Some(BoundAggregation {
+            group_by,
+            aggregates,
+        }) => {
+            let used: Vec<&BoundExpr> = group_by
+                .iter()
+                .chain(
+                    aggregates
+                        .iter()
+                        .filter_map(|aggregate| aggregate.arg.as_ref()),
+                )
+                .collect();
+            let strategy = if order::group_order(&mut node, &group_by, &used) {
+                AggregateStrategy::Ordered
+            } else {
+                AggregateStrategy::Hash
+            };
+            mark_covering(&mut node, used.into_iter());
+            node = PlanNode::Aggregate {
+                input: Box::new(node),
+                group_by,
+                aggregates,
+                strategy,
+            };
+            if let Some(having) = having {
+                node = PlanNode::Filter {
+                    input: Box::new(node),
+                    predicates: vec![having],
+                };
+            }
+        }
+        None => {
+            if !distinct && !sorted {
+                sorted = order::provide(&mut node, &order_by, limit.is_some());
+            }
+            let used = projection
+                .iter()
+                .map(|column| &column.expr)
+                .chain(order_by.iter().map(|key| &key.expr).filter(|_| !distinct));
+            mark_covering(&mut node, used);
+        }
+    }
+    let top = || {
+        limit.clone().map(|count| TopK {
+            count,
+            offset: offset.clone(),
+        })
+    };
+    if distinct {
+        node = PlanNode::Project {
             input: Box::new(node),
-            keys: order_by,
-            top: limit.clone().map(|count| TopK {
-                count,
-                offset: offset.clone(),
-            }),
+            columns: projection,
+        };
+        node = PlanNode::Distinct {
+            input: Box::new(node),
+        };
+        if !sorted {
+            node = PlanNode::Sort {
+                input: Box::new(node),
+                keys: order_by,
+                top: top(),
+            };
+        }
+    } else {
+        if !sorted {
+            node = PlanNode::Sort {
+                input: Box::new(node),
+                keys: order_by,
+                top: top(),
+            };
+        }
+        node = PlanNode::Project {
+            input: Box::new(node),
+            columns: projection,
         };
     }
-    node = PlanNode::Project {
-        input: Box::new(node),
-        columns: projection,
-    };
     if limit.is_some() || offset.is_some() {
         node = PlanNode::Limit {
             input: Box::new(node),

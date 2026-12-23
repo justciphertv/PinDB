@@ -19,7 +19,7 @@
 //! chains either.
 
 use super::{ParamStyle, Parser, syntax_at, unsupported_at};
-use crate::ast::{BinaryOp, Expr, ExprKind, Literal, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Ident, Literal, UnaryOp};
 use crate::lexer::{Keyword, Token, TokenKind, blob_value, string_value};
 use crate::{Error, ErrorKind, Result, Span};
 
@@ -47,6 +47,15 @@ enum Wrap {
     Paren(Span),
     /// The operand of a prefix operator. The span is the operator.
     Unary(UnaryOp, Span),
+    /// One argument of a function call. The arguments before it are in `args`; a `,` opens the
+    /// next one and `)` ends the call.
+    Call {
+        name: Ident,
+        args: Vec<Expr>,
+        /// The tallest argument so far.
+        height: usize,
+        distinct: bool,
+    },
     /// The right side of a binary operator, combined with the saved left side.
     Binary {
         op: BinaryOp,
@@ -159,11 +168,60 @@ impl Parser<'_> {
                 let child = Frame::new(0, Wrap::Paren(token.span));
                 self.descend(stack, cur, child)
             }
+            TokenKind::Identifier | TokenKind::QuotedIdentifier
+                if self.peek_nth_kind(1) == Some(TokenKind::LParen) =>
+            {
+                self.open_call(stack, cur)
+            }
             _ => {
                 cur.left = Some(self.primary()?);
                 Ok(())
             }
         }
+    }
+
+    /// `name(` starts a function call. `name(*)` and `name()` complete at once; otherwise each
+    /// argument is parsed in its own frame, so arguments nest under the depth limit like any
+    /// other expression.
+    fn open_call(&mut self, stack: &mut Vec<Frame>, cur: &mut Frame) -> Result<()> {
+        let name = self.ident()?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        if self.peek_kind() == Some(TokenKind::Star) {
+            self.advance();
+            let close = self.expect(TokenKind::RParen, "`)`")?;
+            let span = name.span.to(close);
+            let node = ExprKind::Function {
+                name,
+                args: Vec::new(),
+                star: true,
+                distinct: false,
+            };
+            cur.left = Some((Expr::new(node, span), 1));
+            return Ok(());
+        }
+        let distinct = self.eat_kw(Keyword::Distinct);
+        if !distinct && self.peek_kind() == Some(TokenKind::RParen) {
+            let close = self.advance();
+            let span = name.span.to(close);
+            let node = ExprKind::Function {
+                name,
+                args: Vec::new(),
+                star: false,
+                distinct: false,
+            };
+            cur.left = Some((Expr::new(node, span), 1));
+            return Ok(());
+        }
+        let child = Frame::new(
+            0,
+            Wrap::Call {
+                name,
+                args: Vec::new(),
+                height: 0,
+                distinct,
+            },
+        );
+        self.descend(stack, cur, child)
     }
 
     /// Opens the operand of a prefix operator. The operand binds at the operator's own level, so
@@ -208,6 +266,46 @@ impl Parser<'_> {
             Wrap::Paren(open) => {
                 let (node, height) = self.close_paren(open, value, value_height)?;
                 (node, height, false)
+            }
+            Wrap::Call {
+                name,
+                mut args,
+                height,
+                distinct,
+            } => {
+                let height = height.max(value_height);
+                if args.len() >= self.limits.max_list_items {
+                    return Err(Error::at(
+                        ErrorKind::LimitExceeded,
+                        value.span,
+                        "too many function arguments",
+                    ));
+                }
+                args.push(value);
+                if self.eat(TokenKind::Comma) {
+                    // The next argument gets a fresh frame at the same depth.
+                    *cur = Frame::new(
+                        0,
+                        Wrap::Call {
+                            name,
+                            args,
+                            height,
+                            distinct,
+                        },
+                    );
+                    return Ok(None);
+                }
+                let close = self.expect(TokenKind::RParen, "`,` or `)`")?;
+                let span = name.span.to(close);
+                let height = height + 1;
+                self.check_height(height, span)?;
+                let node = ExprKind::Function {
+                    name,
+                    args,
+                    star: false,
+                    distinct,
+                };
+                (Expr::new(node, span), height, false)
             }
             Wrap::Unary(op, start) => {
                 let (node, height) = make_unary(
@@ -344,15 +442,9 @@ impl Parser<'_> {
     }
 
     /// A column reference: `column` or `table.column`. A name followed by `(` is a function call,
-    /// which is unsupported.
+    /// which `start_operand` handles before this is reached.
     fn column_ref(&mut self) -> Result<Expr> {
         let first = self.ident()?;
-        if self.peek_kind() == Some(TokenKind::LParen) {
-            return Err(unsupported_at(
-                first.span,
-                format!("function call `{}`", first.name),
-            ));
-        }
         if self.eat(TokenKind::Dot) {
             let column = self.ident()?;
             let span = first.span.to(column.span);

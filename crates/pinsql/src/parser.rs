@@ -695,6 +695,10 @@ impl<'a> Parser<'a> {
     }
 
     fn select(&mut self, start: Span) -> Result<Statement> {
+        let distinct = self.eat_kw(Keyword::Distinct);
+        if !distinct {
+            self.eat_kw(Keyword::All);
+        }
         let items = if self.peek_kind() == Some(TokenKind::Star) {
             let span = self.advance();
             vec![SelectItem::Wildcard { span }]
@@ -708,6 +712,17 @@ impl<'a> Parser<'a> {
             return Err(unsupported_at(self.current_span(), "a comma join"));
         }
         let filter = self.optional_where()?;
+        let mut group_by = Vec::new();
+        if self.eat_kw(Keyword::Group) {
+            self.expect_kw(Keyword::By)?;
+            let max = self.limits.max_list_items;
+            group_by = self.comma_list(max, "GROUP BY items", |p| p.expr())?;
+        }
+        let having = if self.eat_kw(Keyword::Having) {
+            Some(self.expr()?)
+        } else {
+            None
+        };
         let order_by = self.optional_order_by()?;
         let mut limit = None;
         let mut offset = None;
@@ -717,15 +732,18 @@ impl<'a> Parser<'a> {
                 offset = Some(self.limit_expr()?);
             }
         }
-        Ok(Statement::Select(Select {
+        Ok(Statement::Select(Box::new(Select {
+            distinct,
             items,
             from,
             filter,
+            group_by,
+            having,
             order_by,
             limit,
             offset,
             span: self.span_from(start),
-        }))
+        })))
     }
 
     /// `[ORDER BY item, ...]`.

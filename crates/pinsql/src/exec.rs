@@ -15,6 +15,7 @@
 //!   partial effects.
 //! * Isolation is snapshot isolation. Nothing here provides serializability.
 
+mod aggregate;
 mod chunk_cache;
 mod context;
 mod dml;
@@ -388,8 +389,16 @@ fn require_select(statement: &PreparedStatement) -> Result<()> {
     }
 }
 
+/// Whether a plan root is a SELECT: the top of a SELECT pipeline is a projection, or a limit,
+/// sort or DISTINCT above one.
 fn is_select(root: &PlanNode) -> bool {
-    matches!(root, PlanNode::Project { .. } | PlanNode::Limit { .. })
+    matches!(
+        root,
+        PlanNode::Project { .. }
+            | PlanNode::Limit { .. }
+            | PlanNode::Sort { .. }
+            | PlanNode::Distinct { .. }
+    )
 }
 
 /// Runs one write statement under a `pincore` savepoint: its effects are kept on success and

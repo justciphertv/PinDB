@@ -136,4 +136,15 @@ order_by   = ORDER BY order_item { ',' order_item }
 order_item = expr [ ASC | DESC ] [ NULLS ( FIRST | LAST ) ]
 ```
 
-`BETWEEN`, `IN`, `LIKE`, `CAST`, function calls, subqueries, `GROUP BY`, `DISTINCT` and joins are recognized and rejected as unsupported.
+Phase 14C adds `DISTINCT`, `GROUP BY`, `HAVING` and function calls:
+
+```
+select     = SELECT [ DISTINCT | ALL ] items FROM table [ WHERE expr ]
+             [ GROUP BY expr { ',' expr } ] [ HAVING expr ] [ order_by ] [ LIMIT ... ]
+call       = ident '(' ( '*' | [ DISTINCT ] [ expr { ',' expr } ] ) ')'
+```
+
+A call is a primary. Its arguments are expressions parsed under the same depth limit. The
+parser accepts any name; the binder accepts only the aggregates `COUNT`, `SUM`, `AVG`, `MIN` and
+`MAX` and reports any other name as unsupported. `BETWEEN`, `IN`, `LIKE`, `CAST`, subqueries and
+joins are recognized and rejected as unsupported.

@@ -7,7 +7,8 @@ first. Nothing here changes the on-disk format, the WAL, or the default two-flus
 |---|---|
 | 14A Operator framework | Done. The tree is push-based, not pull-based ([ADR 0022](adr/0022-push-based-operator-tree.md)); results below |
 | 14B `ORDER BY` | Done: in-memory sort, bounded top-k, sort elision, and an index read for `ORDER BY ... LIMIT` over a full scan |
-| 14C–14D | Not started |
+| 14C Aggregation | Done: aggregates with NULL semantics and checked overflow, hash and ordered `GROUP BY`, `HAVING`, `DISTINCT` and `DISTINCT` aggregates |
+| 14D | Not started |
 
 14A results (cloud VM, provisional): `sqlbench`, 8 alternating rounds of 5 trials against
 fe210a2: prepared point read 0.996x, prepared 32-row range 0.980x, streamed 32-row range
@@ -20,6 +21,14 @@ the order is total) matches SQLite exactly on seeds 1 to 40, `LIMIT` and `OFFSET
 without `--unordered`. A full sort over the statement budget returns `LimitExceeded`; under
 `LIMIT` the sort holds at most `2 * (count + offset)` rows (at least 64). Raw results:
 `benchmarks/raw/phase14b-order-by/`.
+
+14C results: the `query` differential profile now also generates `GROUP BY` (one or two columns,
+`HAVING`, `LIMIT`), aggregates without `GROUP BY`, `SELECT DISTINCT`, `COUNT(DISTINCT ...)` and
+`AVG`; seeds 1 to 40 match SQLite exactly (1,653 aggregate statements, 758 of them returning
+rows). `tests/aggregate.rs` covers NULL groups, empty input, overflow, both strategies against a
+reference model, and budgets: a hash aggregation of about 10,000 groups fails in a 256 KiB budget
+while the same grouping read in index order succeeds. Raw results:
+`benchmarks/raw/phase14c-aggregation/`.
 
 ## 1. Starting point
 

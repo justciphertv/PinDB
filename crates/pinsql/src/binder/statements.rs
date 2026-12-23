@@ -10,12 +10,14 @@ use pincore::relational::{
 
 use super::Binder;
 use super::DEFAULT_SCHEMA;
+use super::aggregate::{equivalent, group_space};
 use super::check_name;
 use super::expr::{Pre, Scope, type_name};
 use super::types::{
-    BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex,
-    BoundDropTable, BoundExpr, BoundExprKind, BoundInsert, BoundOrder, BoundProjection,
-    BoundSelect, BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId, SqlType,
+    BoundAggregation, BoundAssignment, BoundCreateIndex, BoundCreateTable, BoundDelete,
+    BoundDropIndex, BoundDropTable, BoundExpr, BoundExprKind, BoundInsert, BoundOrder,
+    BoundProjection, BoundSelect, BoundStatementKind, BoundTableRef, BoundUpdate, ObjectId,
+    SqlType,
 };
 use crate::ast::{
     BinaryOp, ConstraintKind, CreateIndex, CreateTable, Delete, DropIndex, DropTable, Expr,
@@ -668,15 +670,97 @@ impl Binder<'_> {
             table: Some(&table),
         };
         // WHERE is bound first so that a parameter it types can be used in the select list.
+        // Aggregates are not allowed in WHERE or GROUP BY.
         let filter = self.filter(select.filter.as_ref(), scope)?;
+        let mut group_by = Vec::with_capacity(select.group_by.len());
+        for expr in &select.group_by {
+            let target = group_reference(expr, &select.items)?.unwrap_or(expr);
+            let pre = self.expr(target, scope)?;
+            group_by.push(self.default_pre(pre)?);
+        }
+        // The select list, HAVING and ORDER BY may call aggregates.
+        self.aggregates = Some(Vec::new());
+        let tail = self.select_tail(select, &table, scope);
+        let aggregates = self.aggregates.take().unwrap_or_default();
+        let (mut projection, having, mut order_by) = tail?;
+        let grouped = !group_by.is_empty() || !aggregates.is_empty() || having.is_some();
+        let having = if grouped {
+            for column in &mut projection {
+                let expr = std::mem::replace(&mut column.expr, placeholder());
+                column.expr = group_space(expr, &group_by)?;
+            }
+            for key in &mut order_by {
+                let expr = std::mem::replace(&mut key.expr, placeholder());
+                key.expr = group_space(expr, &group_by)?;
+            }
+            having
+                .map(|expr| group_space(expr, &group_by))
+                .transpose()?
+        } else {
+            None
+        };
+        if select.distinct {
+            // DISTINCT sorts its output, so each key must be an output column.
+            for key in &mut order_by {
+                let position = projection
+                    .iter()
+                    .position(|column| equivalent(&column.expr, &key.expr))
+                    .ok_or_else(|| {
+                        Error::at(
+                            ErrorKind::Semantic,
+                            key.expr.span,
+                            "with SELECT DISTINCT, ORDER BY expressions must appear in the select list",
+                        )
+                    })?;
+                key.expr.kind = BoundExprKind::Column(position);
+            }
+        }
+        let limit = select
+            .limit
+            .as_ref()
+            .map(|expr| self.row_count(expr))
+            .transpose()?;
+        let offset = select
+            .offset
+            .as_ref()
+            .map(|expr| self.row_count(expr))
+            .transpose()?;
+        Ok(BoundSelect {
+            table,
+            projection,
+            filter,
+            aggregation: grouped.then_some(BoundAggregation {
+                group_by,
+                aggregates,
+            }),
+            having,
+            distinct: select.distinct,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+
+    /// The select list, `HAVING` and `ORDER BY`, bound against the input row. Aggregate calls are
+    /// still placeholders; [`select`](Self::select) rewrites them.
+    fn select_tail(
+        &mut self,
+        select: &Select,
+        table: &BoundTableRef,
+        scope: Scope<'_>,
+    ) -> Result<(Vec<BoundProjection>, Option<BoundExpr>, Vec<BoundOrder>)> {
         let mut projection = Vec::with_capacity(select.items.len());
-        // The explicit alias of each output column, for ORDER BY.
-        let mut aliases: Vec<Option<String>> = Vec::with_capacity(select.items.len());
+        // The explicit alias of each output column, for ORDER BY. Collected only when there is
+        // an ORDER BY, so a plain SELECT allocates nothing for it.
+        let ordered = !select.order_by.is_empty();
+        let mut aliases: Vec<Option<String>> = Vec::new();
         for item in &select.items {
             match item {
                 SelectItem::Wildcard { span } => {
                     for (position, column) in table.columns.iter().enumerate() {
-                        aliases.push(None);
+                        if ordered {
+                            aliases.push(None);
+                        }
                         projection.push(BoundProjection {
                             name: column.name.clone(),
                             expr: BoundExpr {
@@ -698,11 +782,20 @@ impl Binder<'_> {
                         }
                         (None, _) => String::new(),
                     };
-                    aliases.push(alias.as_ref().map(|alias| alias.name.clone()));
+                    if ordered {
+                        aliases.push(alias.as_ref().map(|alias| alias.name.clone()));
+                    }
                     projection.push(BoundProjection { name, expr: bound });
                 }
             }
         }
+        let having = match &select.having {
+            None => None,
+            Some(expr) => {
+                let pre = self.expr(expr, scope)?;
+                Some(self.coerce(pre, DataType::Boolean)?)
+            }
+        };
         let mut order_by = Vec::with_capacity(select.order_by.len());
         for item in &select.order_by {
             let expr = match output_reference(&item.expr, &aliases, projection.len())? {
@@ -722,24 +815,7 @@ impl Binder<'_> {
                 nulls_first: item.nulls_first.unwrap_or(!item.descending),
             });
         }
-        let limit = select
-            .limit
-            .as_ref()
-            .map(|expr| self.row_count(expr))
-            .transpose()?;
-        let offset = select
-            .offset
-            .as_ref()
-            .map(|expr| self.row_count(expr))
-            .transpose()?;
-        Ok(BoundSelect {
-            table,
-            projection,
-            filter,
-            order_by,
-            limit,
-            offset,
-        })
+        Ok((projection, having, order_by))
     }
 
     /// `LIMIT` and `OFFSET` take a non-negative integer literal or a parameter, typed UInt64.
@@ -824,6 +900,55 @@ impl Binder<'_> {
 }
 
 /// The value of a column that an `INSERT` does not list: its default, else NULL if nullable.
+/// A stand-in while an expression is moved out to be rewritten.
+fn placeholder() -> BoundExpr {
+    BoundExpr {
+        kind: BoundExprKind::Literal(Value::Null),
+        ty: SqlType::Null,
+        nullable: true,
+        span: Span::default(),
+    }
+}
+
+/// The select item a `GROUP BY` expression names, if it names one: a 1-based item number, or an
+/// unqualified name equal to an item's alias. The item is then grouped by as if written there.
+/// A select list with `*` has no item numbers.
+fn group_reference<'s>(expr: &Expr, items: &'s [SelectItem]) -> Result<Option<&'s Expr>> {
+    let item_expr = |item: &'s SelectItem| match item {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    };
+    match &expr.kind {
+        ExprKind::Literal(Literal::Integer(number)) => {
+            let found = usize::try_from(*number)
+                .ok()
+                .filter(|&number| number >= 1)
+                .and_then(|number| items.get(number - 1))
+                .filter(|_| items.iter().all(|item| item_expr(item).is_some()))
+                .and_then(item_expr);
+            match found {
+                Some(target) => Ok(Some(target)),
+                None => Err(Error::at(
+                    ErrorKind::Semantic,
+                    expr.span,
+                    format!("GROUP BY column {number} is not an item of the select list"),
+                )),
+            }
+        }
+        ExprKind::Column {
+            table: None,
+            column,
+        } => Ok(items.iter().find_map(|item| match item {
+            SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } if alias.name == column.name => Some(expr),
+            _ => None,
+        })),
+        _ => Ok(None),
+    }
+}
+
 /// The output column an `ORDER BY` expression names, if it names one: a 1-based column number,
 /// or an unqualified name equal to an explicit alias. Any other expression is evaluated against
 /// the input row. A name that is both an alias and a table column means the alias, as in SQLite.
@@ -967,6 +1092,13 @@ fn lower_check(expr: &BoundExpr) -> Result<CheckExpr> {
             }
         },
         BoundExprKind::IsNull { operand, negated } => CheckExpr::IsNull(*negated, lower(operand)?),
+        BoundExprKind::Aggregate(_) => {
+            return Err(Error::at(
+                ErrorKind::Semantic,
+                expr.span,
+                "aggregate functions are not allowed in CHECK",
+            ));
+        }
         BoundExprKind::Binary { op, left, right } => {
             let op = match op {
                 BinaryOp::Or => CheckOp::Or,

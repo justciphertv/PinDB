@@ -341,8 +341,8 @@ fn guards_for_kind(
     })
 }
 
-/// The output columns of the plan's projection. A `LIMIT` above the projection does not change
-/// them.
+/// The output columns of the plan's projection. A `LIMIT`, sort or DISTINCT above the projection
+/// does not change them.
 fn result_columns(root: &PlanNode) -> Vec<ResultColumn> {
     match root {
         PlanNode::Project { columns, .. } => columns
@@ -353,7 +353,9 @@ fn result_columns(root: &PlanNode) -> Vec<ResultColumn> {
                 nullable: column.expr.nullable,
             })
             .collect(),
-        PlanNode::Limit { input, .. } => result_columns(input),
+        PlanNode::Limit { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Distinct { input } => result_columns(input),
         PlanNode::Explain(_) => vec![ResultColumn {
             name: "plan".to_owned(),
             ty: SqlType::Known(pincore::relational::DataType::Text),
