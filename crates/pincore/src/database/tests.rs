@@ -2930,3 +2930,118 @@ mod torn_tail_open {
         assert_eq!(std::fs::read(&wal.path).unwrap(), &complete[..cut]);
     }
 }
+
+mod reader_cache_reads {
+    use super::*;
+
+    const KEYS: u32 = 400;
+
+    fn key(index: u32) -> Vec<u8> {
+        format!("row-{index:05}").into_bytes()
+    }
+
+    /// Every key holds the same round number, so a snapshot that mixes rounds is torn.
+    fn write_round(db: &Database, round: u32) {
+        let mut edit = db.begin_write().unwrap();
+        for index in 0..KEYS {
+            let mut value = round.to_le_bytes().to_vec();
+            value.resize(96, index as u8);
+            edit.put(&key(index), &value).unwrap();
+        }
+        edit.commit().unwrap();
+    }
+
+    fn round_of(read: &ReadTransaction, index: u32) -> u32 {
+        let value = read.get(&key(index)).unwrap().unwrap();
+        u32::from_le_bytes(value[..4].try_into().unwrap())
+    }
+
+    fn database(pages: usize) -> (TempFile, TempFile, Database) {
+        let (main, wal, start) = files();
+        let config = TransactionConfig {
+            reader_cache_pages: pages,
+            ..TransactionConfig::default()
+        };
+        let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+        (main, wal, db)
+    }
+
+    #[test]
+    fn an_older_snapshot_never_sees_a_newer_commit_through_the_copies() {
+        let (_main, _wal, db) = database(256);
+        write_round(&db, 1);
+        let old = db.begin_read().unwrap();
+        // Fill this thread's copies from the current state.
+        for index in 0..KEYS {
+            assert_eq!(round_of(&old, index), 1);
+        }
+        write_round(&db, 2);
+        // Same thread, same old snapshot: it must keep seeing round 1.
+        for index in 0..KEYS {
+            assert_eq!(round_of(&old, index), 1, "key {index}");
+        }
+        let new = db.begin_read().unwrap();
+        for index in 0..KEYS {
+            assert_eq!(round_of(&new, index), 2, "key {index}");
+        }
+        // And again from copies taken for the new state.
+        for index in 0..KEYS {
+            assert_eq!(round_of(&db.begin_read().unwrap(), index), 2);
+        }
+        drop((old, new));
+        db.shutdown().unwrap();
+    }
+
+    #[test]
+    fn concurrent_readers_never_see_a_torn_snapshot() {
+        for pages in [0, 4, 256] {
+            let (_main, _wal, db) = database(pages);
+            write_round(&db, 0);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for reader in 0..3_u32 {
+                    let (db, done) = (&db, &done);
+                    scope.spawn(move || {
+                        let mut last = 0;
+                        while !done.load(Ordering::Acquire) {
+                            let read = db.begin_read().unwrap();
+                            let first = round_of(&read, reader * 7 % KEYS);
+                            assert!(first >= last, "rounds went backwards");
+                            for index in (0..KEYS).step_by(13) {
+                                assert_eq!(
+                                    round_of(&read, index),
+                                    first,
+                                    "torn snapshot, cache {pages}"
+                                );
+                            }
+                            last = first;
+                        }
+                    });
+                }
+                for round in 1..=40 {
+                    write_round(&db, round);
+                }
+                done.store(true, Ordering::Release);
+            });
+            let read = db.begin_read().unwrap();
+            assert!((0..KEYS).all(|index| round_of(&read, index) == 40));
+            drop(read);
+            db.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn copies_are_per_database() {
+        let (_a_main, _a_wal, a) = database(256);
+        let (_b_main, _b_wal, b) = database(256);
+        write_round(&a, 5);
+        write_round(&b, 9);
+        for _ in 0..3 {
+            assert_eq!(round_of(&a.begin_read().unwrap(), 3), 5);
+            assert_eq!(round_of(&b.begin_read().unwrap(), 3), 9);
+        }
+        a.shutdown().unwrap();
+        assert_eq!(round_of(&b.begin_read().unwrap(), 3), 9);
+        b.shutdown().unwrap();
+    }
+}

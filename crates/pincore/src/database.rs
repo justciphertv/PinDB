@@ -40,7 +40,14 @@ use crate::{
 };
 
 mod pins;
+mod reader_cache;
 use pins::{Pin, Pins};
+use reader_cache::{ReaderCache, Version};
+
+thread_local! {
+    static READER_CACHE: std::cell::RefCell<ReaderCache<ReadState>> =
+        std::cell::RefCell::new(ReaderCache::default());
+}
 
 const PAGE_CHARGE: usize = PAGE_SIZE + 192;
 const KEY_CHARGE: usize = 192;
@@ -72,6 +79,12 @@ pub struct TransactionConfig {
     /// shutdown wrote a clean-close record that still matches the files; run them on demand
     /// with [`Database::verify`]. The record is advisory: builds that predate it ignore it.
     pub verify_on_open: VerifyOnOpen,
+    /// Pages each reading thread keeps a private decoded copy of, per database, in front of the
+    /// shared buffer pool (rounded down to a power of two; 0 turns it off). A hit there touches
+    /// no memory other reader threads write, which is what lets reads scale with threads.
+    /// Copies are dropped at the next commit. Costs up to about this many 8 KiB pages for each
+    /// thread that reads, for up to four databases per thread.
+    pub reader_cache_pages: usize,
 }
 
 /// Automatic checkpoint and WAL rotation thresholds.
@@ -158,6 +171,7 @@ impl Default for TransactionConfig {
             wal_format: WalFormat::V1,
             reuse_wal_space: false,
             verify_on_open: VerifyOnOpen::AfterUncleanShutdown,
+            reader_cache_pages: 256,
         }
     }
 }
@@ -443,6 +457,8 @@ impl Database {
         let read = Arc::new(ReadState {
             btree,
             file,
+            epoch: Epoch(AtomicU64::new(0)),
+            reader_cache_pages: config.reader_cache_pages,
             historical_reads: AtomicU64::new(0),
             unlocked_loads: AtomicU64::new(0),
             load_retries: AtomicU64::new(0),
@@ -663,6 +679,10 @@ fn validate_config(config: TransactionConfig) -> Result<(), DatabaseError> {
 struct ReadState {
     btree: BTree,
     file: SnapshotFile,
+    /// `History::publications`, readable without the history lock. Stored under the history
+    /// write lock in the same step that increments it, before any page is written.
+    epoch: Epoch,
+    reader_cache_pages: usize,
     historical_reads: AtomicU64,
     unlocked_loads: AtomicU64,
     load_retries: AtomicU64,
@@ -693,6 +713,10 @@ struct ReadState {
     pins: Pins,
     current: RwLock<History>,
 }
+
+/// On a cache line of its own: every reader loads it, and only a publication writes it.
+#[repr(align(128))]
+struct Epoch(AtomicU64);
 
 impl ReadState {
     fn read(&self) -> Result<RwLockReadGuard<'_, History>, FilePageError> {
@@ -943,6 +967,9 @@ impl SnapshotPager {
     /// may have seen a newer or partly written image: the load discards it and checks again.
     /// After [`UNLOCKED_ATTEMPTS`] it reads under the lock, as before, so it always finishes.
     fn load(&self, page: PageRef, admit: bool) -> Result<Arc<Node>, FilePageError> {
+        if let Some(node) = self.private_copy(page) {
+            return Ok(node);
+        }
         if let Visible::Node(node) = self.visible(page, false)? {
             return Ok(node);
         }
@@ -974,7 +1001,9 @@ impl SnapshotPager {
             }
             if state.publications == publications {
                 self.read.unlocked_loads.fetch_add(1, Ordering::Relaxed);
-                return Ok(state.cache.admit_loaded(page, loaded?, admit));
+                let node = state.cache.admit_loaded(page, loaded?, admit);
+                self.keep(&state, page, &node);
+                return Ok(node);
             }
             self.read.load_retries.fetch_add(1, Ordering::Relaxed);
             if let Some(prior) = state.prior(page, self.pin.sequence) {
@@ -999,7 +1028,49 @@ impl SnapshotPager {
         }
         self.read.locked_loads.fetch_add(1, Ordering::Relaxed);
         let node = read_node(&ImageReader(&self.read.file), page)?;
-        Ok(state.cache.admit_loaded(page, node, admit))
+        let node = state.cache.admit_loaded(page, node, admit);
+        self.keep(&state, page, &node);
+        Ok(node)
+    }
+
+    /// This thread's private copy of `page`, if it took one from the committed state this
+    /// snapshot sees and no commit has been published since. Takes no lock.
+    fn private_copy(&self, page: PageRef) -> Option<Arc<Node>> {
+        if self.read.reader_cache_pages == 0 || self.read.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let version = Version {
+            epoch: self.read.epoch.0.load(Ordering::Acquire),
+            sequence: self.pin.sequence,
+        };
+        READER_CACHE
+            .try_with(|cache| cache.try_borrow().ok()?.get(&self.read, version, page))
+            .ok()
+            .flatten()
+    }
+
+    /// Takes a private copy of the committed `node` for this thread, when this snapshot sees
+    /// the latest commit (so no older version can apply to it). The caller holds the history
+    /// read lock that `state` came from.
+    fn keep(&self, state: &History, page: PageRef, node: &Node) {
+        if self.read.reader_cache_pages == 0 || self.pin.sequence != state.sequence {
+            return;
+        }
+        let version = Version {
+            epoch: state.publications,
+            sequence: state.sequence,
+        };
+        let _ = READER_CACHE.try_with(|cache| {
+            if let Ok(mut cache) = cache.try_borrow_mut() {
+                cache.insert(
+                    &self.read,
+                    version,
+                    self.read.reader_cache_pages,
+                    page,
+                    node,
+                );
+            }
+        });
     }
 
     /// The node this snapshot sees if it is retained or cached, or else the publication
@@ -1019,7 +1090,10 @@ impl SnapshotPager {
             state.cache.lookup(page)
         };
         Ok(match cached {
-            Some(node) => Visible::Node(node),
+            Some(node) => {
+                self.keep(&state, page, &node);
+                Visible::Node(node)
+            }
             None => Visible::Load(state.publications),
         })
     }
@@ -2477,6 +2551,7 @@ fn persist_commit(
         // Before any image is written: an unlocked snapshot load overlapping this section
         // sees a different count afterwards, even if the write fails part way.
         state.publications = state.publications.wrapping_add(1);
+        read.epoch.0.store(state.publications, Ordering::Release);
         {
             let _scope = profile::scope(Phase::PubInvalidate);
             state.cache.invalidate(stage.frames().map(|frame| frame.id));
