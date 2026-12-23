@@ -7,6 +7,7 @@ use pincore::relational::{Value, ValueRef};
 
 use crate::binder::{BoundExprKind, Catalog};
 use crate::exec::context::{CancelCheck, CancelToken, ExecContext};
+use crate::exec::filter::Filter;
 use crate::exec::{eval, ops, run, store::Store, store::Tuple};
 use crate::plan::PlanNode;
 use crate::{Error, ErrorKind, Limits, PreparedStatement, Result, ResultColumn};
@@ -131,14 +132,12 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
     }
     let positions = bare.then_some(positions);
     let mut delivered = 0;
+    let filter = Filter::new(predicates, params, max_row_bytes);
     run::visit_scan(store, table, access, params, &[], &mut |row| {
         cancel.tick()?;
         let value_at = |position| row.value(position);
-        for predicate in predicates {
-            let value = eval::eval_from(predicate, &value_at, params, max_row_bytes)?;
-            if eval::truth(&value, predicate.span)? != Some(true) {
-                return Ok(ControlFlow::Continue(()));
-            }
+        if !filter.passes(&value_at)? {
+            return Ok(ControlFlow::Continue(()));
         }
         if skip != 0 {
             skip -= 1;

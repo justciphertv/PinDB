@@ -26,6 +26,7 @@ use pincore::relational::{Value, ValueRef};
 use crate::binder::{BoundOrder, BoundTableRef};
 use crate::exec::context::ExecContext;
 use crate::exec::eval::{self, eval};
+use crate::exec::filter::Filter;
 use crate::exec::run;
 use crate::exec::store::{ScanRow, Store};
 use crate::exec::{aggregate, join, order};
@@ -280,14 +281,12 @@ fn scan<S: Store + ?Sized>(
     let width = table.columns.len();
     let mut buffer: Vec<Value> = Vec::with_capacity(width);
     let mut stopped = false;
+    let filter = Filter::new(predicates, ctx.params, usize::MAX);
     run::visit_scan(store, table, access, ctx.params, &[], &mut |row| {
         ctx.cancel.tick()?;
         let value_at = |position| row.value(position);
-        for predicate in predicates {
-            let value = eval::eval_from(predicate, &value_at, ctx.params, usize::MAX)?;
-            if eval::truth(&value, predicate.span)? != Some(true) {
-                return Ok(ControlFlow::Continue(()));
-            }
+        if !filter.passes(&value_at)? {
+            return Ok(ControlFlow::Continue(()));
         }
         buffer.clear();
         fill_row(&row, width, &mut buffer)?;

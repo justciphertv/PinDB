@@ -20,6 +20,7 @@ mod chunk_cache;
 mod context;
 mod dml;
 mod eval;
+mod filter;
 mod join;
 mod ops;
 #[cfg(test)]

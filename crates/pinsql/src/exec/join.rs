@@ -25,6 +25,7 @@ use crate::binder::{BoundExpr, BoundTableRef};
 use crate::exec::aggregate::encode;
 use crate::exec::context::{ExecContext, memory_limit};
 use crate::exec::eval::{self, eval};
+use crate::exec::filter::Filter;
 use crate::exec::ops::{self, Sink, produce};
 use crate::exec::run;
 use crate::exec::store::Store;
@@ -236,6 +237,7 @@ impl Probe<'_> {
         let mut matched = false;
         let mut stopped = false;
         let width = self.table.columns.len();
+        let filter = Filter::new(self.filter, ctx.params, usize::MAX);
         run::visit_scan(
             store,
             self.table,
@@ -245,11 +247,8 @@ impl Probe<'_> {
             &mut |row| {
                 ctx.cancel.tick()?;
                 let value_at = |position| row.value(position);
-                for predicate in self.filter {
-                    let value = eval::eval_from(predicate, &value_at, ctx.params, usize::MAX)?;
-                    if eval::truth(&value, predicate.span)? != Some(true) {
-                        return Ok(ControlFlow::Continue(()));
-                    }
+                if !filter.passes(&value_at)? {
+                    return Ok(ControlFlow::Continue(()));
                 }
                 combined.clear();
                 combined.extend_from_slice(left);
