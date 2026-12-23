@@ -145,3 +145,10 @@ bitwise reference test now covers lengths across the round boundaries). On the c
 from 941 to 359 ns, durable indexed updates from 502 to 476 µs and indexed inserts from 9.83 to 9.01 µs per row.
 AArch64 was compiled and linted but not run. [Raw results](../benchmarks/raw/crc-interleave/README.md).
 
+## WAL space reuse on by default (Dec 2026)
+
+The owner approved making `reuse_wal_space` the default ([ADR 0021](adr/0021-wal-space-reuse-default.md)). At the
+default 64 MiB checkpoint threshold a durable indexed update went from 427 to 346 µs at the median once both logs
+had been filled; SQLite took 122 µs. Commit 40de5ed first made a clean shutdown cut the old log bytes, so reuse
+databases keep the clean-close fast open. [Raw results](../benchmarks/raw/wal-reuse-default/README.md).
+

@@ -136,7 +136,7 @@ fn parse_args() -> BenchResult<Config> {
         cache_mib: DEFAULT_CACHE_MIB,
         cache_policy: BufferPoolPolicy::default(),
         wal: 1,
-        wal_reuse: false,
+        wal_reuse: true,
         checkpoint_mib: 64,
         key_format: 1,
         row_format: 1,

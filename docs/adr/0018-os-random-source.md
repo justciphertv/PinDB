@@ -1,6 +1,6 @@
 # ADR 0018. Operating-system random source
 
-Status: accepted for the opt-in WAL space reuse prototype.
+Status: accepted for WAL space reuse, which is on by default since ADR 0021.
 
 ## Decision
 

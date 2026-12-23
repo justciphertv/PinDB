@@ -70,10 +70,11 @@ pub struct TransactionConfig {
     /// The WAL record format later commits are written in. [`WalFormat::V1`] by default;
     /// [`WalFormat::V2`] is opt-in and unreadable by builds that predate it.
     pub wal_format: WalFormat,
-    /// Experimental: write each new WAL generation over the retired log instead of truncating
-    /// it, which makes the commit flush cheaper where growing a file is expensive. Keeps up to
+    /// Write each new WAL generation over the retired log instead of truncating it, which makes
+    /// the commit flush cheaper where growing a file is expensive. On by default. Keeps up to
     /// two full logs on disk, and deleted data stays in the retired one until overwritten.
-    /// Files rotated this way are refused by builds that predate the option. Off by default.
+    /// Files rotated this way are refused by builds that predate the option; set `false` for
+    /// files an older build must open, or to keep one log (see `WAL_SPACE_REUSE.md`).
     pub reuse_wal_space: bool,
     /// When opening runs the whole-file checks. By default they are skipped when the last
     /// shutdown wrote a clean-close record that still matches the files; run them on demand
@@ -169,7 +170,7 @@ impl Default for TransactionConfig {
             max_write_keys: 4096,
             checkpoint: CheckpointPolicy::default(),
             wal_format: WalFormat::V1,
-            reuse_wal_space: false,
+            reuse_wal_space: true,
             verify_on_open: VerifyOnOpen::AfterUncleanShutdown,
             reader_cache_pages: 256,
         }
