@@ -831,6 +831,7 @@ impl<P: TreePager> Cursor<'_, P> {
     }
 
     /// Returns the next key and value without allocating or copying the row.
+    #[inline]
     pub fn next_entry(&mut self) -> PagerResult<P, Option<EntryRef<'_>>> {
         if self.finished || !self.advance_to_record()? {
             return Ok(None);

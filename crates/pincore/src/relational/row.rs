@@ -536,6 +536,7 @@ impl<'a> RowRef<'a> {
         }
     }
 
+    #[inline]
     pub fn get(&self, index: usize) -> Result<ValueRef<'a>> {
         let row = match &self.repr {
             Repr::Legacy(row) => row,

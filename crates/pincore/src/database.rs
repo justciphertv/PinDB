@@ -941,6 +941,7 @@ impl ReadTransaction {
 pub struct ReadCursor<'a>(Cursor<'a, SnapshotPager>);
 
 impl ReadCursor<'_> {
+    #[inline]
     pub fn next_entry(&mut self) -> Result<Option<EntryRef<'_>>, DatabaseError> {
         Ok(self.0.next_entry()?)
     }

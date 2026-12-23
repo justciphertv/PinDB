@@ -761,6 +761,7 @@ pub struct RowCursor<'a> {
 }
 
 impl RowCursor<'_> {
+    #[inline]
     pub fn next_row(&mut self) -> Result<Option<RowRef<'_>>> {
         let Some((key, value)) = self.cursor.next_entry()? else {
             return Ok(None);

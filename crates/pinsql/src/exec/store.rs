@@ -100,6 +100,7 @@ pub(super) enum ScanRow<'row> {
 }
 
 impl ScanRow<'_> {
+    #[inline]
     pub(super) fn value(&self, position: usize) -> Result<Option<ValueRef<'_>>> {
         match self {
             Self::Borrowed(row) => Ok(Some(row.get(position)?)),

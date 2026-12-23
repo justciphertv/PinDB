@@ -198,6 +198,7 @@ impl<'a> ValueRef<'a> {
     }
 }
 
+#[inline]
 pub(crate) fn decode_value(kind: DataType, bytes: &[u8]) -> Result<ValueRef<'_>> {
     fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
         bytes
