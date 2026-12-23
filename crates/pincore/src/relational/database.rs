@@ -371,6 +371,71 @@ fn write_bootstrap(storage: &Database, identity: [u8; 16], format: StorageFormat
 }
 
 /// A read-only MVCC snapshot. Opened tables share validated descriptors with the database.
+/// Tables this thread opened recently, with the commit sequence each was validated at, so a
+/// statement can skip reading the catalog when no commit has changed it since (see
+/// `ReadTransaction::catalog_changed`). Entries are per database instance.
+struct RecentTable {
+    instance: u64,
+    schema: Box<str>,
+    name: Box<str>,
+    validated: u64,
+    table: Arc<Table>,
+}
+
+const RECENT_TABLES: usize = 16;
+
+thread_local! {
+    static RECENT: std::cell::RefCell<Vec<RecentTable>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The descriptor this thread validated for `schema.name`, if no catalog change has been
+/// committed between that validation and this snapshot.
+fn recent_table(
+    instance: u64,
+    schema: &str,
+    name: &str,
+    sequence: u64,
+    changed: u64,
+) -> Option<Arc<Table>> {
+    RECENT
+        .try_with(|recent| {
+            let recent = recent.try_borrow().ok()?;
+            let entry = recent.iter().find(|entry| {
+                entry.instance == instance && *entry.name == *name && *entry.schema == *schema
+            })?;
+            (changed <= entry.validated && changed <= sequence).then(|| Arc::clone(&entry.table))
+        })
+        .ok()
+        .flatten()
+}
+
+fn remember_table(instance: u64, schema: &str, name: &str, sequence: u64, table: &Arc<Table>) {
+    let _ = RECENT.try_with(|recent| {
+        let Ok(mut recent) = recent.try_borrow_mut() else {
+            return;
+        };
+        recent.retain(|entry| {
+            !(entry.instance == instance && *entry.name == *name && *entry.schema == *schema)
+        });
+        if recent.len() == RECENT_TABLES {
+            recent.remove(0);
+        }
+        recent.push(RecentTable {
+            instance,
+            schema: schema.into(),
+            name: name.into(),
+            validated: sequence,
+            table: Arc::clone(table),
+        });
+    });
+}
+
+/// Empties this thread's recent tables, so a test reaches the shared descriptor cache.
+#[cfg(test)]
+pub(crate) fn forget_recent_tables() {
+    let _ = RECENT.try_with(|recent| recent.borrow_mut().clear());
+}
+
 pub struct RelationalRead {
     transaction: ReadTransaction,
     identity: [u8; 16],
@@ -392,7 +457,16 @@ impl RelationalRead {
     }
 
     pub fn open_table(&self, schema: &str, name: &str) -> Result<ReadTable<'_>> {
-        let table = catalog::table_cached(&self.transaction, &self.cache, schema, name)?;
+        let sequence = self.transaction.commit_sequence();
+        let (changed, instance) = self.transaction.catalog_changed();
+        let table = match recent_table(instance, schema, name, sequence, changed) {
+            Some(table) => table,
+            None => {
+                let table = catalog::table_cached(&self.transaction, &self.cache, schema, name)?;
+                remember_table(instance, schema, name, sequence, &table);
+                table
+            }
+        };
         Ok(ReadTable {
             table,
             transaction: &self.transaction,

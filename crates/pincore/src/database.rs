@@ -459,6 +459,11 @@ impl Database {
             file,
             epoch: Epoch {
                 publications: AtomicU64::new(0),
+                catalog: AtomicU64::new(sequence),
+                instance: {
+                    static NEXT: AtomicU64 = AtomicU64::new(1);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                },
             },
             reader_cache_pages: config.reader_cache_pages,
             historical_reads: AtomicU64::new(0),
@@ -716,11 +721,17 @@ struct ReadState {
     current: RwLock<History>,
 }
 
-/// On a cache line of its own: every reader loads it, and only a publication writes it.
+/// On a cache line of its own: every reader loads these, and only a publication writes them.
 #[repr(align(128))]
 struct Epoch {
     /// `History::publications`.
     publications: AtomicU64,
+    /// The commit sequence of the latest commit that wrote a catalog key, or the sequence the
+    /// database opened at. Stored before that commit becomes visible.
+    catalog: AtomicU64,
+    /// Distinguishes this database from every other one opened by the process, for caches
+    /// kept outside it.
+    instance: u64,
 }
 
 impl ReadState {
@@ -851,6 +862,15 @@ pub struct ReadTransaction {
 impl ReadTransaction {
     pub fn commit_sequence(&self) -> u64 {
         self.pager.pin.sequence
+    }
+
+    /// The commit sequence of the latest commit known to have written a catalog key (at least
+    /// the sequence the database opened at), and an identifier unique to this open database.
+    /// Catalog state validated at sequence `v` holds for this snapshot when the returned
+    /// sequence is at most both `v` and [`Self::commit_sequence`].
+    pub(crate) fn catalog_changed(&self) -> (u64, u64) {
+        let epoch = &self.pager.read.epoch;
+        (epoch.catalog.load(Ordering::Acquire), epoch.instance)
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DatabaseError> {
@@ -2563,6 +2583,17 @@ fn persist_commit(
         read.epoch
             .publications
             .store(state.publications, Ordering::Release);
+        // The write set is ordered, so a catalog key is among its first two (after an empty key).
+        if selected.iter().zip(&sequences).any(|(&index, sequence)| {
+            sequence.is_some()
+                && group[index]
+                    .writes
+                    .keys()
+                    .take(2)
+                    .any(|key| is_catalog_key(key))
+        }) {
+            read.epoch.catalog.store(end, Ordering::Release);
+        }
         {
             let _scope = profile::scope(Phase::PubInvalidate);
             state.cache.invalidate(stage.frames().map(|frame| frame.id));

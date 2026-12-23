@@ -26,3 +26,15 @@ default 256 pages); SQLite 17, 34 and 54 MiB.
 copied on its first miss), interior nodes only (`int`), leaves copied on their second miss (`st`) and SQLite, readers
 only, `--read-ops 150000`. Medians: 1 thread 507k, 634k, 572k and 711k; 4 threads 959k, 876k, 993k and 656k;
 8 threads 995k, 904k, 997k and 965k. The second-miss rule was kept.
+
+## Recent tables (follow-up)
+
+`recent-tables-ab.csv` (build, round, threads, reads/s): six alternating rounds of d339982 (`d33`), the leaf rule
+alone (`st`), the leaf rule plus recent tables (`new3`) and SQLite, readers only. Medians: 1 thread 511k, 635k,
+764k and 713k; 4 threads 874k, 975k, 1,630k and 731k; 8 threads 886k, 1,107k, 1,598k and 949k.
+
+`recent-tables-mixed.csv` (build, round, mode, threads, ops/s, peak RSS KiB): three rounds with `--update-ops 50`.
+Medians for `new3` against SQLite: readers 451k and 454k at 1 thread (a noisier run than the one above), 1,494k and
+753k at 4, 1,500k and 1,201k at 8; mixed reads 856k and 296k at 4, 1,227k and 825k at 8. Writes stayed within noise
+of d339982 (1.1k to 3.8k per second). Peak RSS for readers: 23, 36 and 54 MiB at 1, 4 and 8 threads, SQLite 17, 25
+and 36 MiB.

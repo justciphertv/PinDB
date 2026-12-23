@@ -51,9 +51,27 @@ Cloud VM, provisional ([raw results](../../benchmarks/raw/reader-cache/README.md
 
 Not measured yet: 1M rows, and a read set much larger than 256 pages per thread.
 
+## Recent tables
+
+Each statement used to open its table through the catalog: a name lookup under a shared `RwLock`, a point read of
+the table's descriptor record in the tree, and a byte comparison against the shared descriptor cache. That was about
+12% of a single reader's time, and the shared locks were contended too.
+
+`ReadState::epoch` now also holds the commit sequence of the latest commit that wrote a catalog key (stored in the
+same locked step, before that commit is visible) and an identifier unique to the open database. Each thread keeps the
+last 16 tables it opened, with the snapshot sequence each was validated at. A remembered table is reused when the
+latest catalog change is at or before both that sequence and the new snapshot's, which means no catalog commit lies
+between them; otherwise the statement validates through the catalog as before and the entry is replaced.
+
+Six alternating rounds, readers only: 1 thread 635k to 764k reads/s with the leaf rule already in (SQLite 713k), 4
+threads 975k to 1,630k (SQLite 731k), 8 threads 1,107k to 1,598k (SQLite 949k). A noisier second run put 1 thread
+level with SQLite (451k and 454k). Raw results are in the same folder.
+
 ## Tests
 
 `database/reader_cache.rs` (versioning, capacity, dropped databases) and `reader_cache_reads` in
 `database/tests.rs`: an older snapshot on the same thread keeps seeing its version after a commit; three reader
 threads never see a torn snapshot while 40 commits run, with the cache off, tiny and default; copies never leak between
-databases. Both snapshot tests fail if the cache ignores the commit version.
+databases. Both snapshot tests fail if the cache ignores the commit version. `a_recent_table_is_never_used_across_a_catalog_change`
+in `relational/tests.rs` checks an older snapshot after a schema change, reuse across a data-only commit and a
+rename; it fails if either half of the reuse rule is dropped.
