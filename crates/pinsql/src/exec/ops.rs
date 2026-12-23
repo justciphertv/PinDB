@@ -174,11 +174,20 @@ fn sort<S: Store + ?Sized>(
     };
     let mut held: Vec<Sorted> = Vec::new();
     let mut seq = 0u64;
+    // With a limit, the largest keys kept at the last cut: a later row whose keys are not
+    // smaller sorts after every kept row, so it is dropped before it is copied.
+    let mut threshold: Option<Vec<Value>> = None;
+    let mut values = Vec::with_capacity(keys.len());
     let _ = produce(store, input, ctx, &mut |row| {
         ctx.cancel.tick()?;
-        let mut values = Vec::with_capacity(keys.len());
+        values.clear();
         for key in keys {
             values.push(eval(&key.expr, row, ctx.params)?);
+        }
+        if let Some(threshold) = &threshold
+            && order::compare_keys(&values, threshold, keys) != std::cmp::Ordering::Less
+        {
+            return Ok(ControlFlow::Continue(()));
         }
         let cost = run::row_cost(row.len(), row.iter().map(Value::as_ref))?
             .checked_add(run::row_cost(
@@ -190,7 +199,7 @@ fn sort<S: Store + ?Sized>(
         held.try_reserve(1)
             .map_err(|_| super::context::memory_limit())?;
         held.push(Sorted {
-            keys: values,
+            keys: std::mem::replace(&mut values, Vec::with_capacity(keys.len())),
             row: row.to_vec(),
             seq,
             cost,
@@ -200,6 +209,10 @@ fn sort<S: Store + ?Sized>(
             && held.len() >= keep.saturating_mul(2).max(64)
         {
             cut(&mut held, keep, &order, ctx);
+            threshold = held
+                .iter()
+                .max_by(|a, b| order(a, b))
+                .map(|last| last.keys.clone());
         }
         Ok(ControlFlow::Continue(()))
     })?;

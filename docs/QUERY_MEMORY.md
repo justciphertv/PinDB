@@ -227,7 +227,8 @@ through one per-statement meter that the collected result shares
 ([SQL_EXECUTION.md](SQL_EXECUTION.md#operators-memory-and-cancellation)). A full `ORDER BY` sort
 holds every input row and its key values, and fails with `LimitExceeded` when they do not fit; it
 never returns a partial result. Under `LIMIT`, the sort keeps at most `2 * (count + offset)`
-rows (at least 64) and releases the rest, so its memory does not grow with the input.
+rows (at least 64) and releases the rest, so its memory does not grow with the input. Once it
+has cut the buffer, a row whose keys sort after every kept row is dropped before it is copied.
 `HashAggregate` charges each group when it first appears (its key encoding, its values and its
 aggregate states, plus 64 bytes of table overhead), and each value a `DISTINCT` aggregate
 remembers. `OrderedAggregate` holds one group and releases it once emitted. `SELECT DISTINCT`
