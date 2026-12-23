@@ -39,6 +39,13 @@ table or a list (hash and nested-loop joins), and pushes each joined row to its 
 snapshot both sides read the same snapshot through two shared handles, so the left side streams.
 The strategies and their choice are in [INDEX_QUERY_PLANNING.md](INDEX_QUERY_PLANNING.md#joins).
 
+A scan's residual `WHERE` conjuncts are prepared once per execution (`exec/filter.rs`). A column
+compared with a non-NULL literal or parameter, and a column tested with `IS [NOT] NULL`, are
+checked against the borrowed scanned value; every other conjunct, and any row such a test cannot
+decide, goes through the general evaluator, so rows and errors do not depend on which path ran.
+The general evaluator compares two plain operands (columns, literals, parameters) without
+copying them.
+
 Every operator of one statement shares one memory meter, which starts at
 `Limits::max_result_bytes`. An operator that holds rows (collected results, UPDATE and DELETE
 targets, sort buffers, aggregation and DISTINCT tables, and the held side of a join) charges

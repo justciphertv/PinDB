@@ -368,6 +368,10 @@ whole-table `GROUP BY` (0.84x) and slower at the joins (2.5x to 2.7x), top-k (3.
 full scan (3.5x). Details and raw rows:
 [benchmarks/raw/phase14d-joins](../benchmarks/raw/phase14d-joins/README.md).
 
+After the scan work that followed (ee6e369), the plain full scan runs in 0.615 of its earlier
+time, 1.95 times SQLite's, and top-k in 0.94; the joins are unchanged
+([benchmarks/raw/scan-speed](../benchmarks/raw/scan-speed/README.md)).
+
 ## What these numbers do not show
 
 - **Device.** The update rows measure a durable commit on a USB hard drive. They say nothing about
