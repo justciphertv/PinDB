@@ -117,8 +117,10 @@ pub fn create(dir: &Path) -> Fallible<()> {
     Ok(())
 }
 
+/// Opens with the engine's defaults, which include WAL space reuse.
 pub fn open(dir: &Path) -> Result<RelationalDatabase, Error> {
-    open_with(dir, None, WalFormat::V1, false)
+    let defaults = TransactionConfig::default();
+    open_with(dir, None, defaults.wal_format, defaults.reuse_wal_space)
 }
 
 /// Opens with an automatic checkpoint every `checkpoint_mib` MiB of WAL, so a short run

@@ -8,16 +8,17 @@
 //! ```text
 //! pinpower init         --db DIR
 //! pinpower run          --db DIR (--ledger FILE | --ledger-tcp HOST:PORT) [--writers N]
-//!                       [--seconds S] [--allow-same-device] [--checkpoint-mib M] [--wal v1|v2] [--wal-reuse]
+//!                       [--seconds S] [--allow-same-device] [--checkpoint-mib M] [--wal v1|v2] [--no-wal-reuse]
 //! pinpower verify       --db DIR --ledger FILE [--cycles K]
 //! pinpower ledger-server --listen ADDR --ledger FILE
 //! pinpower kill-cycles  --db DIR --ledger FILE [--cycles N] [--writers N]
 //!                       [--min-ms MS] [--max-ms MS] [--seed S] [--checkpoint-mib M]
-//!                       [--wal v1|v2] [--wal-reuse]
+//!                       [--wal v1|v2] [--no-wal-reuse]
 //! ```
 //!
 //! Output is `key=value` lines ending in `verdict=PASS` or `verdict=FAIL`; the process exits
-//! non-zero on FAIL.
+//! non-zero on FAIL. WAL space reuse is on unless `--no-wal-reuse` is given (`--wal-reuse` is still
+//! accepted and changes nothing).
 
 mod ledger;
 mod verify;
@@ -47,7 +48,7 @@ impl Args {
             let name = flag
                 .strip_prefix("--")
                 .ok_or_else(|| format!("unexpected argument {flag}"))?;
-            if matches!(name, "allow-same-device" | "wal-reuse") {
+            if matches!(name, "allow-same-device" | "wal-reuse" | "no-wal-reuse") {
                 map.insert(name.to_owned(), String::new());
             } else {
                 let value = items
@@ -177,7 +178,7 @@ fn run(args: &Args) -> Fallible<bool> {
         &dir,
         checkpoint_mib,
         wal_format(args)?,
-        args.has("wal-reuse"),
+        !args.has("no-wal-reuse"),
     )?;
     #[cfg(feature = "test-hooks")]
     if let Some(marker) = std::env::var_os("PINPOWER_TEST_STALL") {
@@ -256,6 +257,7 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
     } else {
         0
     };
+    let mut repaired_cycles = 0_u32;
     for cycle in 1..=cycles {
         state ^= state << 13;
         state ^= state >> 7;
@@ -274,8 +276,8 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         if let Some(format) = args.value("wal") {
             command.args(["--wal", format]);
         }
-        if args.has("wal-reuse") {
-            command.arg("--wal-reuse");
+        if args.has("no-wal-reuse") {
+            command.arg("--no-wal-reuse");
         }
         let mut child = command
             .arg("--db")
@@ -305,7 +307,14 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
             return Ok(false);
         }
         let marks = ledger::read(&ledger_path)?;
-        let report = verify::verify(&dir, &marks, 1, verify::OpenMode::Strict);
+        let report = verify::verify(&dir, &marks, 1, verify::OpenMode::AfterKill);
+        if report
+            .lines
+            .iter()
+            .any(|line| line == "storage.open=tail-repaired")
+        {
+            repaired_cycles += 1;
+        }
         let acked: u64 = marks.values().map(|m| m.acked).sum();
         let summary = report
             .lines
@@ -333,6 +342,7 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         }
         previous_acked = acked;
     }
+    println!("repaired_cycles={repaired_cycles}");
     println!("verdict=PASS");
     Ok(true)
 }

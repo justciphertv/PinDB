@@ -1,8 +1,8 @@
-# WAL space reuse: specification of an opt-in prototype
+# WAL space reuse: specification
 
-**Status: experimental prototype, off by default** (`TransactionConfig::reuse_wal_space`,
-`WalTree::set_wal_space_reuse`). It changes the on-disk log, so it needs the owner's separate approval before
-it becomes the default. [Engine results](../../benchmarks/raw/wal-space-reuse/engine/README.md): on Linux
+**Status: on by default since 2026-12-23**, approved by the owner ([ADR 0021](../adr/0021-wal-space-reuse-default.md)).
+`TransactionConfig::reuse_wal_space` (default `true`) and `WalTree::set_wal_space_reuse` control it; `WalTree`
+used directly still leaves it off. Set the option to `false` for files that an older build must open. [Engine results](../../benchmarks/raw/wal-space-reuse/engine/README.md): on Linux
 plain inserts took 19% and indexed updates 30% less time; on Windows there was no useful gain.
 [At the default 64 MiB threshold](../../benchmarks/raw/wal-space-reuse/default-threshold/README.md) the Linux
 gain holds (19% and 39% with record revision 1), but only after the first logs have rotated.
@@ -94,10 +94,14 @@ bytes after a clean end of log. It would still refuse a torn record with `Incomp
 `open_repairing_tail` would remove one. An append cut inside its header cannot be told from old bytes, so it
 counts as a clean end; today ordinary `open` refuses that case too.
 
+A clean shutdown makes the same cut before it writes the clean-close record, so the next open finds nothing to
+trim and can take the fast path ([CLEAN_CLOSE_RECORD.md](CLEAN_CLOSE_RECORD.md)).
+
 ## Compatibility
 
 - This build reads both header versions. Version 1 generations keep today's rules exactly.
-- Existing files are not rewritten. With the option on, the next rotation creates a version 2 generation.
+- Existing files are not rewritten. With the option on, which is the default, the next rotation creates a
+  version 2 generation. Until then an existing database stays readable by older builds.
 - Older builds stop at open because the journal record is longer than they know, and change nothing. They
   report corruption rather than an unsupported version. Checked with a build of 252e785.
 - Downgrade: turn the option off, rotate, **commit at least once**, and shut down. The rotation alone is not

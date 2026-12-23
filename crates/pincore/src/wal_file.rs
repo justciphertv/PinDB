@@ -410,6 +410,29 @@ impl WalFile {
         self.state.end
     }
 
+    /// Cuts bytes an older log left behind a salted generation and syncs, so the next open
+    /// finds the file ending exactly at the last record. Only for a clean shutdown: every
+    /// record of this generation was appended under this lock and lies before `end`.
+    pub(crate) fn trim_old_bytes(&mut self) -> Result<(), WalFileError> {
+        if self.state.salt.is_none() || self.file.metadata()?.len() <= self.state.end {
+            return Ok(());
+        }
+        let result = self
+            .file
+            .set_len(self.state.end)
+            .and_then(|()| self.file.sync_all());
+        if let Err(error) = result {
+            self.state.needs_reopen = true;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Whether inspection found bytes after the last complete record that a trim will cut.
+    pub(crate) fn has_incomplete_tail(&self) -> bool {
+        self.state.incomplete_tail
+    }
+
     pub(crate) fn last_checkpoint(&self) -> Option<WalCheckpoint> {
         self.state.checkpoint.map(|(checkpoint, _)| checkpoint)
     }

@@ -95,8 +95,8 @@ device.
 ```
 
 *Repair* (for a preallocated file) zeroes everything after `valid_end`; it is idempotent and every
-prefix of it recovers to the same accepted set. A strict open rejects a torn tail (as `WalTree::open` does
-today); a repairing open trims it.
+prefix of it recovers to the same accepted set. A strict open rejects a torn tail (as `WalTree::open` did
+then, and `WalTree::open_strict` does now); a repairing open trims it.
 
 ### State transitions
 

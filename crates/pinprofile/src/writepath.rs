@@ -453,7 +453,7 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
         rows: number("PINPROFILE_ROWS", 100_000)?,
         keyfmt: number("PINPROFILE_KEYFMT", 2)?,
         wal: number("PINPROFILE_WAL", 1)?,
-        reuse: number("PINPROFILE_WAL_REUSE", 0)?,
+        reuse: number("PINPROFILE_WAL_REUSE", 1)?,
         checkpoint_mib: number("PINPROFILE_CHECKPOINT_MIB", 64)?,
         commits: number("PINPROFILE_COMMITS", 12)?,
         updates: number("PINPROFILE_UPDATES", 300)?,

@@ -135,13 +135,13 @@ The tree uses these primitives for its normal commit and recovery paths. Durable
 
 The opt-in `windows-direct-journal` build uses Windows unbuffered write-through I/O for the same fixed journal slots. Each request transfers one page using an aligned buffer. A failed or short write still poisons the handle. The WAL sync precedes the slot write, and the journal updates its selected state only after that write completes. Journal creation explicitly flushes the initialized file. Reopen still flushes a selected or previously observed boundary, which may have been written by a buffered handle. The feature changes the I/O policy and preserves the byte format. Physical persistence still depends on the volume and device honoring the requested guarantee. See the [Microsoft CreateFileW caching documentation](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#caching-behavior).
 
-## Explicit WAL tail repair
+## WAL tail repair
 
-`WalTree::open_repairing_tail` opts in to truncating a compatible incomplete final record. It uses the same exclusive locks, file bindings, checkpoint checks and tree-extent preflight as ordinary open. The complete generation header and every complete record must validate. Available fixed header fields, full page IDs, and available commit-marker bytes are also checked on the incomplete record. Short payload bytes alone cannot establish the integrity of a missing page image.
+`WalTree::open` truncates a compatible incomplete final record ([ADR 0020](../adr/0020-open-repairs-torn-tail.md)); before that change only `WalTree::open_repairing_tail`, now the same call, did. `WalTree::open_strict` refuses such a record with `IncompleteTail` and changes no file. Repair uses the same exclusive locks, file bindings, checkpoint checks and tree-extent preflight as a strict open. The complete generation header and every complete record must validate. Available fixed header fields, full page IDs, and available commit-marker bytes are also checked on the incomplete record. Short payload bytes alone cannot establish the integrity of a missing page image.
 
 The exact commit recorded by the journal must occur in the complete prefix. Recovery preserves the entire validated prefix, including complete batches newer than the journal and any complete checkpoints. A complete corrupt record, incompatible prefix, missing recorded boundary, or incompatible tree extent causes repair to fail before truncation.
 
-The WAL is truncated at the last validated record boundary and synced before recovery advances the journal or writes tree pages. A truncate or sync error stops recovery. Ordinary `WalTree::open` never trims the WAL. This operation removes an incomplete append while retaining checkpointed history and complete commits. Generation rotation is independent of tail repair.
+The WAL is truncated at the last validated record boundary and synced before recovery advances the journal or writes tree pages. A truncate or sync error stops recovery. `WalTree::open_strict` never trims the WAL. This operation removes an incomplete append while retaining checkpointed history and complete commits. Generation rotation is independent of tail repair.
 
 ## WAL generation rotation
 

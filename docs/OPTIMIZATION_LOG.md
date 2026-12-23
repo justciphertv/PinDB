@@ -136,3 +136,19 @@ without a measured need); holding the snapshot history lock across descent and c
 leaf hints (correctness cost under concurrent writers and page reuse). The 12% single-row TEXT
 difference reported after 12G was not reproducible in fifteen paired rounds on either platform.
 [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Query memory](QUERY_MEMORY.md#result-chunk-cache-phase-12-stabilization)
+
+## Three-stream CRC32C (Dec 2026)
+
+The x86-64 and AArch64 CRC32C now runs three independent 512-byte streams per round and combines them with
+precomputed zero-byte shift tables, which hides the CRC instruction's latency. Results are bit-for-bit the same (the
+bitwise reference test now covers lengths across the round boundaries). On the cloud VM an 8 KiB page checksum went
+from 941 to 359 ns, durable indexed updates from 502 to 476 µs and indexed inserts from 9.83 to 9.01 µs per row.
+AArch64 was compiled and linted but not run. [Raw results](../benchmarks/raw/crc-interleave/README.md).
+
+## WAL space reuse on by default (Dec 2026)
+
+The owner approved making `reuse_wal_space` the default ([ADR 0021](adr/0021-wal-space-reuse-default.md)). At the
+default 64 MiB checkpoint threshold a durable indexed update went from 427 to 346 µs at the median once both logs
+had been filled; SQLite took 122 µs. Commit 40de5ed first made a clean shutdown cut the old log bytes, so reuse
+databases keep the clean-close fast open. [Raw results](../benchmarks/raw/wal-reuse-default/README.md).
+

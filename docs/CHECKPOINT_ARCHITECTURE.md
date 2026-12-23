@@ -12,7 +12,7 @@ and worker lifetime in [DATABASE_LIFECYCLE.md](DATABASE_LIFECYCLE.md).
 - **Rotation** checkpoints, prepares the alternate WAL as the next generation, selects it in the
   recovery journal, switches to it and truncates the old file. This is what actually bounds the
   WAL on disk. Trees bound with the legacy single-WAL binding cannot rotate.
-  With the experimental `reuse_wal_space` option the old file is kept and the next generation is
+  With `reuse_wal_space`, on by default for `Database`, the old file is kept and the next generation is
   written over it; see [WAL_SPACE_REUSE.md](research/WAL_SPACE_REUSE.md).
 - Both run on the commit worker as FIFO barriers between commit groups, so they never overlap a
   commit. Snapshots are unaffected: they read before-images in memory and the tree file, never

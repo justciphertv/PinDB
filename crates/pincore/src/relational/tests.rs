@@ -732,6 +732,7 @@ fn poisoned_database_cache_falls_back_to_decoding() {
     let read = db.begin_read().unwrap();
     let first = read.open_table("public", "items").unwrap();
     db.descriptor_cache().poison_for_test();
+    super::database::forget_recent_tables();
     let again = read.open_table("public", "items").unwrap();
     assert_eq!(again.definition().name(), "items");
     assert_eq!(column_count(&again), 2);
@@ -762,11 +763,105 @@ fn cached_descriptor_with_different_bytes_is_never_returned() {
     };
     db.descriptor_cache()
         .insert_for_test(id, b"not the stored record", Arc::new(impostor));
+    super::database::forget_recent_tables();
 
     let reopened = read.open_table("public", "items").unwrap();
     assert_eq!(reopened.definition().name(), "items");
     assert_eq!(column_count(&reopened), 2);
     assert!(Arc::ptr_eq(reopened.descriptor(), real.descriptor()));
+}
+
+#[test]
+fn a_recent_table_is_never_used_across_a_catalog_change() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let old = db.begin_read().unwrap();
+    assert_eq!(column_count(&old.open_table("public", "items").unwrap()), 2);
+    let mut ddl = db.begin_write().unwrap();
+    ddl.add_column(
+        "public",
+        "items",
+        Column::new("extra", DataType::Int16).with_default(Value::Int16(7)),
+    )
+    .unwrap();
+    ddl.commit().unwrap();
+    let new = db.begin_read().unwrap();
+    assert_eq!(column_count(&new.open_table("public", "items").unwrap()), 3);
+    // The same thread, back on the snapshot from before the change, and forward again.
+    assert_eq!(column_count(&old.open_table("public", "items").unwrap()), 2);
+    assert_eq!(column_count(&new.open_table("public", "items").unwrap()), 3);
+    // A commit that touches no catalog key keeps the remembered descriptor usable.
+    let mut write = db.begin_write().unwrap();
+    write
+        .open_table("public", "items")
+        .unwrap()
+        .insert(&[ValueRef::Int64(99), ValueRef::Text("x"), ValueRef::Int16(7)])
+        .unwrap();
+    write.commit().unwrap();
+    let later = db.begin_read().unwrap();
+    let first = later.open_table("public", "items").unwrap();
+    let again = db.begin_read().unwrap();
+    let second = again.open_table("public", "items").unwrap();
+    assert!(Arc::ptr_eq(first.descriptor(), second.descriptor()));
+    // A renamed table is not found under its old name.
+    let mut rename = db.begin_write().unwrap();
+    rename.rename_table("public", "items", "renamed").unwrap();
+    rename.commit().unwrap();
+    assert!(
+        db.begin_read()
+            .unwrap()
+            .open_table("public", "items")
+            .is_err()
+    );
+}
+
+#[test]
+fn a_write_never_reuses_a_recent_table_across_a_catalog_change() {
+    fn columns(tx: &mut crate::relational::RelationalWrite<'_>) -> usize {
+        let table = tx.open_table("public", "items").unwrap();
+        table.definition().layout().definition().columns().len()
+    }
+    let extra = |name: &str| Column::new(name, DataType::Int16).with_default(Value::Int16(7));
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    create_items(&db);
+    let mut first = db.begin_write().unwrap();
+    assert_eq!(columns(&mut first), 2);
+    first.commit().unwrap();
+    // A write that began before the change keeps its snapshot's descriptor.
+    let mut old = db.begin_write().unwrap();
+    let mut ddl = db.begin_write().unwrap();
+    ddl.add_column("public", "items", extra("a")).unwrap();
+    ddl.commit().unwrap();
+    let mut new = db.begin_write().unwrap();
+    assert_eq!(columns(&mut new), 3);
+    assert_eq!(columns(&mut old), 2);
+    drop(old);
+    new.commit().unwrap();
+    // Two writes with no catalog commit between them share the descriptor.
+    let mut a = db.begin_write().unwrap();
+    let shared = Arc::clone(a.open_table("public", "items").unwrap().descriptor());
+    a.commit().unwrap();
+    let mut b = db.begin_write().unwrap();
+    assert!(Arc::ptr_eq(
+        b.open_table("public", "items").unwrap().descriptor(),
+        &shared
+    ));
+    // Its own catalog write is seen at once.
+    b.add_column("public", "items", extra("b")).unwrap();
+    assert_eq!(columns(&mut b), 4);
+    b.commit().unwrap();
+    let mut c = db.begin_write().unwrap();
+    assert_eq!(columns(&mut c), 4);
+    c.rename_table("public", "items", "renamed").unwrap();
+    c.commit().unwrap();
+    assert!(
+        db.begin_write()
+            .unwrap()
+            .open_table("public", "items")
+            .is_err()
+    );
 }
 
 #[test]

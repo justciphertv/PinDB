@@ -170,6 +170,14 @@ impl RecoveryJournal {
         self.store.sync()
     }
 
+    /// The selected record's generation and the CRC32C of its whole slot image, which a
+    /// clean-close record is bound to.
+    pub(crate) fn selected_fingerprint(&self) -> Result<(u64, u32), FilePageError> {
+        self.store.ensure_open()?;
+        let image = self.store.read_image(slot_for(self.active.generation))?;
+        Ok((self.active.generation.get(), crate::format::crc32c(&image)))
+    }
+
     /// The caller has synced the checkpointed tree and the successor header.
     pub(crate) fn activate(&mut self, active: ActiveGeneration) -> Result<(), FilePageError> {
         self.store.ensure_open()?;

@@ -31,6 +31,16 @@ These rules apply to every result reported from Phase 10 onward.
 
 PinBench writes CSV to stdout, and WAL mode writes cumulative read-cache counts to stderr for warmup and timed reads together. Percentiles use nearest rank. Calculate throughput per trial from operation count divided by elapsed seconds, then aggregate trials by median. Write latency uses a transaction as its unit. A mixed cycle includes a durable update, a point lookup, a scan, and WAL rotation after every 50 commits. Setup and final reopen are outside its timed cycles.
 
+## Release-gate runner
+
+`benchmarks/gate/run.sh <empty output dir> [rounds]` runs every release-gate row against SQLite
+in alternating order: `idxbench`, `sqlbench`, and the concurrency, startup and memory pair
+`concbench` / `benchmarks/sqlite-concbench.c`. It records the machine in `env.txt` and writes
+`scoreboard.md` through `benchmarks/gate/summary.py`. `benchmarks/gate/run.ps1` is its Windows
+twin. Set
+`SQLITE_AMALGAMATION` to the SQLite 3.55.0 amalgamation, or every row is reported provisional.
+Workload mapping and matching rules: [benchmarks/gate/README.md](../benchmarks/gate/README.md).
+
 ## Storage accounting
 
 ```sh

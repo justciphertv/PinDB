@@ -742,6 +742,8 @@ pub(crate) mod tests {
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
+            // A clean shutdown leaves a record beside the tree file.
+            let _ = crate::clean_close::remove(&self.path);
             for path in &self.extra_paths {
                 let _ = fs::remove_file(path);
             }

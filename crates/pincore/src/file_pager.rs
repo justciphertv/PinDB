@@ -70,17 +70,7 @@ impl FilePager {
         max_pages: usize,
     ) -> Result<Self, FilePageError> {
         let mut free_slots = reserve_free_list(max_pages, store.page_count())?;
-        let mut live_pages = 0;
-        for raw_id in 1..=store.page_count() {
-            let id = PageId::new(raw_id).ok_or(Error::Corruption("zero page identifier"))?;
-            let image = store.read_image(id)?;
-            let slot = decode_slot(&image, id)?;
-            if slot.payload.is_some() {
-                live_pages += 1;
-            } else if slot.generation.checked_next().is_some() {
-                free_slots.push(PageRef::from_parts(id, slot.generation));
-            }
-        }
+        let live_pages = Self::scan_allocator(&store, &mut free_slots)?;
         Ok(Self {
             store,
             allocator: SlotAllocator {
@@ -90,6 +80,70 @@ impl FilePager {
             },
             staging_cache: StagingCache::new(STAGING_CACHE_PAGES),
         })
+    }
+
+    /// Rebuilds the pager from a clean-close record's allocator state instead of scanning every
+    /// slot. The caller has checked that the record is bound to this file. `free` must be in
+    /// ascending page order, the order [`Self::from_store`] produces, so both allocators hand out
+    /// the same slots.
+    pub(crate) fn from_clean_close(
+        store: FilePageStore,
+        max_pages: usize,
+        free: &[PageRef],
+        live_pages: usize,
+    ) -> Result<Self, FilePageError> {
+        let mut free_slots = reserve_free_list(max_pages, store.page_count())?;
+        free_slots.extend_from_slice(free);
+        Ok(Self {
+            store,
+            allocator: SlotAllocator {
+                free_slots,
+                live_pages,
+                max_pages,
+            },
+            staging_cache: StagingCache::new(STAGING_CACHE_PAGES),
+        })
+    }
+
+    /// The free list in ascending page order and the live page count, for a clean-close record.
+    pub(crate) fn allocator_state(&self) -> (Vec<PageRef>, usize) {
+        let mut free = self.allocator.free_slots.clone();
+        free.sort_unstable_by_key(|page| page.id().get());
+        (free, self.allocator.live_pages)
+    }
+
+    /// CRC32C of one slot's whole image as stored.
+    pub(crate) fn slot_crc(&self, id: PageId) -> Result<u32, FilePageError> {
+        Ok(crate::format::crc32c(&self.store.read_image(id)?))
+    }
+
+    /// Reads every slot and checks the in-memory free list and live count against them.
+    pub(crate) fn verify_allocator(&self) -> Result<(), FilePageError> {
+        let mut scanned = Vec::new();
+        let scanned_live = Self::scan_allocator(&self.store, &mut scanned)?;
+        if (scanned, scanned_live) != self.allocator_state() {
+            return Err(Error::Corruption("free list disagrees with page slots").into());
+        }
+        Ok(())
+    }
+
+    /// Appends every reusable free slot in ascending order and returns the live slot count.
+    fn scan_allocator(
+        store: &FilePageStore,
+        free: &mut Vec<PageRef>,
+    ) -> Result<usize, FilePageError> {
+        let mut live = 0;
+        for raw_id in 1..=store.page_count() {
+            let id = PageId::new(raw_id).ok_or(Error::Corruption("zero page identifier"))?;
+            let image = store.read_image(id)?;
+            let slot = decode_slot(&image, id)?;
+            if slot.payload.is_some() {
+                live += 1;
+            } else if slot.generation.checked_next().is_some() {
+                free.push(PageRef::from_parts(id, slot.generation));
+            }
+        }
+        Ok(live)
     }
 
     pub(crate) fn snapshot_file(&self) -> Result<crate::file_pages::SnapshotFile, FilePageError> {

@@ -10,7 +10,7 @@ document passes on the hardware it will ship on.
 
 | Method | How it is produced | What it can establish | What it cannot establish |
 |---|---|---|---|
-| Process termination | `pinpower kill-cycles` kills the writer process (`TerminateProcess` / `SIGKILL`) at random moments | Crash consistency against process death: no acknowledged commit lost, no torn transaction, strict reopen, stable repeated recovery. The OS page cache survives, so everything `write` handed to the OS is kept. | Anything about flushes. A build that never called `fsync` would also pass. |
+| Process termination | `pinpower kill-cycles` kills the writer process (`TerminateProcess` / `SIGKILL`) at random moments | Crash consistency against process death: no acknowledged commit lost, no torn transaction, strict reopen or repair of only a torn final record, stable repeated recovery. The OS page cache survives, so every page that `write` copied is kept; on Linux a kill can stop one `write` part way, so an unacknowledged group can be left torn. | Anything about flushes. A build that never called `fsync` would also pass. |
 | Operating-system crash | Kernel panic or forced reset on a disposable machine while `pinpower run` is writing (`echo c > /proc/sysrq-trigger` on Linux, a bug-check tool on Windows), then `pinpower verify` | That data PinDB flushed reached the layer below the OS; that unflushed OS-cached writes may be lost without breaking recovery. | Device-level behavior: the drive's own volatile cache is untouched by an OS crash. |
 | Simulated storage failure | `crates/pincore/src/wal_tree/crash_matrix.rs` and the fault-injection tests: crash images built from real synced runs, with torn page writes, torn journal slots, torn WAL records, lost journal writes, interrupted checkpoint and WAL rotation | Recovery logic is correct for every modeled cut point and torn-write shape, deterministically and in CI. | Whether a real device produces only the modeled shapes, or acknowledges a flush it has not persisted. |
 | Physical power interruption | Removing power from the storage device (and host) under load, per section 4 | Whether the *device* honors the flush and write-through barriers PinDB depends on. This is the only method that tests the assumption `fsync`/`FlushFileBuffers`/`FILE_FLAG_WRITE_THROUGH` returned ⇒ data is persistent. | Other devices, firmware versions, controllers or USB bridges than the one tested. |
@@ -74,10 +74,10 @@ mid-line); any other malformed line fails verification.
 
 `pinpower verify` reports `key=value` lines and `verdict=PASS|FAIL`:
 
-1. **WAL and journal**: `WalTree::open` in strict mode validates the whole WAL and the
+1. **WAL and journal**: `WalTree::open_strict` validates the whole WAL and the
    recovery journal against the database identity and replays batches after the last
    checkpoint. A strict rejection is reported (`storage.open=strict-rejected`), then
-   `open_repairing_tail` is tried; it repairs only an incomplete final record that is provably
+   `WalTree::open` is tried; it repairs only an incomplete final record that is provably
    unacknowledged (`storage.open=tail-repaired`). Unrecoverable storage fails.
 2. **Database integrity**: `WalTree::validate` walks every reachable page: decoding, key order,
    separator bounds, uniform leaf depth, no page reachable twice, sibling chain order, root
@@ -95,8 +95,13 @@ acknowledgment and to pass on a torn ledger tail.
 
 For process-termination runs, each kill cycle must produce new acknowledgments before its
 recovery results count toward a passing verdict. The harness checks the child's termination
-status and requires strict reopen before counting a cycle. An early writer exit, failed process
-kill or strict-open rejection fails the run. Writers retry transaction conflicts and temporary
+status and requires strict reopen before counting a cycle, except that an incomplete final WAL
+record may be rejected and then repaired. Linux can stop a killed process's `write` part way
+through a commit group that was never acknowledged, so this is expected there: 20 of 20 single
+256 MiB writes killed after 2 to 10 ms were cut short at a 4 KiB boundary on the cloud VM. Such
+cycles are reported as `storage.open=tail-repaired` and counted in `repaired_cycles`; every other
+check still applies to them. An early writer exit, failed process kill or any other strict-open
+rejection fails the run. Writers retry transaction conflicts and temporary
 queue, snapshot, or history
 pressure only while their committed head still matches the previous head. Other transaction
 errors, including an unknown commit outcome, stop the workload and surface the error. Failed

@@ -21,7 +21,7 @@ fn open(files: &Files, format: WalFormat, repair: bool) -> Result<WalTree, WalTr
     let mut tree = if repair {
         WalTree::open_repairing_tail(&files.tree.path, &files.wal.path, PAGES, START)?
     } else {
-        WalTree::open(&files.tree.path, &files.wal.path, PAGES, START)?
+        WalTree::open_strict(&files.tree.path, &files.wal.path, PAGES, START)?
     };
     tree.set_wal_format(format)?;
     Ok(tree)

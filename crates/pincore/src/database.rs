@@ -33,13 +33,21 @@ use crate::{
     wal::MAX_BATCH_PAGES,
     wal_file::{WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
-        MAX_GROUP_COMMITS, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError, WalWriteBatch,
+        MAX_GROUP_COMMITS, VerifyOnOpen, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError,
+        WalWriteBatch,
     },
     wal_v2::WalFormat,
 };
 
 mod pins;
+mod reader_cache;
 use pins::{Pin, Pins};
+use reader_cache::{ReaderCache, Version};
+
+thread_local! {
+    static READER_CACHE: std::cell::RefCell<ReaderCache<ReadState>> =
+        std::cell::RefCell::new(ReaderCache::default());
+}
 
 const PAGE_CHARGE: usize = PAGE_SIZE + 192;
 const KEY_CHARGE: usize = 192;
@@ -62,11 +70,22 @@ pub struct TransactionConfig {
     /// The WAL record format later commits are written in. [`WalFormat::V1`] by default;
     /// [`WalFormat::V2`] is opt-in and unreadable by builds that predate it.
     pub wal_format: WalFormat,
-    /// Experimental: write each new WAL generation over the retired log instead of truncating
-    /// it, which makes the commit flush cheaper where growing a file is expensive. Keeps up to
+    /// Write each new WAL generation over the retired log instead of truncating it, which makes
+    /// the commit flush cheaper where growing a file is expensive. On by default. Keeps up to
     /// two full logs on disk, and deleted data stays in the retired one until overwritten.
-    /// Files rotated this way are refused by builds that predate the option. Off by default.
+    /// Files rotated this way are refused by builds that predate the option; set `false` for
+    /// files an older build must open, or to keep one log (see `WAL_SPACE_REUSE.md`).
     pub reuse_wal_space: bool,
+    /// When opening runs the whole-file checks. By default they are skipped when the last
+    /// shutdown wrote a clean-close record that still matches the files; run them on demand
+    /// with [`Database::verify`]. The record is advisory: builds that predate it ignore it.
+    pub verify_on_open: VerifyOnOpen,
+    /// Pages each reading thread keeps a private decoded copy of, per database, in front of the
+    /// shared buffer pool (rounded down to a power of two; 0 turns it off). A hit there touches
+    /// no memory other reader threads write, which is what lets reads scale with threads.
+    /// Copies are dropped at the next commit. Costs up to about this many 8 KiB pages for each
+    /// thread that reads, for up to four databases per thread.
+    pub reader_cache_pages: usize,
 }
 
 /// Automatic checkpoint and WAL rotation thresholds.
@@ -135,6 +154,9 @@ pub struct CheckpointStats {
     pub automatic_micros: u64,
     /// Longest single checkpoint (automatic, manual or shutdown), in microseconds.
     pub max_micros: u64,
+    /// Shutdowns whose checkpoint succeeded but whose clean-close record could not be written.
+    /// The next open then runs the full checks; nothing else is affected.
+    pub clean_close_failures: u64,
 }
 
 impl Default for TransactionConfig {
@@ -148,7 +170,9 @@ impl Default for TransactionConfig {
             max_write_keys: 4096,
             checkpoint: CheckpointPolicy::default(),
             wal_format: WalFormat::V1,
-            reuse_wal_space: false,
+            reuse_wal_space: true,
+            verify_on_open: VerifyOnOpen::AfterUncleanShutdown,
+            reader_cache_pages: 256,
         }
     }
 }
@@ -335,6 +359,8 @@ impl Database {
         Self::from_tree(WalTree::create(tree, wal, max_pages, start)?, config)
     }
 
+    /// Opens and recovers the files. A torn final WAL record that recovery can prove was never
+    /// acknowledged is cut off first; see [`WalTree::open`]. [`Self::open_strict`] refuses it.
     pub fn open(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -343,10 +369,29 @@ impl Database {
         config: TransactionConfig,
     ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
-        Self::from_tree(WalTree::open(tree, wal, max_pages, start)?, config)
+        Self::from_tree(
+            WalTree::open_with(tree, wal, max_pages, start, config.verify_on_open)?,
+            config,
+        )
     }
 
-    /// Repairs a provably unacknowledged WAL tail as part of opening.
+    /// Like [`Self::open`], but refuses an incomplete final WAL record instead of repairing
+    /// it, and changes no file. See [`WalTree::open_strict`].
+    pub fn open_strict(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+    ) -> Result<Self, DatabaseError> {
+        validate_config(config)?;
+        Self::from_tree(
+            WalTree::open_strict_with(tree, wal, max_pages, start, config.verify_on_open)?,
+            config,
+        )
+    }
+
+    /// The same as [`Self::open`], which repairs a provably unacknowledged WAL tail itself.
     pub fn open_repairing_tail(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -356,7 +401,7 @@ impl Database {
     ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
         Self::from_tree(
-            WalTree::open_repairing_tail(tree, wal, max_pages, start)?,
+            WalTree::open_repairing_tail_with(tree, wal, max_pages, start, config.verify_on_open)?,
             config,
         )
     }
@@ -413,6 +458,15 @@ impl Database {
         let read = Arc::new(ReadState {
             btree,
             file,
+            epoch: Epoch {
+                publications: AtomicU64::new(0),
+                catalog: AtomicU64::new(sequence),
+                instance: {
+                    static NEXT: AtomicU64 = AtomicU64::new(1);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                },
+            },
+            reader_cache_pages: config.reader_cache_pages,
             historical_reads: AtomicU64::new(0),
             unlocked_loads: AtomicU64::new(0),
             load_retries: AtomicU64::new(0),
@@ -539,6 +593,15 @@ impl Database {
         receive.recv().map_err(|_| DatabaseError::Closed)?
     }
 
+    /// Runs the whole-file checks that an open after a clean shutdown skips: every page slot
+    /// against the free list, and every tree page. Commits wait while it runs, in admission
+    /// order like a checkpoint; reads continue.
+    pub fn verify(&self) -> Result<(), DatabaseError> {
+        let (reply, receive) = sync_channel(1);
+        self.send(Command::Verify(reply))?;
+        receive.recv().map_err(|_| DatabaseError::Closed)?
+    }
+
     pub fn stats(&self) -> Result<TransactionStats, DatabaseError> {
         let state = self.shared.read.read()?;
         let active = self.shared.read.pins.stats()?;
@@ -624,6 +687,10 @@ fn validate_config(config: TransactionConfig) -> Result<(), DatabaseError> {
 struct ReadState {
     btree: BTree,
     file: SnapshotFile,
+    /// `History::publications`, readable without the history lock. Stored under the history
+    /// write lock in the same step that increments it, before any page is written.
+    epoch: Epoch,
+    reader_cache_pages: usize,
     historical_reads: AtomicU64,
     unlocked_loads: AtomicU64,
     load_retries: AtomicU64,
@@ -653,6 +720,19 @@ struct ReadState {
     load_hook: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
     pins: Pins,
     current: RwLock<History>,
+}
+
+/// On a cache line of its own: every reader loads these, and only a publication writes them.
+#[repr(align(128))]
+struct Epoch {
+    /// `History::publications`.
+    publications: AtomicU64,
+    /// The commit sequence of the latest commit that wrote a catalog key, or the sequence the
+    /// database opened at. Stored before that commit becomes visible.
+    catalog: AtomicU64,
+    /// Distinguishes this database from every other one opened by the process, for caches
+    /// kept outside it.
+    instance: u64,
 }
 
 impl ReadState {
@@ -785,6 +865,15 @@ impl ReadTransaction {
         self.pager.pin.sequence
     }
 
+    /// The commit sequence of the latest commit known to have written a catalog key (at least
+    /// the sequence the database opened at), and an identifier unique to this open database.
+    /// Catalog state validated at sequence `v` holds for this snapshot when the returned
+    /// sequence is at most both `v` and [`Self::commit_sequence`].
+    pub(crate) fn catalog_changed(&self) -> (u64, u64) {
+        let epoch = &self.pager.read.epoch;
+        (epoch.catalog.load(Ordering::Acquire), epoch.instance)
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DatabaseError> {
         self.with_value(key, <[u8]>::to_vec)
     }
@@ -904,6 +993,9 @@ impl SnapshotPager {
     /// may have seen a newer or partly written image: the load discards it and checks again.
     /// After [`UNLOCKED_ATTEMPTS`] it reads under the lock, as before, so it always finishes.
     fn load(&self, page: PageRef, admit: bool) -> Result<Arc<Node>, FilePageError> {
+        if let Some(node) = self.private_copy(page) {
+            return Ok(node);
+        }
         if let Visible::Node(node) = self.visible(page, false)? {
             return Ok(node);
         }
@@ -935,7 +1027,9 @@ impl SnapshotPager {
             }
             if state.publications == publications {
                 self.read.unlocked_loads.fetch_add(1, Ordering::Relaxed);
-                return Ok(state.cache.admit_loaded(page, loaded?, admit));
+                let node = state.cache.admit_loaded(page, loaded?, admit);
+                self.keep(&state, page, &node);
+                return Ok(node);
             }
             self.read.load_retries.fetch_add(1, Ordering::Relaxed);
             if let Some(prior) = state.prior(page, self.pin.sequence) {
@@ -960,7 +1054,53 @@ impl SnapshotPager {
         }
         self.read.locked_loads.fetch_add(1, Ordering::Relaxed);
         let node = read_node(&ImageReader(&self.read.file), page)?;
-        Ok(state.cache.admit_loaded(page, node, admit))
+        let node = state.cache.admit_loaded(page, node, admit);
+        self.keep(&state, page, &node);
+        Ok(node)
+    }
+
+    /// This thread's private copy of `page`, if it took one from the committed state this
+    /// snapshot sees and no commit has been published since. Takes no lock.
+    fn private_copy(&self, page: PageRef) -> Option<Arc<Node>> {
+        if self.read.reader_cache_pages == 0 || self.read.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let version = Version {
+            epoch: self.read.epoch.publications.load(Ordering::Acquire),
+            sequence: self.pin.sequence,
+        };
+        READER_CACHE
+            .try_with(|cache| cache.try_borrow().ok()?.get(&self.read, version, page))
+            .ok()
+            .flatten()
+    }
+
+    /// Takes a private copy of the committed `node` for this thread, when this snapshot sees
+    /// the latest commit (so no older version can apply to it). The caller holds the history
+    /// read lock that `state` came from.
+    fn keep(&self, state: &History, page: PageRef, node: &Node) {
+        // Leaves are many and each is rarely read twice in a row by one thread, so copying them
+        // costs a page copy per miss for few hits. Interior nodes and the root are on every path.
+        if self.read.reader_cache_pages == 0 || self.pin.sequence != state.sequence {
+            return;
+        }
+        let second_touch = node.is_leaf() && page != self.read.btree.root();
+        let version = Version {
+            epoch: state.publications,
+            sequence: state.sequence,
+        };
+        let _ = READER_CACHE.try_with(|cache| {
+            if let Ok(mut cache) = cache.try_borrow_mut() {
+                cache.insert(
+                    &self.read,
+                    version,
+                    self.read.reader_cache_pages,
+                    page,
+                    node,
+                    second_touch,
+                );
+            }
+        });
     }
 
     /// The node this snapshot sees if it is retained or cached, or else the publication
@@ -980,7 +1120,10 @@ impl SnapshotPager {
             state.cache.lookup(page)
         };
         Ok(match cached {
-            Some(node) => Visible::Node(node),
+            Some(node) => {
+                self.keep(&state, page, &node);
+                Visible::Node(node)
+            }
             None => Visible::Load(state.publications),
         })
     }
@@ -1127,6 +1270,12 @@ impl WriteTransaction {
     }
     pub fn snapshot_sequence(&self) -> u64 {
         self.read.commit_sequence()
+    }
+
+    /// [`ReadTransaction::catalog_changed`] for this transaction's snapshot. It says nothing
+    /// about this transaction's own catalog writes; see [`Self::catalog_version`].
+    pub(crate) fn catalog_changed(&self) -> (u64, u64) {
+        self.read.catalog_changed()
     }
 
     /// Distinct keys held by the overlay or a commit-time check, each counted once.
@@ -1670,9 +1819,12 @@ impl WriteTransaction {
             reply,
             submitted: db.shared.profiled.then(Instant::now),
         }))?;
-        result
+        let (outcome, spent) = result
             .recv()
-            .map_err(|_| DatabaseError::OutcomeUnknown(None))?
+            .map_err(|_| DatabaseError::OutcomeUnknown(None))?;
+        // Freed here, on the thread that allocated it; see `CommitReply`.
+        drop(spent);
+        outcome
     }
 }
 
@@ -1733,8 +1885,43 @@ struct WriteRequest {
     writes: Writes,
     checked: BTreeSet<Vec<u8>>,
     ranges: Vec<CheckedRange>,
-    reply: SyncSender<Result<CommitReceipt, DatabaseError>>,
+    reply: SyncSender<CommitReply>,
     submitted: Option<Instant>,
+}
+
+/// A commit's outcome, with the write set handed back so that the committing thread frees it.
+/// Its keys and values were allocated there; freeing them on the commit worker contends with
+/// that thread's next allocations for the allocator's lock.
+type CommitReply = (Result<CommitReceipt, DatabaseError>, Option<Spent>);
+
+struct Spent {
+    _writes: Writes,
+    _checked: BTreeSet<Vec<u8>>,
+}
+
+impl WriteRequest {
+    /// Releases the snapshot, then sends the outcome and hands the write set back.
+    fn answer(
+        self,
+        outcome: Result<CommitReceipt, DatabaseError>,
+        sample: Option<&mut CommitGroupSample>,
+    ) {
+        let Self {
+            snapshot,
+            writes,
+            checked,
+            reply,
+            ..
+        } = self;
+        release_snapshot(snapshot, sample);
+        let spent = Spent {
+            _writes: writes,
+            _checked: checked,
+        };
+        if let Err(std::sync::mpsc::SendError((_, spent))) = reply.send((outcome, Some(spent))) {
+            drop(spent);
+        }
+    }
 }
 
 enum Command {
@@ -1743,6 +1930,8 @@ enum Command {
     Rotate(SyncSender<Result<Option<WalStart>, DatabaseError>>),
     /// Shutdown's checkpoint; the last command before the queue closes.
     Final(SyncSender<Result<(), DatabaseError>>),
+    /// The whole-file checks a clean-close open skips.
+    Verify(SyncSender<Result<(), DatabaseError>>),
 }
 
 /// Checkpoint counters shared between the commit worker and [`Database::stats`].
@@ -1757,6 +1946,7 @@ struct CheckpointCounters {
     wal_bytes_appended: AtomicU64,
     automatic_micros: AtomicU64,
     max_micros: AtomicU64,
+    clean_close_failures: AtomicU64,
 }
 
 impl CheckpointCounters {
@@ -1779,6 +1969,7 @@ impl CheckpointCounters {
             wal_bytes_appended: self.wal_bytes_appended.load(Ordering::Relaxed),
             automatic_micros: self.automatic_micros.load(Ordering::Relaxed),
             max_micros: self.max_micros.load(Ordering::Relaxed),
+            clean_close_failures: self.clean_close_failures.load(Ordering::Relaxed),
         }
     }
 }
@@ -1903,20 +2094,15 @@ fn coordinate(
                     Ok(outcomes) => {
                         let _tail = profile::scope(Phase::CommitTail);
                         for (request, outcome) in group.into_iter().zip(outcomes) {
-                            let WriteRequest {
-                                snapshot, reply, ..
-                            } = request;
                             if outcome.is_ok() {
                                 tracker.commits += 1;
                             }
-                            release_snapshot(snapshot, sample.as_mut());
-                            let _ = reply.send(outcome);
+                            request.answer(outcome, sample.as_mut());
                         }
                     }
                     Err(NotPersisted(error)) if group.len() == 1 => {
                         let request = group.pop().expect("single request");
-                        release_snapshot(request.snapshot, sample.as_mut());
-                        let _ = request.reply.send(Err(error));
+                        request.answer(Err(error), sample.as_mut());
                     }
                     Err(NotPersisted(_)) => {
                         // The failed attempt did not append WAL. Resolve each
@@ -1937,8 +2123,7 @@ fn coordinate(
                             if outcome.is_ok() {
                                 tracker.commits += 1;
                             }
-                            release_snapshot(request.snapshot, sample.as_mut());
-                            let _ = request.reply.send(outcome);
+                            request.answer(outcome, sample.as_mut());
                         }
                     }
                 }
@@ -1991,9 +2176,24 @@ fn coordinate(
                     let began = Instant::now();
                     let result = maintenance(read, || checkpoint_or_rotate(read, &mut tree));
                     counters.record_duration(began, false);
+                    // Only a checkpoint that left nothing after it may be recorded. A failed
+                    // write costs the next open its fast path, not this shutdown.
+                    if result.is_ok() && tree.write_clean_close().is_err() {
+                        counters
+                            .clean_close_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     result
                 };
                 record_manual(&result, &mut tracker, &tree, counters);
+                let _ = reply.send(result);
+            }
+            Some(Command::Verify(reply)) => {
+                let result = if read.failed.load(Ordering::Acquire) {
+                    Err(DatabaseError::Closed)
+                } else {
+                    tree.verify().map(drop).map_err(DatabaseError::from)
+                };
                 let _ = reply.send(result);
             }
             None => return,
@@ -2419,6 +2619,20 @@ fn persist_commit(
         // Before any image is written: an unlocked snapshot load overlapping this section
         // sees a different count afterwards, even if the write fails part way.
         state.publications = state.publications.wrapping_add(1);
+        read.epoch
+            .publications
+            .store(state.publications, Ordering::Release);
+        // The write set is ordered, so a catalog key is among its first two (after an empty key).
+        if selected.iter().zip(&sequences).any(|(&index, sequence)| {
+            sequence.is_some()
+                && group[index]
+                    .writes
+                    .keys()
+                    .take(2)
+                    .any(|key| is_catalog_key(key))
+        }) {
+            read.epoch.catalog.store(end, Ordering::Release);
+        }
         {
             let _scope = profile::scope(Phase::PubInvalidate);
             state.cache.invalidate(stage.frames().map(|frame| frame.id));

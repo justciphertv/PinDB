@@ -324,7 +324,28 @@ mod tests {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (state >> 24) as u8
         });
-        for length in [0, 1, 7, 8, 9, 15, 16, 17, 28, 31, 32, 33, 64, PAGE_SIZE] {
+        for length in [
+            0,
+            1,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            28,
+            31,
+            32,
+            33,
+            64,
+            1535,
+            1536,
+            1537,
+            3072,
+            4100,
+            PAGE_SIZE - 32,
+            PAGE_SIZE,
+        ] {
             for offset in 0..8 {
                 let input = &data[offset..offset + length];
                 for initial in [0, u32::MAX, 0x1234_5678] {

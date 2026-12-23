@@ -16,7 +16,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use pincore::wal_tree::WalTree;
+use pincore::wal_file::WalFileError;
+use pincore::wal_tree::{WalTree, WalTreeError};
 
 use crate::Fallible;
 use crate::ledger::Marks;
@@ -42,14 +43,18 @@ impl Report {
 
 #[derive(Clone, Copy)]
 pub enum OpenMode {
-    Strict,
+    /// After a process kill: only an incomplete final WAL record may be rejected, and it must
+    /// then be repaired. A killed `write` can stop part way on Linux, so a group that was never
+    /// acknowledged can be left torn. Every other check still applies.
+    AfterKill,
+    /// Any strict rejection is followed by a repairing open.
     RepairTail,
 }
 
 /// Storage-level check. Returns whether the database is usable afterwards.
 fn storage(dir: &Path, report: &mut Report, mode: OpenMode) -> bool {
     let (tree, wal) = (workload::tree_path(dir), workload::wal_path(dir));
-    match WalTree::open(&tree, &wal, MAX_PAGES, workload::start()) {
+    match WalTree::open_strict(&tree, &wal, MAX_PAGES, workload::start()) {
         Ok(opened) => {
             report.note("storage.open=strict-ok");
             match opened.validate() {
@@ -61,13 +66,19 @@ fn storage(dir: &Path, report: &mut Report, mode: OpenMode) -> bool {
             }
             true
         }
-        Err(strict) if matches!(mode, OpenMode::Strict) => {
+        Err(strict)
+            if matches!(mode, OpenMode::AfterKill)
+                && !matches!(
+                    strict,
+                    WalTreeError::Wal(WalFileError::IncompleteTail { .. })
+                ) =>
+        {
             report.fail(format!("storage.open: strict reopen failed ({strict})"));
             false
         }
         Err(strict) => {
             report.note(format!("storage.open=strict-rejected ({strict})"));
-            match WalTree::open_repairing_tail(&tree, &wal, MAX_PAGES, workload::start()) {
+            match WalTree::open(&tree, &wal, MAX_PAGES, workload::start()) {
                 Ok(opened) => {
                     report.note("storage.open=tail-repaired");
                     if let Err(error) = opened.validate() {
@@ -197,12 +208,12 @@ pub fn verify(dir: &Path, ledger: &BTreeMap<u32, Marks>, cycles: u32, mode: Open
 
 #[cfg(test)]
 #[test]
-fn strict_verification_preserves_a_repairable_tail() {
+fn after_a_kill_only_a_torn_final_record_is_repaired() {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let dir = std::env::temp_dir().join(format!(
-        "pinpower-strict-{}-{}",
+        "pinpower-kill-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -220,19 +231,30 @@ fn strict_verification_preserves_a_repairable_tail() {
     torn.extend_from_slice(b"PNW");
     fs::write(&wal_path, &torn).unwrap();
 
-    let mut strict = Report::default();
-    let strict_ok = storage(&dir, &mut strict, OpenMode::Strict);
-    let after_strict = fs::read(&wal_path).unwrap();
+    let mut killed = Report::default();
+    let killed_ok = storage(&dir, &mut killed, OpenMode::AfterKill);
+    let after_kill = fs::read(&wal_path).unwrap();
 
-    let mut repair = Report::default();
-    let repair_ok = storage(&dir, &mut repair, OpenMode::RepairTail);
-    let after_repair = fs::read(&wal_path).unwrap();
+    // Damage inside a complete record is not a torn tail and still fails, changing nothing.
+    let mut damaged = original.clone();
+    let middle = damaged.len() - 100;
+    damaged[middle] ^= 0xff;
+    fs::write(&wal_path, &damaged).unwrap();
+    let mut corrupt = Report::default();
+    let corrupt_ok = storage(&dir, &mut corrupt, OpenMode::AfterKill);
+    let after_corrupt = fs::read(&wal_path).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 
-    assert!(!strict_ok);
-    assert_eq!(strict.failures.len(), 1);
-    assert_eq!(after_strict, torn);
-    assert!(repair_ok);
-    assert!(repair.failures.is_empty(), "{:?}", repair.failures);
-    assert_eq!(after_repair, original);
+    assert!(killed_ok);
+    assert!(killed.failures.is_empty(), "{:?}", killed.failures);
+    assert!(
+        killed
+            .lines
+            .iter()
+            .any(|line| line == "storage.open=tail-repaired")
+    );
+    assert_eq!(after_kill, original);
+    assert!(!corrupt_ok);
+    assert_eq!(corrupt.failures.len(), 1);
+    assert_eq!(after_corrupt, damaged);
 }
