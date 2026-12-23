@@ -19,6 +19,13 @@ use crate::{Error, ErrorKind, Result, Span};
 /// Evaluates `expr` against `row` (the columns of the input row, empty where no row exists) and
 /// the parameter values.
 pub(crate) fn eval(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Value> {
+    // A bare column of the row is the common case (sort keys, group keys, projections): a
+    // clone, which is what the general path below returns for it.
+    if let BoundExprKind::Column(position) = expr.kind
+        && let Some(value) = row.get(position)
+    {
+        return Ok(value.clone());
+    }
     eval_from(
         expr,
         &|position| Ok(row.get(position).map(Value::as_ref)),
