@@ -18,6 +18,7 @@ set -eu
 cargo build --locked --offline --profile latency --example idxbench
 out=$(mktemp -d)
 export PINBENCH_WORK_DIR="$out"
+benchmarks/bench-env.sh "$out" 4 >"$out/env.csv"
 gcc -O2 -std=c17 -Wall -Wextra -Werror benchmarks/sqlite-idxbench.c -lsqlite3 -o "$out/sql"
 for round in 1 2 3 4; do
   order="sql latency"
@@ -33,6 +34,8 @@ for round in 1 2 3 4; do
 done
 echo "$out"
 ```
+
+These counts reproduce the corrected runs below. Later studies changed them, for example to 300 or 1,000 updates and 120 insert batches; each records its counts in the `# rows=` line of every CSV and, where it has one, in its README or run script. Use those counts to reproduce a later study.
 
 [Corrected runs](../benchmarks/raw/linux-matched/). Median of 12 per-trial means from the prepared paths in the logs, µs per operation or per inserted row. Each insert transaction holds 500 rows. The harness times result collection, sorting and verification too. PinDB also runs a borrowed path between prepared trials, so cache warmth can differ.
 
