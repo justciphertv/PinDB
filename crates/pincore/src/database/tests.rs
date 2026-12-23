@@ -2990,9 +2990,15 @@ mod torn_tail_open {
         assert!(read.get(b"kept\x00").unwrap().is_some());
         assert!(read.get(b"lost\x00").unwrap().is_none());
         drop(read);
-        assert_eq!(std::fs::read(&wal.path).unwrap(), before[1]);
+        // Windows locks an open WAL against reads from other handles, so check its length while
+        // it is open and its bytes once it is shut down.
+        assert_eq!(
+            std::fs::metadata(&wal.path).unwrap().len(),
+            before[1].len() as u64
+        );
         commit(&db, b"after");
         db.shutdown().unwrap();
+        assert!(std::fs::read(&wal.path).unwrap().starts_with(&before[1]));
         let db = Database::open_strict(&main.path, &wal.path, PAGES, start, manual()).unwrap();
         let read = db.begin_read().unwrap();
         assert!(
