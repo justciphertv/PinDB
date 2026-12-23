@@ -42,7 +42,6 @@ pub(crate) fn join<S: Store + ?Sized>(
     strategy: &JoinStrategy,
     condition: &[BoundExpr],
     right_width: usize,
-    right_used: &[bool],
     ctx: &ExecContext<'_>,
     sink: &mut Sink<'_>,
 ) -> Result<ControlFlow<()>> {
@@ -53,12 +52,12 @@ pub(crate) fn join<S: Store + ?Sized>(
     };
     match strategy {
         JoinStrategy::IndexNestedLoop => {
-            let (table, access, filter) = right_scan(right)?;
+            let (table, access, used, filter) = right_scan(right)?;
             let probe = Probe {
                 table,
                 access,
                 filter,
-                used: right_used,
+                used,
             };
             if let Some(snapshot) = store.shared_read() {
                 let (mut outer, mut inner) = (snapshot, snapshot);
@@ -281,14 +280,25 @@ impl Probe<'_> {
     }
 }
 
-/// The table, access path and residual filter of a join's right side.
-fn right_scan(node: &PlanNode) -> Result<(&BoundTableRef, &AccessPath, &[BoundExpr])> {
+type RightScan<'p> = (
+    &'p BoundTableRef,
+    &'p AccessPath,
+    &'p [bool],
+    &'p [BoundExpr],
+);
+
+/// The table, access path, used columns and residual filter of a join's right side.
+fn right_scan(node: &PlanNode) -> Result<RightScan<'_>> {
     let (scan, filter) = match node {
         PlanNode::Filter { input, predicates } => (input.as_ref(), predicates.as_slice()),
         scan => (scan, &[][..]),
     };
     match scan {
-        PlanNode::Scan { table, access } => Ok((table, access, filter)),
+        PlanNode::Scan {
+            table,
+            access,
+            used,
+        } => Ok((table, access, used, filter)),
         _ => Err(Error::new(
             ErrorKind::Semantic,
             "internal error: a join's right side is not a scan",

@@ -45,11 +45,20 @@ pub(crate) fn produce<S: Store + ?Sized>(
     sink: &mut Sink<'_>,
 ) -> Result<ControlFlow<()>> {
     match node {
-        PlanNode::Scan { table, access } => scan(store, table, access, &[], ctx, sink),
+        PlanNode::Scan {
+            table,
+            access,
+            used,
+        } => scan(store, table, access, used, &[], ctx, sink),
         PlanNode::Filter { input, predicates } => {
-            if let PlanNode::Scan { table, access } = input.as_ref() {
+            if let PlanNode::Scan {
+                table,
+                access,
+                used,
+            } = input.as_ref()
+            {
                 // Predicates are tested against the borrowed row; only passing rows are copied.
-                return scan(store, table, access, predicates, ctx, sink);
+                return scan(store, table, access, used, predicates, ctx, sink);
             }
             produce(store, input, ctx, &mut |row| {
                 for predicate in predicates {
@@ -97,7 +106,6 @@ pub(crate) fn produce<S: Store + ?Sized>(
             strategy,
             condition,
             right_width,
-            right_used,
         } => join::join(
             store,
             *kind,
@@ -106,7 +114,6 @@ pub(crate) fn produce<S: Store + ?Sized>(
             strategy,
             condition,
             *right_width,
-            right_used,
             ctx,
             sink,
         ),
@@ -273,6 +280,7 @@ fn scan<S: Store + ?Sized>(
     store: &mut S,
     table: &BoundTableRef,
     access: &AccessPath,
+    used: &[bool],
     predicates: &[crate::binder::BoundExpr],
     ctx: &ExecContext<'_>,
     sink: &mut Sink<'_>,
@@ -289,7 +297,7 @@ fn scan<S: Store + ?Sized>(
             return Ok(ControlFlow::Continue(()));
         }
         buffer.clear();
-        fill_row(&row, width, &mut buffer)?;
+        fill_row(&row, width, used, &mut buffer)?;
         let flow = sink(&buffer)?;
         stopped = flow.is_break();
         Ok(flow)
@@ -304,10 +312,15 @@ fn scan<S: Store + ?Sized>(
 /// Copies a scanned row into `out`, one value per table column. A covering row holds only the
 /// index and primary-key columns; the planner marks a scan covering only when nothing above it
 /// reads another column, so the others stand as NULL.
-fn fill_row(row: &ScanRow<'_>, width: usize, out: &mut Vec<Value>) -> Result<()> {
+fn fill_row(row: &ScanRow<'_>, width: usize, used: &[bool], out: &mut Vec<Value>) -> Result<()> {
+    let skipped = |position: usize| !used.is_empty() && !used[position];
     match row {
         ScanRow::Covered { slots, values } => {
             for position in 0..width {
+                if skipped(position) {
+                    out.push(Value::Null);
+                    continue;
+                }
                 let value = match slots.get(position) {
                     Some(Some(slot)) => values[*slot],
                     _ => ValueRef::Null,
@@ -317,6 +330,10 @@ fn fill_row(row: &ScanRow<'_>, width: usize, out: &mut Vec<Value>) -> Result<()>
         }
         row => {
             for position in 0..width {
+                if skipped(position) {
+                    out.push(Value::Null);
+                    continue;
+                }
                 let value = row.value(position)?.ok_or_else(|| {
                     Error::new(
                         ErrorKind::Engine,

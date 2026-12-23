@@ -111,7 +111,7 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
             }
             Ok(())
         }
-        PlanNode::Scan { table, access } => {
+        PlanNode::Scan { table, access, .. } => {
             writeln!(
                 f,
                 "{pad}Scan {}.{} {}",

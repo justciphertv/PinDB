@@ -24,7 +24,7 @@ pub(super) fn select(
     let PlanNode::Project { input, columns } = &statement.plan().root else {
         return Ok(None);
     };
-    let PlanNode::Scan { table, access } = input.as_ref() else {
+    let PlanNode::Scan { table, access, .. } = input.as_ref() else {
         return Ok(None);
     };
     let AccessPath::PointLookup { key } = access.as_ref() else {

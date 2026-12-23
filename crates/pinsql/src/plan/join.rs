@@ -173,6 +173,7 @@ fn join_node(
         let mut right = PlanNode::Scan {
             table,
             access: Box::new(path),
+            used: Vec::new(),
         };
         if !right_filter.is_empty() {
             right = PlanNode::Filter {
@@ -187,7 +188,6 @@ fn join_node(
             strategy: JoinStrategy::IndexNestedLoop,
             condition: kept,
             right_width,
-            right_used: Vec::new(),
         };
     }
 
@@ -220,7 +220,6 @@ fn join_node(
         strategy,
         condition: kept,
         right_width,
-        right_used: Vec::new(),
     }
 }
 
@@ -308,7 +307,7 @@ fn reads_outer_path(path: &super::AccessPath) -> bool {
 }
 
 /// Every key and bound expression of an access path.
-fn path_exprs(path: &super::AccessPath) -> Vec<&BoundExpr> {
+pub(super) fn path_exprs(path: &super::AccessPath) -> Vec<&BoundExpr> {
     use super::AccessPath;
     let mut out = Vec::new();
     match path {
@@ -338,7 +337,7 @@ fn path_exprs(path: &super::AccessPath) -> Vec<&BoundExpr> {
 }
 
 /// Calls `visit` with the outer-row position of every [`BoundExprKind::OuterColumn`].
-fn visit_outer(expr: &BoundExpr, visit: &mut impl FnMut(usize)) {
+pub(super) fn visit_outer(expr: &BoundExpr, visit: &mut impl FnMut(usize)) {
     match &expr.kind {
         BoundExprKind::OuterColumn(position) => visit(*position),
         BoundExprKind::Literal(_)
@@ -353,90 +352,6 @@ fn visit_outer(expr: &BoundExpr, visit: &mut impl FnMut(usize)) {
             visit_outer(left, visit);
             visit_outer(right, visit);
         }
-    }
-}
-
-/// Records, on every index nested loop in a join tree, which right columns are read above it:
-/// by `used` (the expressions of the nodes over the tree), by the filters and join conditions
-/// in the tree, and by the probe keys of the joins above. A probe then copies only those columns
-/// out of each right row. Hash and nested-loop joins keep whole rows.
-pub(super) fn mark_used<'e>(node: &mut PlanNode, used: impl Iterator<Item = &'e BoundExpr>) {
-    if !matches!(node, PlanNode::Join { .. } | PlanNode::Filter { .. }) {
-        return;
-    }
-    let mut needed = Vec::new();
-    for expr in used {
-        expr.visit_columns(&mut |position| mark(&mut needed, position));
-    }
-    prune(node, needed);
-}
-
-fn mark(needed: &mut Vec<bool>, position: usize) {
-    if needed.len() <= position {
-        needed.resize(position + 1, false);
-    }
-    needed[position] = true;
-}
-
-fn prune(node: &mut PlanNode, mut needed: Vec<bool>) {
-    match node {
-        PlanNode::Filter { input, predicates } => {
-            for predicate in predicates.iter() {
-                predicate.visit_columns(&mut |position| mark(&mut needed, position));
-            }
-            prune(input, needed);
-        }
-        PlanNode::Join {
-            left,
-            right,
-            strategy,
-            condition,
-            right_width,
-            right_used,
-            ..
-        } => {
-            for conjunct in condition.iter() {
-                conjunct.visit_columns(&mut |position| mark(&mut needed, position));
-            }
-            match strategy {
-                JoinStrategy::IndexNestedLoop => {
-                    let offset = width(left);
-                    *right_used = (offset..offset + *right_width)
-                        .map(|position| needed.get(position).copied().unwrap_or(false))
-                        .collect();
-                    // The probe keys read the left row.
-                    let scan = match right.as_ref() {
-                        PlanNode::Filter { input, .. } => input.as_ref(),
-                        scan => scan,
-                    };
-                    if let PlanNode::Scan { access, .. } = scan {
-                        for expr in path_exprs(access) {
-                            visit_outer(expr, &mut |position| mark(&mut needed, position));
-                        }
-                    }
-                }
-                JoinStrategy::Hash { left_keys, .. } => {
-                    for key in left_keys.iter() {
-                        key.visit_columns(&mut |position| mark(&mut needed, position));
-                    }
-                }
-                JoinStrategy::NestedLoop => {}
-            }
-            prune(left, needed);
-        }
-        _ => {}
-    }
-}
-
-/// The number of columns a FROM-clause node produces.
-fn width(node: &PlanNode) -> usize {
-    match node {
-        PlanNode::Scan { table, .. } => table.columns.len(),
-        PlanNode::Filter { input, .. } => width(input),
-        PlanNode::Join {
-            left, right_width, ..
-        } => width(left) + right_width,
-        _ => 0,
     }
 }
 

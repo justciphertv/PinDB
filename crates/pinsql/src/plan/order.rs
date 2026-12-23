@@ -28,7 +28,7 @@ pub(super) fn provide(node: &mut PlanNode, keys: &[BoundOrder], limited: bool) -
         PlanNode::Filter { input, .. } => input.as_mut(),
         scan => scan,
     };
-    let PlanNode::Scan { table, access } = scan else {
+    let PlanNode::Scan { table, access, .. } = scan else {
         return false;
     };
     if satisfied(table, access, keys) {
@@ -176,7 +176,7 @@ pub(super) fn group_order(
         PlanNode::Filter { input, predicates } => (input.as_mut(), predicates.as_slice()),
         scan => (scan, &[][..]),
     };
-    let PlanNode::Scan { table, access } = scan else {
+    let PlanNode::Scan { table, access, .. } = scan else {
         return false;
     };
     let Some((order, fixed)) = delivered(table, access) else {

@@ -116,7 +116,7 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
         PlanNode::Filter { input, predicates } => (input.as_ref(), predicates.as_slice()),
         scan => (scan, &[][..]),
     };
-    let PlanNode::Scan { table, access } = scan else {
+    let PlanNode::Scan { table, access, .. } = scan else {
         return Err(unsupported());
     };
     let mut computed: Vec<Value> = Vec::new();

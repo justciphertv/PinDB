@@ -13,6 +13,7 @@ mod access;
 mod display;
 mod join;
 mod order;
+mod used;
 pub(crate) use display::render;
 #[cfg(test)]
 mod tests;
@@ -60,6 +61,10 @@ pub enum PlanNode {
         table: BoundTableRef,
         /// Boxed: index paths with parameter bounds are much larger than every other node.
         access: Box<AccessPath>,
+        /// Which columns the nodes above read, by position; an operator scan copies only those
+        /// out of each row and leaves the others NULL. Empty: all of them. Residual filters
+        /// directly over the scan read the stored row and need no column here.
+        used: Vec<bool>,
     },
     /// Keeps the rows for which every predicate is TRUE. The predicates are a conjunction, in
     /// the order the WHERE clause wrote them.
@@ -104,9 +109,6 @@ pub enum PlanNode {
         condition: Vec<BoundExpr>,
         /// The number of right columns, for NULL padding.
         right_width: usize,
-        /// For an index nested loop, which right columns the statement reads above the join;
-        /// the others are left NULL instead of copied out of the row. Empty: all of them.
-        right_used: Vec<bool>,
     },
     /// Drops every row equal to an earlier one (NULL equal to NULL), keeping the first.
     Distinct {
@@ -354,7 +356,7 @@ fn plan_select(select: BoundSelect) -> PlanNode {
             } else {
                 AggregateStrategy::Hash
             };
-            join::mark_used(&mut node, used.iter().copied());
+            used::mark_used(&mut node, used.iter().copied());
             mark_covering(&mut node, used.into_iter());
             node = PlanNode::Aggregate {
                 input: Box::new(node),
@@ -379,7 +381,7 @@ fn plan_select(select: BoundSelect) -> PlanNode {
                     .map(|column| &column.expr)
                     .chain(order_by.iter().map(|key| &key.expr).filter(|_| !distinct))
             };
-            join::mark_used(&mut node, used());
+            used::mark_used(&mut node, used());
             mark_covering(&mut node, used());
         }
     }
@@ -457,7 +459,7 @@ fn mark_covering<'e>(node: &mut PlanNode, used: impl Iterator<Item = &'e BoundEx
         PlanNode::Filter { input, predicates } => (input.as_mut(), predicates.as_slice()),
         scan => (scan, &[][..]),
     };
-    let PlanNode::Scan { table, access } = scan else {
+    let PlanNode::Scan { table, access, .. } = scan else {
         return;
     };
     let AccessPath::Index {
@@ -485,6 +487,7 @@ fn scan_with_filter(table: BoundTableRef, filter: Option<BoundExpr>) -> PlanNode
     let scan = PlanNode::Scan {
         table,
         access: Box::new(access),
+        used: Vec::new(),
     };
     if residual.is_empty() {
         scan

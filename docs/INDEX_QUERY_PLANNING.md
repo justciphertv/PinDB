@@ -148,6 +148,16 @@ reads the left rows first ([query memory](QUERY_MEMORY.md)). Covering scans and 
 apply to a single-table `SELECT` only; a join's result is sorted in memory when it has
 `ORDER BY`.
 
+## Columns copied by operator scans
+
+A scan under a sort, an aggregation or a join copies each row it passes up into owned values.
+After planning a `SELECT`, the planner marks on every such scan the columns that the nodes above
+read: the select list, `ORDER BY` keys, `GROUP BY` expressions and aggregate arguments, filters
+over a join, join conditions, hash keys, and the left columns an index probe reads
+(`plan/used.rs`). The scan leaves the other columns NULL instead of decoding and copying them.
+Residual filters directly over a scan read the stored row first and need no column. `EXPLAIN`
+does not show the marks. `UPDATE` and `DELETE` read whole rows.
+
 ## Covering scans
 
 A `SELECT` through an index is *covering* when every column it projects or filters on is an

@@ -32,6 +32,7 @@ under the statement budget first, as ADR 0022 expected for every join.
 
 - Join output order, without `ORDER BY`, is the left table's order with each row's matches in
   the right side's order; SQLite may differ.
-- An index nested loop copies only the right columns the statement reads above the join.
+- Every scan under an operator, both sides of a join included, copies only the columns the
+  statement reads above it (`plan/used.rs`).
 - A badly written table order can choose a nested loop where SQLite would pick another order.
   Phase 14F and 14G (cost model, join ordering) are the place to change that.
