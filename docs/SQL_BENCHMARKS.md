@@ -386,6 +386,9 @@ SQLite's time and top-k to about 2.1 times; whole-table grouping runs at 0.55 of
 [benchmarks/raw/row-decode](../benchmarks/raw/row-decode/README.md)).
 Checking each scanned row against the kept rows before copying it then brought top-k to 0.35 of
 its time, 0.92 of SQLite's ([benchmarks/raw/top-k-scan](../benchmarks/raw/top-k-scan/README.md)).
+A cheaper search inside tree pages and fewer copies per joined row then brought the LEFT join to
+1.83 times SQLite's time, the grouped join to 1.99 and the primary-key join to 1.51
+([benchmarks/raw/join-rows](../benchmarks/raw/join-rows/README.md)).
 
 ## What these numbers do not show
 

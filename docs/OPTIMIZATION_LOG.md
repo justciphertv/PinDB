@@ -193,3 +193,12 @@ An `ORDER BY ... LIMIT` over a scan reads its sort keys from the borrowed row an
 row before copying anything, so rows that cannot make the cut are never copied or evaluated twice. `joinbench top_k`
 went from 1,036 to 564 instructions per row and to 0.35 of its time in 6 of 6 rounds, 0.92 of SQLite's (from about
 2.1 times). Other paths do the same work. [Raw results](../benchmarks/raw/top-k-scan/README.md).
+
+## Cheaper row fetches for index joins (Dec 2026)
+
+Tree-page search reads the slots it probes without a range check, a `Result` or a `memcmp` call per step; operator
+rows hand out their value views from a stack array; and joins copy a left row once per probe rather than once per
+match. `joinbench left_join` did 13% less work and ran in 0.79 of its time (1.83 times SQLite's, from about 2.3 in
+the same run), `group_join` 0.87 (1.99 times), `pk_join` 0.86 (1.51 times), and prepared point reads were faster on
+every path. [Raw results](../benchmarks/raw/join-rows/README.md).
+
