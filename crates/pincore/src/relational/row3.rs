@@ -31,6 +31,8 @@ pub(crate) const MAX_VERSIONS: usize = 127;
 /// Sizes that depend on the schema version of a row.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
+    /// The schema version these sizes are for.
+    version: u8,
     /// Columns that exist in this version.
     columns: usize,
     /// Stored (non-key) columns among them.
@@ -91,13 +93,15 @@ impl Plan {
         }
         let shapes = versions
             .iter()
-            .map(|&count| {
+            .zip(1u8..)
+            .map(|(&count, version)| {
                 let stored_n = stored.partition_point(|&index| index < count);
                 let null_bits = stored[..stored_n]
                     .iter()
                     .filter(|&&index| null_bit[index].is_some())
                     .count();
                 Shape {
+                    version,
                     columns: count,
                     stored: stored_n,
                     null_bits,
@@ -183,7 +187,7 @@ impl Plan {
 
     /// Validates the whole row and records where every stored column starts.
     pub(crate) fn decode<'a>(
-        &self,
+        &'a self,
         definition: &TableDefinition,
         bytes: &'a [u8],
     ) -> Result<Row<'a>> {
@@ -192,7 +196,7 @@ impl Plan {
         }
         let header = *bytes.first().ok_or(Error::Corrupt("short row header"))?;
         let version = header & !OFFSET_FLAG;
-        let shape = *usize::from(version)
+        let shape = usize::from(version)
             .checked_sub(1)
             .and_then(|slot| self.shapes.get(slot))
             .ok_or(Error::Corrupt("unknown row schema version"))?;
@@ -241,7 +245,6 @@ impl Plan {
             return Err(Error::Corrupt("trailing row bytes"));
         }
         Ok(Row {
-            version,
             shape,
             nulls,
             body,
@@ -258,10 +261,10 @@ fn is_null(nulls: &[u8], bit: Option<usize>) -> bool {
     })
 }
 
-/// A validated row: where each stored column starts, and its null bitmap.
+/// A validated row: where each stored column starts, and its null bitmap. It holds its
+/// version's sizes by reference, which keeps it, and every row view, small to move.
 pub(crate) struct Row<'a> {
-    version: u8,
-    shape: Shape,
+    shape: &'a Shape,
     nulls: &'a [u8],
     body: &'a [u8],
     starts: [u16; MAX_COLUMNS],
@@ -269,7 +272,7 @@ pub(crate) struct Row<'a> {
 
 impl<'a> Row<'a> {
     pub(crate) fn version(&self) -> u8 {
-        self.version
+        self.shape.version
     }
 
     /// Column `index`, which the caller has checked exists in the table.
