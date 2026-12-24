@@ -194,10 +194,12 @@ impl Pairs<'_> {
         sink: &mut Sink<'_>,
     ) -> Result<ControlFlow<()>> {
         let mut matched = false;
+        // The left values are copied once; each candidate replaces only the right part.
+        combined.clear();
+        combined.extend_from_slice(left);
         for right in candidates {
             ctx.cancel.tick()?;
-            combined.clear();
-            combined.extend_from_slice(left);
+            combined.truncate(left.len());
             combined.extend_from_slice(right);
             if !self.passes(combined, ctx)? {
                 continue;
@@ -258,6 +260,7 @@ impl Probe<'_> {
         ctx.cancel.tick()?;
         let mut state = Matches::default();
         let filter = Filter::new(self.filter, ctx.params, usize::MAX);
+        start_with(combined, left);
         run::visit_scan(
             store,
             self.table,
@@ -296,6 +299,7 @@ impl Probe<'_> {
             values.push(value);
         }
         let refs: Tuple<ValueRef<'_>> = Tuple::from_values(values);
+        start_with(combined, left);
         if let Some(step) = rows.with_row(refs.as_slice(), |row| {
             Ok(self.right_row(
                 &ScanRow::Borrowed(row),
@@ -315,7 +319,8 @@ impl Probe<'_> {
     }
 
     /// Emits `left` joined to one right row, if it passes the right filter and the join's
-    /// condition.
+    /// condition. `combined` must start with `left` ([`start_with`]): only the right part is
+    /// rewritten, so a left row's values are copied once however many rows it matches.
     #[allow(clippy::too_many_arguments)]
     fn right_row(
         &self,
@@ -334,8 +339,8 @@ impl Probe<'_> {
         if !filter.passes(&value_at)? {
             return Ok(ControlFlow::Continue(()));
         }
-        combined.clear();
-        combined.extend_from_slice(left);
+        debug_assert!(combined.len() >= left.len());
+        combined.truncate(left.len());
         for position in 0..width {
             if !self.used.is_empty() && !self.used[position] {
                 combined.push(Value::Null);
@@ -371,6 +376,12 @@ impl Probe<'_> {
         }
         pairs.pad(left, state.matched, combined, sink)
     }
+}
+
+/// Sets `combined` to `left`, the prefix [`Probe::right_row`] keeps.
+fn start_with(combined: &mut Vec<Value>, left: &[Value]) {
+    combined.clear();
+    combined.extend_from_slice(left);
 }
 
 /// Whether a left row has matched a right row yet, and whether the consumer asked to stop.
