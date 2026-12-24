@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
-use pincore::relational::Value;
+use pincore::relational::{ReadTable, Value, ValueRef};
 
 use crate::ast::JoinKind;
 use crate::binder::{BoundExpr, BoundTableRef};
@@ -28,7 +28,7 @@ use crate::exec::eval::{self, eval};
 use crate::exec::filter::Filter;
 use crate::exec::ops::{self, Sink, produce};
 use crate::exec::run;
-use crate::exec::store::Store;
+use crate::exec::store::{ScanRow, Store, Tuple};
 use crate::plan::{AccessPath, JoinStrategy, PlanNode};
 use crate::{Error, ErrorKind, Result};
 
@@ -62,6 +62,26 @@ pub(crate) fn join<S: Store + ?Sized>(
             if let Some(snapshot) = store.shared_read() {
                 let (mut outer, mut inner) = (snapshot, snapshot);
                 let mut combined = Vec::new();
+                if let AccessPath::PointLookup { key } = access {
+                    // One handle on the right table for the whole join, and one key buffer,
+                    // instead of a table open and a key tuple per left row.
+                    let handle = snapshot.open_table(&table.schema, &table.name)?;
+                    let filter = Filter::new(probe.filter, ctx.params, usize::MAX);
+                    let mut values = Vec::with_capacity(key.len());
+                    return produce(&mut outer, left, ctx, &mut |row| {
+                        probe.run_point(
+                            &handle,
+                            key,
+                            &mut values,
+                            &filter,
+                            row,
+                            &pairs,
+                            &mut combined,
+                            ctx,
+                            sink,
+                        )
+                    });
+                }
                 return produce(&mut outer, left, ctx, &mut |row| {
                     probe.run(&mut inner, row, &pairs, &mut combined, ctx, sink)
                 });
@@ -233,9 +253,7 @@ impl Probe<'_> {
         sink: &mut Sink<'_>,
     ) -> Result<ControlFlow<()>> {
         ctx.cancel.tick()?;
-        let mut matched = false;
-        let mut stopped = false;
-        let width = self.table.columns.len();
+        let mut state = Matches::default();
         let filter = Filter::new(self.filter, ctx.params, usize::MAX);
         run::visit_scan(
             store,
@@ -243,41 +261,120 @@ impl Probe<'_> {
             self.access,
             ctx.params,
             left,
-            &mut |row| {
-                ctx.cancel.tick()?;
-                let value_at = |position| row.value(position);
-                if !filter.passes(&value_at)? {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                combined.clear();
-                combined.extend_from_slice(left);
-                for position in 0..width {
-                    if !self.used.is_empty() && !self.used[position] {
-                        combined.push(Value::Null);
-                        continue;
-                    }
-                    let value = row.value(position)?.ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::Engine,
-                            format!("column {position} is missing from the scanned row"),
-                        )
-                    })?;
-                    combined.push(value.to_owned());
-                }
-                if !pairs.passes(combined, ctx)? {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                matched = true;
-                let flow = sink(combined)?;
-                stopped = flow.is_break();
-                Ok(flow)
-            },
+            &mut |row| self.right_row(&row, left, &filter, pairs, combined, ctx, sink, &mut state),
         )?;
-        if stopped {
+        self.finish(state, left, pairs, combined, sink)
+    }
+
+    /// [`Probe::run`] for a primary-key point lookup on a read snapshot, through a handle the
+    /// join opened once. `values` is the key buffer, reused across left rows.
+    #[allow(clippy::too_many_arguments)]
+    fn run_point(
+        &self,
+        handle: &ReadTable<'_>,
+        key: &[BoundExpr],
+        values: &mut Vec<Value>,
+        filter: &Filter<'_>,
+        left: &[Value],
+        pairs: &Pairs<'_>,
+        combined: &mut Vec<Value>,
+        ctx: &ExecContext<'_>,
+        sink: &mut Sink<'_>,
+    ) -> Result<ControlFlow<()>> {
+        ctx.cancel.tick()?;
+        let mut state = Matches::default();
+        values.clear();
+        for expr in key {
+            let value = eval(expr, left, ctx.params)?;
+            // A NULL key matches no row.
+            if matches!(value, Value::Null) {
+                return self.finish(state, left, pairs, combined, sink);
+            }
+            values.push(value);
+        }
+        let refs: Tuple<ValueRef<'_>> = Tuple::from_values(values);
+        if let Some(step) = handle.with_row(refs.as_slice(), |row| {
+            Ok(self.right_row(
+                &ScanRow::Borrowed(row),
+                left,
+                filter,
+                pairs,
+                combined,
+                ctx,
+                sink,
+                &mut state,
+            ))
+        })? {
+            // One row at most: whether it asked to stop is in `state`.
+            let _ = step?;
+        }
+        self.finish(state, left, pairs, combined, sink)
+    }
+
+    /// Emits `left` joined to one right row, if it passes the right filter and the join's
+    /// condition.
+    #[allow(clippy::too_many_arguments)]
+    fn right_row(
+        &self,
+        row: &ScanRow<'_>,
+        left: &[Value],
+        filter: &Filter<'_>,
+        pairs: &Pairs<'_>,
+        combined: &mut Vec<Value>,
+        ctx: &ExecContext<'_>,
+        sink: &mut Sink<'_>,
+        state: &mut Matches,
+    ) -> Result<ControlFlow<()>> {
+        ctx.cancel.tick()?;
+        let width = self.table.columns.len();
+        let value_at = |position| row.value(position);
+        if !filter.passes(&value_at)? {
+            return Ok(ControlFlow::Continue(()));
+        }
+        combined.clear();
+        combined.extend_from_slice(left);
+        for position in 0..width {
+            if !self.used.is_empty() && !self.used[position] {
+                combined.push(Value::Null);
+                continue;
+            }
+            let value = row.value(position)?.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Engine,
+                    format!("column {position} is missing from the scanned row"),
+                )
+            })?;
+            combined.push(value.to_owned());
+        }
+        if !pairs.passes(combined, ctx)? {
+            return Ok(ControlFlow::Continue(()));
+        }
+        state.matched = true;
+        let flow = sink(combined)?;
+        state.stopped = flow.is_break();
+        Ok(flow)
+    }
+
+    fn finish(
+        &self,
+        state: Matches,
+        left: &[Value],
+        pairs: &Pairs<'_>,
+        combined: &mut Vec<Value>,
+        sink: &mut Sink<'_>,
+    ) -> Result<ControlFlow<()>> {
+        if state.stopped {
             return Ok(ControlFlow::Break(()));
         }
-        pairs.pad(left, matched, combined, sink)
+        pairs.pad(left, state.matched, combined, sink)
     }
+}
+
+/// Whether a left row has matched a right row yet, and whether the consumer asked to stop.
+#[derive(Default)]
+struct Matches {
+    matched: bool,
+    stopped: bool,
 }
 
 type RightScan<'p> = (

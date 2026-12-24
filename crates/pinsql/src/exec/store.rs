@@ -180,6 +180,17 @@ impl<T, const N: usize> Tuple<T, N> {
     }
 }
 
+impl<'v> Tuple<ValueRef<'v>> {
+    /// Borrowed views of `values`, in a tuple of the same length.
+    pub(crate) fn from_values(values: &'v [Value]) -> Self {
+        let mut refs = Tuple::filled(values.len(), || ValueRef::Null);
+        for (slot, value) in refs.as_mut_slice().iter_mut().zip(values) {
+            *slot = value.as_ref();
+        }
+        refs
+    }
+}
+
 impl Tuple<Value> {
     /// Borrowed views of the components, in a tuple of the same length.
     pub(crate) fn refs(&self) -> Tuple<ValueRef<'_>> {
