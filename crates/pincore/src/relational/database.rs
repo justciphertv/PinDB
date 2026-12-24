@@ -13,7 +13,7 @@ use crate::btree::LeafSet;
 use crate::database::{
     Database, DatabaseError, ReadCursor, ReadTransaction, TransactionConfig, TransactionStats,
 };
-use crate::wal_file::{WalCheckpoint, WalStart};
+use crate::wal_file::{CutTail, WalCheckpoint, WalStart};
 
 /// A shared database with a persistent relational catalog.
 #[derive(Clone)]
@@ -87,12 +87,12 @@ impl RelationalDatabase {
 
     /// Opens a database whose `create` may have been interrupted, completing its bootstrap.
     ///
-    /// Storage is opened with `open_repairing_tail`, so a torn final bootstrap record is
-    /// repaired. If META is present this is exactly a normal open. If META is absent and the
+    /// Like every open here, this cuts off a torn final record that was never acknowledged. If META is present this is exactly a normal open. If META is absent and the
     /// committed tree holds no keys at all (the state an interrupted `create` leaves behind),
     /// the same bootstrap writes as `create` are committed. A non-empty raw database is never
     /// converted: any key without META returns `Error::RawDatabase` and writes nothing.
-    /// Plain `open` and `open_repairing_tail` stay strict.
+    /// Plain `open` and `open_repairing_tail` do not complete a bootstrap: they return
+    /// `Error::RawDatabase` when META is absent.
     pub fn open_completing_bootstrap(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -152,7 +152,7 @@ impl RelationalDatabase {
         Self::initialize(storage, start, config, Self::verify)
     }
 
-    /// Opens after repairing a provably unacknowledged WAL tail.
+    /// The same as [`Self::open`], which repairs a provably unacknowledged WAL tail itself.
     pub fn open_repairing_tail(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -253,6 +253,13 @@ impl RelationalDatabase {
 
     pub fn rotate_wal(&self) -> Result<Option<WalStart>> {
         Ok(self.storage.rotate_wal()?)
+    }
+
+    /// What opening cut off behind the last complete WAL record; `None` if nothing was cut or
+    /// the database was newly created. An application that wants to log a repaired crash
+    /// should check [`CutTail::torn_record`].
+    pub fn cut_tail(&self) -> Option<CutTail> {
+        self.storage.cut_tail()
     }
 
     pub fn stats(&self) -> Result<TransactionStats> {

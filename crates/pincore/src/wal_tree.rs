@@ -31,8 +31,8 @@ use crate::{
     recovery_boundary::{ActiveGeneration, RecoveryBoundary, RecoveryJournal},
     wal::{BatchMetadata, MAX_BATCH_PAGES, PageFrame},
     wal_file::{
-        PreparedWalGroup, TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord, WalStart,
-        encode_generation_header,
+        CutTail, PreparedWalGroup, TailPolicy, WalCheckpoint, WalFile, WalFileError, WalRecord,
+        WalStart, encode_generation_header,
     },
     wal_salt::Salt,
     wal_v2::WalFormat,
@@ -251,6 +251,8 @@ pub struct WalTreeOpenTimings {
     /// A clean-close record matched, so `page_scan` and `tree_validate` covered only the
     /// root page and the free list it recorded.
     pub fast_path: bool,
+    /// What was cut off behind the last complete WAL record, if anything.
+    pub cut_tail: Option<CutTail>,
 }
 
 /// When [`WalTree`] opens run the whole-file checks: the slot scan that rebuilds the free list
@@ -444,7 +446,8 @@ impl WalTree {
     /// and the torn bytes must lie after them. A process killed mid-commit on Linux can leave
     /// such a record, because the kernel may stop one `write` call part way. Anything else
     /// that fails validation is still refused. [`Self::open_strict`] refuses the torn record
-    /// too and leaves every file unchanged.
+    /// too and leaves every file unchanged. [`WalTreeOpenTimings::cut_tail`] tells whether
+    /// anything was cut.
     pub fn open(
         main_path: impl AsRef<Path>,
         wal_path: impl AsRef<Path>,
@@ -480,6 +483,11 @@ impl WalTree {
 
     /// Like [`Self::open`], but an incomplete final WAL record is returned as
     /// [`WalFileError::IncompleteTail`] and no file is changed.
+    ///
+    /// This is not a read-only open. Once the checks pass it recovers like [`Self::open`]: it
+    /// may advance the journal, replay the log into the tree and, with WAL space reuse, cut
+    /// off bytes behind the log that carry no valid record header. To examine files without
+    /// changing them, open a copy.
     pub fn open_strict(
         main_path: impl AsRef<Path>,
         wal_path: impl AsRef<Path>,
@@ -660,12 +668,11 @@ impl WalTree {
             .into());
         }
 
-        // A torn record needs the opt-in scanner to get here. Bytes left by an older log
+        // A torn record gets here unless the caller asked for a strict open. Bytes left by an older log
         // behind a salted generation always do: a record written among them would let a later
         // recovery read on into a group that was never acknowledged. The checked prefix,
         // journal, and tree extent above establish the cut point.
-        let incomplete_tail = wal.has_incomplete_tail();
-        wal.trim_inspected_tail()?;
+        timings.cut_tail = wal.trim_inspected_tail()?;
         lap(&mut timings.wal_inspect);
 
         // Every check here compares the record with what was just read; any difference means
@@ -673,7 +680,7 @@ impl WalTree {
         let clean = match candidate {
             Some(record)
                 if batches_after_checkpoint == 0
-                    && !incomplete_tail
+                    && timings.cut_tail.is_none()
                     && !partial_tail
                     && record.matches_files(
                         expected.identity.database_id,

@@ -1,6 +1,6 @@
 # PinCore transaction API
 
-Build on an existing recovered or freshly created WAL tree using `Database::from_tree`. With a tree path, WAL path, maximum page count and original `WalStart`, use `Database::create`, `Database::open` (which cuts off a torn final WAL record only when it was never acknowledged), or `Database::open_strict`, which refuses that record and changes no file. The sample below accepts the existing tree so the caller can choose its paths and WAL identity. To evaluate compact WAL, explicitly enable it on that tree before transferring ownership.
+Build on an existing recovered or freshly created WAL tree using `Database::from_tree`. With a tree path, WAL path, maximum page count and original `WalStart`, use `Database::create`, `Database::open` (which cuts off a torn final WAL record only when it was never acknowledged), or `Database::open_strict`, which refuses that record without changing a file. `Database::cut_tail` reports what an open cut off. A successful strict open still recovers and can write, so open a copy to examine files unchanged. The sample below accepts the existing tree so the caller can choose its paths and WAL identity. To evaluate compact WAL, explicitly enable it on that tree before transferring ownership.
 
 ```rust
 use pincore::database::{Database, DatabaseError, TransactionConfig};

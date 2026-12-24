@@ -141,7 +141,7 @@ The opt-in `windows-direct-journal` build uses Windows unbuffered write-through 
 
 The exact commit recorded by the journal must occur in the complete prefix. Recovery preserves the entire validated prefix, including complete batches newer than the journal and any complete checkpoints. A complete corrupt record, incompatible prefix, missing recorded boundary, or incompatible tree extent causes repair to fail before truncation.
 
-The WAL is truncated at the last validated record boundary and synced before recovery advances the journal or writes tree pages. A truncate or sync error stops recovery. `WalTree::open_strict` never trims the WAL. This operation removes an incomplete append while retaining checkpointed history and complete commits. Generation rotation is independent of tail repair.
+The WAL is truncated at the last validated record boundary and synced before recovery advances the journal or writes tree pages. A truncate or sync error stops recovery. `WalTree::open_strict` never trims a torn record; in a salted generation it does cut bytes that carry no valid record header ([WAL space reuse](../research/WAL_SPACE_REUSE.md)). `WalTreeOpenTimings::cut_tail` reports any cut. This operation removes an incomplete append while retaining checkpointed history and complete commits. Generation rotation is independent of tail repair.
 
 ## WAL generation rotation
 

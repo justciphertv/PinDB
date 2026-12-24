@@ -2936,9 +2936,13 @@ mod torn_tail_open {
     const PAGES: usize = 256;
 
     fn commit(db: &Database, key: &[u8]) {
+        commit_value(db, key, 9);
+    }
+
+    fn commit_value(db: &Database, key: &[u8], value: u8) {
         let mut edit = db.begin_write().unwrap();
         for index in 0..12_u8 {
-            edit.put(&[key, &[index]].concat(), &[9; 500]).unwrap();
+            edit.put(&[key, &[index]].concat(), &[value; 500]).unwrap();
         }
         edit.commit().unwrap();
     }
@@ -2986,6 +2990,14 @@ mod torn_tail_open {
         assert_eq!(std::fs::read(&wal.path).unwrap(), torn);
 
         let db = Database::open(&main.path, &wal.path, PAGES, start, manual()).unwrap();
+        assert_eq!(
+            db.cut_tail(),
+            Some(CutTail {
+                offset: before[1].len() as u64,
+                bytes: 1500,
+                torn_record: true,
+            })
+        );
         let read = db.begin_read().unwrap();
         assert!(read.get(b"kept\x00").unwrap().is_some());
         assert!(read.get(b"lost\x00").unwrap().is_none());
@@ -3000,6 +3012,7 @@ mod torn_tail_open {
         db.shutdown().unwrap();
         assert!(std::fs::read(&wal.path).unwrap().starts_with(&before[1]));
         let db = Database::open_strict(&main.path, &wal.path, PAGES, start, manual()).unwrap();
+        assert_eq!(db.cut_tail(), None);
         let read = db.begin_read().unwrap();
         assert!(
             read.get(b"kept\x00").unwrap().is_some() && read.get(b"after\x00").unwrap().is_some()
@@ -3012,13 +3025,26 @@ mod torn_tail_open {
         let db = Database::create(&main.path, &wal.path, PAGES, start, manual()).unwrap();
         commit(&db, b"first");
         let middle = std::fs::metadata(&wal.path).unwrap().len();
-        commit(&db, b"second");
+        let pages = std::fs::metadata(&main.path).unwrap().len();
+        // The same keys and sizes, so the tree file does not grow. Its length then fits the
+        // shorter log, and only the journal can tell that a commit is missing.
+        commit_value(&db, b"first", 8);
+        let end = std::fs::metadata(&wal.path).unwrap().len();
         db.shutdown().unwrap();
+        assert_eq!(std::fs::metadata(&main.path).unwrap().len(), pages);
         let complete = std::fs::read(&wal.path).unwrap();
         // The journal recorded the second commit, so cutting it is lost data, not a torn tail.
-        let cut = middle as usize + (complete.len() - middle as usize) / 2;
+        let cut = usize::try_from(middle + (end - middle) / 2).unwrap();
         std::fs::write(&wal.path, &complete[..cut]).unwrap();
-        assert!(Database::open(&main.path, &wal.path, PAGES, start, manual()).is_err());
+        assert!(matches!(
+            Database::open(&main.path, &wal.path, PAGES, start, manual()),
+            Err(DatabaseError::Storage(error)) if matches!(
+                *error,
+                WalTreeError::Wal(WalFileError::Format(Error::Corruption(
+                    "WAL does not contain the recorded recovery boundary"
+                )))
+            )
+        ));
         assert_eq!(std::fs::read(&wal.path).unwrap(), &complete[..cut]);
     }
 }

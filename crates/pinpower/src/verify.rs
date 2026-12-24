@@ -3,10 +3,10 @@
 
 //! Recovery verification after a crash.
 //!
-//! 1. Storage: `WalTree::open` (strict) validates the whole WAL and the recovery journal and
+//! 1. Storage: `WalTree::open_strict` validates the whole WAL and the recovery journal and
 //!    replays the batches after the last checkpoint; `validate` then walks every reachable page
 //!    (decoding, key order, separator bounds, uniform depth, no shared pages, sibling chain). A
-//!    strict-open failure is reported; explicit verification can then try `open_repairing_tail`, which only
+//!    strict-open failure is reported; verification can then try `WalTree::open`, which only
 //!    repairs an incomplete final record that is provably unacknowledged, and reports that too.
 //! 2. Relational: the catalog opens, and per writer the `txlog` rows are exactly `1..=L` with the
 //!    derived values, `heads` agrees, and `acked <= L <= intended` against the ledger.

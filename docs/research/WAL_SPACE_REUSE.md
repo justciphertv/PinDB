@@ -72,7 +72,7 @@ Only for version 2 generations. At the offset after the last good record:
 |---|---|
 | End of file | End of log |
 | Header checksum fails | End of log |
-| Valid header, exact next position, body or marker fails | Torn record: `IncompleteTail`, as today |
+| Valid header, exact next position, body or marker fails | Torn record: cut off by `open`, `IncompleteTail` from `open_strict` |
 | Valid header, any other position | Corruption |
 | Valid record | Continue |
 
@@ -89,10 +89,12 @@ After all current checks pass, open truncates the active file at the end of the 
 journal advances or the tree is written. That gives up the active file's spare space until it is next
 reused. Keeping it would require proving that no record of the current generation lies beyond the end.
 
-This changes ordinary `open`, which never trims the log today. In a version 2 generation it would trim
-bytes after a clean end of log. It would still refuse a torn record with `IncompleteTail`, and only
-`open_repairing_tail` would remove one. An append cut inside its header cannot be told from old bytes, so it
-counts as a clean end; today ordinary `open` refuses that case too.
+In a version 2 generation every open, `open_strict` included, trims bytes after a clean end of log. `open` also
+cuts off a torn record that was never acknowledged ([ADR 0020](../adr/0020-open-repairs-torn-tail.md));
+`open_strict` refuses one with `IncompleteTail` and changes no file. An append cut inside its header cannot be
+told from old bytes, so it counts as a clean end, while in a version 1 generation `open_strict` refuses that case
+too. `WalTreeOpenTimings::cut_tail` reports what was removed, with `torn_record` false for bytes that carry no
+valid record header.
 
 A clean shutdown makes the same cut before it writes the clean-close record, so the next open finds nothing to
 trim and can take the fast path ([CLEAN_CLOSE_RECORD.md](CLEAN_CLOSE_RECORD.md)).

@@ -307,6 +307,12 @@ fn recover_every_cut(format: Option<WalFormat>, alternate: bool) {
         let tree = open(&restored, torn).unwrap_or_else(|e| panic!("{case}: {e}"));
         assert_visible(&tree, model, &case);
         assert_eq!(tree.wal_bytes(), last as u64, "{case}");
+        let cut_tail = (log.len() > last).then(|| CutTail {
+            offset: last as u64,
+            bytes: (log.len() - last) as u64,
+            torn_record: torn,
+        });
+        assert_eq!(tree.open_timings().unwrap().cut_tail, cut_tail, "{case}");
         drop(tree);
         let kept = restored.capture();
         assert_eq!(

@@ -150,6 +150,23 @@ impl From<Error> for WalFileError {
     }
 }
 
+/// Bytes that opening cut off behind the last complete WAL record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CutTail {
+    /// Where the log now ends.
+    pub offset: u64,
+    /// How many bytes were removed.
+    pub bytes: u64,
+    /// The bytes began a record of this log that was never completed: a commit was
+    /// interrupted, and nothing the recovery journal names was removed. If the storage
+    /// device lost flushed writes, that commit may still have been acknowledged.
+    ///
+    /// False only when WAL space reuse is on and the bytes carry no valid record header. They
+    /// are then normally what an older log left there, which any unclean shutdown leaves
+    /// behind. An append cut inside its header looks the same.
+    pub torn_record: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TailPolicy {
     Reject,
@@ -361,19 +378,27 @@ impl WalFile {
     }
 
     /// Called only after recovery checks the complete prefix and the tree extent.
-    pub(crate) fn trim_inspected_tail(&mut self) -> Result<(), WalFileError> {
-        if self.state.incomplete_tail {
-            let result = self
-                .file
-                .set_len(self.state.end)
-                .and_then(|()| self.file.sync_all());
-            if let Err(error) = result {
-                self.state.needs_reopen = true;
-                return Err(error.into());
-            }
-            self.state.incomplete_tail = false;
+    /// Returns what it cut, or None if the file already ended at the last record.
+    pub(crate) fn trim_inspected_tail(&mut self) -> Result<Option<CutTail>, WalFileError> {
+        if !self.state.incomplete_tail {
+            return Ok(None);
         }
-        Ok(())
+        let offset = self.state.end;
+        let cut = CutTail {
+            offset,
+            bytes: self.file.metadata()?.len().saturating_sub(offset),
+            torn_record: self.state.torn_record,
+        };
+        let result = self
+            .file
+            .set_len(offset)
+            .and_then(|()| self.file.sync_all());
+        if let Err(error) = result {
+            self.state.needs_reopen = true;
+            return Err(error.into());
+        }
+        self.state.incomplete_tail = false;
+        Ok(Some(cut))
     }
 
     /// A process can see bytes from a failed sync. Make the validated log
@@ -426,11 +451,6 @@ impl WalFile {
             return Err(error.into());
         }
         Ok(())
-    }
-
-    /// Whether inspection found bytes after the last complete record that a trim will cut.
-    pub(crate) fn has_incomplete_tail(&self) -> bool {
-        self.state.incomplete_tail
     }
 
     pub(crate) fn last_checkpoint(&self) -> Option<WalCheckpoint> {
@@ -593,6 +613,8 @@ pub(crate) struct WalState {
     /// Bytes follow the end of the log: a torn record or, in a salted generation, what an
     /// older log left there. They must be cut off before the first append.
     incomplete_tail: bool,
+    /// Those bytes begin a record of this log.
+    torn_record: bool,
     /// Present when the generation may overwrite an older log.
     salt: Option<Salt>,
     compact: bool,
@@ -611,6 +633,7 @@ impl WalState {
             end: log_header_size(salt.is_some()) as u64,
             needs_reopen: false,
             incomplete_tail: false,
+            torn_record: false,
             salt,
             compact: false,
             anchors: Anchors::default(),
@@ -890,6 +913,7 @@ impl WalState {
             TailPolicy::Reject => Err(WalFileError::IncompleteTail { offset: self.end }),
             TailPolicy::Inspect => {
                 self.incomplete_tail = true;
+                self.torn_record = true;
                 Ok(self)
             }
         }

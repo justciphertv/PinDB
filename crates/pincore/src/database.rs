@@ -31,7 +31,7 @@ use crate::{
     profile::{self, Counter, Phase},
     relational::{META, is_catalog_key, is_reserved_key},
     wal::MAX_BATCH_PAGES,
-    wal_file::{WalCheckpoint, WalFileError, WalStart},
+    wal_file::{CutTail, WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
         MAX_GROUP_COMMITS, VerifyOnOpen, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError,
         WalWriteBatch,
@@ -311,6 +311,7 @@ struct Shared {
     next_id: AtomicU64,
     /// Set when the committed catalog exists. Never cleared.
     relational: AtomicBool,
+    cut_tail: Option<CutTail>,
 }
 
 impl Shared {
@@ -360,7 +361,8 @@ impl Database {
     }
 
     /// Opens and recovers the files. A torn final WAL record that recovery can prove was never
-    /// acknowledged is cut off first; see [`WalTree::open`]. [`Self::open_strict`] refuses it.
+    /// acknowledged is cut off first; see [`WalTree::open`]. [`Self::cut_tail`] reports it, and
+    /// [`Self::open_strict`] refuses it.
     pub fn open(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -376,7 +378,7 @@ impl Database {
     }
 
     /// Like [`Self::open`], but refuses an incomplete final WAL record instead of repairing
-    /// it, and changes no file. See [`WalTree::open_strict`].
+    /// it, and then changes no file. It is not a read-only open; see [`WalTree::open_strict`].
     pub fn open_strict(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -452,6 +454,7 @@ impl Database {
             return Err(DatabaseError::InvalidCommitWindow);
         }
         let relational = tree.with_value(META, |_| ())?.is_some();
+        let cut_tail = tree.open_timings().and_then(|report| report.cut_tail);
         let (btree, file, sequence, pages) = tree.shared_read_parts()?;
         let cache = NodeCache::with_config(btree.root(), config.buffer_pool)
             .map_err(FilePageError::from)?;
@@ -525,6 +528,7 @@ impl Database {
                 config,
                 next_id: AtomicU64::new(1),
                 relational: AtomicBool::new(relational),
+                cut_tail,
             }),
         })
     }
@@ -533,6 +537,13 @@ impl Database {
     /// relational layer after its catalog commit and when a catalog is found at open.
     pub(crate) fn mark_relational(&self) {
         self.shared.relational.store(true, Ordering::Release);
+    }
+
+    /// What opening cut off behind the last complete WAL record; `None` if nothing was cut or
+    /// the database was newly created. An application that wants to log a repaired crash
+    /// should check [`CutTail::torn_record`].
+    pub fn cut_tail(&self) -> Option<CutTail> {
+        self.shared.cut_tail
     }
 
     /// Captures one committed sequence and pins the versions it can reference.

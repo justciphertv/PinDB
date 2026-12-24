@@ -27,7 +27,16 @@ by the OOM killer or a container stop timeout would not start again with a plain
 
 ## Consequences
 
-- Opening after a kill may truncate the WAL file. Use `open_strict` to inspect such files without changing them.
+- Opening after a kill may truncate the WAL file. `Database::cut_tail`, `RelationalDatabase::cut_tail` and
+  `WalTreeOpenTimings::cut_tail` report the offset, the byte count and whether the bytes began a record of this log
+  (`torn_record`), so an application can log the repair.
+- `open_strict` changes no file when it refuses. It is not a read-only open: when it succeeds it recovers like
+  `open`. With WAL space reuse, on by default since [ADR 0021](0021-wal-space-reuse-default.md), that includes
+  cutting off bytes that carry no valid record header, because an append cut inside its header cannot be told from
+  what an older log left there. To examine files without changing them, open a copy.
+- The repair relies on the device honoring flushes. If it lost both the journal update and the end of the log, the
+  torn record may have been acknowledged, and open cannot tell. `torn_record` is then the only sign, and with space
+  reuse the loss can also look like ordinary old bytes. If the whole record is gone there is no sign at all.
 - A cut inside a record the journal marked as committed, or damage inside a complete record, is still refused.
 - `pinpower kill-cycles` accepts a repaired torn tail and reports `repaired_cycles`; any other strict-open failure
   still fails the run. See [PHYSICAL_DURABILITY_TESTING.md](../PHYSICAL_DURABILITY_TESTING.md).
