@@ -30,6 +30,72 @@ fn all_zero(bytes: &[u8]) -> bool {
     wide == 0 && tail.iter().fold(0u8, |acc, &byte| acc | byte) == 0
 }
 
+/// Largest area [`SlottedPage::decode`] checks with stack bitmaps: a node's area fits.
+const MARKED_AREA: usize = 8192;
+/// Words of one bitmap: a bit for every byte position up to and including the area's end.
+const MARK_WORDS: usize = MARKED_AREA / 64 + 1;
+
+/// Sets the bit for `position` and returns whether it was already set.
+#[inline]
+fn mark(bits: &mut [u64; MARK_WORDS], position: usize) -> bool {
+    let (word, bit) = (position / 64, 1u64 << (position % 64));
+    let seen = bits[word] & bit != 0;
+    bits[word] |= bit;
+    seen
+}
+
+/// The first set bit at `from` or later.
+#[inline]
+fn next_set(bits: &[u64; MARK_WORDS], from: usize) -> Option<usize> {
+    let mut word = from / 64;
+    let mut current = *bits.get(word)? & (!0u64 << (from % 64));
+    loop {
+        if current != 0 {
+            return Some(word * 64 + current.trailing_zeros() as usize);
+        }
+        word += 1;
+        current = *bits.get(word)?;
+    }
+}
+
+/// The same checks as sorting the records by offset, from bitmaps of where `live` records start
+/// and end. Records are disjoint exactly when no two share a start or an end (`repeated` is
+/// false) and their starts and ends alternate in byte order: how many records cover a byte
+/// depends only on how many starts and ends come at or before it, not on which start goes with
+/// which end. The walk takes each start at or after the last end with the first end after it;
+/// a start inside an earlier record is skipped, so fewer than `live` are visited. The bytes it
+/// steps over between records, and between the directory and the heap, must be zero. As before,
+/// overlapping records are reported ahead of nonzero free space.
+fn check_marked(
+    bytes: &[u8],
+    directory_end: usize,
+    heap_start: usize,
+    starts: &[u64; MARK_WORDS],
+    ends: &[u64; MARK_WORDS],
+    live: usize,
+    repeated: bool,
+) -> Result<()> {
+    let mut zero = all_zero(&bytes[directory_end..heap_start]);
+    let (mut covered_to, mut visited) = (heap_start, 0);
+    while let Some(start) = next_set(starts, covered_to) {
+        let Some(end) = next_set(ends, start + 1) else {
+            break;
+        };
+        if start > covered_to {
+            zero &= all_zero(&bytes[covered_to..start]);
+        }
+        covered_to = end;
+        visited += 1;
+    }
+    if repeated || visited != live {
+        return Err(Error::Corruption("overlapping records"));
+    }
+    if !(zero && all_zero(&bytes[covered_to..])) {
+        return Err(Error::Corruption("nonzero slotted free space"));
+    }
+    Ok(())
+}
+
 impl SlottedPage {
     /// Creates an empty area of exactly `area_size` bytes.
     pub fn new(area_size: usize) -> Result<Self> {
@@ -46,6 +112,12 @@ impl SlottedPage {
     /// Copies and validates an encoded area. Every byte outside the header,
     /// the directory and the live records must be zero.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_marked_up_to(bytes, MARKED_AREA)
+    }
+
+    /// [`Self::decode`], checking areas up to `marked_area` bytes with bitmaps and larger ones by
+    /// sorting. Tests pass 0 to compare the two.
+    fn decode_marked_up_to(bytes: &[u8], marked_area: usize) -> Result<Self> {
         if !(HEADER_SIZE..=MAX_AREA_SIZE).contains(&bytes.len()) {
             return Err(Error::Corruption("invalid slotted area size"));
         }
@@ -65,25 +137,38 @@ impl SlottedPage {
         if heap_start < directory_end || heap_start > bytes.len() {
             return Err(Error::Corruption("invalid record heap start"));
         }
-        // Each live record as `offset << 16 | length`: both fit 16 bits because the area does,
-        // so sorting one `u32` orders by offset. One allocation; no per-gap list.
-        let mut extents: Vec<u32> = Vec::with_capacity(page.len());
+        // Areas up to a node's size mark where each live record starts and ends in two stack
+        // bitmaps and check them in one ordered walk (see `check_marked`). Larger areas keep
+        // each record as `offset << 16 | length` and sort them: both fit 16 bits because the
+        // area does, so sorting one `u32` orders by offset.
+        let marked = bytes.len() <= marked_area.min(MARKED_AREA);
+        let mut starts = [0u64; MARK_WORDS];
+        let mut ends = [0u64; MARK_WORDS];
+        let (mut live, mut repeated) = (0usize, false);
+        let mut extents: Vec<u32> = Vec::with_capacity(if marked { 0 } else { page.len() });
         let mut sorted = true;
         // Records pushed in slot order fill the heap downwards without gaps. `packed_from` is
         // where such a run has reached, and stays valid only while every record continues it.
         let mut packed_from = Some(bytes.len());
-        for slot in 0..page.len() {
-            let (offset, length) = page.slot(slot);
+        let (directory, _) = bytes[HEADER_SIZE..directory_end].as_chunks::<SLOT_SIZE>();
+        for slot in directory {
+            let offset = usize::from(u16::from_le_bytes([slot[0], slot[1]]));
+            let length = usize::from(u16::from_le_bytes([slot[2], slot[3]]));
             if offset < heap_start || offset + length > bytes.len() {
                 return Err(Error::Corruption("record out of bounds"));
             }
-            packed_from = packed_from
-                .filter(|&from| length == 0 || offset + length == from)
-                .map(|from| if length == 0 { from } else { offset });
             if length > 0 {
-                let extent = (offset as u32) << 16 | length as u32;
-                sorted &= extents.last().is_none_or(|&last| last <= extent);
-                extents.push(extent);
+                packed_from = packed_from
+                    .filter(|&from| offset + length == from)
+                    .map(|_| offset);
+                if marked {
+                    repeated |= mark(&mut starts, offset) | mark(&mut ends, offset + length);
+                    live += 1;
+                } else {
+                    let extent = (offset as u32) << 16 | length as u32;
+                    sorted &= extents.last().is_none_or(|&last| last <= extent);
+                    extents.push(extent);
+                }
             }
         }
         if packed_from == Some(heap_start) {
@@ -93,6 +178,18 @@ impl SlottedPage {
             } else {
                 Err(Error::Corruption("nonzero slotted free space"))
             };
+        }
+        if marked {
+            return check_marked(
+                bytes,
+                directory_end,
+                heap_start,
+                &starts,
+                &ends,
+                live,
+                repeated,
+            )
+            .map(|()| page);
         }
         if !sorted {
             extents.sort_unstable();
@@ -151,8 +248,10 @@ impl SlottedPage {
 
     /// Records in directory order.
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        (0..self.len()).map(|slot| {
-            let (offset, length) = self.slot(slot);
+        let (directory, _) = self.bytes[HEADER_SIZE..self.directory_end()].as_chunks::<SLOT_SIZE>();
+        directory.iter().map(|slot| {
+            let offset = usize::from(u16::from_le_bytes([slot[0], slot[1]]));
+            let length = usize::from(u16::from_le_bytes([slot[2], slot[3]]));
             &self.bytes[offset..offset + length]
         })
     }
@@ -716,5 +815,67 @@ mod tests {
             );
             assert_eq!(SlottedPage::decode(page.as_bytes()).unwrap(), page);
         }
+    }
+
+    /// Random areas, valid and broken: the bitmap walk gives the sort's verdict every time.
+    #[test]
+    fn bitmap_checks_match_the_sorted_checks() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let (mut rejected, mut accepted) = (0, 0);
+        for round in 0..20_000 {
+            let size = [64, 200, 1024, 8160, 8192][round % 5];
+            let mut page = SlottedPage::new(size).unwrap();
+            for index in 0..next(40) {
+                let length = next(48) + 1;
+                let at = next(page.len() + 1);
+                if page
+                    .insert(at, &vec![(index % 250 + 1) as u8; length])
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            for _ in 0..next(3) {
+                if !page.is_empty() {
+                    let _ = page.delete(next(page.len()));
+                }
+            }
+            let mut bytes = page.as_bytes().to_vec();
+            match next(4) {
+                0 => {}
+                1 => bytes[next(size)] ^= 1 << next(8),
+                2 if !page.is_empty() => {
+                    // Move one record's offset, often onto another record.
+                    let at = HEADER_SIZE + next(page.len()) * SLOT_SIZE;
+                    let offset = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                    let moved = (usize::from(offset) + next(64)).saturating_sub(32);
+                    bytes[at..at + 2].copy_from_slice(&(moved.min(size) as u16).to_le_bytes());
+                }
+                _ if !page.is_empty() => {
+                    // Change one record's length.
+                    let at = HEADER_SIZE + next(page.len()) * SLOT_SIZE + 2;
+                    bytes[at..at + 2].copy_from_slice(&(next(64) as u16).to_le_bytes());
+                }
+                _ => {}
+            }
+            let marked = SlottedPage::decode_marked_up_to(&bytes, MARKED_AREA);
+            let sorted = SlottedPage::decode_marked_up_to(&bytes, 0);
+            assert_eq!(marked, sorted, "round {round}");
+            if marked.is_ok() {
+                accepted += 1;
+            } else {
+                rejected += 1;
+            }
+        }
+        assert!(
+            accepted > 1_000 && rejected > 1_000,
+            "{accepted} accepted, {rejected} rejected"
+        );
     }
 }
