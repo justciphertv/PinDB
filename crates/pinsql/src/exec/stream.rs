@@ -272,13 +272,28 @@ pub(super) fn visit_operators<S: Store + ?Sized>(
                 .filter(|&total| total <= max_row_bytes)
                 .ok_or_else(limit)?;
         }
-        let view: Vec<ValueRef<'_>> = row.iter().map(Value::as_ref).collect();
+        // Borrowed views of the row, on the stack for rows up to `INLINE_VIEW` columns: one
+        // allocation per delivered row was a measurable share of a join's cost.
+        let mut inline = [ValueRef::Null; INLINE_VIEW];
+        let heap: Vec<ValueRef<'_>>;
+        let view: &[ValueRef<'_>] = if row.len() <= INLINE_VIEW {
+            for (slot, value) in inline.iter_mut().zip(row) {
+                *slot = value.as_ref();
+            }
+            &inline[..row.len()]
+        } else {
+            heap = row.iter().map(Value::as_ref).collect();
+            &heap
+        };
         delivered += 1;
-        let flow = consume(&view, bytes)?;
+        let flow = consume(view, bytes)?;
         Ok(flow)
     })?;
     Ok(delivered)
 }
+
+/// Columns of an operator's output row whose views [`visit_operators`] keeps on the stack.
+const INLINE_VIEW: usize = 16;
 
 fn limit() -> Error {
     Error::new(
