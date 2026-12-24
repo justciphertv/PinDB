@@ -1751,7 +1751,9 @@ fn put(db: &Database, key: &[u8], value: &[u8]) {
 fn crash(db: Database) {
     let mut shared = Arc::try_unwrap(db.shared).ok().expect("sole handle");
     shared.close_commands();
-    shared.worker.take().unwrap().join().unwrap();
+    if let Some(worker) = shared.worker.take() {
+        worker.join().unwrap();
+    }
 }
 
 /// Waits for the worker's checkpoint counters, which it updates after replying to a commit.
@@ -2704,6 +2706,49 @@ mod clean_close_open {
             assert!(fast(&quick));
             assert_eq!((quick.allocator_state(), contents(&quick)), expected);
         }
+    }
+
+    #[test]
+    fn a_database_that_is_only_read_starts_no_thread_and_still_closes_cleanly() {
+        let (main, wal, start) = files();
+        let db = create(&main, &wal, start);
+        churn(&db, 7, 12);
+        db.shutdown().unwrap();
+        let expected = {
+            let full = open(&main, &wal, start, VerifyOnOpen::Always);
+            (full.allocator_state(), contents(&full))
+        };
+        for _ in 0..3 {
+            let db = reopen(&main, &wal, start);
+            let read = db.begin_read().unwrap();
+            assert_eq!(
+                read.get(&key(5)).unwrap(),
+                expected
+                    .1
+                    .iter()
+                    .find(|(k, _)| *k == key(5))
+                    .map(|(_, v)| v.clone())
+            );
+            drop(read);
+            assert!(
+                db.shared.worker.get().is_none(),
+                "a read started the coordinator"
+            );
+            db.shutdown().unwrap();
+            // The shutdown checkpoint ran on the closing thread and wrote the clean-close record.
+            assert!(clean_close::path_for(&main.path).exists());
+            let quick = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+            assert!(fast(&quick));
+            assert_eq!((quick.allocator_state(), contents(&quick)), expected);
+        }
+        // The first commit starts the coordinator.
+        let db = reopen(&main, &wal, start);
+        put(&db, b"after", b"reads");
+        assert!(db.shared.worker.get().is_some());
+        db.shutdown().unwrap();
+        let quick = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+        assert!(fast(&quick));
+        assert_eq!(quick.get(b"after").unwrap().as_deref(), Some(&b"reads"[..]));
     }
 
     #[test]

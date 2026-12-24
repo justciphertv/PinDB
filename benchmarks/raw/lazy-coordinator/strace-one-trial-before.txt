@@ -1,0 +1,77 @@
+20941  openat(AT_FDCWD, "/home/claude/benchwork/concbench-20935-1798150956784416850", O_RDONLY|O_CLOEXEC) = 8
+20941  fsync(8) = 0
+20941  close(8) = 0
+20941  futex(0x55ba63ff87d8, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+20935  futex(0x7fc2f11ff990, FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME, 20941, NULL, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+20941  close(3) = 0
+20941  close(6) = 0
+20941  close(4) = 0
+20941  close(5) = 0
+20941  sigaltstack({ss_sp=NULL, ss_flags=SS_DISABLE, ss_size=11952}, NULL) = 0
+20941  munmap(0x7fc2f15d1000, 16048) = 0
+20941  rt_sigprocmask(SIG_BLOCK, ~[RT_1], NULL, 8) = 0
+20941  madvise(0x7fc2f0fff000, 2076672, MADV_DONTNEED) = 0
+20941  exit(0) = ?
+20941  +++ exited with 0 +++
+20935  close(7) = 0
+20935  openat(AT_FDCWD, "/home/claude/benchwork/concbench-20935-1798150956784416850/tree.clean", O_RDONLY|O_CLOEXEC) = 3
+20935  statx(3, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=STATX_ALL|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFREG|064
+20935  statx(3, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=STATX_ALL|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFREG|064
+20935  lseek(3, 0, SEEK_CUR) = 0
+20935  read(3, "PNCC\1\0\0\0]]]]]]]]]]]]]]]]\204\0\0\0\0\0\0\0"..., 124) = 124
+20935  read(3, "", 32) = 0
+20935  close(3) = 0
+20935  openat(AT_FDCWD, "/home/claude/benchwork/concbench-20935-1798150956784416850/tree", O_RDWR|O_CLOEXEC) = 3
+20935  flock(3, LOCK_EX|LOCK_NB) = 0
+20935  statx(3, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=STATX_ALL|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFREG|064
+20935  pread64(3, "PINP\1\0\1\0\1\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0004\0\0\0)a\203F"..., 8192, 0) = 8192
+20935  openat(AT_FDCWD, "/home/claude/benchwork/concbench-20935-1798150956784416850/wal.boundary", O_RDWR|O_CLOEXEC) = 4
+20935  flock(4, LOCK_EX|LOCK_NB) = 0
+20935  statx(4, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=STATX_ALL|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFREG|064
+20935  pread64(4, "PINP\1\0\1\0\1\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0004\0\0\0)a\203F"..., 8192, 0) = 8192
+20935  pread64(4, "PINP\1\0\1\0\2\0\0\0\0\0\0\0\203\0\0\0\0\0\0\0L\0\0\0)\372zP"..., 8192, 8192) = 8192
+20935  pread64(4, "PINP\1\0\1\0\3\0\0\0\0\0\0\0\204\0\0\0\0\0\0\0|\0\0\0\216#\276+"..., 8192, 16384) = 8192
+20935  openat(AT_FDCWD, "/home/claude/benchwork/concbench-20935-1798150956784416850/wal", O_RDWR|O_CLOEXEC) = 5
+20935  flock(5, LOCK_EX|LOCK_NB) = 0
+20935  statx(5, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=STATX_ALL|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFREG|064
+20935  openat(AT_FDCWD, "/home/claude/benchwork/concbench-20935-1798150956784416850/wal.alternate", O_RDWR|O_CLOEXEC) = 6
+20935  flock(6, LOCK_EX|LOCK_NB) = 0
+20935  statx(6, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=STATX_ALL|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFREG|064
+20935  read(6, "PNWL\2\0\0\0]]]]]]]]]]]]]]]]\2\0\0\0\0\0\0\0"..., 68) = 68
+20935  read(6, "", 64) = 0
+20935  pread64(4, "PINP\1\0\1\0\3\0\0\0\0\0\0\0\204\0\0\0\0\0\0\0|\0\0\0\216#\276+"..., 8192, 16384) = 8192
+20935  pread64(3, "PINP\1\0\1\0\2\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0\340\37\0\0\2478i\242"..., 8192, 8192) = 8192
+20935  pread64(3, "PINP\1\0\1\0\2\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0\340\37\0\0\2478i\242"..., 8192, 8192) = 8192
+20935  pread64(3, "PINP\1\0\1\0\2\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0\340\37\0\0\2478i\242"..., 8192, 8192) = 8192
+20935  pread64(3, "PINP\1\0\1\0\1\1\0\0\0\0\0\0\1\0\0\0\0\0\0\0\340\37\0\0Z!P\365"..., 8192, 2097152) = 8192
+20935  pread64(3, "PINP\1\0\1\0\4\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0\340\37\0\0E=N\20"..., 8192, 24576) = 8192
+20935  fcntl(3, F_DUPFD_CLOEXEC, 3) = 7
+20935  rt_sigprocmask(SIG_BLOCK, ~[], [], 8) = 0
+20935  clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLE
+20935  rt_sigprocmask(SIG_SETMASK, [], NULL, 8) = 0
+20942  rseq(0x7fc2f11fffe0, 0x20, 0, 0x53053053 <unfinished ...>
+20935  pread64(7, <unfinished ...>
+20942  set_robust_list(0x7fc2f11ff9a0, 24 <unfinished ...>
+20935  pread64(7, <unfinished ...>
+20942  rt_sigprocmask(SIG_SETMASK, [], <unfinished ...>
+20935  pread64(7, <unfinished ...>
+20942  prctl(PR_SET_NAME, "pincore-transac"...) = 0
+20935  pread64(7, <unfinished ...>
+20942  sched_getaffinity(20942, 32, <unfinished ...>
+20935  pread64(7, <unfinished ...>
+20942  gettid( <unfinished ...>
+20935  futex(0x55ba63ff87d8, FUTEX_WAIT_BITSET_PRIVATE, 4294967295, NULL, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+20942  sigaltstack(NULL, {ss_sp=NULL, ss_flags=SS_DISABLE, ss_size=0}) = 0
+20942  mmap(NULL, 16048, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK, -1, 0) = 0x7fc2f15d1000
+20942  mprotect(0x7fc2f15d1000, 4096, PROT_NONE) = 0
+20942  sigaltstack({ss_sp=0x7fc2f15d2000, ss_flags=0, ss_size=11952}, NULL) = 0
+20942  fsync(3) = 0
+20942  statx(5, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=STATX_ALL|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFREG|064
+20942  statx(6, "", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=STATX_ALL|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFREG|064
+20942  pread64(4, "PINP\1\0\1\0\3\0\0\0\0\0\0\0\204\0\0\0\0\0\0\0|\0\0\0\216#\276+"..., 8192, 16384) = 8192
+20942  pread64(3, "PINP\1\0\1\0\2\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0\340\37\0\0\2478i\242"..., 8192, 8192) = 8192
+20942  openat(AT_FDCWD, "/home/claude/benchwork/concbench-20935-1798150956784416850/tree.clean.tmp", O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 066
+20942  write(8, "PNCC\1\0\0\0]]]]]]]]]]]]]]]]\204\0\0\0\0\0\0\0"..., 124) = 124
+20942  fsync(8) = 0
+20942  close(8) = 0
+20942  rename("/home/claude/benchwork/concbench-20935-1798150956784416850/tree.clean.tmp", "/home/claude/benchwork/concbench-20935-179815095

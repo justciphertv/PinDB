@@ -305,7 +305,10 @@ pub struct Database {
 struct Shared {
     read: Arc<ReadState>,
     commands: Option<SyncSender<Command>>,
-    worker: Option<JoinHandle<()>>,
+    /// The coordinator thread, started by the first command (see [`IdleWorker`]).
+    worker: OnceLock<JoinHandle<()>>,
+    /// What the coordinator needs until it starts; empty once it has.
+    idle: Mutex<Option<IdleWorker>>,
     profiled: bool,
     config: TransactionConfig,
     next_id: AtomicU64,
@@ -314,29 +317,84 @@ struct Shared {
     cut_tail: Option<CutTail>,
 }
 
+/// The coordinator's state before its thread starts. Starting a thread costs about as much as
+/// the rest of a clean open, and a database that is only read never needs one, so the thread
+/// starts with the first command (a commit, checkpoint, rotation or verify). A shutdown that
+/// finds it never started runs the final checkpoint on the calling thread instead.
+struct IdleWorker {
+    tree: WalTree,
+    pending: Receiver<Command>,
+    history_limit: usize,
+    policy: CheckpointPolicy,
+    samples: Option<SyncSender<CommitGroupSample>>,
+    window: Duration,
+}
+
+impl IdleWorker {
+    fn run(self, read: &ReadState) {
+        coordinate(
+            self.tree,
+            read,
+            self.pending,
+            self.history_limit,
+            self.policy,
+            self.samples,
+            self.window,
+        );
+    }
+}
+
 impl Shared {
     /// Sends one maintenance command and waits for its reply, blocking on a full queue.
     fn request(
         &self,
         command: impl FnOnce(SyncSender<Result<(), DatabaseError>>) -> Command,
     ) -> Result<(), DatabaseError> {
+        self.start_worker()?;
         let (reply, receive) = sync_channel(1);
         self.commands
             .as_ref()
             .ok_or(DatabaseError::Closed)?
             .send(command(reply))
             .map_err(|_| DatabaseError::Closed)?;
-        if let Some(worker) = &self.worker {
+        self.unpark();
+        receive.recv().map_err(|_| DatabaseError::Closed)?
+    }
+
+    /// Starts the coordinator thread if no command has started it yet. If the thread cannot
+    /// be started its state is lost with it, and every later command fails as closed.
+    fn start_worker(&self) -> Result<(), DatabaseError> {
+        if self.worker.get().is_some() {
+            return Ok(());
+        }
+        self.start_worker_slow()
+    }
+
+    #[cold]
+    fn start_worker_slow(&self) -> Result<(), DatabaseError> {
+        let mut idle = self.idle.lock().map_err(|_| DatabaseError::Closed)?;
+        if self.worker.get().is_some() {
+            return Ok(());
+        }
+        let parts = idle.take().ok_or(DatabaseError::Closed)?;
+        let read = Arc::clone(&self.read);
+        let worker = thread::Builder::new()
+            .name("pincore-transactions".into())
+            .spawn(move || parts.run(&read))
+            .map_err(FilePageError::Io)?;
+        let _ = self.worker.set(worker);
+        Ok(())
+    }
+
+    fn unpark(&self) {
+        if let Some(worker) = self.worker.get() {
             worker.thread().unpark();
         }
-        receive.recv().map_err(|_| DatabaseError::Closed)?
     }
 
     fn close_commands(&mut self) {
         drop(self.commands.take());
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
-        }
+        self.unpark();
     }
 }
 
@@ -502,28 +560,25 @@ impl Database {
                 reclaimed: 0,
             }),
         });
+        // The coordinator publishes these itself once it starts; until then stats read the
+        // values it would publish first.
+        CheckpointTracker::new(config.checkpoint, &tree).publish(&tree, &read.checkpoints);
         let (commands, pending) = sync_channel(config.max_pending_writes);
-        let worker_read = Arc::clone(&read);
         let profiled = samples.is_some();
-        let worker = thread::Builder::new()
-            .name("pincore-transactions".into())
-            .spawn(move || {
-                coordinate(
-                    tree,
-                    &worker_read,
-                    pending,
-                    config.max_history_bytes,
-                    config.checkpoint,
-                    samples,
-                    window,
-                )
-            })
-            .map_err(FilePageError::Io)?;
+        let idle = IdleWorker {
+            tree,
+            pending,
+            history_limit: config.max_history_bytes,
+            policy: config.checkpoint,
+            samples,
+            window,
+        };
         Ok(Self {
             shared: Arc::new(Shared {
                 read,
                 commands: Some(commands),
-                worker: Some(worker),
+                worker: OnceLock::new(),
+                idle: Mutex::new(Some(idle)),
                 profiled,
                 config,
                 next_id: AtomicU64::new(1),
@@ -646,6 +701,34 @@ impl Database {
     /// acknowledged before shutdown stays durable in the WAL either way.
     pub fn shutdown(self) -> Result<(), DatabaseError> {
         let mut shared = Arc::try_unwrap(self.shared).map_err(|_| DatabaseError::InUse)?;
+        let idle = shared
+            .idle
+            .get_mut()
+            .map_err(|_| DatabaseError::Closed)?
+            .take();
+        if let Some(idle) = idle {
+            // No command ever started the coordinator: run its shutdown here, on this thread.
+            let final_checkpoint = if shared.config.checkpoint.on_shutdown
+                && !shared.read.failed.load(Ordering::Acquire)
+            {
+                let (reply, receive) = sync_channel(1);
+                shared
+                    .commands
+                    .as_ref()
+                    .ok_or(DatabaseError::Closed)?
+                    .try_send(Command::Final(reply))
+                    .map_err(|_| DatabaseError::Closed)?;
+                Some(receive)
+            } else {
+                None
+            };
+            shared.close_commands();
+            idle.run(&shared.read);
+            return match final_checkpoint {
+                Some(receive) => receive.recv().map_err(|_| DatabaseError::Closed)?,
+                None => Ok(()),
+            };
+        }
         let final_checkpoint = if shared.config.checkpoint.on_shutdown
             && !shared.read.failed.load(Ordering::Acquire)
         {
@@ -661,6 +744,7 @@ impl Database {
     }
 
     fn send(&self, command: Command) -> Result<(), DatabaseError> {
+        self.shared.start_worker()?;
         self.shared
             .commands
             .as_ref()
@@ -670,9 +754,7 @@ impl Database {
                 TrySendError::Full(_) => DatabaseError::QueueFull,
                 TrySendError::Disconnected(_) => DatabaseError::Closed,
             })?;
-        if let Some(worker) = &self.shared.worker {
-            worker.thread().unpark();
-        }
+        self.shared.unpark();
         Ok(())
     }
 }

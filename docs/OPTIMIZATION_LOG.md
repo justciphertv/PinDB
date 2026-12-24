@@ -225,3 +225,9 @@ Dec 24, 2026. Loading a page checks its record layout without sorting record pos
 records start and end, and one walk in byte order checks overlap and zero free space with the same verdicts. 1M-row
 point reads with a 16 MiB cache ran at 0.86 to 0.87 of before (4 of 4 rounds), index range reads 0.94 to 1.00; they
 are still 0.44 to 0.69 of SQLite's speed. [Raw results](../benchmarks/raw/page-check-bitmap/README.md).
+
+Dec 24, 2026. The commit thread starts with the first commit, checkpoint, rotation or verify instead of at every open
+([ADR 0025](adr/0025-coordinator-starts-with-first-command.md)); a database that is only read never starts it. Startup
+benchmarks now also time opening through the first row. Clean open went from 99 to 55 µs (SQLite 75), the first read
+from 36 to 26 µs (SQLite 5), and opening to the first row from 136 to 80 µs, level with SQLite's 80 (3 of 6 rounds
+faster). [Raw results](../benchmarks/raw/lazy-coordinator/README.md).
