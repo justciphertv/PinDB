@@ -167,3 +167,9 @@ An index nested loop probing a primary key on a read snapshot opens the right ta
 later key. `joinbench pk_join` went from 6,846 to 5,587 instructions per joined row and to 0.77 of its time, 1.85
 times SQLite's (from about 2.4); point reads are level. [Raw results](../benchmarks/raw/join-probe/README.md).
 
+## Range-end check once per leaf (Dec 2026)
+
+The B-tree cursor checks a scan's upper bound against a leaf's last key once and skips the per-entry comparison
+for the rest of that leaf, and splits each record once. `joinbench full_scan` went from 709 to 650 instructions
+per row (−8%); times on the VM were too noisy to read. [Raw results](../benchmarks/raw/scan-bound/README.md).
+

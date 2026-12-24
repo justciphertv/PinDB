@@ -680,6 +680,7 @@ impl BTree {
             leaf,
             slot,
             upper,
+            within_to: 0,
             leaves_left: pager.allocated_pages(),
             finished: empty,
         })
@@ -854,8 +855,20 @@ pub struct Cursor<'pager, P: TreePager = MemoryPager> {
     slot: usize,
     next_leaf: Option<PageRef>,
     upper: Bound<Vec<u8>>,
+    /// Slots of the current leaf below this are known to be within `upper`.
+    within_to: usize,
     leaves_left: usize,
     finished: bool,
+}
+
+/// Whether `key` is within the upper bound of a scan.
+#[inline]
+fn within(upper: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+    match upper {
+        Bound::Included(upper) => key <= upper.as_slice(),
+        Bound::Excluded(upper) => key < upper.as_slice(),
+        Bound::Unbounded => true,
+    }
 }
 
 impl<P: TreePager> Cursor<'_, P> {
@@ -876,18 +889,23 @@ impl<P: TreePager> Cursor<'_, P> {
             return Ok(None);
         }
         let record = self.leaf.record(self.slot);
-        let key = record_key(record);
-        let in_range = match &self.upper {
-            Bound::Included(upper) => key <= upper.as_slice(),
-            Bound::Excluded(upper) => key < upper.as_slice(),
-            Bound::Unbounded => true,
-        };
-        if !in_range {
-            self.finished = true;
-            return Ok(None);
+        let (key, value) = split_record(record).unwrap_or_default();
+        if self.slot >= self.within_to {
+            if !within(&self.upper, key) {
+                self.finished = true;
+                return Ok(None);
+            }
+            // Keys ascend within a leaf, so if its last key is in range, all of the rest is and
+            // needs no comparison with the bound.
+            let last = self.leaf.area.len() - 1;
+            self.within_to = if within(&self.upper, record_key(self.leaf.record(last))) {
+                last + 1
+            } else {
+                self.slot + 1
+            };
         }
         self.slot += 1;
-        Ok(Some((key, leaf_value(record))))
+        Ok(Some((key, value)))
     }
 
     fn advance_to_record(&mut self) -> PagerResult<P, bool> {
@@ -921,6 +939,7 @@ impl<P: TreePager> Cursor<'_, P> {
             }
             self.leaf = leaf;
             self.slot = 0;
+            self.within_to = 0;
         }
         Ok(true)
     }
@@ -3020,6 +3039,41 @@ mod tests {
         cache.load(&pager, tree.root()).unwrap();
         assert_eq!(cache.details().reads.hits, 1);
         assert_eq!(cache.details().reads.misses, 2);
+    }
+
+    #[test]
+    fn range_scans_stop_at_every_upper_bound_across_leaves() {
+        // 200-byte values put about 35 keys in a leaf, so the bounds below fall at the first,
+        // last and middle keys of leaves, between leaves and past the end.
+        let mut pager = MemoryPager::new(64).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let value = [7; 200];
+        for index in 0..200 {
+            tree.insert(&mut pager, &key(index * 2), &value).unwrap();
+        }
+        for start in [0, 37, 141] {
+            let lower = key(start);
+            for end in 0..402 {
+                let upper = key(end);
+                for inclusive in [true, false] {
+                    let bound = if inclusive {
+                        Included(upper.as_slice())
+                    } else {
+                        Excluded(upper.as_slice())
+                    };
+                    let found: Vec<Vec<u8>> = scan(tree, &pager, Included(lower.as_slice()), bound)
+                        .into_iter()
+                        .map(|(key, _)| key)
+                        .collect();
+                    let expected: Vec<Vec<u8>> = (0..200)
+                        .map(|index| index * 2)
+                        .filter(|&k| k >= start && (k < end || (inclusive && k == end)))
+                        .map(key)
+                        .collect();
+                    assert_eq!(found, expected, "{start}..{end} inclusive {inclusive}");
+                }
+            }
+        }
     }
 
     #[test]
