@@ -1,6 +1,6 @@
 # Per-thread reader cache
 
-Status: implemented, on by default (`TransactionConfig::reader_cache_pages = 256`). Code:
+Status: implemented, on by default (`TransactionConfig::reader_cache_pages = 32`; 256 until Dec 24, 2026). Code:
 `crates/pincore/src/database/reader_cache.rs` and `SnapshotPager::{private_copy, keep}` in `database.rs`.
 
 ## Problem
@@ -37,8 +37,11 @@ No file format changes. The shared buffer pool is unchanged and still serves mis
 
 ## Cost
 
-Up to `reader_cache_pages` decoded pages (about 8 KiB each) per reading thread per database: about 2 MiB per thread by
-default, which is SQLite's default per-connection cache size. Copies are not counted in `BufferPoolStats`. Set
+Up to `reader_cache_pages` decoded pages (about 8 KiB each) per reading thread per database: about 256 KiB per thread
+by default. The default was 256 pages (about 2 MiB, SQLite's default per-connection cache size) until the Dec 24 release
+gate run put PinDB's peak memory at 81 MiB against SQLite's 34.5 MiB over the 16-thread cells; 32 pages hold the
+interior nodes every path reads and the hottest leaves, and keep nearly all of the read scaling (see the default change
+below). Copies are not counted in `BufferPoolStats`. Set
 `reader_cache_pages = 0` to turn the cache off. Every commit empties the caches lazily, so a write-heavy workload
 gains less (see mixed reads below).
 
@@ -75,3 +78,12 @@ threads never see a torn snapshot while 40 commits run, with the cache off, tiny
 databases. Both snapshot tests fail if the cache ignores the commit version. `a_recent_table_is_never_used_across_a_catalog_change`
 in `relational/tests.rs` checks an older snapshot after a schema change, reuse across a data-only commit and a
 rename; it fails if either half of the reuse rule is dropped.
+
+## Default cut to 32 pages (Dec 24, 2026)
+
+Cloud VM, provisional ([raw results](../../benchmarks/raw/reader-cache-32/README.md)). The release-gate concurrency
+cells (100k rows, 16 MiB shared cache, 1 to 16 threads) with 256 pages per thread against 32: the highest peak RSS fell
+from about 75 to about 48 MiB; point reads from 4, 8 and 16 threads came out at 0.9 to 1.0 of the 256-page rate, still
+well above SQLite's; single-thread point, unique-index and range reads at 100k and 1M rows were level. 16 pages saved
+about 6 MiB more but made single-thread unique-index reads about 10% slower.
+

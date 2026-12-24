@@ -172,7 +172,7 @@ impl Default for TransactionConfig {
             wal_format: WalFormat::V1,
             reuse_wal_space: true,
             verify_on_open: VerifyOnOpen::AfterUncleanShutdown,
-            reader_cache_pages: 256,
+            reader_cache_pages: 32,
         }
     }
 }
