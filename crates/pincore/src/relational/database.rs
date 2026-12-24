@@ -9,6 +9,7 @@ use super::{
     Error, KeyFormat, PrimaryKey, Result, RowFormat, RowRef, SchemaId, Table, TableId, Value,
     ValueRef, key,
 };
+use crate::btree::LeafSet;
 use crate::database::{
     Database, DatabaseError, ReadCursor, ReadTransaction, TransactionConfig, TransactionStats,
 };
@@ -542,6 +543,43 @@ impl RelationalRead {
     }
 }
 
+/// Point reads of one table that reuse the leaves earlier reads visited. See
+/// [`ReadTable::probe`].
+pub struct RowProbe<'table, 'tx> {
+    table: &'table ReadTable<'tx>,
+    near: LeafSet,
+}
+
+impl RowProbe<'_, '_> {
+    /// [`ReadTable::with_row`] through the visited leaves.
+    pub fn with_row<T>(
+        &mut self,
+        values: &[ValueRef<'_>],
+        use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let table = self.table;
+        let definition = table.table.layout.definition();
+        let prepared;
+        let single;
+        let key: &[u8] = if let ([position], [value @ ValueRef::Int64(number)]) =
+            (definition.primary_key(), values)
+        {
+            definition.columns()[*position].validate_value(*value)?;
+            single = key::single_i64(table.table.key_format(), table.table.id, *number);
+            &single
+        } else {
+            prepared = table.prepare_key(values)?;
+            prepared.as_bytes()
+        };
+        table
+            .transaction
+            .with_value_near(&mut self.near, key, |value| {
+                use_row(table.table.layout.decode(key, value)?)
+            })?
+            .transpose()
+    }
+}
+
 pub struct ReadTable<'tx> {
     table: Arc<Table>,
     transaction: &'tx ReadTransaction,
@@ -627,6 +665,17 @@ impl ReadTable<'_> {
 
     pub fn get(&self, values: &[ValueRef<'_>]) -> Result<Option<Vec<Value>>> {
         self.with_row(values, |row| row.to_owned())
+    }
+
+    /// A handle for many point reads of this table, as a join's probe side makes. It remembers
+    /// the leaves its reads visited (at most 64, with the interior nodes around them) and
+    /// searches only the visited leaf that covers a later key, skipping the walk from the root.
+    /// It reads this table's snapshot, which never changes, and frees the leaves when dropped.
+    pub fn probe(&self) -> RowProbe<'_, '_> {
+        RowProbe {
+            table: self,
+            near: LeafSet::default(),
+        }
     }
 
     /// Cross-checks every index of this table against its rows in this snapshot, with

@@ -21,8 +21,8 @@ use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
     btree::{
-        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, LeafRange, MAX_KEY_SIZE,
-        MAX_VALUE_SIZE, Node, NodeCache, ReadNode, read_node,
+        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, LeafRange, LeafSet,
+        MAX_KEY_SIZE, MAX_VALUE_SIZE, Node, NodeCache, ReadNode, read_node,
     },
     file_pager::{FilePager, PreparedStage},
     file_pages::{FilePageError, SnapshotFile},
@@ -894,6 +894,27 @@ impl ReadTransaction {
             &self.pager,
             None,
             Some(SnapshotPager::resolve),
+            key,
+            get,
+        )?)
+    }
+
+    /// [`ReadTransaction::with_value`], searching only a leaf in `near` when one covers the
+    /// key. `near` must only ever be used with this transaction, whose snapshot never changes.
+    pub(crate) fn with_value_near<T>(
+        &self,
+        near: &mut LeafSet,
+        key: &[u8],
+        get: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, DatabaseError> {
+        // A reused leaf skips the root, where a descent makes this check.
+        if self.pager.read.failed.load(Ordering::Acquire) {
+            return Err(FilePageError::NeedsReopen.into());
+        }
+        Ok(self.pager.read.btree.with_value_near(
+            &self.pager,
+            SnapshotPager::resolve,
+            near,
             key,
             get,
         )?)

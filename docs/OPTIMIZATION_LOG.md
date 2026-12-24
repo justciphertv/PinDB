@@ -160,3 +160,10 @@ SQLite's, from about 2.3), but random point reads in `sqlbench` ran 4–13% slow
 counts. Indexing interior nodes alone gave joins nothing. The owner chose to drop it.
 [Write-up and patch](../benchmarks/raw/tree-lookups/README.md).
 
+## Join probes reuse visited leaves (Dec 2026)
+
+An index nested loop probing a primary key on a read snapshot opens the right table once and reads through
+`ReadTable::probe`, which keeps up to 64 visited leaves with their separators and searches only the one covering a
+later key. `joinbench pk_join` went from 6,846 to 5,587 instructions per joined row and to 0.77 of its time, 1.85
+times SQLite's (from about 2.4); point reads are level. [Raw results](../benchmarks/raw/join-probe/README.md).
+

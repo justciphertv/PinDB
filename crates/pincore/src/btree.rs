@@ -219,6 +219,47 @@ impl BTree {
         if let Some(range) = near.as_ref().filter(|range| range.covers(key)) {
             return Ok(range.leaf.search(key).is_ok());
         }
+        let range = self.leaf_range(pager, resolve, key)?;
+        let found = range.leaf.search(key).is_ok();
+        *near = Some(range);
+        Ok(found)
+    }
+
+    /// The stored value for `key`, searching only a leaf in `near` when one covers the key, and
+    /// otherwise descending and adding the leaf to `near`. Every call with one `near` must read
+    /// the same immutable version of the tree.
+    pub(crate) fn with_value_near<P: TreePager, T>(
+        self,
+        pager: &P,
+        resolve: NodeResolver<P>,
+        near: &mut LeafSet,
+        key: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> PagerResult<P, Option<T>> {
+        if let Some(range) = near.find(key) {
+            let leaf = &range.leaf;
+            return Ok(leaf
+                .search(key)
+                .ok()
+                .map(|slot| read(leaf_value(leaf.record(slot)))));
+        }
+        let range = self.leaf_range(pager, resolve, key)?;
+        let leaf = &range.leaf;
+        let value = leaf
+            .search(key)
+            .ok()
+            .map(|slot| read(leaf_value(leaf.record(slot))));
+        near.insert(range);
+        Ok(value)
+    }
+
+    /// The leaf a descent for `key` ends at, with the separators around it.
+    fn leaf_range<P: TreePager>(
+        self,
+        pager: &P,
+        resolve: NodeResolver<P>,
+        key: &[u8],
+    ) -> PagerResult<P, LeafRange> {
         let mut node = resolve(pager, self.root, true)?.into_shared();
         let (mut lower, mut upper) = (None, None);
         while !node.is_leaf() {
@@ -233,13 +274,11 @@ impl BTree {
             }
             node = next;
         }
-        let found = node.search(key).is_ok();
-        *near = Some(LeafRange {
+        Ok(LeafRange {
             leaf: node,
             lower,
             upper,
-        });
-        Ok(found)
+        })
     }
 
     /// Inserts or replaces a value and returns the previous value. Fails with
@@ -1344,10 +1383,65 @@ pub(crate) struct LeafRange {
 impl LeafRange {
     /// Whether a descent for `key` ends at this leaf: `lower <= key < upper`.
     pub(crate) fn covers(&self, key: &[u8]) -> bool {
-        let order =
-            |(node, slot): &(Arc<Node>, usize)| compare_keys(record_key(node.record(*slot)), key);
-        self.upper.as_ref().map(order).is_none_or(Ordering::is_gt)
-            && self.lower.as_ref().map(order).is_none_or(Ordering::is_le)
+        self.below(key) && self.starts_at_or_before(key)
+    }
+
+    /// Whether `key` is below the upper separator (there is none at the right edge).
+    fn below(&self, key: &[u8]) -> bool {
+        self.upper
+            .as_ref()
+            .is_none_or(|separator| compare_keys(separator_key(separator), key).is_gt())
+    }
+
+    /// Whether the lower separator is at or before `key` (there is none at the left edge).
+    fn starts_at_or_before(&self, key: &[u8]) -> bool {
+        self.lower
+            .as_ref()
+            .is_none_or(|separator| compare_keys(separator_key(separator), key).is_le())
+    }
+}
+
+fn separator_key((node, slot): &(Arc<Node>, usize)) -> &[u8] {
+    record_key(node.record(*slot))
+}
+
+/// Leaves of one immutable tree version that a run of point reads has visited, each with the
+/// separators around it, in key order. The leaves are disjoint, so a key falls in at most one,
+/// found by a binary search over their lower separators. Holds at most [`LEAF_SET_CAPACITY`]
+/// leaves; when full it starts over.
+#[derive(Default)]
+pub(crate) struct LeafSet {
+    ranges: Vec<LeafRange>,
+}
+
+/// Leaves a [`LeafSet`] keeps alive at most: 512 KiB of 8 KiB pages, plus the interior nodes
+/// around them.
+const LEAF_SET_CAPACITY: usize = 64;
+
+impl LeafSet {
+    /// The visited leaf a descent for `key` ends at, if any.
+    fn find(&self, key: &[u8]) -> Option<&LeafRange> {
+        let after = self
+            .ranges
+            .partition_point(|range| range.starts_at_or_before(key));
+        let range = &self.ranges[after.checked_sub(1)?];
+        range.below(key).then_some(range)
+    }
+
+    /// Adds a leaf that no visited leaf covers.
+    fn insert(&mut self, range: LeafRange) {
+        if self.ranges.len() >= LEAF_SET_CAPACITY {
+            self.ranges.clear();
+        }
+        let at = match &range.lower {
+            None => 0,
+            Some(separator) => {
+                let lower = separator_key(separator);
+                self.ranges
+                    .partition_point(|visited| visited.starts_at_or_before(lower))
+            }
+        };
+        self.ranges.insert(at, range);
     }
 }
 

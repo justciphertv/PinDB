@@ -26,6 +26,7 @@ pub use constraint::{
 };
 pub use database::{
     IndexCheck, IndexCursor, IndexEntry, ReadTable, RelationalDatabase, RelationalRead, RowCursor,
+    RowProbe,
 };
 pub use index::{
     Component, Components, Index, IndexDefinition, IndexId, IndexState, MAX_INDEX_COLUMNS,

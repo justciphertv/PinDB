@@ -377,6 +377,9 @@ to 0.81 (0.62 times SQLite's); joins moved to 2.2 to 2.4 times SQLite's
 in-memory search index for tree nodes made the primary-key join 0.83 of its time (2.1 times
 SQLite's) but slowed random point reads by 4–13%. It was not merged
 ([benchmarks/raw/tree-lookups](../benchmarks/raw/tree-lookups/README.md)).
+Opening a join's right table once and letting its probes reuse the leaves they visited then
+brought the primary-key join to 0.77 of its time, 1.85 times SQLite's, with point reads level
+([benchmarks/raw/join-probe](../benchmarks/raw/join-probe/README.md)).
 
 ## What these numbers do not show
 

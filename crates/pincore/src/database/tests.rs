@@ -3137,3 +3137,61 @@ mod reader_cache_reads {
         b.shutdown().unwrap();
     }
 }
+
+#[test]
+fn point_reads_through_visited_leaves_match_plain_reads() {
+    fn next(seed: &mut u64) -> u16 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (*seed >> 48) as u16
+    }
+    // The small pool evicts, and 400 large values give the tree well over 64 leaves' worth of
+    // keys at 1,500 bytes each, so the visited set fills and starts over.
+    let (main, wal, start) = files();
+    let db = missing_reads_database(&main, &wal, start);
+    let mut edit = db.begin_write().unwrap();
+    for index in (0..400).filter(|index| index % 3 == 0) {
+        edit.delete(&miss_key(index)).unwrap();
+    }
+    edit.commit().unwrap();
+
+    let mut seed = 91;
+    for round in 0..6u16 {
+        let tx = db.begin_read().unwrap();
+        let mut near = LeafSet::default();
+        for step in 0..1_000u16 {
+            // Random keys, including keys past both ends and deleted keys.
+            let at = next(&mut seed) % 420;
+            let key = miss_key(at);
+            let plain = tx.with_value(&key, <[u8]>::to_vec).unwrap();
+            let through = tx.with_value_near(&mut near, &key, <[u8]>::to_vec).unwrap();
+            assert_eq!(through, plain, "round {round} key {at}");
+            if step % 250 == 125 {
+                // Later commits split, shrink and reuse pages under this snapshot.
+                let mut other = db.begin_write().unwrap();
+                for index in 0..400 {
+                    if (index + round + step / 250) % 3 == 0 {
+                        other.delete(&miss_key(index)).unwrap();
+                    } else {
+                        other.put(&miss_key(index), &[round as u8; 1500]).unwrap();
+                    }
+                }
+                other.commit().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn point_reads_through_visited_leaves_stop_after_an_engine_failure() {
+    let (main, wal, start) = files();
+    let db = missing_reads_database(&main, &wal, start);
+    let tx = db.begin_read().unwrap();
+    let mut near = LeafSet::default();
+    assert!(
+        tx.with_value_near(&mut near, &miss_key(7), |_| ())
+            .unwrap()
+            .is_some()
+    );
+    db.shared.read.failed.store(true, Ordering::Release);
+    assert!(tx.with_value_near(&mut near, &miss_key(7), |_| ()).is_err());
+}

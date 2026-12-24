@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
-use pincore::relational::{ReadTable, Value, ValueRef};
+use pincore::relational::{RowProbe, Value, ValueRef};
 
 use crate::ast::JoinKind;
 use crate::binder::{BoundExpr, BoundTableRef};
@@ -64,13 +64,16 @@ pub(crate) fn join<S: Store + ?Sized>(
                 let mut combined = Vec::new();
                 if let AccessPath::PointLookup { key } = access {
                     // One handle on the right table for the whole join, and one key buffer,
-                    // instead of a table open and a key tuple per left row.
+                    // instead of a table open and a key tuple per left row. The probe handle
+                    // remembers the leaves it visited, so a key in one of them skips the walk
+                    // from the root.
                     let handle = snapshot.open_table(&table.schema, &table.name)?;
+                    let mut rows = handle.probe();
                     let filter = Filter::new(probe.filter, ctx.params, usize::MAX);
                     let mut values = Vec::with_capacity(key.len());
                     return produce(&mut outer, left, ctx, &mut |row| {
                         probe.run_point(
-                            &handle,
+                            &mut rows,
                             key,
                             &mut values,
                             &filter,
@@ -266,12 +269,12 @@ impl Probe<'_> {
         self.finish(state, left, pairs, combined, sink)
     }
 
-    /// [`Probe::run`] for a primary-key point lookup on a read snapshot, through a handle the
-    /// join opened once. `values` is the key buffer, reused across left rows.
+    /// [`Probe::run`] for a primary-key point lookup on a read snapshot, through a probe handle
+    /// the join opened once. `values` is the key buffer, reused across left rows.
     #[allow(clippy::too_many_arguments)]
     fn run_point(
         &self,
-        handle: &ReadTable<'_>,
+        rows: &mut RowProbe<'_, '_>,
         key: &[BoundExpr],
         values: &mut Vec<Value>,
         filter: &Filter<'_>,
@@ -293,7 +296,7 @@ impl Probe<'_> {
             values.push(value);
         }
         let refs: Tuple<ValueRef<'_>> = Tuple::from_values(values);
-        if let Some(step) = handle.with_row(refs.as_slice(), |row| {
+        if let Some(step) = rows.with_row(refs.as_slice(), |row| {
             Ok(self.right_row(
                 &ScanRow::Borrowed(row),
                 left,

@@ -37,6 +37,10 @@ same order.
 A join node reads its right side once per left row (index nested loop), or holds it in a hash
 table or a list (hash and nested-loop joins), and pushes each joined row to its parent. On a read
 snapshot both sides read the same snapshot through two shared handles, so the left side streams.
+When the right side is a primary-key point lookup there, the join opens the right table once and
+probes it through `ReadTable::probe`, which remembers up to 64 leaves its reads visited and
+searches only the one that covers a later key, instead of walking from the root for each left
+row ([results](../benchmarks/raw/join-probe/README.md)).
 The strategies and their choice are in [INDEX_QUERY_PLANNING.md](INDEX_QUERY_PLANNING.md#joins).
 
 A scan's residual `WHERE` conjuncts are prepared once per execution (`exec/filter.rs`). A column
