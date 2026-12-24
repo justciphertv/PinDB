@@ -215,3 +215,8 @@ leaves without repeating the row check ([ADR 0024](adr/0024-row-checks-once-per-
 full_scan` did 11% less work and ran in 0.89 of its time (10 of 10 rounds), `top_k` 0.91.
 [Raw results](../benchmarks/raw/row-check-once/README.md).
 
+
+Dec 24, 2026. The per-thread reader cache default fell from 256 to 32 pages (about 256 KiB per reading thread). Peak
+memory over the release-gate concurrency cells went from 83.8 to 55.3 MiB (SQLite 34.5); reads from 4 to 16 threads
+stayed at 0.93 to 1.12 of before, still 1.4x to 2.3x SQLite, and single-thread reads were level across reruns.
+[Raw results](../benchmarks/raw/reader-cache-32/README.md).

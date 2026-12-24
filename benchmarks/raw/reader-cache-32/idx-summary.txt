@@ -1,0 +1,32 @@
+rows=100000: workload,path, base ns, new ns, new/base
+  pk_point,pindb_prepared, 1196, 1179, 0.99
+  pk_point,pindb_visit_ref, 1173, 1077, 0.92
+  unique_point,pindb_prepared, 2564, 2738, 1.07
+  unique_point,pindb_visit_ref, 2352, 2501, 1.06
+  prefix_eq16,pindb_prepared, 2919, 3129, 1.07
+  prefix_eq16,pindb_visit_ref, 2186, 2337, 1.07
+  composite_eq_range,pindb_prepared, 2096, 2256, 1.08
+  composite_eq_range,pindb_visit_ref, 1719, 1785, 1.04
+  range32,pindb_prepared, 4523, 4936, 1.09
+  range32,pindb_visit_ref, 3194, 3455, 1.08
+  range1024,pindb_prepared, 97846, 111666, 1.14
+  range1024,pindb_visit_ref, 68062, 77210, 1.13
+  update_indexed,pindb_prepared, 621746, 662265, 1.07
+  insert_indexed,pindb_prepared, 6836, 6298, 0.92
+  insert_plain,pindb_prepared, 2612, 2539, 0.97
+rows=1000000: workload,path, base ns, new ns, new/base
+  pk_point,pindb_prepared, 6900, 6026, 0.87
+  pk_point,pindb_visit_ref, 4483, 4714, 1.05
+  unique_point,pindb_prepared, 13052, 13434, 1.03
+  unique_point,pindb_visit_ref, 11895, 12812, 1.08
+  prefix_eq16,pindb_prepared, 9895, 9978, 1.01
+  prefix_eq16,pindb_visit_ref, 7570, 8132, 1.07
+  composite_eq_range,pindb_prepared, 7715, 8322, 1.08
+  composite_eq_range,pindb_visit_ref, 6532, 7409, 1.13
+  range32,pindb_prepared, 11025, 11700, 1.06
+  range32,pindb_visit_ref, 8498, 9272, 1.09
+  range1024,pindb_prepared, 125323, 131823, 1.05
+  range1024,pindb_visit_ref, 85466, 93073, 1.09
+  update_indexed,pindb_prepared, 434565, 437081, 1.01
+  insert_indexed,pindb_prepared, 6660, 6582, 0.99
+  insert_plain,pindb_prepared, 2730, 2096, 0.77

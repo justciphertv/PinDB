@@ -1,0 +1,11 @@
+100k idx ns/op median of 3: workload 256 64 32 (64/256 32/256)
+  pk_point 1527 1152 1135 (0.75 0.74)
+  unique_point 3001 2327 2562 (0.78 0.85)
+  prefix_eq16 3215 2465 2315 (0.77 0.72)
+  composite_eq_range 1872 1834 1762 (0.98 0.94)
+  range32 3564 3611 3602 (1.01 1.01)
+  range1024 79552 78270 77861 (0.98 0.98)
+  insert_indexed 7265 7613 7699 (1.05 1.06)
+  insert_plain 3194 2762 2961 (0.86 0.93)
+64 pages: max peak 60.1 readers1=539k/13M readers4=1211k/25M mixed_reads4=687k/36M readers8=1344k/40M mixed_reads8=1126k/46M readers16=1340k/56M mixed_reads16=1107k/59M
+32 pages: max peak 56.8 readers1=470k/12M readers4=1295k/24M mixed_reads4=657k/36M readers8=1379k/39M mixed_reads8=960k/45M readers16=1406k/52M mixed_reads16=1167k/56M
