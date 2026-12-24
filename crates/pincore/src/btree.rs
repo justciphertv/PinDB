@@ -955,6 +955,72 @@ impl<P: TreePager> Cursor<'_, P> {
         }
     }
 
+    /// [`Cursor::visit_entries`] for a caller that checks records itself and can skip the check
+    /// for a leaf it has checked before. On reaching a leaf not marked with `mark` that this
+    /// visit reads whole, it offers each of the leaf's records to `check`, and marks the leaf
+    /// when `check` accepts them all.
+    /// `visit` is told whether the record's leaf carries the mark. A leaf that fails a check is
+    /// not marked, so its records are passed on unchecked and the caller's own check reports
+    /// the fault, at the record it is in. `check` sees every record of the leaf, also those
+    /// outside the cursor's range, and must accept the records it does not care about.
+    ///
+    /// `mark` must be nonzero, and identify the check: one mark for one way of checking. Only
+    /// a cursor over immutable shared nodes may mark them.
+    pub(crate) fn visit_entries_marked<B>(
+        &mut self,
+        mark: u64,
+        mut check: impl FnMut(&[u8], &[u8]) -> bool,
+        mut visit: impl FnMut(&[u8], &[u8], bool) -> ControlFlow<B>,
+    ) -> PagerResult<P, Option<B>> {
+        debug_assert_ne!(mark, 0);
+        loop {
+            if self.finished || !self.advance_to_record()? {
+                return Ok(None);
+            }
+            let leaf: &Node = &self.leaf;
+            let count = leaf.area.len();
+            let whole = within(&self.upper, record_key(leaf.record(count - 1)));
+            let mut checked = leaf.mark.load(AtomicOrdering::Acquire) == mark;
+            // Only a visit of the whole leaf checks it: then the check reads no record the visit
+            // would not, and a short range never pays for the rest of its leaf.
+            if !checked && whole && self.slot == 0 {
+                checked = (0..count).all(|slot| {
+                    let (key, value) = split_entry(leaf.area.record_in(slot));
+                    check(key, value)
+                });
+                if checked {
+                    leaf.mark.store(mark, AtomicOrdering::Release);
+                }
+            }
+            let mut slot = self.slot;
+            let mut outcome = None;
+            let mut ended = false;
+            while slot < count {
+                let (key, value) = split_entry(leaf.area.record_in(slot));
+                if !whole && !within(&self.upper, key) {
+                    ended = true;
+                    break;
+                }
+                slot += 1;
+                if let ControlFlow::Break(value) = visit(key, value, checked) {
+                    outcome = Some(value);
+                    break;
+                }
+            }
+            self.slot = slot;
+            if whole {
+                self.within_to = count;
+            }
+            if ended {
+                self.finished = true;
+                return Ok(None);
+            }
+            if outcome.is_some() {
+                return Ok(outcome);
+            }
+        }
+    }
+
     fn advance_to_record(&mut self) -> PagerResult<P, bool> {
         while self.slot >= self.leaf.area.len() {
             let Some(page) = self.next_leaf.take() else {
@@ -1587,7 +1653,6 @@ impl<P: TreePager> Validation<'_, P> {
 
 /// A decoded node. Records are validated on decode, so accessors may slice
 /// them without further checks.
-#[derive(Clone)]
 pub(crate) struct Node {
     level: u16,
     /// Nonzero only on a counted interior root.
@@ -1595,6 +1660,25 @@ pub(crate) struct Node {
     /// The right sibling of a leaf, or the leftmost child of an interior node.
     link: Option<PageRef>,
     area: SlottedPage,
+    /// A caller's mark that it has checked the records of this leaf it cares about, as
+    /// [`Cursor::visit_entries_marked`] sets it; 0 for none. A node is immutable while it is
+    /// shared, and both ways of taking one for change ([`own_node`] and a store's `dirty_mut`)
+    /// clear the mark, so a mark always describes the records as they are.
+    mark: AtomicU64,
+}
+
+impl Clone for Node {
+    /// A copy holds the same records, so it keeps the mark (a reader's private copy of a
+    /// checked leaf stays checked). A copy taken for change is unmarked by [`own_node`].
+    fn clone(&self) -> Self {
+        Self {
+            level: self.level,
+            root_entries: self.root_entries,
+            link: self.link,
+            area: self.area.clone(),
+            mark: AtomicU64::new(self.mark.load(AtomicOrdering::Acquire)),
+        }
+    }
 }
 
 impl Node {
@@ -1604,7 +1688,13 @@ impl Node {
             root_entries: 0,
             link,
             area: SlottedPage::new(AREA_SIZE)?,
+            mark: AtomicU64::new(0),
         })
+    }
+
+    /// Clears the mark before the node is changed.
+    pub(crate) fn unmark(&mut self) {
+        *self.mark.get_mut() = 0;
     }
 
     fn with_records(
@@ -1645,6 +1735,7 @@ impl Node {
             root_entries: u32::from_le_bytes([header[4], header[5], header[6], header[7]]),
             link,
             area: SlottedPage::decode(&payload[NODE_HEADER_SIZE..])?,
+            mark: AtomicU64::new(0),
         };
         if !leaf && node.area.is_empty() {
             return Err(Error::Corruption("interior node without separators"));
@@ -1812,17 +1903,20 @@ pub(crate) trait NodeStore {
 /// otherwise. Counted for staging profiles.
 pub(crate) fn own_node(node: Arc<Node>) -> Node {
     match Arc::try_unwrap(node) {
-        Ok(node) => {
+        Ok(mut node) => {
             STAGE_COUNTERS
                 .node_moves
                 .fetch_add(1, AtomicOrdering::Relaxed);
+            node.unmark();
             node
         }
         Err(shared) => {
             STAGE_COUNTERS
                 .node_copies
                 .fetch_add(1, AtomicOrdering::Relaxed);
-            Node::clone(&shared)
+            let mut node = Node::clone(&shared);
+            node.unmark();
+            node
         }
     }
 }
@@ -2559,6 +2653,22 @@ mod tests {
 
     fn key(index: u32) -> Vec<u8> {
         format!("key-{index:06}").into_bytes()
+    }
+
+    #[test]
+    fn a_node_taken_for_change_loses_its_mark_and_a_plain_copy_keeps_it() {
+        let node = Node::new(0, None).unwrap();
+        node.mark.store(7, AtomicOrdering::Release);
+        assert_eq!(node.clone().mark.load(AtomicOrdering::Acquire), 7);
+        let shared = Arc::new(node);
+        let held = Arc::clone(&shared);
+        // Shared: copied for change.
+        let copied = own_node(shared);
+        assert_eq!(copied.mark.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(held.mark.load(AtomicOrdering::Acquire), 7);
+        // Sole reference: moved out for change.
+        let moved = own_node(held);
+        assert_eq!(moved.mark.load(AtomicOrdering::Acquire), 0);
     }
 
     fn scan(

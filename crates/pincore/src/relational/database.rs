@@ -813,6 +813,7 @@ impl ReadTable<'_> {
         Ok(RowCursor {
             cursor: self.transaction.scan_owned(key::as_slice(&lower), upper)?,
             layout: &self.table.layout,
+            table: self.table.id.0,
         })
     }
 }
@@ -821,6 +822,8 @@ impl ReadTable<'_> {
 pub struct RowCursor<'a> {
     cursor: ReadCursor<'a>,
     layout: &'a super::RowLayout,
+    /// The table's id: the namespace of its row keys.
+    table: u64,
 }
 
 impl RowCursor<'_> {
@@ -841,16 +844,32 @@ impl RowCursor<'_> {
         mut visit: impl FnMut(RowRef<'_>) -> std::ops::ControlFlow<B>,
     ) -> Result<Option<B>> {
         let layout = self.layout;
+        let (format, table) = (layout.definition().key_format(), self.table);
         let mut fault = None;
-        let outcome = self
-            .cursor
-            .visit_entries(|key, value| match layout.decode(key, value) {
-                Ok(row) => visit(row).map_break(Some),
-                Err(error) => {
-                    fault = Some(error);
-                    std::ops::ControlFlow::Break(None)
+        // A leaf whose rows of this table all decode is marked, and later visits under this
+        // layout read its rows without checking them again: the snapshot's nodes never change,
+        // and a node taken for change loses its mark. Rows of other tables are not ours to check.
+        let outcome = self.cursor.visit_entries_marked(
+            layout.mark(),
+            |key, value| {
+                !key::in_namespace(format, key::ROW_TAG, table, key)
+                    || layout.decode(key, value).is_ok()
+            },
+            |key, value, checked| {
+                let row = if checked {
+                    layout.decode_checked(key, value)
+                } else {
+                    layout.decode(key, value)
+                };
+                match row {
+                    Ok(row) => visit(row).map_break(Some),
+                    Err(error) => {
+                        fault = Some(error);
+                        std::ops::ControlFlow::Break(None)
+                    }
                 }
-            })?;
+            },
+        )?;
         if let Some(error) = fault {
             return Err(error);
         }

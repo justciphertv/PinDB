@@ -208,3 +208,10 @@ Cursors step through a leaf's records without a checked slot read or a `Result` 
 went from 508 to 492 instructions per row (−3.1%), below this VM's timing noise.
 [Raw results](../benchmarks/raw/scan-records/README.md).
 
+## Row checks once per cached leaf (Dec 2026)
+
+A primary-key scan checks a cached leaf's rows once per row layout and marks the leaf; later scans read marked
+leaves without repeating the row check ([ADR 0024](adr/0024-row-checks-once-per-cached-leaf.md)). `joinbench
+full_scan` did 11% less work and ran in 0.89 of its time (10 of 10 rounds), `top_k` 0.91.
+[Raw results](../benchmarks/raw/row-check-once/README.md).
+

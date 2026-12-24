@@ -83,6 +83,27 @@ pub struct RowLayout {
     forbidden_packed: Vec<u8>,
     /// Positions of the variable-width columns, ascending.
     variables: Vec<usize>,
+    /// Identifies this layout's row check on the tree leaves it has checked: nonzero, and
+    /// different for every layout built, so a leaf checked under one layout is checked again
+    /// under any other (for example after a schema change).
+    mark: CheckMark,
+}
+
+/// A [`RowLayout`]'s check mark. Its `Debug` form omits the number, so two layouts built from
+/// one definition print alike.
+#[derive(Clone, Copy)]
+struct CheckMark(u64);
+
+impl std::fmt::Debug for CheckMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CheckMark")
+    }
+}
+
+/// The next [`RowLayout::mark`]. Starts at 1: 0 means a leaf carries no mark.
+fn next_mark() -> CheckMark {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    CheckMark(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Width of a primary-key component with a static key offset.
@@ -192,12 +213,14 @@ impl RowLayout {
             forbidden,
             forbidden_packed,
             variables,
+            mark: next_mark(),
         }
     }
 
     /// Row Format 3 only: writers add the field-offset table to rows with a body of at most
     /// 255 bytes. Readers accept rows with and without it, so this is not persisted.
     pub fn with_offset_table(mut self, offsets: bool) -> Self {
+        self.mark = next_mark();
         self.compact = self.compact.map(|plan| plan.with_offsets(offsets));
         self
     }
@@ -306,6 +329,54 @@ impl RowLayout {
     /// Validates framing and offsets. Boolean and UTF-8 values are checked on access.
     /// Format 2 rebuilds elided primary-key columns from `key`, the full encoded B-tree
     /// key. Format 1 ignores it.
+    /// The mark a scan leaves on a tree leaf once [`RowLayout::decode`] has accepted every row
+    /// of this table there.
+    pub(crate) fn mark(&self) -> u64 {
+        self.mark.0
+    }
+
+    /// [`RowLayout::decode`] for a row that `decode` accepted before under this same layout,
+    /// from bytes that have not changed since: a row of a leaf a scan marked with
+    /// [`RowLayout::mark`]. Skips the checks of the null bitmap and the variable offsets, which
+    /// held then and still hold, and builds the same view. Row Format 3 rows are always checked.
+    pub(crate) fn decode_checked<'a>(
+        &'a self,
+        key: &'a [u8],
+        bytes: &'a [u8],
+    ) -> Result<RowRef<'a>> {
+        if self.compact.is_some() {
+            return self.decode(key, bytes);
+        }
+        let [format, version] = bytes
+            .first_chunk::<HEADER>()
+            .copied()
+            .ok_or_else(|| Error::Corrupt("short row header"))?;
+        let packed = format == FORMAT_ELIDED;
+        let slots = if packed { &self.packed } else { &self.slots };
+        let count = *self
+            .versions
+            .get(usize::from(version.wrapping_sub(1)))
+            .ok_or_else(|| Error::Corrupt("unknown row schema version"))?;
+        let fixed_start = HEADER + count.div_ceil(8);
+        let body_end = fixed_start + slots[count - 1].end;
+        let fixed = bytes
+            .get(fixed_start..body_end)
+            .ok_or_else(|| Error::Corrupt("truncated fixed region"))?;
+        Ok(RowRef {
+            layout: self,
+            key,
+            repr: Repr::Legacy(Legacy {
+                slots,
+                packed,
+                count,
+                version,
+                nulls: &bytes[HEADER..fixed_start],
+                fixed,
+                payload: &bytes[body_end..],
+            }),
+        })
+    }
+
     pub fn decode<'a>(&'a self, key: &'a [u8], bytes: &'a [u8]) -> Result<RowRef<'a>> {
         if bytes.len() > MAX_VALUE_SIZE {
             return Err(Error::Corrupt("oversized row"));
@@ -534,6 +605,12 @@ struct Legacy<'a> {
 }
 
 impl<'a> RowRef<'a> {
+    /// The row's full tree key, for tests that write a row's bytes directly.
+    #[cfg(test)]
+    pub(crate) fn key_for_test(&self) -> &'a [u8] {
+        self.key
+    }
+
     pub fn stored_schema_version(&self) -> u8 {
         match &self.repr {
             Repr::Legacy(row) => row.version,

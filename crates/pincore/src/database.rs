@@ -978,6 +978,16 @@ impl ReadCursor<'_> {
         Ok(self.0.next_entry()?)
     }
 
+    /// [`Cursor::visit_entries_marked`] over this snapshot, whose nodes never change.
+    pub(crate) fn visit_entries_marked<B>(
+        &mut self,
+        mark: u64,
+        check: impl FnMut(&[u8], &[u8]) -> bool,
+        visit: impl FnMut(&[u8], &[u8], bool) -> std::ops::ControlFlow<B>,
+    ) -> Result<Option<B>, DatabaseError> {
+        Ok(self.0.visit_entries_marked(mark, check, visit)?)
+    }
+
     /// Offers the remaining entries to `visit` a leaf at a time, until it breaks or the range
     /// ends. See [`Cursor::visit_entries`].
     #[inline]

@@ -1432,3 +1432,97 @@ fn remembered_table_names_follow_rename_drop_and_older_snapshots() {
     assert_eq!(id_of(&second, "items"), (replacement, 1));
     assert_eq!(id_of(&first, "items"), (original, 2));
 }
+
+/// Rows of `table`, read through `RowCursor::visit_rows`, or the first error.
+fn visit_all(table: &ReadTable<'_>) -> Result<Vec<Vec<Value>>> {
+    let mut cursor = table.scan(Bound::Unbounded, Bound::Unbounded)?;
+    let mut rows = Vec::new();
+    let mut fault = None;
+    cursor.visit_rows(|row| match row.to_owned() {
+        Ok(values) => {
+            rows.push(values);
+            std::ops::ControlFlow::<()>::Continue(())
+        }
+        Err(error) => {
+            fault = Some(error);
+            std::ops::ControlFlow::Break(())
+        }
+    })?;
+    match fault {
+        Some(error) => Err(error),
+        None => Ok(rows),
+    }
+}
+
+#[test]
+fn scans_check_a_leaf_once_and_still_refuse_a_damaged_row() {
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    let rows: Vec<Vec<Value>> = (0..3_000)
+        .map(|id| vec![int(id), text(&format!("item-{id:05}"))])
+        .collect();
+    create_with_rows(&db, "items", items_definition(), &rows);
+
+    // Repeated scans of one snapshot read marked leaves the second time and see the same rows.
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "items").unwrap();
+    assert_eq!(visit_all(&table).unwrap(), rows);
+    assert_eq!(visit_all(&table).unwrap(), rows);
+    let mut cursor = table.scan(Bound::Unbounded, Bound::Unbounded).unwrap();
+    let mut victim = None;
+    let mut seen = 0;
+    cursor
+        .visit_rows(|row| {
+            seen += 1;
+            if seen == 1_500 {
+                victim = Some((row.key_for_test().to_vec(), row.to_owned().unwrap()));
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    let (key, values) = victim.unwrap();
+    drop(cursor);
+    drop(table);
+
+    // Damage one stored row: its last byte is gone, so its TEXT offset runs past the payload.
+    let mut tx = db.begin_write().unwrap();
+    let mut bytes = {
+        let table = tx.open_table("public", "items").unwrap();
+        let refs: Vec<ValueRef<'_>> = values.iter().map(Value::as_ref).collect();
+        table.definition().layout().encode(&refs).unwrap()
+    };
+    bytes.pop();
+    tx.put_raw_for_test(&key, &bytes);
+    tx.commit().unwrap();
+
+    // The old snapshot keeps its checked leaves and its rows.
+    let old = read.open_table("public", "items").unwrap();
+    assert_eq!(visit_all(&old).unwrap(), rows);
+    // A new snapshot refuses the damaged row on every scan, the first and the later ones, and
+    // still reads the rows before it.
+    let fresh = db.begin_read().unwrap();
+    let table = fresh.open_table("public", "items").unwrap();
+    for _ in 0..3 {
+        assert!(matches!(visit_all(&table), Err(Error::Corrupt(_))));
+    }
+    let mut cursor = table.scan(Bound::Unbounded, Bound::Unbounded).unwrap();
+    let mut before = 0;
+    let _ = cursor.visit_rows(|row| {
+        if row.key_for_test() == key.as_slice() {
+            return std::ops::ControlFlow::Break(());
+        }
+        before += 1;
+        std::ops::ControlFlow::Continue(())
+    });
+    assert_eq!(before, 1_499);
+}
+
+#[test]
+fn every_row_layout_has_its_own_check_mark() {
+    let first = RowLayout::new(items_definition());
+    let second = RowLayout::new(items_definition());
+    assert_ne!(first.mark(), 0);
+    assert_ne!(first.mark(), second.mark());
+    assert_eq!(first.clone().mark(), first.mark());
+}

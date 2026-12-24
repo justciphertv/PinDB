@@ -376,7 +376,9 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
     }
 
     fn dirty_mut(&mut self, page: PageRef) -> Option<&mut Node> {
-        Arc::get_mut(&mut self.dirty.get_mut(&key(page))?.1)
+        let node = Arc::get_mut(&mut self.dirty.get_mut(&key(page))?.1)?;
+        node.unmark();
+        Some(node)
     }
 
     fn previous_insert(&self) -> Option<&[u8]> {

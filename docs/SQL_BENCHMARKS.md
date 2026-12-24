@@ -389,6 +389,9 @@ its time, 0.92 of SQLite's ([benchmarks/raw/top-k-scan](../benchmarks/raw/top-k-
 A cheaper search inside tree pages and fewer copies per joined row then brought the LEFT join to
 1.83 times SQLite's time, the grouped join to 1.99 and the primary-key join to 1.51
 ([benchmarks/raw/join-rows](../benchmarks/raw/join-rows/README.md)).
+Checking a cached leaf's rows once per row layout instead of on every read then brought full
+scans to 0.89 of their time and top-k to 0.91
+([benchmarks/raw/row-check-once](../benchmarks/raw/row-check-once/README.md)).
 
 ## What these numbers do not show
 

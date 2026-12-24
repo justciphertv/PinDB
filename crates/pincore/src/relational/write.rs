@@ -106,6 +106,13 @@ impl RelationalWrite<'_> {
         self.config.max_write_keys
     }
 
+    /// Writes `value` under `key` directly, bypassing every row check, so a test can store a
+    /// damaged row.
+    #[cfg(test)]
+    pub(crate) fn put_raw_for_test(&mut self, key: &[u8], value: &[u8]) {
+        self.tx_mut().put_reserved(key, value).unwrap();
+    }
+
     #[cfg(test)]
     pub(crate) fn storage_format_for_test(&self) -> catalog::StorageFormat {
         self.cache.storage_format()
