@@ -107,6 +107,17 @@ pub(crate) fn trusted_slot_state(image: &PageImage, id: PageId) -> Result<(PageG
     Ok((generation, image[6] == DATA_PAGE))
 }
 
+/// Whether every byte is zero. A branch-free OR over 16-byte chunks: the padding after a short
+/// payload (a journal slot, a free page) is most of an 8 KiB image, and an early-exit byte loop
+/// cannot be vectorized.
+pub(crate) fn all_zero(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    let wide = chunks
+        .iter()
+        .fold(0u128, |acc, chunk| acc | u128::from_ne_bytes(*chunk));
+    wide == 0 && tail.iter().fold(0u8, |acc, &byte| acc | byte) == 0
+}
+
 pub fn decode_page(
     bytes: &[u8],
     expected_id: PageId,
@@ -150,7 +161,7 @@ pub(crate) fn decode_slot(bytes: &[u8], expected_id: PageId) -> Result<DecodedSl
         return Err(Error::Corruption("invalid payload length"));
     }
     let (payload, padding) = image[HEADER_SIZE..].split_at(length);
-    if padding.iter().any(|&byte| byte != 0) {
+    if !all_zero(padding) {
         return Err(Error::Corruption("nonzero page padding"));
     }
     Ok(DecodedSlot {

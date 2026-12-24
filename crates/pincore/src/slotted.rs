@@ -5,6 +5,7 @@
 //!
 //! The byte layout is specified in `docs/specs/btree-node.md`.
 
+use crate::format::all_zero;
 use pindb_types::{Error, Result};
 
 /// Bytes reserved at the start of a slotted area for its header.
@@ -18,16 +19,6 @@ pub const MAX_AREA_SIZE: usize = u16::MAX as usize;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlottedPage {
     bytes: Vec<u8>,
-}
-
-/// Whether every byte is zero. A branch-free OR over 16-byte chunks: page free space is
-/// usually several kilobytes, and an early-exit byte loop cannot be vectorized.
-fn all_zero(bytes: &[u8]) -> bool {
-    let (chunks, tail) = bytes.as_chunks::<16>();
-    let wide = chunks
-        .iter()
-        .fold(0u128, |acc, chunk| acc | u128::from_ne_bytes(*chunk));
-    wide == 0 && tail.iter().fold(0u8, |acc, &byte| acc | byte) == 0
 }
 
 /// Largest area [`SlottedPage::decode`] checks with stack bitmaps: a node's area fits.
