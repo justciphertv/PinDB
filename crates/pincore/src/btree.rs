@@ -889,8 +889,8 @@ impl<P: TreePager> Cursor<'_, P> {
         if self.finished || !self.advance_to_record()? {
             return Ok(None);
         }
-        let record = self.leaf.record(self.slot);
-        let (key, value) = split_record(record).unwrap_or_default();
+        // `advance_to_record` left `slot` below the leaf's count.
+        let (key, value) = split_entry(self.leaf.area.record_in(self.slot));
         if self.slot >= self.within_to {
             if !within(&self.upper, key) {
                 self.finished = true;
@@ -928,7 +928,9 @@ impl<P: TreePager> Cursor<'_, P> {
             let mut outcome = None;
             let mut ended = false;
             while slot < count {
-                let (key, value) = split_record(leaf.record(slot)).unwrap_or_default();
+                // `slot < count`: read it without the range check, and split it without
+                // building an error (a record `split_record` rejects reads as empty, as before).
+                let (key, value) = split_entry(leaf.area.record_in(slot));
                 if !whole && !within(&self.upper, key) {
                     ended = true;
                     break;
@@ -2485,6 +2487,20 @@ fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
         }
     }
     a_rest.len().cmp(&b_rest.len())
+}
+
+/// A record's key and value, or two empty slices for a record [`split_record`] would reject.
+/// Same result as `split_record(record).unwrap_or_default()`, without building the error.
+#[inline]
+fn split_entry(record: &[u8]) -> (&[u8], &[u8]) {
+    let Some((length, rest)) = record.split_first_chunk::<KEY_LENGTH_SIZE>() else {
+        return (&[], &[]);
+    };
+    let length = usize::from(u16::from_le_bytes(*length));
+    if length > MAX_KEY_SIZE || length > rest.len() {
+        return (&[], &[]);
+    }
+    rest.split_at(length)
 }
 
 /// The key of a record, or nothing for a record [`split_record`] would reject. Same result as
