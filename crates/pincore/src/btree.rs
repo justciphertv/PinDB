@@ -15,6 +15,7 @@
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
+    ops::ControlFlow,
     ops::{Bound, Deref},
     path::Path,
     sync::{
@@ -906,6 +907,50 @@ impl<P: TreePager> Cursor<'_, P> {
         }
         self.slot += 1;
         Ok(Some((key, value)))
+    }
+
+    /// Offers the remaining in-range entries to `visit` a leaf at a time, until it breaks or
+    /// the range ends. Within a leaf the entries go out in one loop, with the range end checked
+    /// once per leaf when the leaf's last key is in range. After a break the cursor resumes
+    /// after the entry that broke.
+    pub fn visit_entries<B>(
+        &mut self,
+        mut visit: impl FnMut(&[u8], &[u8]) -> ControlFlow<B>,
+    ) -> PagerResult<P, Option<B>> {
+        loop {
+            if self.finished || !self.advance_to_record()? {
+                return Ok(None);
+            }
+            let leaf: &Node = &self.leaf;
+            let count = leaf.area.len();
+            let whole = within(&self.upper, record_key(leaf.record(count - 1)));
+            let mut slot = self.slot;
+            let mut outcome = None;
+            let mut ended = false;
+            while slot < count {
+                let (key, value) = split_record(leaf.record(slot)).unwrap_or_default();
+                if !whole && !within(&self.upper, key) {
+                    ended = true;
+                    break;
+                }
+                slot += 1;
+                if let ControlFlow::Break(value) = visit(key, value) {
+                    outcome = Some(value);
+                    break;
+                }
+            }
+            self.slot = slot;
+            if whole {
+                self.within_to = count;
+            }
+            if ended {
+                self.finished = true;
+                return Ok(None);
+            }
+            if outcome.is_some() {
+                return Ok(outcome);
+            }
+        }
     }
 
     fn advance_to_record(&mut self) -> PagerResult<P, bool> {
@@ -3039,6 +3084,72 @@ mod tests {
         cache.load(&pager, tree.root()).unwrap();
         assert_eq!(cache.details().reads.hits, 1);
         assert_eq!(cache.details().reads.misses, 2);
+    }
+
+    #[test]
+    fn leaf_at_a_time_visits_match_entry_by_entry_reads() {
+        let mut pager = MemoryPager::new(64).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        let value = [7; 200];
+        for index in 0..200 {
+            tree.insert(&mut pager, &key(index * 2), &value).unwrap();
+        }
+        let mut seed = 5u64;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        for _ in 0..300 {
+            let (start, end) = (next(410) as u32, next(410) as u32);
+            let (lower, upper) = (key(start), key(end));
+            let upper_bound = match next(3) {
+                0 => Included(upper.as_slice()),
+                1 => Excluded(upper.as_slice()),
+                _ => Unbounded,
+            };
+            let expected = scan(tree, &pager, Included(lower.as_slice()), upper_bound);
+            // Visits that break every few entries, each resumed by the next visit or by one
+            // entry-by-entry read, must see every entry once, in order.
+            let mut cursor = tree
+                .scan_from(&pager, None, Included(lower.as_slice()), upper_bound)
+                .unwrap();
+            let mut seen: Vec<Vec<u8>> = Vec::new();
+            loop {
+                let stop_after = next(50) as usize;
+                let mut taken = 0;
+                let broke = cursor
+                    .visit_entries(|key, value| {
+                        assert_eq!(value, &[7; 200][..]);
+                        seen.push(key.to_vec());
+                        taken += 1;
+                        if taken > stop_after {
+                            ControlFlow::Break(taken)
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .unwrap();
+                match broke {
+                    None => break,
+                    Some(count) => assert_eq!(count, stop_after + 1),
+                }
+                if next(2) == 0 {
+                    match cursor.next_entry().unwrap() {
+                        Some((key, _)) => seen.push(key.to_vec()),
+                        None => break,
+                    }
+                }
+            }
+            let expected: Vec<Vec<u8>> = expected.into_iter().map(|(key, _)| key).collect();
+            assert_eq!(seen, expected, "{start}..{end}");
+            assert!(cursor.next_entry().unwrap().is_none());
+            assert!(
+                cursor
+                    .visit_entries(|_, _| ControlFlow::Break(()))
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

@@ -43,6 +43,9 @@ searches only the one that covers a later key, instead of walking from the root 
 row ([results](../benchmarks/raw/join-probe/README.md)).
 The strategies and their choice are in [INDEX_QUERY_PLANNING.md](INDEX_QUERY_PLANNING.md#joins).
 
+A primary-key scan or range reads its rows a leaf at a time (`RowCursor::visit_rows`): the tree
+cursor hands out a leaf's rows in one loop and checks the range end once per leaf.
+
 A scan's residual `WHERE` conjuncts are prepared once per execution (`exec/filter.rs`). A column
 compared with a non-NULL literal or parameter, and a column tested with `IS [NOT] NULL`, are
 checked against the borrowed scanned value; every other conjunct, and any row such a test cannot

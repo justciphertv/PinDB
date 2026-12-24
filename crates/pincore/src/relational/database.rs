@@ -817,6 +817,31 @@ impl RowCursor<'_> {
         };
         self.layout.decode(key, value).map(Some)
     }
+
+    /// Offers the remaining rows to `visit` a leaf at a time, until it breaks or the range
+    /// ends, and returns what it broke with. Faster than [`RowCursor::next_row`] in a loop: the
+    /// cursor checks the range end once per leaf and hands out a leaf's rows in one loop. A row
+    /// that does not decode stops the visit with its error.
+    pub fn visit_rows<B>(
+        &mut self,
+        mut visit: impl FnMut(RowRef<'_>) -> std::ops::ControlFlow<B>,
+    ) -> Result<Option<B>> {
+        let layout = self.layout;
+        let mut fault = None;
+        let outcome = self
+            .cursor
+            .visit_entries(|key, value| match layout.decode(key, value) {
+                Ok(row) => visit(row).map_break(Some),
+                Err(error) => {
+                    fault = Some(error);
+                    std::ops::ControlFlow::Break(None)
+                }
+            })?;
+        if let Some(error) = fault {
+            return Err(error);
+        }
+        Ok(outcome.flatten())
+    }
 }
 
 /// One index entry: its components and the primary key of its row.

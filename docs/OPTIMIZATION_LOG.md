@@ -173,3 +173,10 @@ The B-tree cursor checks a scan's upper bound against a leaf's last key once and
 for the rest of that leaf, and splits each record once. `joinbench full_scan` went from 709 to 650 instructions
 per row (−8%); times on the VM were too noisy to read. [Raw results](../benchmarks/raw/scan-bound/README.md).
 
+## Leaf-at-a-time scans (Dec 2026)
+
+The SQL store's primary-key range visit reads rows through `RowCursor::visit_rows`, which hands out a leaf's rows
+in one loop with the range end checked once per leaf. A full scan went from 650 to 580 instructions per row (571
+with a BIGINT-first filter comparison; 709 the morning before). Whole-table grouping ran 0.93 of its time; full-scan
+times were within this VM's noise. [Raw results](../benchmarks/raw/leaf-scan/README.md).
+

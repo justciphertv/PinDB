@@ -967,6 +967,16 @@ impl ReadCursor<'_> {
         Ok(self.0.next_entry()?)
     }
 
+    /// Offers the remaining entries to `visit` a leaf at a time, until it breaks or the range
+    /// ends. See [`Cursor::visit_entries`].
+    #[inline]
+    pub fn visit_entries<B>(
+        &mut self,
+        visit: impl FnMut(&[u8], &[u8]) -> std::ops::ControlFlow<B>,
+    ) -> Result<Option<B>, DatabaseError> {
+        Ok(self.0.visit_entries(visit)?)
+    }
+
     #[must_use]
     pub fn without_sibling_admission(mut self) -> Self {
         self.0 = self.0.without_sibling_admission();

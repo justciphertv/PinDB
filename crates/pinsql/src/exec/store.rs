@@ -239,12 +239,13 @@ mod read {
     ) -> Result<()> {
         let handle = snapshot.open_table(&table.schema, &table.name)?;
         let mut cursor = handle.scan(unbounded_as_empty(lower), unbounded_as_empty(upper))?;
-        while let Some(row) = cursor.next_row()? {
-            if visit(ScanRow::Borrowed(row))?.is_break() {
-                break;
-            }
-        }
-        Ok(())
+        // A leaf at a time: `visit`'s error, if any, is what the visit broke with.
+        let stopped = cursor.visit_rows(|row| match visit(ScanRow::Borrowed(row)) {
+            Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
+            Ok(ControlFlow::Break(())) => ControlFlow::Break(Ok(())),
+            Err(error) => ControlFlow::Break(Err(error)),
+        })?;
+        stopped.unwrap_or(Ok(()))
     }
 
     #[allow(clippy::too_many_arguments)]
