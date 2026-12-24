@@ -202,3 +202,9 @@ match. `joinbench left_join` did 13% less work and ran in 0.79 of its time (1.83
 the same run), `group_join` 0.87 (1.99 times), `pk_join` 0.86 (1.51 times), and prepared point reads were faster on
 every path. [Raw results](../benchmarks/raw/join-rows/README.md).
 
+## Leaf records without per-record range checks (Dec 2026)
+
+Cursors step through a leaf's records without a checked slot read or a `Result` per record. `joinbench full_scan`
+went from 508 to 492 instructions per row (−3.1%), below this VM's timing noise.
+[Raw results](../benchmarks/raw/scan-records/README.md).
+
