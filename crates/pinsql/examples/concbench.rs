@@ -22,7 +22,9 @@
 //! wall clock from the barrier to the last thread's finish.
 //!
 //! `startup`: after the fixture is checkpointed and shut down cleanly, `--startup-trials` reopens,
-//! each timing the open (`open`) and then the first primary key read (`first_read`).
+//! each timing the open (`open`), then the first primary key read (`first_read`), and their sum
+//! for each trial (`to_first_row`: opening until the first row arrives, since the engines do
+//! their setup at different stages).
 //!
 //! Output: a `#` header, then `mode,threads,ops,per_s,p50_ns,p99_ns,peak_rss_kib,conflicts` on
 //! stdout. Each side's rate counts from the barrier to the last of its own threads to finish.
@@ -432,6 +434,7 @@ fn cell(
 fn startup(dir: &Path, config: &Config) -> BenchResult<()> {
     let mut opens = Vec::with_capacity(config.startup_trials);
     let mut firsts = Vec::with_capacity(config.startup_trials);
+    let mut totals = Vec::with_capacity(config.startup_trials);
     for _ in 0..config.startup_trials {
         let started = Instant::now();
         let db = open(dir, config)?;
@@ -446,13 +449,18 @@ fn startup(dir: &Path, config: &Config) -> BenchResult<()> {
             return Err("not a SELECT".into());
         };
         firsts.push(u64::try_from(started.elapsed().as_nanos())?);
+        totals.push(opens[opens.len() - 1] + firsts[firsts.len() - 1]);
         if rows.len() != 1 {
             return Err("startup read returned no row".into());
         }
         drop(s);
         db.shutdown()?;
     }
-    for (mode, mut values) in [("startup_open", opens), ("startup_first_read", firsts)] {
+    for (mode, mut values) in [
+        ("startup_open", opens),
+        ("startup_first_read", firsts),
+        ("startup_to_first_row", totals),
+    ] {
         values.sort_unstable();
         let median = values[values.len() / 2];
         let max = values[values.len() - 1];

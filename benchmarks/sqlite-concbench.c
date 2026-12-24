@@ -372,7 +372,7 @@ static void cell(unsigned readers, unsigned writers, uint64_t seed, const char *
 }
 
 static void startup(void) {
-    uint64_t opens[64], firsts[64];
+    uint64_t opens[64], firsts[64], totals[64];
     for (unsigned trial = 0; trial < config.startup_trials; trial++) {
         uint64_t started = now_ns();
         sqlite3 *db = connect(config.cache_mib * 1024u);
@@ -383,11 +383,12 @@ static void startup(void) {
         check(db, sqlite3_step(stmt), SQLITE_ROW, "startup read");
         sqlite3_finalize(stmt);
         firsts[trial] = now_ns() - started;
+        totals[trial] = opens[trial] + firsts[trial];
         check(db, sqlite3_close(db), SQLITE_OK, "close startup");
     }
-    const char *names[] = {"startup_open", "startup_first_read"};
-    uint64_t *values[] = {opens, firsts};
-    for (int k = 0; k < 2; k++) {
+    const char *names[] = {"startup_open", "startup_first_read", "startup_to_first_row"};
+    uint64_t *values[] = {opens, firsts, totals};
+    for (int k = 0; k < 3; k++) {
         const unsigned n = config.startup_trials;
         double mean = 0;
         for (unsigned i = 0; i < n; i++) mean += (double)values[k][i];

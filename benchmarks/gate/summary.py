@@ -234,6 +234,7 @@ def collect(run):
     for workload, label in [
         ("startup_open", "clean open, 100k"),
         ("startup_first_read", "first read after open, 100k"),
+        ("startup_to_first_row", "open to first row, 100k"),
     ]:
         m = metric("Startup", label, "Faster", "2×", "ns", True)
         paired(
