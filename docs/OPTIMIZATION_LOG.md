@@ -152,3 +152,11 @@ default 64 MiB checkpoint threshold a durable indexed update went from 427 to 34
 had been filled; SQLite took 122 µs. Commit 40de5ed first made a clean shutdown cut the old log bytes, so reuse
 databases keep the clean-close fast open. [Raw results](../benchmarks/raw/wal-reuse-default/README.md).
 
+## In-memory node search index: rejected (Dec 2026)
+
+A per-node in-memory index (shared key prefix, an eight-byte word per record, cached key positions; no format change)
+cut a point lookup's instructions by about 15%. It brought the primary-key join to 0.83 of its time (2.1 times
+SQLite's, from about 2.3), but random point reads in `sqlbench` ran 4–13% slower in time with level instruction
+counts. Indexing interior nodes alone gave joins nothing. The owner chose to drop it.
+[Write-up and patch](../benchmarks/raw/tree-lookups/README.md).
+

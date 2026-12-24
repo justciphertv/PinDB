@@ -1,0 +1,385 @@
+diff --git a/crates/pincore/src/btree.rs b/crates/pincore/src/btree.rs
+index 490b220..63872d1 100644
+--- a/crates/pincore/src/btree.rs
++++ b/crates/pincore/src/btree.rs
+@@ -30,7 +30,7 @@ use crate::{
+     file_pages::FilePageError,
+     format::MAX_PAYLOAD_SIZE,
+     pager::{MemoryPager, PageRef, TreePager},
+-    slotted::{self, SLOT_SIZE, SlottedPage},
++    slotted::{self, SLOT_SIZE, SearchIndex, SlottedPage},
+     write_back::STAGE_COUNTERS,
+ };
+ 
+@@ -49,6 +49,8 @@ type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
+ 
+ const NODE_HEADER_SIZE: usize = 24;
+ const AREA_SIZE: usize = MAX_PAYLOAD_SIZE - NODE_HEADER_SIZE;
++/// Searches of one leaf value before it gets an in-memory search index.
++const LEAF_INDEX_AFTER: u8 = 16;
+ const NODE_CAPACITY: usize = AREA_SIZE - slotted::HEADER_SIZE;
+ const LEAF: u8 = 1;
+ const INTERIOR: u8 = 2;
+@@ -1565,6 +1567,13 @@ impl Node {
+     /// Binary search over keys: `Ok(slot)` on a match, otherwise the slot at
+     /// which the key would be inserted.
+     fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
++        // Interior nodes are on every path and few, so they get an index on their second search.
++        // A leaf gets one only once it has been searched often: most leaves a reader decodes
++        // are searched a few times and dropped, and building costs about ten plain searches.
++        let after = if self.is_leaf() { LEAF_INDEX_AFTER } else { 1 };
++        if let Some(index) = self.area.search_words(after, search_index) {
++            return self.search_indexed(key, index);
++        }
+         let (mut low, mut high) = (0, self.area.len());
+         while low < high {
+             let middle = low + (high - low) / 2;
+@@ -1578,6 +1587,44 @@ impl Node {
+         Err(low)
+     }
+ 
++    /// [`Node::search`] over the node's search index: one integer comparison per probe, and a
++    /// comparison of the rest of the key only where a record's word equals the key's.
++    fn search_indexed(&self, key: &[u8], index: &SearchIndex) -> std::result::Result<usize, usize> {
++        let Some(&first) = index.keys.first() else {
++            return Err(0);
++        };
++        let prefix = index.prefix;
++        // Every record key starts with the first key's `prefix` bytes.
++        let first = self.area.bytes_at(first);
++        let shared = prefix.min(key.len()).min(first.len());
++        match compare_keys(&key[..shared], &first[..shared]) {
++            Ordering::Less => return Err(0),
++            Ordering::Greater => return Err(index.keys.len()),
++            // A key shorter than the shared prefix is a prefix of every record key.
++            Ordering::Equal if key.len() < prefix => return Err(0),
++            Ordering::Equal => {}
++        }
++        let word = key_word(key, prefix);
++        let rest = &key[prefix..];
++        let (mut low, mut high) = (0, index.words.len());
++        while low < high {
++            let middle = low + (high - low) / 2;
++            let ordering = match index.words[middle].cmp(&word) {
++                Ordering::Equal => {
++                    let record = self.area.bytes_at(index.keys[middle]);
++                    compare_keys(record.get(prefix..).unwrap_or_default(), rest)
++                }
++                unequal => unequal,
++            };
++            match ordering {
++                Ordering::Less => low = middle + 1,
++                Ordering::Greater => high = middle,
++                Ordering::Equal => return Ok(middle),
++            }
++        }
++        Err(low)
++    }
++
+     fn leftmost(&self) -> Result<PageRef> {
+         self.link
+             .ok_or(Error::Corruption("interior node without leftmost child"))
+@@ -2322,6 +2369,58 @@ fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
+     a_rest.cmp(b_rest)
+ }
+ 
++/// The search index of a node's records: the length of the prefix every record key shares
++/// (that of the first and last keys, which bound the sorted rest), each key's next eight bytes
++/// as a big-endian integer, zero-padded, and where each key lies in the page. Keys in order
++/// have words in order, and unequal words order their keys, so a search compares the rest of a
++/// key only on equal words.
++fn search_index(area: &SlottedPage) -> SearchIndex {
++    let base = area.as_bytes().as_ptr() as usize;
++    let keys: Box<[(u16, u16)]> = (0..area.len())
++        .map(|slot| {
++            let key = record_key(area.get(slot).unwrap_or_default());
++            // Pages are at most `u16::MAX` bytes, so both fit.
++            ((key.as_ptr() as usize - base) as u16, key.len() as u16)
++        })
++        .collect();
++    let (Some(&first), Some(&last)) = (keys.first(), keys.last()) else {
++        return SearchIndex {
++            prefix: 0,
++            words: Box::new([]),
++            keys,
++        };
++    };
++    let prefix = area
++        .bytes_at(first)
++        .iter()
++        .zip(area.bytes_at(last))
++        .take_while(|(a, b)| a == b)
++        .count();
++    let words = keys
++        .iter()
++        .map(|&key| key_word(area.bytes_at(key), prefix))
++        .collect();
++    SearchIndex {
++        prefix,
++        words,
++        keys,
++    }
++}
++
++/// Bytes `from..from + 8` of `key` as a big-endian integer, zero-padded past its end.
++#[inline]
++fn key_word(key: &[u8], from: usize) -> u64 {
++    let rest = key.get(from..).unwrap_or_default();
++    match rest.first_chunk::<8>() {
++        Some(chunk) => u64::from_be_bytes(*chunk),
++        None => {
++            let mut word = [0u8; 8];
++            word[..rest.len()].copy_from_slice(rest);
++            u64::from_be_bytes(word)
++        }
++    }
++}
++
+ fn record_key(record: &[u8]) -> &[u8] {
+     split_record(record).map_or(&[], |(key, _)| key)
+ }
+@@ -2971,6 +3070,79 @@ mod tests {
+         assert!(keys(Included(k999), Unbounded).is_empty());
+     }
+ 
++    #[test]
++    fn search_words_find_what_plain_search_finds() {
++        let mut state = 0x9e37_79b9_7f4a_7c15u64;
++        let mut next = || {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state
++        };
++        for round in 0..60 {
++            // Shared prefixes of several lengths, short and long suffixes, zero bytes.
++            let prefix: Vec<u8> = (0..round % 13).map(|i| (i * 37 % 7) as u8).collect();
++            let mut keys: Vec<Vec<u8>> = (0..(1 + next() % 150))
++                .map(|_| {
++                    let mut key = prefix.clone();
++                    let length = (next() % 9) as usize;
++                    key.extend((0..length).map(|_| [0, 1, 0x7f, 0xff][(next() % 4) as usize]));
++                    key
++                })
++                .collect();
++            keys.sort();
++            keys.dedup();
++            let records: Vec<Vec<u8>> = keys.iter().map(|key| leaf_record(key, b"v")).collect();
++            let node = Node::with_records(0, None, &records).unwrap();
++            let mut probes = keys.clone();
++            for _ in 0..200 {
++                let mut probe = prefix[..(next() as usize) % (prefix.len() + 1)].to_vec();
++                let length = (next() % 10) as usize;
++                probe.extend((0..length).map(|_| [0, 1, 0x7f, 0x80, 0xff][(next() % 5) as usize]));
++                probes.push(probe);
++            }
++            let plain = |key: &[u8]| keys.binary_search_by(|probe| probe.as_slice().cmp(key));
++            let index = search_index(&node.area);
++            for probe in &probes {
++                assert_eq!(
++                    node.search_indexed(probe, &index),
++                    plain(probe),
++                    "{probe:?} in {keys:?}"
++                );
++            }
++            // Later searches of the same leaf build and use the index.
++            for probe in probes.iter().cycle().take(probes.len().max(20)) {
++                assert_eq!(node.search(probe), plain(probe));
++            }
++            assert!(node.area.has_search_index());
++        }
++    }
++
++    #[test]
++    fn search_words_follow_changes_to_the_node() {
++        let keys: Vec<Vec<u8>> = (0u8..50).map(|i| vec![9, 9, i * 2]).collect();
++        let child = PageRef::from_parts(PageId::new(5).unwrap(), PageGeneration::INITIAL);
++        let records: Vec<Vec<u8>> = keys.iter().map(|key| interior_record(key, child)).collect();
++        let mut node = Node::with_records(1, Some(child), &records).unwrap();
++        for _ in 0..3 {
++            assert_eq!(node.search(&[9, 9, 40]), Ok(20));
++        }
++        assert!(node.area.has_search_index());
++        // A change after the index was built: the next searches see the new records.
++        node.area.insert(0, &interior_record(&[1], child)).unwrap();
++        for _ in 0..3 {
++            assert_eq!(node.search(&[9, 9, 40]), Ok(21));
++            assert_eq!(node.search(&[1]), Ok(0));
++            assert_eq!(node.search(&[5]), Err(1));
++        }
++        let copy = node.clone();
++        node.area.delete(0).unwrap();
++        for _ in 0..3 {
++            assert_eq!(node.search(&[9, 9, 40]), Ok(20));
++            assert_eq!(copy.search(&[9, 9, 40]), Ok(21));
++        }
++    }
++
+     #[test]
+     fn chunked_key_comparison_matches_byte_order() {
+         let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+diff --git a/crates/pincore/src/slotted.rs b/crates/pincore/src/slotted.rs
+index 528318f..d518c63 100644
+--- a/crates/pincore/src/slotted.rs
++++ b/crates/pincore/src/slotted.rs
+@@ -5,6 +5,9 @@
+ //!
+ //! The byte layout is specified in `docs/specs/btree-node.md`.
+ 
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU8, Ordering};
++
+ use pindb_types::{Error, Result};
+ 
+ /// Bytes reserved at the start of a slotted area for its header.
+@@ -18,6 +21,45 @@ pub const MAX_AREA_SIZE: usize = u16::MAX as usize;
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct SlottedPage {
+     bytes: Vec<u8>,
++    /// In-memory search words over the current records; never encoded.
++    words: SearchWords,
++}
++
++/// A search index a B-tree builds over a page's records. Built on the second search of one
++/// page value, kept while the page is unchanged, dropped on every change and on clone.
++#[derive(Default)]
++struct SearchWords {
++    searches: AtomicU8,
++    built: OnceLock<SearchIndex>,
++}
++
++/// The in-memory search index over a page's record keys: the length of the prefix every key
++/// shares, and per record the eight key bytes after it as a big-endian integer (zero-padded)
++/// and where the key lies in the page.
++pub(crate) struct SearchIndex {
++    pub(crate) prefix: usize,
++    pub(crate) words: Box<[u64]>,
++    pub(crate) keys: Box<[(u16, u16)]>,
++}
++
++impl Clone for SearchWords {
++    fn clone(&self) -> Self {
++        Self::default()
++    }
++}
++
++impl PartialEq for SearchWords {
++    fn eq(&self, _: &Self) -> bool {
++        true
++    }
++}
++
++impl Eq for SearchWords {}
++
++impl std::fmt::Debug for SearchWords {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("SearchWords")
++    }
+ }
+ 
+ /// Whether every byte is zero. A branch-free OR over 16-byte chunks: page free space is
+@@ -38,6 +80,7 @@ impl SlottedPage {
+         }
+         let mut page = Self {
+             bytes: vec![0; area_size],
++            words: SearchWords::default(),
+         };
+         page.set_heap_start(area_size);
+         Ok(page)
+@@ -51,6 +94,7 @@ impl SlottedPage {
+         }
+         let page = Self {
+             bytes: bytes.to_vec(),
++            words: SearchWords::default(),
+         };
+         if page.bytes[4..HEADER_SIZE].iter().any(|&byte| byte != 0) {
+             return Err(Error::Corruption("nonzero slotted header reserved bytes"));
+@@ -120,10 +164,41 @@ impl SlottedPage {
+         Ok(page)
+     }
+ 
++    /// The search index of the current records, made by `build` once this page value has been
++    /// searched `after` times and kept until the page changes. `None` before that, so a page that
++    /// is searched only a few times pays nothing for it.
++    pub(crate) fn search_words(
++        &self,
++        after: u8,
++        build: impl FnOnce(&Self) -> SearchIndex,
++    ) -> Option<&SearchIndex> {
++        if let Some(words) = self.words.built.get() {
++            return Some(words);
++        }
++        if self.words.searches.fetch_add(1, Ordering::Relaxed) < after {
++            return None;
++        }
++        Some(self.words.built.get_or_init(|| build(self)))
++    }
++
++    #[cfg(test)]
++    pub(crate) fn has_search_index(&self) -> bool {
++        self.words.built.get().is_some()
++    }
++
+     pub fn as_bytes(&self) -> &[u8] {
+         &self.bytes
+     }
+ 
++    /// The `length` bytes at `offset`, or none if they lie outside the page.
++    #[inline]
++    pub(crate) fn bytes_at(&self, (offset, length): (u16, u16)) -> &[u8] {
++        let offset = usize::from(offset);
++        self.bytes
++            .get(offset..offset + usize::from(length))
++            .unwrap_or_default()
++    }
++
+     /// Number of records in the directory.
+     pub fn len(&self) -> usize {
+         usize::from(self.read_u16(0))
+@@ -172,6 +247,7 @@ impl SlottedPage {
+ 
+     /// Inserts a record so that it becomes slot `slot`, shifting later slots.
+     pub fn insert(&mut self, slot: usize, record: &[u8]) -> Result<()> {
++        self.words = SearchWords::default();
+         self.insert_space(slot, record.len())?
+             .copy_from_slice(record);
+         Ok(())
+@@ -179,6 +255,7 @@ impl SlottedPage {
+ 
+     /// Insert a slot backed by zeroed free space, for encoding directly into the heap.
+     pub(crate) fn insert_space(&mut self, slot: usize, len: usize) -> Result<&mut [u8]> {
++        self.words = SearchWords::default();
+         if slot > self.len() {
+             return Err(Error::SlotOutOfRange(slot));
+         }
+@@ -200,12 +277,14 @@ impl SlottedPage {
+     }
+ 
+     pub fn push(&mut self, record: &[u8]) -> Result<()> {
++        self.words = SearchWords::default();
+         self.insert(self.len(), record)
+     }
+ 
+     /// Replaces a record. Records that shrink or keep their size are rewritten
+     /// in place; larger records are relocated, compacting the heap if needed.
+     pub fn update(&mut self, slot: usize, record: &[u8]) -> Result<()> {
++        self.words = SearchWords::default();
+         self.check_slot(slot)?;
+         let (offset, length) = self.slot(slot);
+         if record.len() <= length {
+@@ -230,6 +309,7 @@ impl SlottedPage {
+     /// Removes a record, shifting later slots down. Its bytes become a zeroed
+     /// fragment until the next compaction.
+     pub fn delete(&mut self, slot: usize) -> Result<()> {
++        self.words = SearchWords::default();
+         self.check_slot(slot)?;
+         let (offset, length) = self.slot(slot);
+         self.bytes[offset..offset + length].fill(0);
+@@ -245,6 +325,7 @@ impl SlottedPage {
+     /// Packs every record against the end of the area in directory order and
+     /// zeroes the reclaimed space.
+     pub fn compact(&mut self) {
++        self.words = SearchWords::default();
+         let records: Vec<Vec<u8>> = self.iter().map(<[u8]>::to_vec).collect();
+         let directory_end = self.directory_end();
+         self.bytes[directory_end..].fill(0);

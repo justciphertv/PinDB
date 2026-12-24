@@ -373,7 +373,10 @@ time, 1.95 times SQLite's, and top-k in 0.94; the joins are unchanged
 ([benchmarks/raw/scan-speed](../benchmarks/raw/scan-speed/README.md)). Copying only the columns a
 query reads then brought top-k to 0.68 of its time (2.7 times SQLite's) and whole-table grouping
 to 0.81 (0.62 times SQLite's); joins moved to 2.2 to 2.4 times SQLite's
-([benchmarks/raw/copy-fewer-columns](../benchmarks/raw/copy-fewer-columns/README.md)).
+([benchmarks/raw/copy-fewer-columns](../benchmarks/raw/copy-fewer-columns/README.md)). An
+in-memory search index for tree nodes made the primary-key join 0.83 of its time (2.1 times
+SQLite's) but slowed random point reads by 4–13%. It was not merged
+([benchmarks/raw/tree-lookups](../benchmarks/raw/tree-lookups/README.md)).
 
 ## What these numbers do not show
 
