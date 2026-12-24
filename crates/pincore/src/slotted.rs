@@ -381,7 +381,12 @@ impl SlottedPage {
     }
 
     fn live_bytes(&self) -> usize {
-        (0..self.len()).map(|slot| self.slot(slot).1).sum()
+        // Whole slots from the directory slice: one bounds check, not two per slot.
+        let (directory, _) = self.bytes[HEADER_SIZE..self.directory_end()].as_chunks::<SLOT_SIZE>();
+        directory
+            .iter()
+            .map(|slot| usize::from(u16::from_le_bytes([slot[2], slot[3]])))
+            .sum()
     }
 
     fn directory_end(&self) -> usize {

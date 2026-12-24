@@ -2247,9 +2247,8 @@ fn plan_merge<S: NodeStore>(
     let Some((parent_page, parent)) = path.pop() else {
         return Ok(false);
     };
-    // Merges are rare; a parent still buffered as changed is copied here and replaced when
-    // the edits are applied.
-    let mut parent = own_node(parent);
+    // Merges are rare, so the parent is only taken for change (copied if it is shared) once a
+    // merge or a borrow is certain; the edits then replace it.
     let index = parent.child_index(key);
     let separators = [
         Some(index).filter(|&slot| slot < parent.area.len()),
@@ -2286,17 +2285,18 @@ fn plan_merge<S: NodeStore>(
         else {
             if !node.is_leaf()
                 && node.area.is_empty()
+                && let mut changed = Node::clone(&parent)
                 && let Some((borrower, donor)) = borrow_child(
                     node,
                     own_node(sibling),
                     is_left,
-                    &mut parent,
+                    &mut changed,
                     separator,
                     right_page,
                 )?
             {
                 edits.writes.extend([
-                    (parent_page, parent),
+                    (parent_page, changed),
                     (page, borrower),
                     (sibling_page, donor),
                 ]);
@@ -2306,6 +2306,7 @@ fn plan_merge<S: NodeStore>(
         };
 
         BALANCE.merges.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut parent = own_node(parent);
         parent.area.delete(separator)?;
         let unary = parent.area.is_empty();
         if unary && path.is_empty() {
