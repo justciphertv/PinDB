@@ -237,3 +237,9 @@ parity of record starts and ends gives which bytes are inside a record), with th
 16 MiB cache: prefix_eq16 0.83 of before (8 of 8 rounds), range1024 0.94 (8 of 8), point reads 0.98 to 0.99;
 insert_plain timed 1.12 of before for reasons not found (commit thread work was level). [Raw
 results](../benchmarks/raw/overlap-words/README.md).
+
+Dec 24, 2026. Reads load pages with lighter checks ([ADR 0026](adr/0026-lighter-page-checks-on-read.md)): checksum,
+headers, directory, record bounds and record format, but not record overlap, free space or key order, which writes,
+`verify` and `check_pages_on_read` still check; each placed record's key is checked against its neighbours. At 1M rows
+with a 16 MiB cache: pk_point 0.86 of before (6 of 6 rounds), unique_point 0.87, prefix_eq16 0.79, range32 0.90; writes
+level by exact counts. [Raw results](../benchmarks/raw/lighter-read-checks/README.md).

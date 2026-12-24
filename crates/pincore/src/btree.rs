@@ -49,6 +49,12 @@ pub type EntryRef<'a> = (&'a [u8], &'a [u8]);
 type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
 
 const NODE_HEADER_SIZE: usize = 24;
+#[cfg(test)]
+pub(crate) const NODE_HEADER_SIZE_FOR_TESTS: usize = NODE_HEADER_SIZE;
+#[cfg(test)]
+pub(crate) fn record_key_for_tests(record: &[u8]) -> &[u8] {
+    record_key(record)
+}
 const AREA_SIZE: usize = MAX_PAYLOAD_SIZE - NODE_HEADER_SIZE;
 const NODE_CAPACITY: usize = AREA_SIZE - slotted::HEADER_SIZE;
 const LEAF: u8 = 1;
@@ -447,6 +453,7 @@ impl BTree {
             let record = interior_record(&separator, right);
             match parent.area.insert(slot, &record) {
                 Ok(()) => {
+                    parent.check_order_at(slot)?;
                     store.put(page, parent)?;
                     split = None;
                 }
@@ -1705,11 +1712,25 @@ impl Node {
         let mut node = Self::new(level, link)?;
         for record in records {
             node.area.push(record.as_ref())?;
+            node.check_order_at(node.area.len() - 1)?;
         }
         Ok(node)
     }
 
     pub(crate) fn decode(payload: &[u8]) -> Result<Self> {
+        Self::decode_checked(payload, true)
+    }
+
+    /// Decodes a node for a read snapshot (ADR 0026): [`Self::decode`] without the checks that
+    /// records are disjoint, that free space is zero and that keys are in order. Record bounds
+    /// and record format are still checked, so reads stay inside the page. Every path that
+    /// changes a page decodes it with [`Self::decode`], and every change that places a record
+    /// checks its key against its neighbours ([`Self::check_order_at`]).
+    pub(crate) fn decode_for_read(payload: &[u8]) -> Result<Self> {
+        Self::decode_checked(payload, false)
+    }
+
+    fn decode_checked(payload: &[u8], layout: bool) -> Result<Self> {
         let header = payload
             .first_chunk::<NODE_HEADER_SIZE>()
             .filter(|_| payload.len() == MAX_PAYLOAD_SIZE)
@@ -1734,7 +1755,11 @@ impl Node {
             level,
             root_entries: u32::from_le_bytes([header[4], header[5], header[6], header[7]]),
             link,
-            area: SlottedPage::decode(&payload[NODE_HEADER_SIZE..])?,
+            area: if layout {
+                SlottedPage::decode(&payload[NODE_HEADER_SIZE..])?
+            } else {
+                SlottedPage::decode_bounds(&payload[NODE_HEADER_SIZE..])?
+            },
             mark: AtomicU64::new(0),
         };
         if !leaf && node.area.is_empty() {
@@ -1751,12 +1776,32 @@ impl Node {
             if !valid {
                 return Err(Error::Corruption("malformed node record"));
             }
-            if previous.is_some_and(|previous| compare_keys(previous, key).is_ge()) {
+            if layout && previous.is_some_and(|previous| compare_keys(previous, key).is_ge()) {
                 return Err(Error::Corruption("node keys out of order"));
             }
             previous = Some(key);
         }
         Ok(node)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_for_tests(&self, slot: usize) -> &[u8] {
+        self.area.record_in(slot)
+    }
+
+    /// Refuses a record just placed in `slot` whose key is not strictly between its neighbours'.
+    /// Every change that places a record calls it, so a node the tree builds keeps its keys in
+    /// order without a check of the whole node when it is written. Reads leave key order to
+    /// this (ADR 0026).
+    fn check_order_at(&self, slot: usize) -> Result<()> {
+        let key = |slot: usize| record_key(self.area.record_in(slot));
+        let (len, current) = (self.area.len(), key(slot));
+        if (slot > 0 && compare_keys(key(slot - 1), current).is_ge())
+            || (slot + 1 < len && compare_keys(current, key(slot + 1)).is_ge())
+        {
+            return Err(Error::Corruption("node keys out of order"));
+        }
+        Ok(())
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -1806,7 +1851,7 @@ impl Node {
         let (k, v) = body.split_at_mut(key.len());
         k.copy_from_slice(key);
         v.copy_from_slice(value);
-        Ok(())
+        self.check_order_at(slot)
     }
 
     fn record(&self, slot: usize) -> &[u8] {
@@ -2157,6 +2202,7 @@ fn redistribute<S: NodeStore>(
         // Take the parent through the store (moving a buffered one) to change its separator.
         let mut parent_node = store.own(parent_page, parent);
         parent_node.area.update(separator, &separator_record)?;
+        parent_node.check_order_at(separator)?;
         if parent_page == root {
             parent_node.root_entries = entries;
         }
@@ -2422,6 +2468,7 @@ fn merge_nodes(
         .chain(right.area.iter())
     {
         merged.area.push(record)?;
+        merged.check_order_at(merged.area.len() - 1)?;
     }
     Ok(Some(merged))
 }
@@ -2654,6 +2701,24 @@ mod tests {
 
     fn key(index: u32) -> Vec<u8> {
         format!("key-{index:06}").into_bytes()
+    }
+
+    #[test]
+    fn a_node_with_keys_out_of_order_is_not_written() {
+        let mut node = Node::new(0, None).unwrap();
+        node.insert_record(0, b"b", b"1").unwrap();
+        assert!(matches!(
+            node.insert_record(1, b"a", b"2"),
+            Err(Error::Corruption("node keys out of order"))
+        ));
+        assert!(
+            Node::with_records(0, None, &[leaf_record(b"b", b"1"), leaf_record(b"a", b"2")])
+                .is_err()
+        );
+        // The misordered node left behind: a read decode leaves key order to the writers
+        // (ADR 0026), the full decode refuses it.
+        assert!(Node::decode_for_read(&node.encode()).is_ok());
+        assert!(Node::decode(&node.encode()).is_err());
     }
 
     #[test]

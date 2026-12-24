@@ -22,7 +22,7 @@ use pindb_types::{Error, PageGeneration, PageId};
 use crate::{
     btree::{
         BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, LeafRange, LeafSet,
-        MAX_KEY_SIZE, MAX_VALUE_SIZE, Node, NodeCache, ReadNode, read_node,
+        MAX_KEY_SIZE, MAX_VALUE_SIZE, Node, NodeCache, ReadNode,
     },
     file_pager::{FilePager, PreparedStage},
     file_pages::{FilePageError, SnapshotFile},
@@ -86,6 +86,12 @@ pub struct TransactionConfig {
     /// Copies are dropped at the next commit. Costs up to about this many 8 KiB pages for each
     /// thread that reads, for up to four databases per thread.
     pub reader_cache_pages: usize,
+    /// Whether reads run every page check when they load a page. Off by default: a read checks
+    /// the page's checksum, header, record bounds and record format, which keeps it inside the
+    /// page, and leaves record overlap, zero free space and key order to the paths that write
+    /// pages and to [`Database::verify`] (ADR 0026). Turn it on to have reads refuse such damage
+    /// as soon as they load it, for example for files from an untrusted source.
+    pub check_pages_on_read: bool,
 }
 
 /// Automatic checkpoint and WAL rotation thresholds.
@@ -173,6 +179,7 @@ impl Default for TransactionConfig {
             reuse_wal_space: true,
             verify_on_open: VerifyOnOpen::AfterUncleanShutdown,
             reader_cache_pages: 32,
+            check_pages_on_read: false,
         }
     }
 }
@@ -527,6 +534,7 @@ impl Database {
                 },
             },
             reader_cache_pages: config.reader_cache_pages,
+            check_pages_on_read: config.check_pages_on_read,
             historical_reads: AtomicU64::new(0),
             unlocked_loads: AtomicU64::new(0),
             load_retries: AtomicU64::new(0),
@@ -789,6 +797,7 @@ struct ReadState {
     /// write lock in the same step that increments it, before any page is written.
     epoch: Epoch,
     reader_cache_pages: usize,
+    check_pages_on_read: bool,
     historical_reads: AtomicU64,
     unlocked_loads: AtomicU64,
     load_retries: AtomicU64,
@@ -1148,7 +1157,7 @@ impl SnapshotPager {
             Visible::Load(publications) => publications,
         };
         for _ in 0..UNLOCKED_ATTEMPTS {
-            let loaded = read_node(&ImageReader(&self.read.file), page);
+            let loaded = ImageReader(&self.read.file).read_with(page, self.read.node_decoder());
             #[cfg(test)]
             {
                 // Taken out while it runs, so a hook may itself read through a snapshot.
@@ -1193,7 +1202,7 @@ impl SnapshotPager {
             return Ok(node);
         }
         self.read.locked_loads.fetch_add(1, Ordering::Relaxed);
-        let node = read_node(&ImageReader(&self.read.file), page)?;
+        let node = ImageReader(&self.read.file).read_with(page, self.read.node_decoder())?;
         let node = state.cache.admit_loaded(page, node, admit);
         self.keep(&state, page, &node);
         Ok(node)
@@ -1280,6 +1289,17 @@ const UNLOCKED_ATTEMPTS: usize = 2;
 const LOAD_GATES: usize = 64;
 
 struct ImageReader<'a>(&'a SnapshotFile);
+
+impl ReadState {
+    /// How a snapshot decodes a page it loads (see [`TransactionConfig::check_pages_on_read`]).
+    fn node_decoder(&self) -> fn(&[u8]) -> pindb_types::Result<Node> {
+        if self.check_pages_on_read {
+            Node::decode
+        } else {
+            Node::decode_for_read
+        }
+    }
+}
 
 macro_rules! read_only_pager {
     () => {

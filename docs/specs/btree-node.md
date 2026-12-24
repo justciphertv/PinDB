@@ -15,7 +15,7 @@ A slotted area holds an ordered list of variable-length records in a fixed numbe
 
 Each slot entry is a 2-byte record offset followed by a 2-byte record length. A record lies at or after the heap start and ends at or before the area end. Records do not overlap. A zero-length record may share its offset with another record. Records can be stored in the heap in any order. Logical order comes from the directory.
 
-Every byte outside the header, the directory and the live records is zero. Deleting or shrinking a record zeroes the freed bytes, which remain as fragments inside the heap until compaction. The decoder rejects a directory that runs past the heap start, a heap start outside the area, out-of-bounds or overlapping records, nonzero reserved bytes and nonzero free space.
+Every byte outside the header, the directory and the live records is zero. Deleting or shrinking a record zeroes the freed bytes, which remain as fragments inside the heap until compaction. The decoder rejects a directory that runs past the heap start, a heap start outside the area, out-of-bounds or overlapping records, nonzero reserved bytes and nonzero free space. A read snapshot loads pages with a lighter decoder that keeps the header, directory and record-bounds checks and leaves overlap, free space and key order to the full decoder, which every write path, the validator and `check_pages_on_read` use ([ADR 0026](../adr/0026-lighter-page-checks-on-read.md)).
 
 - Free space is the area size minus the header, the directory and the live record bytes, which equals the contiguous gap plus the fragments.
 - An insert needs the record length plus 4 bytes of free space. When the contiguous gap between the directory and the heap is too small, the area compacts first.

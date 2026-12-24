@@ -144,9 +144,22 @@ impl SlottedPage {
         Self::decode_marked_up_to(bytes, MARKED_AREA)
     }
 
+    /// Copies an encoded area, checking only what reading it needs: the header, the directory
+    /// and every record inside the heap. Unlike [`Self::decode`] it does not check that records
+    /// are disjoint or that free space is zero (ADR 0026); a read through the result stays in
+    /// bounds either way.
+    pub(crate) fn decode_bounds(bytes: &[u8]) -> Result<Self> {
+        Self::decode_checked(bytes, MARKED_AREA, false)
+    }
+
     /// [`Self::decode`], checking areas up to `marked_area` bytes with bitmaps and larger ones by
     /// sorting. Tests pass 0 to compare the two.
     fn decode_marked_up_to(bytes: &[u8], marked_area: usize) -> Result<Self> {
+        Self::decode_checked(bytes, marked_area, true)
+    }
+
+    /// The checks of [`Self::decode`], or with `layout` false those of [`Self::decode_bounds`].
+    fn decode_checked(bytes: &[u8], marked_area: usize, layout: bool) -> Result<Self> {
         if !(HEADER_SIZE..=MAX_AREA_SIZE).contains(&bytes.len()) {
             return Err(Error::Corruption("invalid slotted area size"));
         }
@@ -187,6 +200,9 @@ impl SlottedPage {
                     .filter(|&from| offset + length == from)
                     .map(|_| offset);
             }
+        }
+        if !layout {
+            return Ok(page);
         }
         if packed_from == Some(heap_start) {
             // The records tile the heap exactly: no overlap and no gap to check.

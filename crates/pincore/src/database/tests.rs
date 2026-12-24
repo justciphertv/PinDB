@@ -3266,3 +3266,93 @@ fn point_reads_through_visited_leaves_stop_after_an_engine_failure() {
     db.shared.read.failed.store(true, Ordering::Release);
     assert!(tx.with_value_near(&mut near, &miss_key(7), |_| ()).is_err());
 }
+
+/// ADR 0026: reads skip the key-order and layout checks by default; writes, `verify` and
+/// `check_pages_on_read` still refuse a checksum-valid leaf whose keys are out of order.
+#[test]
+fn a_misordered_page_is_refused_by_writes_verify_and_full_read_checks() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        4096,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let key = |index: u32| format!("key-{index:05}").into_bytes();
+    let mut edit = db.begin_write().unwrap();
+    for index in 0..2000_u32 {
+        edit.put(&key(index), &[(index % 251) as u8; 40]).unwrap();
+    }
+    edit.commit().unwrap();
+    let root = db.shared.read.btree.root();
+    db.shutdown().unwrap();
+
+    // Find a leaf other than the root, swap its first two directory slots and reseal the page,
+    // so only its key order is wrong.
+    let mut bytes = std::fs::read(&main.path).unwrap();
+    let (offset, page, first_key): (usize, PageRef, Vec<u8>) = (0..bytes.len() / PAGE_SIZE)
+        .find_map(|slot| {
+            let id = PageId::new(slot as u64 + 1)?;
+            let offset = slot * PAGE_SIZE;
+            let decoded =
+                crate::format::decode_slot(&bytes[offset..offset + PAGE_SIZE], id).ok()?;
+            let payload = decoded.payload?;
+            let leaf = id != root.id() && payload.first() == Some(&1);
+            let node = Node::decode(payload).ok().filter(|_| leaf)?;
+            let first = crate::btree::record_key_for_tests(node.record_for_tests(0)).to_vec();
+            Some((offset, PageRef::from_parts(id, decoded.generation), first))
+        })
+        .expect("a non-root leaf");
+    let mut payload = crate::format::decode_page(
+        &bytes[offset..offset + PAGE_SIZE],
+        page.id(),
+        page.generation(),
+    )
+    .unwrap()
+    .payload
+    .to_vec();
+    let directory = crate::btree::NODE_HEADER_SIZE_FOR_TESTS + crate::slotted::HEADER_SIZE;
+    let (first, second) = payload[directory..directory + 8].split_at_mut(4);
+    first.swap_with_slice(second);
+    let image = crate::format::encode_page(page.id(), page.generation(), &payload).unwrap();
+    bytes[offset..offset + PAGE_SIZE].copy_from_slice(&image);
+    std::fs::write(&main.path, &bytes).unwrap();
+
+    let open = |config: TransactionConfig| {
+        let tree = WalTree::open_with(
+            &main.path,
+            &wal.path,
+            4096,
+            start,
+            VerifyOnOpen::AfterUncleanShutdown,
+        )
+        .unwrap();
+        assert!(tree.open_timings().unwrap().fast_path);
+        Database::from_tree(tree, config).unwrap()
+    };
+
+    // A default read stays inside the page and returns without an error.
+    let db = open(TransactionConfig::default());
+    let read = db.begin_read().unwrap();
+    assert!(read.get(&first_key).is_ok());
+    drop(read);
+    // A write that touches the leaf decodes it with every check and refuses it.
+    let mut edit = db.begin_write().unwrap();
+    edit.put(&first_key, b"changed").unwrap();
+    assert!(edit.commit().is_err());
+    // Joins the commit thread, so the files are released before the next open.
+    let _ = db.shutdown();
+
+    let db = open(TransactionConfig::default());
+    assert!(db.verify().is_err());
+    let _ = db.shutdown();
+
+    let db = open(TransactionConfig {
+        check_pages_on_read: true,
+        ..TransactionConfig::default()
+    });
+    let read = db.begin_read().unwrap();
+    assert!(read.get(&first_key).is_err());
+}
