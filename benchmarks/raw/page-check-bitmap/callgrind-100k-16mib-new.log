@@ -1,0 +1,36 @@
+==28834== Callgrind, a call-graph generating cache profiler
+==28834== Copyright (C) 2002-2017, and GNU GPL'd, by Josef Weidendorfer et al.
+==28834== Using Valgrind-3.22.0 and LibVEX; rerun with -h for copyright info
+==28834== Command: /home/claude/ib-prof-bm2 --rows 100000 --ops 3000 --trials 1 --update-ops 1 --insert-batches 1 --cache-mib 16 --key-format 2 --row-format 3 --wal 2
+==28834== 
+==28834== For interactive control, run 'callgrind_control -h'.
+trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns
+trial,pk_point,pindb_prepared,0,3000,114130.6,32922,432258
+pool,pk_point,0,2181,749,2,746
+trial,pk_point,pindb_visit_ref,0,3000,38237.4,30714,88174
+==28834== brk segment overflow in thread #1: can't grow to 0x4849000
+==28834== (see section Limitations in user manual)
+==28834== NOTE: further instances of this message will not be shown
+trial,unique_point,pindb_prepared,0,3000,247235.7,155490,1166933
+pool,unique_point,0,8161,377,3,374
+trial,unique_point,pindb_visit_ref,0,3000,160861.5,152044,335614
+trial,prefix_eq16,pindb_prepared,0,3000,362824.7,289308,1121786
+pool,prefix_eq16,0,2624,288,3,285
+trial,prefix_eq16,pindb_visit_ref,0,3000,239847.2,234069,327074
+trial,composite_eq_range,pindb_prepared,0,3000,201309.8,196344,263885
+pool,composite_eq_range,0,2787,1,0,1
+trial,composite_eq_range,pindb_visit_ref,0,3000,168059.7,163367,216800
+trial,range32,pindb_prepared,0,3000,476433.1,415133,1349380
+pool,range32,0,2634,234,1,233
+trial,range32,pindb_visit_ref,0,3000,333605.2,327582,430280
+trial,range1024,pindb_prepared,0,300,9142618.2,9141478,9696682
+pool,range1024,0,905,0,0,0
+trial,range1024,pindb_visit_ref,0,300,7412296.2,7399791,7924330
+trial,update_indexed,pindb_prepared,0,1,33559585.0,33559585,33559585
+trial,insert_indexed,pindb_prepared,0,1,207938.0,207938,207938
+trial,insert_plain,pindb_prepared,0,1,66142.0,66142,66142
+==28834== 
+==28834== Events    : Ir
+==28834== Collected : 686974413
+==28834== 
+==28834== I   refs:      686,974,413

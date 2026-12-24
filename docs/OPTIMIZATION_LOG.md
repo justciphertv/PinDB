@@ -220,3 +220,8 @@ Dec 24, 2026. The per-thread reader cache default fell from 256 to 32 pages (abo
 memory over the release-gate concurrency cells went from 83.8 to 55.3 MiB (SQLite 34.5); reads from 4 to 16 threads
 stayed at 0.93 to 1.12 of before, still 1.4x to 2.3x SQLite, and single-thread reads were level across reruns.
 [Raw results](../benchmarks/raw/reader-cache-32/README.md).
+
+Dec 24, 2026. Loading a page checks its record layout without sorting record positions: two stack bitmaps mark where
+records start and end, and one walk in byte order checks overlap and zero free space with the same verdicts. 1M-row
+point reads with a 16 MiB cache ran at 0.86 to 0.87 of before (4 of 4 rounds), index range reads 0.94 to 1.00; they
+are still 0.44 to 0.69 of SQLite's speed. [Raw results](../benchmarks/raw/page-check-bitmap/README.md).

@@ -1,0 +1,22 @@
+rows=1000000 (prepared path, ns/op, median of 4 rounds)
+workload, base, new, new/base, rounds faster, sqlite, sqlite/new
+pk_point, 6612, 5764, 0.87, 4/4, 3993, 0.69
+unique_point, 14224, 12180, 0.86, 4/4, 6452, 0.53
+prefix_eq16, 9837, 9230, 0.94, 4/4, 4278, 0.46
+composite_eq_range, 7832, 7476, 0.95, 3/4, 3295, 0.44
+range32, 10870, 10849, 1.00, 2/4, 6174, 0.57
+range1024, 133120, 126150, 0.95, 3/4, 135392, 1.07
+update_indexed, 604798, 637620, 1.05, 2/4, 358373, 0.56
+insert_indexed, 8071, 8022, 0.99, 3/4, 4128, 0.51
+insert_plain, 2835, 2932, 1.03, 2/4, 1832, 0.62
+rows=100000 (prepared path, ns/op, median of 4 rounds)
+workload, base, new, new/base, rounds faster, sqlite, sqlite/new
+pk_point, 1220, 1317, 1.08, 1/4, 1651, 1.25
+unique_point, 2712, 2816, 1.04, 2/4, 2442, 0.87
+prefix_eq16, 3003, 3300, 1.10, 1/4, 3481, 1.05
+composite_eq_range, 2137, 2318, 1.08, 2/4, 2514, 1.08
+range32, 4979, 5760, 1.16, 2/4, 5498, 0.95
+range1024, 111634, 113479, 1.02, 2/4, 148522, 1.31
+update_indexed, 519967, 645647, 1.24, 0/4, 280559, 0.43
+insert_indexed, 7764, 7618, 0.98, 1/4, 3792, 0.50
+insert_plain, 3006, 3126, 1.04, 0/4, 1634, 0.52
