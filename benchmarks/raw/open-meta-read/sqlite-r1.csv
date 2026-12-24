@@ -1,0 +1,7 @@
+# concbench engine=sqlite version=3.45.1 rows=100000 threads=1 read_ops=2000 update_ops=20 cache_mib=16 cache_split=1 checkpoint_frames=8168
+mode,threads,ops,per_s,p50_ns,p99_ns,peak_rss_kib,conflicts
+startup_open,1,15,97608.7,72250,278199,,0
+startup_first_read,1,15,6943.8,5088,17840,,0
+startup_to_first_row,1,15,104552.5,77338,296039,,0
+readers,1,2000,260138.1,2017,11809,9056,0
+writers,1,20,5624.4,139725,607565,4332,0

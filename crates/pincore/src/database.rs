@@ -511,7 +511,6 @@ impl Database {
         if window > Duration::from_micros(250) {
             return Err(DatabaseError::InvalidCommitWindow);
         }
-        let relational = tree.with_value(META, |_| ())?.is_some();
         let cut_tail = tree.open_timings().and_then(|report| report.cut_tail);
         let (btree, file, sequence, pages) = tree.shared_read_parts()?;
         let cache = NodeCache::with_config(btree.root(), config.buffer_pool)
@@ -573,7 +572,7 @@ impl Database {
             samples,
             window,
         };
-        Ok(Self {
+        let database = Self {
             shared: Arc::new(Shared {
                 read,
                 commands: Some(commands),
@@ -582,10 +581,16 @@ impl Database {
                 profiled,
                 config,
                 next_id: AtomicU64::new(1),
-                relational: AtomicBool::new(relational),
+                relational: AtomicBool::new(false),
                 cut_tail,
             }),
-        })
+        };
+        // Read through the snapshot pager, so the pages this loads stay cached for the first
+        // reads after open (they share the tree's top pages) instead of being loaded twice.
+        if database.begin_read()?.with_value(META, |_| ())?.is_some() {
+            database.mark_relational();
+        }
+        Ok(database)
     }
 
     /// Enables the reserved-key guard for this database. Called by the

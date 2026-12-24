@@ -1,0 +1,7 @@
+# concbench engine=pindb revision=unknown rows=100000 threads=[1] read_ops=2000 update_ops=20 cache_mib=16 wal=2 checkpoint_mib=64 key_format=2 row_format=3
+mode,threads,ops,per_s,p50_ns,p99_ns,peak_rss_kib,conflicts
+startup_open,1,15,57177.4,47615,188985,,0
+startup_first_read,1,15,28620.5,25918,67670,,0
+startup_to_first_row,1,15,85797.9,74624,256655,,0
+readers,1,2000,277110.1,1648,12737,11360,0
+writers,1,20,1753.7,465703,1199891,13272,0
