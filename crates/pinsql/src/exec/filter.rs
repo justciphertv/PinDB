@@ -119,6 +119,10 @@ fn compare(
     max_payload: usize,
 ) -> Option<Option<Ordering>> {
     match (value, constant) {
+        // The common case first: a BIGINT column against an integer.
+        (ValueRef::Int64(value), Constant::Integer(constant)) => {
+            Some(Some(i128::from(value).cmp(constant)))
+        }
         (ValueRef::Null, _) => Some(None),
         (ValueRef::Text(text), Constant::Text(bytes)) if text.len() <= max_payload => {
             Some(Some(text.as_bytes().cmp(bytes)))

@@ -4,17 +4,17 @@ Cloud VM, 4 vCPUs, Linux, latency profile. **Provisional.** The owner chose to b
 Dec 24, 2026 ("Build it"). Two commits, with no change to the file format, the log format or
 the commit protocol. Point reads do not use the scan path.
 
-- The leaf-scan commit: `Cursor::visit_entries` hands a leaf's in-range entries to the caller in
+- 1d4c578: `Cursor::visit_entries` hands a leaf's in-range entries to the caller in
   one loop, checking the range end once per leaf when the leaf's last key is in range.
   `ReadCursor::visit_entries` and `RowCursor::visit_rows` carry it up to rows. The SQL store's
   primary-key range visit (full scans, ranges, and the scans under sorts, grouping and joins)
   reads through it instead of calling `next_row` per row. A visit that breaks resumes after the
   entry that broke.
-- The filter commit: a residual filter that compares a BIGINT column with an integer takes that
+- the commit after it: a residual filter that compares a BIGINT column with an integer takes that
   case first.
 
 **Instructions per row** (callgrind, `joinbench full_scan`, 200,000 orders, a filter that
-matches no row): 709 at 6e2c56e^ (this morning), 650 at e734247, 580 with the leaf scan and 571
+matches no row): 709 at ce10514, 650 at e734247, 580 with the leaf scan and 571
 with the filter change too. Total work per run of the other workloads against e734247:
 `top_k` −6%, `group_scan` −4%, `pk_join` −1.5%, and `sqlbench` reads −5%. Under cachegrind
 the scan also takes about a third fewer first-level data-cache misses per row.
