@@ -128,23 +128,19 @@ impl SlottedPage {
         if heap_start < directory_end || heap_start > bytes.len() {
             return Err(Error::Corruption("invalid record heap start"));
         }
-        // Areas up to a node's size mark where each live record starts and ends in two stack
-        // bitmaps and check them in one ordered walk (see `check_marked`). Larger areas keep
-        // each record as `offset << 16 | length` and sort them: both fit 16 bits because the
-        // area does, so sorting one `u32` orders by offset.
-        let marked = bytes.len() <= marked_area.min(MARKED_AREA);
-        let mut starts = [0u64; MARK_WORDS];
-        let mut ends = [0u64; MARK_WORDS];
-        let (mut live, mut repeated) = (0usize, false);
-        let mut extents: Vec<u32> = Vec::with_capacity(if marked { 0 } else { page.len() });
-        let mut sorted = true;
-        // Records pushed in slot order fill the heap downwards without gaps. `packed_from` is
-        // where such a run has reached, and stays valid only while every record continues it.
-        let mut packed_from = Some(bytes.len());
         let (directory, _) = bytes[HEADER_SIZE..directory_end].as_chunks::<SLOT_SIZE>();
-        for slot in directory {
-            let offset = usize::from(u16::from_le_bytes([slot[0], slot[1]]));
-            let length = usize::from(u16::from_le_bytes([slot[2], slot[3]]));
+        let slot = |slot: &[u8; SLOT_SIZE]| {
+            (
+                usize::from(u16::from_le_bytes([slot[0], slot[1]])),
+                usize::from(u16::from_le_bytes([slot[2], slot[3]])),
+            )
+        };
+        // First pass: bounds, and whether records pushed in slot order fill the heap downwards
+        // without gaps (most pages written in key order). `packed_from` is where such a run has
+        // reached, and stays valid only while every record continues it.
+        let mut packed_from = Some(bytes.len());
+        for &entry in directory {
+            let (offset, length) = slot(&entry);
             if offset < heap_start || offset + length > bytes.len() {
                 return Err(Error::Corruption("record out of bounds"));
             }
@@ -152,14 +148,6 @@ impl SlottedPage {
                 packed_from = packed_from
                     .filter(|&from| offset + length == from)
                     .map(|_| offset);
-                if marked {
-                    repeated |= mark(&mut starts, offset) | mark(&mut ends, offset + length);
-                    live += 1;
-                } else {
-                    let extent = (offset as u32) << 16 | length as u32;
-                    sorted &= extents.last().is_none_or(|&last| last <= extent);
-                    extents.push(extent);
-                }
             }
         }
         if packed_from == Some(heap_start) {
@@ -169,6 +157,29 @@ impl SlottedPage {
             } else {
                 Err(Error::Corruption("nonzero slotted free space"))
             };
+        }
+        // Second pass, for the other pages. Areas up to a node's size mark where each live record
+        // starts and ends in two stack bitmaps and check them in one ordered walk (see
+        // `check_marked`). Larger areas keep each record as `offset << 16 | length` and sort
+        // them: both fit 16 bits because the area does, so sorting one `u32` orders by offset.
+        let marked = bytes.len() <= marked_area.min(MARKED_AREA);
+        let mut starts = [0u64; MARK_WORDS];
+        let mut ends = [0u64; MARK_WORDS];
+        let (mut live, mut repeated) = (0usize, false);
+        let mut extents: Vec<u32> = Vec::with_capacity(if marked { 0 } else { page.len() });
+        let mut sorted = true;
+        for &entry in directory {
+            let (offset, length) = slot(&entry);
+            if length > 0 {
+                if marked {
+                    repeated |= mark(&mut starts, offset) | mark(&mut ends, offset + length);
+                    live += 1;
+                } else {
+                    let extent = (offset as u32) << 16 | length as u32;
+                    sorted &= extents.last().is_none_or(|&last| last <= extent);
+                    extents.push(extent);
+                }
+            }
         }
         if marked {
             return check_marked(
