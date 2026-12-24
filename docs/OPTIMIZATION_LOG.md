@@ -180,3 +180,10 @@ in one loop with the range end checked once per leaf. A full scan went from 650 
 with a BIGINT-first filter comparison; 709 the morning before). Whole-table grouping ran 0.93 of its time; full-scan
 times were within this VM's noise. [Raw results](../benchmarks/raw/leaf-scan/README.md).
 
+## Cheaper row decode (Dec 2026)
+
+Row views hold their Row Format 3 sizes by reference (`RowRef` 152 to 128 bytes, no `memcpy` per move), and the
+read path builds its errors only when they happen (`ok_or_else`): an eagerly built `Error` was dropped on every
+successful call. A scanned row went from 571 to 458 instructions. Full scans ran 0.86 of their time (1.5 times
+SQLite's) and top-k 0.83 (2.1 times), each in 6 of 6 rounds. [Raw results](../benchmarks/raw/row-decode/README.md).
+

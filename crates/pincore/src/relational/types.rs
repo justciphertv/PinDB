@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+// Errors on the read path are built only when they happen (`ok_or_else`): an eagerly built
+// `Error` is dropped on every call that succeeds, and some variants own heap data.
+#![allow(clippy::unnecessary_lazy_evaluations)]
+
 use std::cmp::Ordering;
 
 use super::{Error, KeyFormat, Result, RowFormat};
@@ -265,7 +269,7 @@ impl Column {
     pub(crate) fn missing(&self) -> Result<ValueRef<'_>> {
         self.default_value()
             .or_else(|| self.nullable.then_some(ValueRef::Null))
-            .ok_or(Error::NullRequired)
+            .ok_or_else(|| Error::NullRequired)
     }
     pub(crate) fn validate_value(&self, value: ValueRef<'_>) -> Result<()> {
         match value.data_type() {
@@ -322,7 +326,9 @@ impl TableDefinition {
             }
         }
         for (index, &position) in primary.iter().enumerate() {
-            let column = columns.get(position).ok_or(Error::ColumnOutOfRange)?;
+            let column = columns
+                .get(position)
+                .ok_or_else(|| Error::ColumnOutOfRange)?;
             if column.nullable || !column.kind.can_key() || primary[..index].contains(&position) {
                 return Err(Error::InvalidDefinition(
                     "nullable, unsupported, or repeated primary key",

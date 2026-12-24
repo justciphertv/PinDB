@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+// Errors on the read path are built only when they happen (`ok_or_else`): an eagerly built
+// `Error` is dropped on every call that succeeds, and some variants own heap data.
+#![allow(clippy::unnecessary_lazy_evaluations)]
+
 //! Secondary index metadata and the ordered index-key encoding.
 //!
 //! An index entry is a record in the shared B+ tree under its own namespace:
@@ -94,7 +98,7 @@ impl IndexDefinition {
             let column = table
                 .columns()
                 .get(position)
-                .ok_or(Error::ColumnOutOfRange)?;
+                .ok_or_else(|| Error::ColumnOutOfRange)?;
             if !column.data_type().can_key() {
                 return Err(Error::InvalidDefinition(
                     "index column type cannot be indexed",
@@ -311,7 +315,7 @@ impl<'a, 'k> Components<'a, 'k> {
         let (value, rest) = self
             .rest
             .split_at_checked(n)
-            .ok_or(Error::Corrupt("truncated index component"))?;
+            .ok_or_else(|| Error::Corrupt("truncated index component"))?;
         self.rest = rest;
         Ok(value)
     }

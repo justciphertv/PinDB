@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+// Errors on the read path are built only when they happen (`ok_or_else`): an eagerly built
+// `Error` is dropped on every call that succeeds, and some variants own heap data.
+#![allow(clippy::unnecessary_lazy_evaluations)]
+
 use super::{Error, Result, TableDefinition, ValueRef};
 use crate::btree::MAX_KEY_SIZE;
 use std::ops::Bound;
@@ -124,14 +128,14 @@ fn varint_bits(body: &[u8], pad: u8) -> u64 {
 pub(crate) fn take_uvar(bytes: &[u8]) -> Result<(u64, &[u8])> {
     let (&n, rest) = bytes
         .split_first()
-        .ok_or(Error::Corrupt("truncated varint"))?;
+        .ok_or_else(|| Error::Corrupt("truncated varint"))?;
     let n = usize::from(n);
     if n > 8 {
         return Err(Error::Corrupt("invalid varint length"));
     }
     let (body, rest) = rest
         .split_at_checked(n)
-        .ok_or(Error::Corrupt("truncated varint"))?;
+        .ok_or_else(|| Error::Corrupt("truncated varint"))?;
     if body.first() == Some(&0) {
         return Err(Error::Corrupt("non-canonical varint"));
     }
@@ -143,7 +147,7 @@ pub(crate) fn take_uvar(bytes: &[u8]) -> Result<(u64, &[u8])> {
 pub(crate) fn take_svar(bytes: &[u8]) -> Result<(i64, &[u8])> {
     let (&tag, rest) = bytes
         .split_first()
-        .ok_or(Error::Corrupt("truncated varint"))?;
+        .ok_or_else(|| Error::Corrupt("truncated varint"))?;
     if !(0x78..=0x88).contains(&tag) {
         return Err(Error::Corrupt("invalid varint length"));
     }
@@ -151,7 +155,7 @@ pub(crate) fn take_svar(bytes: &[u8]) -> Result<(i64, &[u8])> {
     let n = usize::from(if negative { 0x80 - tag } else { tag - 0x80 });
     let (body, rest) = rest
         .split_at_checked(n)
-        .ok_or(Error::Corrupt("truncated varint"))?;
+        .ok_or_else(|| Error::Corrupt("truncated varint"))?;
     let value = varint_bits(body, if negative { 0xff } else { 0 }).cast_signed();
     // Canonical: the value needs exactly n bytes and has the sign its tag claims.
     if svar_tag(value) != tag {

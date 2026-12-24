@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+// Errors on the row read path are built only when they happen (`ok_or_else`). `Error` owns
+// heap data in some variants, so an eagerly built one is dropped on every row that decodes,
+// which cost a scan about 100 instructions per row.
+#![allow(clippy::unnecessary_lazy_evaluations)]
+
 use super::key::{self, KeyFormat, NAMESPACE_LEN};
 use super::{
     Column, Error, Result, TableDefinition, Value, ValueRef,
@@ -263,7 +268,7 @@ impl RowLayout {
             if slots[index].variable {
                 total = total
                     .checked_add(value.encoded_len())
-                    .ok_or(Error::RowTooLarge)?;
+                    .ok_or_else(|| Error::RowTooLarge)?;
             }
         }
         if total > MAX_VALUE_SIZE {
@@ -315,7 +320,7 @@ impl RowLayout {
         let [format, version] = bytes
             .first_chunk::<HEADER>()
             .copied()
-            .ok_or(Error::Corrupt("short row header"))?;
+            .ok_or_else(|| Error::Corrupt("short row header"))?;
         let packed = match format {
             FORMAT => false,
             FORMAT_ELIDED if self.elides() => {
@@ -329,17 +334,17 @@ impl RowLayout {
         let slots = if packed { &self.packed } else { &self.slots };
         let slot = version
             .checked_sub(1)
-            .ok_or(Error::Corrupt("zero row schema version"))?;
+            .ok_or_else(|| Error::Corrupt("zero row schema version"))?;
         let count = *self
             .versions
             .get(usize::from(slot))
-            .ok_or(Error::Corrupt("unknown row schema version"))?;
+            .ok_or_else(|| Error::Corrupt("unknown row schema version"))?;
         let fixed_start = HEADER + count.div_ceil(8);
         // Elided slots end where they start, so the last slot still bounds the fixed region.
         let body_end = fixed_start + slots[count - 1].end;
         let fixed = bytes
             .get(fixed_start..body_end)
-            .ok_or(Error::Corrupt("truncated fixed region"))?;
+            .ok_or_else(|| Error::Corrupt("truncated fixed region"))?;
         let nulls = &bytes[HEADER..fixed_start];
         let payload = &bytes[body_end..];
         let unused = count % 8;
@@ -484,10 +489,10 @@ fn key_value_v2<'a>(layout: &RowLayout, field: KeyField, key: &[u8]) -> Result<V
 
 /// Inverts the primary-key encoding in `key.rs` for one elided component.
 fn key_value<'a>(field: KeyField, key: &[u8]) -> Result<ValueRef<'a>> {
-    let width = key_width(field.kind).ok_or(Error::Corrupt("invalid key column"))?;
+    let width = key_width(field.kind).ok_or_else(|| Error::Corrupt("invalid key column"))?;
     let bytes = key
         .get(field.offset..field.offset + width)
-        .ok_or(Error::Corrupt("short row key"))?;
+        .ok_or_else(|| Error::Corrupt("short row key"))?;
     Ok(match field.kind {
         DataType::Boolean => match bytes {
             [0] => ValueRef::Boolean(false),
@@ -541,7 +546,11 @@ impl<'a> RowRef<'a> {
         let row = match &self.repr {
             Repr::Legacy(row) => row,
             Repr::Compact(row) => {
-                let plan = self.layout.compact.as_ref().ok_or(Error::Corrupt("row"))?;
+                let plan = self
+                    .layout
+                    .compact
+                    .as_ref()
+                    .ok_or_else(|| Error::Corrupt("row"))?;
                 return row.get(plan, &self.layout.definition, self.key, index);
             }
         };
@@ -550,7 +559,7 @@ impl<'a> RowRef<'a> {
             .definition
             .columns
             .get(index)
-            .ok_or(Error::ColumnOutOfRange)?;
+            .ok_or_else(|| Error::ColumnOutOfRange)?;
         if index >= row.count {
             return column.missing();
         }

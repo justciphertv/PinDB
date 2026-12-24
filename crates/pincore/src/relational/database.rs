@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+// Errors on the read path are built only when they happen (`ok_or_else`): an eagerly built
+// `Error` is dropped on every call that succeeds, and some variants own heap data.
+#![allow(clippy::unnecessary_lazy_evaluations)]
+
 use std::{ops::Bound, path::Path, sync::Arc};
 
 use super::catalog::{self, DescriptorCache, META, NAME_TAG, PUBLIC, SCHEMA_TAG, StorageFormat};
@@ -179,7 +183,7 @@ impl RelationalDatabase {
             storage
                 .begin_read()?
                 .with_value(META, catalog::meta_format)?
-                .ok_or(Error::RawDatabase)?
+                .ok_or_else(|| Error::RawDatabase)?
         });
         let key_format = match format {
             Ok(format) => format,
@@ -213,7 +217,7 @@ impl RelationalDatabase {
             let format = catalog::meta_format(bytes)?;
             catalog::next_id(bytes, identity, format)
         })?
-        .ok_or(Error::RawDatabase)??;
+        .ok_or_else(|| Error::RawDatabase)??;
         match catalog::schema_id(&|k| Ok(read.get(k)?), PUBLIC) {
             Ok(SchemaId(1)) => Ok(()),
             Ok(_) | Err(Error::NotFound) => Err(Error::Corrupt("default schema")),
@@ -331,7 +335,10 @@ impl RelationalDatabase {
             let next = loop {
                 let mut tx = self.begin_write()?;
                 let descriptor = catalog::table_by_id(tx.storage(), &self.cache, table)?;
-                let index = descriptor.index_by_id(id).ok_or(Error::NotFound)?.clone();
+                let index = descriptor
+                    .index_by_id(id)
+                    .ok_or_else(|| Error::NotFound)?
+                    .clone();
                 if index.state == IndexState::Ready {
                     return Ok(());
                 }
@@ -532,7 +539,7 @@ impl RelationalRead {
         let end = catalog::object_key(
             NAME_TAG,
             id.0.checked_add(1)
-                .ok_or(Error::Corrupt("schema identifier"))?,
+                .ok_or_else(|| Error::Corrupt("schema identifier"))?,
         );
         let mut cursor = self
             .transaction
@@ -540,7 +547,7 @@ impl RelationalRead {
         while let Some((key, value)) = cursor.next_entry()? {
             let name = key
                 .get(start.len()..)
-                .ok_or(Error::Corrupt("table name key"))?;
+                .ok_or_else(|| Error::Corrupt("table name key"))?;
             visit(
                 catalog::catalog_name(name)?,
                 super::TableId(catalog::id_value(value)?),
@@ -770,7 +777,7 @@ impl ReadTable<'_> {
             .indexes
             .iter()
             .position(|index| index.id == id)
-            .ok_or(Error::NotFound)?;
+            .ok_or_else(|| Error::NotFound)?;
         let index = &self.table.indexes[position];
         if !index.is_ready() {
             return Err(Error::InvalidDefinition("index is still being built"));
@@ -963,7 +970,7 @@ impl IndexCursor<'_> {
             .with_value(row_key, |bytes| {
                 with_row(state, layout.decode(row_key, bytes)?)
             })?
-            .ok_or(Error::Corrupt("index entry without a row"))?
+            .ok_or_else(|| Error::Corrupt("index entry without a row"))?
             .map(Some)
     }
 
@@ -1002,7 +1009,7 @@ impl IndexCursor<'_> {
             .with_value(row_key, |bytes| {
                 with_row(state, &entry, layout.decode(row_key, bytes)?)
             })?
-            .ok_or(Error::Corrupt("index entry without a row"))?
+            .ok_or_else(|| Error::Corrupt("index entry without a row"))?
             .map(Some)
     }
 
@@ -1033,7 +1040,7 @@ impl IndexCursor<'_> {
             .with_value(row_key, |bytes| {
                 visit(&entry, layout.decode(row_key, bytes)?)
             })?
-            .ok_or(Error::Corrupt("index entry without a row"))?
+            .ok_or_else(|| Error::Corrupt("index entry without a row"))?
             .map(Some)
     }
 }

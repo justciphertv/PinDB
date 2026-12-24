@@ -380,6 +380,10 @@ SQLite's) but slowed random point reads by 4–13%. It was not merged
 Opening a join's right table once and letting its probes reuse the leaves they visited then
 brought the primary-key join to 0.77 of its time, 1.85 times SQLite's, with point reads level
 ([benchmarks/raw/join-probe](../benchmarks/raw/join-probe/README.md)).
+Scanning a leaf at a time and cheaper row decode then brought a full scan to about 1.5 times
+SQLite's time and top-k to about 2.1 times; whole-table grouping runs at 0.55 of SQLite's
+([benchmarks/raw/leaf-scan](../benchmarks/raw/leaf-scan/README.md),
+[benchmarks/raw/row-decode](../benchmarks/raw/row-decode/README.md)).
 
 ## What these numbers do not show
 

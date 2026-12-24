@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+// Errors on the row read path are built only when they happen (`ok_or_else`). `Error` owns
+// heap data in some variants, so an eagerly built one is dropped on every row that decodes,
+// which cost a scan about 100 instructions per row.
+#![allow(clippy::unnecessary_lazy_evaluations)]
+
 //! Row Format 3 (`docs/research/ROW_FORMAT_V3.md`): schema-aware rows with one header byte,
 //! null bits only for nullable columns, zigzag/LEB128 integers and LEB128 lengths.
 //!
@@ -132,7 +137,10 @@ impl Plan {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let columns = definition.columns();
-        let shape = *self.shapes.last().ok_or(Error::Corrupt("row schema"))?;
+        let shape = *self
+            .shapes
+            .last()
+            .ok_or_else(|| Error::Corrupt("row schema"))?;
         if values.len() > columns.len() {
             return Err(Error::FieldCount);
         }
@@ -152,7 +160,7 @@ impl Plan {
             if self.ordinal[index].is_some() {
                 body_len = body_len
                     .checked_add(encoded_size(value))
-                    .ok_or(Error::RowTooLarge)?;
+                    .ok_or_else(|| Error::RowTooLarge)?;
             }
         }
         let with_offsets = self.offsets && shape.stored > 1 && body_len <= 255;
@@ -194,15 +202,17 @@ impl Plan {
         if bytes.len() > MAX_VALUE_SIZE {
             return Err(Error::Corrupt("oversized row"));
         }
-        let header = *bytes.first().ok_or(Error::Corrupt("short row header"))?;
+        let header = *bytes
+            .first()
+            .ok_or_else(|| Error::Corrupt("short row header"))?;
         let version = header & !OFFSET_FLAG;
         let shape = usize::from(version)
             .checked_sub(1)
             .and_then(|slot| self.shapes.get(slot))
-            .ok_or(Error::Corrupt("unknown row schema version"))?;
+            .ok_or_else(|| Error::Corrupt("unknown row schema version"))?;
         let nulls = bytes
             .get(1..1 + shape.null_bytes())
-            .ok_or(Error::Corrupt("short null bitmap"))?;
+            .ok_or_else(|| Error::Corrupt("short null bitmap"))?;
         let mut at = 1 + shape.null_bytes();
         let table = if header & OFFSET_FLAG != 0 {
             if shape.stored < 2 {
@@ -211,7 +221,7 @@ impl Plan {
             let end = at + shape.stored - 1;
             let table = bytes
                 .get(at..end)
-                .ok_or(Error::Corrupt("short offset table"))?;
+                .ok_or_else(|| Error::Corrupt("short offset table"))?;
             at = end;
             Some(table)
         } else {
@@ -286,7 +296,7 @@ impl<'a> Row<'a> {
         let column = definition
             .columns()
             .get(index)
-            .ok_or(Error::ColumnOutOfRange)?;
+            .ok_or_else(|| Error::ColumnOutOfRange)?;
         if index >= self.shape.columns {
             return column.missing();
         }
@@ -296,8 +306,13 @@ impl<'a> Row<'a> {
         if is_null(self.nulls, plan.null_bit[index]) {
             return Ok(ValueRef::Null);
         }
-        let n = plan.ordinal[index].ok_or(Error::Corrupt("row column"))?;
-        let mut pos = usize::from(*self.starts.get(n).ok_or(Error::Corrupt("row column"))?);
+        let n = plan.ordinal[index].ok_or_else(|| Error::Corrupt("row column"))?;
+        let mut pos = usize::from(
+            *self
+                .starts
+                .get(n)
+                .ok_or_else(|| Error::Corrupt("row column"))?,
+        );
         read_value(column.data_type(), self.body, &mut pos)
     }
 }
@@ -315,10 +330,15 @@ pub(crate) fn key_value<'a>(
     };
     let columns = definition.columns();
     let primary = definition.primary_key();
-    for &position in primary.get(..ordinal).ok_or(Error::Corrupt("key column"))? {
+    for &position in primary
+        .get(..ordinal)
+        .ok_or_else(|| Error::Corrupt("key column"))?
+    {
         rest = skip_component(columns[position].data_type(), rest)?;
     }
-    let position = *primary.get(ordinal).ok_or(Error::Corrupt("key column"))?;
+    let position = *primary
+        .get(ordinal)
+        .ok_or_else(|| Error::Corrupt("key column"))?;
     Ok(take_component(columns[position].data_type(), rest)?.0)
 }
 
@@ -370,7 +390,9 @@ fn put_uvar(out: &mut Vec<u8>, mut value: u64) {
 fn get_uvar(body: &[u8], pos: &mut usize) -> Result<u64> {
     let mut value = 0u64;
     for index in 0..10 {
-        let byte = *body.get(*pos).ok_or(Error::Corrupt("truncated varint"))?;
+        let byte = *body
+            .get(*pos)
+            .ok_or_else(|| Error::Corrupt("truncated varint"))?;
         *pos += 1;
         let low = u64::from(byte & 0x7f);
         if index == 9 && low > 1 {
@@ -427,10 +449,10 @@ fn write_value(value: ValueRef<'_>, out: &mut Vec<u8>) {
 fn take<'a>(body: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
     let end = pos
         .checked_add(n)
-        .ok_or(Error::Corrupt("row length overflow"))?;
+        .ok_or_else(|| Error::Corrupt("row length overflow"))?;
     let slice = body
         .get(*pos..end)
-        .ok_or(Error::Corrupt("truncated column"))?;
+        .ok_or_else(|| Error::Corrupt("truncated column"))?;
     *pos = end;
     Ok(slice)
 }
@@ -497,13 +519,13 @@ fn read_value<'a>(kind: DataType, body: &'a [u8], pos: &mut usize) -> Result<Val
         DataType::Float32 => {
             let bytes = take(body, pos, 4)?
                 .first_chunk::<4>()
-                .ok_or(Error::Corrupt("truncated column"))?;
+                .ok_or_else(|| Error::Corrupt("truncated column"))?;
             ValueRef::Float32(f32::from_le_bytes(*bytes))
         }
         DataType::Float64 => {
             let bytes = take(body, pos, 8)?
                 .first_chunk::<8>()
-                .ok_or(Error::Corrupt("truncated column"))?;
+                .ok_or_else(|| Error::Corrupt("truncated column"))?;
             ValueRef::Float64(f64::from_le_bytes(*bytes))
         }
         DataType::Text => {
