@@ -1,0 +1,11 @@
+==7156== Callgrind, a call-graph generating cache profiler
+==7156== Copyright (C) 2002-2017, and GNU GPL'd, by Josef Weidendorfer et al.
+==7156== Using Valgrind-3.22.0 and LibVEX; rerun with -h for copyright info
+==7156== Command: /home/claude/cb-prof2 --rows 100000 --threads 1 --read-ops 10 --update-ops 2 --startup-trials 30 --cache-mib 16 --key-format 2 --row-format 3 --wal 2
+==7156== 
+==7156== For interactive control, run 'callgrind_control -h'.
+==7156== 
+==7156== Events    : Ir
+==7156== Collected : 4831354
+==7156== 
+==7156== I   refs:      4,831,354

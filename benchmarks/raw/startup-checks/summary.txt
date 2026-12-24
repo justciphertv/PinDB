@@ -1,0 +1,2 @@
+startup_open: base 167.2 us, new 157.5 us (0.94x, 6/6 faster), SQLite 75.1 us (PinDB speed 0.48x SQLite)
+startup_first_read: base 54.9 us, new 53.2 us (0.97x, 4/6 faster), SQLite 5.0 us (PinDB speed 0.09x SQLite)
