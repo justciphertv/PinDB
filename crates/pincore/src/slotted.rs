@@ -35,28 +35,27 @@ fn mark(bits: &mut [u64; MARK_WORDS], position: usize) -> bool {
     seen
 }
 
-/// The first set bit at `from` or later.
+/// Each bit set when an odd number of bits at or below it are set in `bits`.
 #[inline]
-fn next_set(bits: &[u64; MARK_WORDS], from: usize) -> Option<usize> {
-    let mut word = from / 64;
-    let mut current = *bits.get(word)? & (!0u64 << (from % 64));
-    loop {
-        if current != 0 {
-            return Some(word * 64 + current.trailing_zeros() as usize);
-        }
-        word += 1;
-        current = *bits.get(word)?;
-    }
+fn prefix_parity(mut bits: u64) -> u64 {
+    bits ^= bits << 1;
+    bits ^= bits << 2;
+    bits ^= bits << 4;
+    bits ^= bits << 8;
+    bits ^= bits << 16;
+    bits ^= bits << 32;
+    bits
 }
 
 /// The same checks as sorting the records by offset, from bitmaps of where `live` records start
 /// and end. Records are disjoint exactly when no two share a start or an end (`repeated` is
-/// false) and their starts and ends alternate in byte order: how many records cover a byte
-/// depends only on how many starts and ends come at or before it, not on which start goes with
-/// which end. The walk takes each start at or after the last end with the first end after it;
-/// a start inside an earlier record is skipped, so fewer than `live` are visited. The bytes it
-/// steps over between records, and between the directory and the heap, must be zero. As before,
-/// overlapping records are reported ahead of nonzero free space.
+/// false) and their starts and ends alternate in byte order, an end coming before a start at
+/// the same byte: then a byte lies inside a record exactly when an odd number of starts and ends
+/// come at or before it. So the check runs 64 bytes at a time. `inside` is that parity, an end
+/// is allowed only where the byte before it is inside, and a start only where nothing is open
+/// once an end at the same byte has closed. The bytes outside every record from the heap start
+/// on, and those between the directory and the heap, must be zero. As before, overlapping
+/// records are reported ahead of nonzero free space.
 fn check_marked(
     bytes: &[u8],
     directory_end: usize,
@@ -66,25 +65,64 @@ fn check_marked(
     live: usize,
     repeated: bool,
 ) -> Result<()> {
+    debug_assert!(
+        repeated
+            || starts
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum::<usize>()
+                == live
+    );
     let mut zero = all_zero(&bytes[directory_end..heap_start]);
-    let (mut covered_to, mut visited) = (heap_start, 0);
-    while let Some(start) = next_set(starts, covered_to) {
-        let Some(end) = next_set(ends, start + 1) else {
-            break;
-        };
-        if start > covered_to {
-            zero &= all_zero(&bytes[covered_to..start]);
+    let (mut overlap, mut open) = (repeated, 0u64);
+    for (word, (&start, &end)) in starts.iter().zip(ends).enumerate() {
+        if start | end == 0 && open == 0 {
+            // Nothing starts, ends or is open here: every byte of the word is outside.
+            zero &= outside_zero(bytes, heap_start, word, !0);
+            continue;
         }
-        covered_to = end;
-        visited += 1;
+        let inside = prefix_parity(start ^ end) ^ open.wrapping_neg();
+        let before = inside << 1 | open;
+        overlap |= end & !before != 0 || start & (before ^ end) != 0;
+        open = inside >> 63;
+        zero &= outside_zero(bytes, heap_start, word, !inside);
     }
-    if repeated || visited != live {
+    if overlap || open != 0 {
         return Err(Error::Corruption("overlapping records"));
     }
-    if !(zero && all_zero(&bytes[covered_to..])) {
+    if !zero {
         return Err(Error::Corruption("nonzero slotted free space"));
     }
     Ok(())
+}
+
+/// Whether the bytes of word `word` (bytes `64 * word` on) that `outside` marks, from the heap
+/// start to the end of the area, are all zero.
+#[inline]
+fn outside_zero(bytes: &[u8], heap_start: usize, word: usize, outside: u64) -> bool {
+    let first = word * 64;
+    let (from, to) = (first.max(heap_start), (first + 64).min(bytes.len()));
+    if from >= to {
+        return true;
+    }
+    let mut outside = outside & (!0u64 << (from - first));
+    if to - first < 64 {
+        outside &= (1u64 << (to - first)) - 1;
+    }
+    if outside == 0 {
+        return true;
+    }
+    if outside == (!0u64 << (from - first)) & (!0u64 >> (64 - (to - first))) {
+        return all_zero(&bytes[from..to]);
+    }
+    let mut zero = true;
+    while outside != 0 {
+        let run = outside.trailing_zeros() as usize;
+        let length = (!(outside >> run)).trailing_zeros() as usize;
+        zero &= all_zero(&bytes[first + run..first + run + length]);
+        outside &= !((((1u128 << length) - 1) as u64) << run);
+    }
+    zero
 }
 
 impl SlottedPage {

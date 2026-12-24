@@ -231,3 +231,9 @@ Dec 24, 2026. The commit thread starts with the first commit, checkpoint, rotati
 benchmarks now also time opening through the first row. Clean open went from 99 to 55 µs (SQLite 75), the first read
 from 36 to 26 µs (SQLite 5), and opening to the first row from 136 to 80 µs, level with SQLite's 80 (3 of 6 rounds
 faster). [Raw results](../benchmarks/raw/lazy-coordinator/README.md).
+
+Dec 24, 2026. Loading a page whose records are not packed checks record overlap and free space 64 bytes at a time (the
+parity of record starts and ends gives which bytes are inside a record), with the same verdicts. At 1M rows with a
+16 MiB cache: prefix_eq16 0.83 of before (8 of 8 rounds), range1024 0.94 (8 of 8), point reads 0.98 to 0.99;
+insert_plain timed 1.12 of before for reasons not found (commit thread work was level). [Raw
+results](../benchmarks/raw/overlap-words/README.md).
