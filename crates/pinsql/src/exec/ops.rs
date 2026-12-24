@@ -23,7 +23,7 @@ use std::ops::ControlFlow;
 
 use pincore::relational::{Value, ValueRef};
 
-use crate::binder::{BoundOrder, BoundTableRef};
+use crate::binder::{BoundExprKind, BoundOrder, BoundTableRef};
 use crate::exec::context::ExecContext;
 use crate::exec::eval::{self, eval};
 use crate::exec::filter::Filter;
@@ -177,64 +177,183 @@ fn sort<S: Store + ?Sized>(
     if keep == Some(0) {
         return Ok(ControlFlow::Continue(()));
     }
-    let order = |a: &Sorted, b: &Sorted| {
-        order::compare_keys(&a.keys, &b.keys, keys).then(a.seq.cmp(&b.seq))
-    };
-    let mut held: Vec<Sorted> = Vec::new();
-    let mut seq = 0u64;
+    let mut held = Held::new(keys, keep);
+    match (keep, scan_of(input)) {
+        // A top-k over a scan tests each borrowed row against the kept rows before copying it:
+        // past the first cut almost every row is dropped there, read but never copied.
+        (Some(_), Some((table, access, used, predicates))) => {
+            ctx.cancel.check()?;
+            let width = table.columns.len();
+            let mut buffer: Vec<Value> = Vec::with_capacity(width);
+            let filter = Filter::new(predicates, ctx.params, usize::MAX);
+            run::visit_scan(store, table, access, ctx.params, &[], &mut |row| {
+                ctx.cancel.tick()?;
+                let value_at = |position| row.value(position);
+                if !filter.passes(&value_at)? || !held.admits(&value_at, ctx.params)? {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                buffer.clear();
+                fill_row(&row, width, used, &mut buffer)?;
+                held.offer(&buffer, ctx)?;
+                Ok(ControlFlow::Continue(()))
+            })?;
+        }
+        _ => {
+            let _ = produce(store, input, ctx, &mut |row| {
+                ctx.cancel.tick()?;
+                held.offer(row, ctx)?;
+                Ok(ControlFlow::Continue(()))
+            })?;
+        }
+    }
+    held.finish(sink, ctx)
+}
+
+/// A scan node, with the residual predicates of a filter directly above it.
+fn scan_of(
+    node: &PlanNode,
+) -> Option<(
+    &BoundTableRef,
+    &AccessPath,
+    &[bool],
+    &[crate::binder::BoundExpr],
+)> {
+    match node {
+        PlanNode::Scan {
+            table,
+            access,
+            used,
+        } => Some((table, access, used, &[])),
+        PlanNode::Filter { input, predicates } => match input.as_ref() {
+            PlanNode::Scan {
+                table,
+                access,
+                used,
+            } => Some((table, access, used, predicates)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The rows a sort holds, in input order, and with `keep` the bound that later rows must beat.
+struct Held<'k> {
+    keys: &'k [BoundOrder],
+    keep: Option<usize>,
+    rows: Vec<Sorted>,
+    seq: u64,
     // With a limit, the largest keys kept at the last cut: a later row whose keys are not
     // smaller sorts after every kept row, so it is dropped before it is copied.
-    let mut threshold: Option<Vec<Value>> = None;
-    let mut values = Vec::with_capacity(keys.len());
-    let _ = produce(store, input, ctx, &mut |row| {
-        ctx.cancel.tick()?;
-        values.clear();
-        for key in keys {
-            values.push(eval(&key.expr, row, ctx.params)?);
+    threshold: Option<Vec<Value>>,
+    values: Vec<Value>,
+}
+
+impl<'k> Held<'k> {
+    fn new(keys: &'k [BoundOrder], keep: Option<usize>) -> Self {
+        Self {
+            keys,
+            keep,
+            rows: Vec::new(),
+            seq: 0,
+            threshold: None,
+            values: Vec::with_capacity(keys.len()),
         }
-        if let Some(threshold) = &threshold
-            && order::compare_keys(&values, threshold, keys) != std::cmp::Ordering::Less
+    }
+
+    fn order(keys: &[BoundOrder]) -> impl Fn(&Sorted, &Sorted) -> std::cmp::Ordering + '_ {
+        move |a, b| order::compare_keys(&a.keys, &b.keys, keys).then(a.seq.cmp(&b.seq))
+    }
+
+    /// Whether a row whose columns `column` reads sorts before the threshold, so it may be
+    /// kept. Bare column keys are read borrowed; any other key is evaluated.
+    fn admits<'row>(
+        &self,
+        column: &impl Fn(usize) -> Result<Option<ValueRef<'row>>>,
+        params: &[Value],
+    ) -> Result<bool> {
+        let Some(threshold) = &self.threshold else {
+            return Ok(true);
+        };
+        for (key, bound) in self.keys.iter().zip(threshold) {
+            let evaluated;
+            let value = match key.expr.kind {
+                BoundExprKind::Column(position) => column(position)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Engine,
+                        format!("column {position} is missing from the scanned row"),
+                    )
+                })?,
+                _ => {
+                    evaluated = eval::eval_from(&key.expr, column, params, usize::MAX)?;
+                    evaluated.as_ref()
+                }
+            };
+            match order::compare_key(value, bound.as_ref(), key) {
+                std::cmp::Ordering::Less => return Ok(true),
+                std::cmp::Ordering::Greater => return Ok(false),
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Evaluates `row`'s keys and holds a copy of it, unless the threshold already rules it out.
+    fn offer(&mut self, row: &[Value], ctx: &ExecContext<'_>) -> Result<()> {
+        self.values.clear();
+        for key in self.keys {
+            self.values.push(eval(&key.expr, row, ctx.params)?);
+        }
+        if let Some(threshold) = &self.threshold
+            && order::compare_keys(&self.values, threshold, self.keys) != std::cmp::Ordering::Less
         {
-            return Ok(ControlFlow::Continue(()));
+            return Ok(());
         }
         let cost = run::row_cost(row.len(), row.iter().map(Value::as_ref))?
             .checked_add(run::row_cost(
-                values.len(),
-                values.iter().map(Value::as_ref),
+                self.values.len(),
+                self.values.iter().map(Value::as_ref),
             )?)
             .ok_or_else(super::context::memory_limit)?;
         ctx.meter.charge(cost)?;
-        held.try_reserve(1)
+        self.rows
+            .try_reserve(1)
             .map_err(|_| super::context::memory_limit())?;
-        held.push(Sorted {
-            keys: std::mem::replace(&mut values, Vec::with_capacity(keys.len())),
+        self.rows.push(Sorted {
+            keys: std::mem::replace(&mut self.values, Vec::with_capacity(self.keys.len())),
             row: row.to_vec(),
-            seq,
+            seq: self.seq,
             cost,
         });
-        seq += 1;
-        if let Some(keep) = keep
-            && held.len() >= keep.saturating_mul(2).max(64)
+        self.seq += 1;
+        if let Some(keep) = self.keep
+            && self.rows.len() >= keep.saturating_mul(2).max(64)
         {
-            cut(&mut held, keep, &order, ctx);
-            threshold = held
+            let order = Self::order(self.keys);
+            cut(&mut self.rows, keep, &order, ctx);
+            self.threshold = self
+                .rows
                 .iter()
                 .max_by(|a, b| order(a, b))
                 .map(|last| last.keys.clone());
         }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    if let Some(keep) = keep {
-        cut(&mut held, keep, &order, ctx);
+        Ok(())
     }
-    held.sort_by(order);
-    for entry in &held {
-        ctx.cancel.tick()?;
-        if sink(&entry.row)?.is_break() {
-            return Ok(ControlFlow::Break(()));
+
+    /// Passes the held rows on in sort order.
+    fn finish(mut self, sink: &mut Sink<'_>, ctx: &ExecContext<'_>) -> Result<ControlFlow<()>> {
+        let order = Self::order(self.keys);
+        if let Some(keep) = self.keep {
+            cut(&mut self.rows, keep, &order, ctx);
         }
+        self.rows.sort_by(&order);
+        for entry in &self.rows {
+            ctx.cancel.tick()?;
+            if sink(&entry.row)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
-    Ok(ControlFlow::Continue(()))
 }
 
 /// Keeps the `keep` first rows of `held` in sort order and releases the rest.

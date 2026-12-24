@@ -187,3 +187,9 @@ read path builds its errors only when they happen (`ok_or_else`): an eagerly bui
 successful call. A scanned row went from 571 to 458 instructions. Full scans ran 0.86 of their time (1.5 times
 SQLite's) and top-k 0.83 (2.1 times), each in 6 of 6 rounds. [Raw results](../benchmarks/raw/row-decode/README.md).
 
+## Top-k checks rows before copying them (Dec 2026)
+
+An `ORDER BY ... LIMIT` over a scan reads its sort keys from the borrowed row and compares them with the last kept
+row before copying anything, so rows that cannot make the cut are never copied or evaluated twice. `joinbench top_k`
+went from 1,036 to 564 instructions per row and to 0.35 of its time in 6 of 6 rounds, 0.92 of SQLite's (from about
+2.1 times). Other paths do the same work. [Raw results](../benchmarks/raw/top-k-scan/README.md).

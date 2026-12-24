@@ -553,3 +553,34 @@ fn ordered_row_visits_stop_early_and_stay_in_order() {
         .unwrap();
     assert_eq!(seen, expected[..25]);
 }
+
+#[test]
+fn top_k_over_a_scan_matches_the_full_sort_with_expressions_and_ties() {
+    let scratch = Scratch::new("top-k-scan");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session, 3000);
+    // Keys that are not bare columns, and keys with many ties that only input order breaks,
+    // over enough rows that the top-k cuts its buffer many times.
+    let orders = [
+        "a % 3 DESC",
+        "a % 3 ASC NULLS LAST",
+        "-a NULLS FIRST",
+        "c * -1.0 DESC NULLS LAST",
+        "d, b DESC",
+        "b NULLS FIRST, a % 4",
+        "a + 1 DESC, c",
+    ];
+    let filters = ["", " WHERE id >= 400", " WHERE a > -3", " WHERE b = 'w7'"];
+    for order in orders {
+        for where_sql in filters {
+            let base = format!("SELECT id, a, b FROM t{where_sql} ORDER BY {order}");
+            let full = rows(&mut session, &base);
+            for (limit, offset) in [(1, 0), (10, 0), (37, 0), (25, 40), (5, 2900)] {
+                let sql = format!("{base} LIMIT {limit} OFFSET {offset}");
+                let expected: Vec<_> = full.iter().skip(offset).take(limit).cloned().collect();
+                assert_eq!(rows(&mut session, &sql), expected, "{sql}");
+            }
+        }
+    }
+}

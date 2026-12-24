@@ -11,21 +11,30 @@
 
 use std::cmp::Ordering;
 
-use pincore::relational::Value;
+use pincore::relational::{Value, ValueRef};
 
 use crate::binder::BoundOrder;
 
 /// The order of two values of one sort key. Neither is NULL.
 pub(crate) fn compare_values(a: &Value, b: &Value) -> Ordering {
+    compare_refs(a.as_ref(), b.as_ref())
+}
+
+/// [`compare_values`] on borrowed values, so a scanned row's key can be compared before the row
+/// is copied.
+pub(crate) fn compare_refs(a: ValueRef<'_>, b: ValueRef<'_>) -> Ordering {
+    if let (ValueRef::Int64(x), ValueRef::Int64(y)) = (a, b) {
+        return x.cmp(&y);
+    }
     if let (Some(x), Some(y)) = (integer(a), integer(b)) {
         return x.cmp(&y);
     }
     match (a, b) {
-        (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
-        (Value::Float32(x), Value::Float32(y)) => float_order(f64::from(*x), f64::from(*y)),
-        (Value::Float64(x), Value::Float64(y)) => float_order(*x, *y),
-        (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
+        (ValueRef::Boolean(x), ValueRef::Boolean(y)) => x.cmp(&y),
+        (ValueRef::Float32(x), ValueRef::Float32(y)) => float_order(f64::from(x), f64::from(y)),
+        (ValueRef::Float64(x), ValueRef::Float64(y)) => float_order(x, y),
+        (ValueRef::Text(x), ValueRef::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (ValueRef::Blob(x), ValueRef::Blob(y)) => x.cmp(y),
         // The binder gives every key one type; a mixed pair is not reachable.
         _ => Ordering::Equal,
     }
@@ -41,13 +50,13 @@ fn float_order(a: f64, b: f64) -> Ordering {
     }
 }
 
-fn integer(value: &Value) -> Option<i128> {
+fn integer(value: ValueRef<'_>) -> Option<i128> {
     Some(match value {
-        Value::Int8(v) => i128::from(*v),
-        Value::Int16(v) => i128::from(*v),
-        Value::Int32(v) => i128::from(*v),
-        Value::Int64(v) => i128::from(*v),
-        Value::UInt64(v) => i128::from(*v),
+        ValueRef::Int8(v) => i128::from(v),
+        ValueRef::Int16(v) => i128::from(v),
+        ValueRef::Int32(v) => i128::from(v),
+        ValueRef::Int64(v) => i128::from(v),
+        ValueRef::UInt64(v) => i128::from(v),
         _ => return None,
     })
 }
@@ -55,34 +64,39 @@ fn integer(value: &Value) -> Option<i128> {
 /// The order of two rows' key values under `keys`.
 pub(crate) fn compare_keys(a: &[Value], b: &[Value], keys: &[BoundOrder]) -> Ordering {
     for ((x, y), key) in a.iter().zip(b).zip(keys) {
-        let order = match (matches!(x, Value::Null), matches!(y, Value::Null)) {
-            (true, true) => Ordering::Equal,
-            (true, false) => {
-                if key.nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (false, true) => {
-                if key.nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (false, false) => {
-                let order = compare_values(x, y);
-                if key.descending {
-                    order.reverse()
-                } else {
-                    order
-                }
-            }
-        };
+        let order = compare_key(x.as_ref(), y.as_ref(), key);
         if order.is_ne() {
             return order;
         }
     }
     Ordering::Equal
+}
+
+/// The order of two values of one sort key, NULLs and direction included.
+pub(crate) fn compare_key(x: ValueRef<'_>, y: ValueRef<'_>, key: &BoundOrder) -> Ordering {
+    match (matches!(x, ValueRef::Null), matches!(y, ValueRef::Null)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => {
+            if key.nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if key.nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (false, false) => {
+            let order = compare_refs(x, y);
+            if key.descending {
+                order.reverse()
+            } else {
+                order
+            }
+        }
+    }
 }
