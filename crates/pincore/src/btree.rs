@@ -1726,8 +1726,8 @@ impl Node {
         let (mut low, mut high) = (0, self.area.len());
         while low < high {
             let middle = low + (high - low) / 2;
-            let record = self.area.get(middle).unwrap_or_default();
-            match compare_keys(record_key(record), key) {
+            // `middle < len`, so the slot is there: no range check or `Result` per probe.
+            match compare_keys(record_key(self.area.record_in(middle)), key) {
                 Ordering::Less => low = middle + 1,
                 Ordering::Greater => high = middle,
                 Ordering::Equal => return Ok(middle),
@@ -2477,11 +2477,28 @@ fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
             unequal => return unequal,
         }
     }
-    a_rest.cmp(b_rest)
+    // At least one side has fewer than eight bytes left: compare them in a short loop rather
+    // than through a `memcmp` call.
+    for (x, y) in a_rest.iter().zip(b_rest) {
+        if x != y {
+            return x.cmp(y);
+        }
+    }
+    a_rest.len().cmp(&b_rest.len())
 }
 
+/// The key of a record, or nothing for a record [`split_record`] would reject. Same result as
+/// `split_record(record).map_or(&[], |(key, _)| key)`, without building the error.
+#[inline]
 fn record_key(record: &[u8]) -> &[u8] {
-    split_record(record).map_or(&[], |(key, _)| key)
+    let Some((length, rest)) = record.split_first_chunk::<KEY_LENGTH_SIZE>() else {
+        return &[];
+    };
+    let length = usize::from(u16::from_le_bytes(*length));
+    if length > MAX_KEY_SIZE {
+        return &[];
+    }
+    rest.get(..length).unwrap_or(&[])
 }
 
 fn leaf_value(record: &[u8]) -> &[u8] {

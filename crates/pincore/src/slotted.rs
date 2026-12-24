@@ -139,6 +139,16 @@ impl SlottedPage {
         Ok(&self.bytes[offset..offset + length])
     }
 
+    /// The record in `slot`, which must be below [`Self::len`]: [`Self::get`] without the range
+    /// check, for a binary search that only asks for slots it knows are there. An out-of-range
+    /// slot reads a stale directory entry, or panics past the area; it never reads outside it.
+    #[inline]
+    pub(crate) fn record_in(&self, slot: usize) -> &[u8] {
+        debug_assert!(slot < self.len());
+        let (offset, length) = self.slot(slot);
+        &self.bytes[offset..offset + length]
+    }
+
     /// Records in directory order.
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         (0..self.len()).map(|slot| {
@@ -283,6 +293,7 @@ impl SlottedPage {
         usize::from(self.read_u16(2))
     }
 
+    #[inline]
     fn slot(&self, slot: usize) -> (usize, usize) {
         let position = HEADER_SIZE + slot * SLOT_SIZE;
         (
@@ -305,6 +316,7 @@ impl SlottedPage {
         self.write_u16(position + 2, length);
     }
 
+    #[inline]
     fn read_u16(&self, offset: usize) -> u16 {
         u16::from_le_bytes([self.bytes[offset], self.bytes[offset + 1]])
     }
