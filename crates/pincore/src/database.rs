@@ -26,7 +26,7 @@ use crate::{
     },
     file_pager::{FilePager, PreparedStage},
     file_pages::{FilePageError, SnapshotFile},
-    format::{PAGE_SIZE, decode_page},
+    format::{HEADER_SIZE as PAGE_HEADER_SIZE, PAGE_SIZE, decode_page},
     pager::{PageRef, TreePager},
     profile::{self, Counter, Phase},
     relational::{META, is_catalog_key, is_reserved_key},
@@ -1157,7 +1157,7 @@ impl SnapshotPager {
             Visible::Load(publications) => publications,
         };
         for _ in 0..UNLOCKED_ATTEMPTS {
-            let loaded = ImageReader(&self.read.file).read_with(page, self.read.node_decoder());
+            let loaded = self.read.load_node(page);
             #[cfg(test)]
             {
                 // Taken out while it runs, so a hook may itself read through a snapshot.
@@ -1202,7 +1202,7 @@ impl SnapshotPager {
             return Ok(node);
         }
         self.read.locked_loads.fetch_add(1, Ordering::Relaxed);
-        let node = ImageReader(&self.read.file).read_with(page, self.read.node_decoder())?;
+        let node = self.read.load_node(page)?;
         let node = state.cache.admit_loaded(page, node, admit);
         self.keep(&state, page, &node);
         Ok(node)
@@ -1291,13 +1291,20 @@ const LOAD_GATES: usize = 64;
 struct ImageReader<'a>(&'a SnapshotFile);
 
 impl ReadState {
-    /// How a snapshot decodes a page it loads (see [`TransactionConfig::check_pages_on_read`]).
-    fn node_decoder(&self) -> fn(&[u8]) -> pindb_types::Result<Node> {
-        if self.check_pages_on_read {
-            Node::decode
-        } else {
-            Node::decode_for_read
-        }
+    /// Reads and decodes a page for a snapshot, with the checks
+    /// [`TransactionConfig::check_pages_on_read`] asks for. The node keeps the buffer the page was
+    /// read into, so the load copies the page once, from the file.
+    fn load_node(&self, page: PageRef) -> Result<Node, FilePageError> {
+        let image = self.file.read_image_vec(page.id())?;
+        let payload_len = decode_page(&image, page.id(), page.generation())?
+            .payload
+            .len();
+        Ok(Node::from_image(
+            image,
+            PAGE_HEADER_SIZE,
+            payload_len,
+            self.check_pages_on_read,
+        )?)
     }
 }
 

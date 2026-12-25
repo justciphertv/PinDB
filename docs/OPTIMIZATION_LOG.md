@@ -243,3 +243,8 @@ headers, directory, record bounds and record format, but not record overlap, fre
 `verify` and `check_pages_on_read` still check; each placed record's key is checked against its neighbours. At 1M rows
 with a 16 MiB cache: pk_point 0.86 of before (6 of 6 rounds), unique_point 0.87, prefix_eq16 0.79, range32 0.90; writes
 level by exact counts. [Raw results](../benchmarks/raw/lighter-read-checks/README.md).
+
+Dec 24, 2026. A page that a read snapshot loads is read into a heap buffer that the decoded node keeps, instead of a
+zeroed stack buffer whose area was then copied into the node. At 1M rows with a 16 MiB cache: pk_point and
+unique_point 0.89 of before (9 of 12 rounds), prefix_eq16 0.95, ranges and writes level (commit-thread instruction
+counts level). [Raw results](../benchmarks/raw/page-copy-once/README.md).

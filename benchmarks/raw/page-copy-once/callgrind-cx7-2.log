@@ -1,0 +1,33 @@
+==26171== Callgrind, a call-graph generating cache profiler
+==26171== Copyright (C) 2002-2017, and GNU GPL'd, by Josef Weidendorfer et al.
+==26171== Using Valgrind-3.22.0 and LibVEX; rerun with -h for copyright info
+==26171== Command: /home/claude/ib-prof7 --rows 100000 --ops 10 --trials 1 --cache-mib 16 --key-format 2 --row-format 3 --wal 2 --update-ops 2 --insert-batches 2
+==26171== 
+==26171== For interactive control, run 'callgrind_control -h'.
+trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns
+trial,pk_point,pindb_prepared,0,10,1743333.2,345992,13824986
+pool,pk_point,0,1,13,2,10
+trial,pk_point,pindb_visit_ref,0,10,771852.7,42538,7297139
+trial,unique_point,pindb_prepared,0,10,2218720.2,685826,15485567
+pool,unique_point,0,9,22,2,20
+trial,unique_point,pindb_visit_ref,0,10,715588.9,126210,5991501
+trial,prefix_eq16,pindb_prepared,0,10,1125234.0,513355,6073290
+pool,prefix_eq16,0,1,13,3,10
+trial,prefix_eq16,pindb_visit_ref,0,10,437477.0,152030,2953001
+trial,composite_eq_range,pindb_prepared,0,10,615379.0,441892,2394533
+pool,composite_eq_range,0,0,9,0,9
+trial,composite_eq_range,pindb_visit_ref,0,10,125493.8,112494,202172
+trial,range32,pindb_prepared,0,10,902813.1,641844,2391697
+pool,range32,0,0,13,1,12
+trial,range32,pindb_visit_ref,0,10,377740.4,252402,1631522
+trial,range1024,pindb_prepared,0,1,6469366.0,6469366,6469366
+pool,range1024,0,1,2,0,2
+trial,range1024,pindb_visit_ref,0,1,4727578.0,4727578,4727578
+trial,update_indexed,pindb_prepared,0,2,17629530.5,5143807,30115254
+trial,insert_indexed,pindb_prepared,0,2,245326.0,228223,262429
+trial,insert_plain,pindb_prepared,0,2,66803.5,65124,68483
+==26171== 
+==26171== Events    : Ir
+==26171== Collected : 2625304307
+==26171== 
+==26171== I   refs:      2,625,304,307

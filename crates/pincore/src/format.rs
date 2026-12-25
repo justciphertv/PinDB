@@ -6,7 +6,7 @@
 use pindb_types::{Error, PageGeneration, PageId, Result};
 
 pub const PAGE_SIZE: usize = 8192;
-const HEADER_SIZE: usize = 32;
+pub(crate) const HEADER_SIZE: usize = 32;
 const CHECKSUM_OFFSET: usize = 28;
 pub const MAX_PAYLOAD_SIZE: usize = PAGE_SIZE - HEADER_SIZE;
 

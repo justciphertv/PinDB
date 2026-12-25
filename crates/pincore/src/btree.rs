@@ -1721,16 +1721,51 @@ impl Node {
         Self::decode_checked(payload, true)
     }
 
-    /// Decodes a node for a read snapshot (ADR 0026): [`Self::decode`] without the checks that
-    /// records are disjoint, that free space is zero and that keys are in order. Record bounds
-    /// and record format are still checked, so reads stay inside the page. Every path that
-    /// changes a page decodes it with [`Self::decode`], and every change that places a record
-    /// checks its key against its neighbours ([`Self::check_order_at`]).
+    /// The checks a read snapshot runs on a page it loads, on a copy of `payload`; reads use
+    /// [`Self::from_image`], which keeps the buffer instead.
+    #[cfg(test)]
     pub(crate) fn decode_for_read(payload: &[u8]) -> Result<Self> {
         Self::decode_checked(payload, false)
     }
 
     fn decode_checked(payload: &[u8], layout: bool) -> Result<Self> {
+        let header = Self::decode_header(payload)?;
+        let area = &payload[NODE_HEADER_SIZE..];
+        let area = if layout {
+            SlottedPage::decode(area)?
+        } else {
+            SlottedPage::decode_bounds(area)?
+        };
+        Self::with_area(header, area, layout)
+    }
+
+    /// Decodes the payload that starts at `payload_start` of a page image read into `image` and
+    /// is `payload_len` bytes long, keeping the image as the node's area instead of copying it.
+    /// With `layout` it runs every check of [`Self::decode`]. Without it, as a read snapshot
+    /// loads pages (ADR 0026), it skips the checks that records are disjoint, that free space is
+    /// zero and that keys are in order; record bounds and record format are still checked, so
+    /// reads stay inside the page. Every path that changes a page decodes it with
+    /// [`Self::decode`], and every change that places a record checks its key against its
+    /// neighbours ([`Self::check_order_at`]).
+    pub(crate) fn from_image(
+        image: Vec<u8>,
+        payload_start: usize,
+        payload_len: usize,
+        layout: bool,
+    ) -> Result<Self> {
+        let payload = image
+            .get(payload_start..payload_start + payload_len)
+            .ok_or(Error::Corruption("invalid node size"))?;
+        let header = Self::decode_header(payload)?;
+        if payload_start + payload_len != image.len() {
+            return Err(Error::Corruption("invalid node size"));
+        }
+        let area = SlottedPage::from_image(image, payload_start + NODE_HEADER_SIZE, layout)?;
+        Self::with_area(header, area, layout)
+    }
+
+    /// The checked node header of a payload: level, root entry count and link.
+    fn decode_header(payload: &[u8]) -> Result<(u16, u32, Option<PageRef>)> {
         let header = payload
             .first_chunk::<NODE_HEADER_SIZE>()
             .filter(|_| payload.len() == MAX_PAYLOAD_SIZE)
@@ -1751,15 +1786,22 @@ impl Node {
         if !leaf && link.is_none() {
             return Err(Error::Corruption("interior node without leftmost child"));
         }
+        let root_entries = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        Ok((level, root_entries, link))
+    }
+
+    /// A node from its checked header and area, after the record checks.
+    fn with_area(
+        (level, root_entries, link): (u16, u32, Option<PageRef>),
+        area: SlottedPage,
+        layout: bool,
+    ) -> Result<Self> {
+        let leaf = level == 0;
         let node = Self {
             level,
-            root_entries: u32::from_le_bytes([header[4], header[5], header[6], header[7]]),
+            root_entries,
             link,
-            area: if layout {
-                SlottedPage::decode(&payload[NODE_HEADER_SIZE..])?
-            } else {
-                SlottedPage::decode_bounds(&payload[NODE_HEADER_SIZE..])?
-            },
+            area,
             mark: AtomicU64::new(0),
         };
         if !leaf && node.area.is_empty() {
@@ -2701,6 +2743,44 @@ mod tests {
 
     fn key(index: u32) -> Vec<u8> {
         format!("key-{index:06}").into_bytes()
+    }
+
+    #[test]
+    fn a_node_read_into_its_image_matches_a_decoded_copy() {
+        let mut node = Node::new(0, None).unwrap();
+        for (slot, key) in [b"a", b"c", b"e"].iter().enumerate() {
+            node.insert_record(slot, *key, b"value").unwrap();
+        }
+        node.insert_record(1, b"b", b"other").unwrap();
+        let id = PageId::new(7).unwrap();
+        let image =
+            crate::format::encode_page(id, PageGeneration::INITIAL, &node.encode()).unwrap();
+        let payload = crate::format::decode_page(&image, id, PageGeneration::INITIAL)
+            .unwrap()
+            .payload;
+        let decoded = Node::decode(payload).unwrap();
+        for layout in [true, false] {
+            let kept = Node::from_image(
+                image.to_vec(),
+                crate::format::HEADER_SIZE,
+                payload.len(),
+                layout,
+            )
+            .unwrap();
+            assert_eq!(kept.area, decoded.area);
+            assert_eq!(kept.encode(), node.encode());
+            assert_eq!((kept.level, kept.link), (decoded.level, decoded.link));
+        }
+        // A payload that does not end the image is refused, as a short node is.
+        assert!(
+            Node::from_image(
+                image.to_vec(),
+                crate::format::HEADER_SIZE,
+                payload.len() - 1,
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -87,19 +87,33 @@ pub(crate) struct SnapshotFile {
 
 impl SnapshotFile {
     pub(crate) fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
-        let offset = page_offset(id)?;
         let mut image = [0; PAGE_SIZE];
+        self.read_image_into(id, &mut image)?;
+        Ok(image)
+    }
+
+    /// [`Self::read_image`] into a buffer on the heap, which a decoded node can then keep.
+    pub(crate) fn read_image_vec(&self, id: PageId) -> Result<Vec<u8>, FilePageError> {
+        let mut image = vec![0; PAGE_SIZE];
+        let buffer = <&mut PageImage>::try_from(image.as_mut_slice())
+            .map_err(|_| Error::Corruption("wrong page size"))?;
+        self.read_image_into(id, buffer)?;
+        Ok(image)
+    }
+
+    fn read_image_into(&self, id: PageId, image: &mut PageImage) -> Result<(), FilePageError> {
+        let offset = page_offset(id)?;
         #[cfg(any(unix, windows))]
-        let result = read_page_at(&self.file, &mut image, offset);
+        let result = read_page_at(&self.file, image, offset);
         #[cfg(not(any(unix, windows)))]
         let result = {
             let _held = self.cursor.lock().map_err(|_| FilePageError::NeedsReopen)?;
             let mut file = &self.file;
             file.seek(SeekFrom::Start(offset))
-                .and_then(|_| file.read_exact(&mut image))
+                .and_then(|_| file.read_exact(image))
         };
         match result {
-            Ok(()) => Ok(image),
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 Err(Error::Corruption("truncated snapshot page").into())
             }
