@@ -1,0 +1,23 @@
+# sqlbench (PinSQL Phase 11.9)
+# commit=unknown
+# os=linux arch=x86_64
+# work_dir=/home/claude/benchwork drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=3 read_ops=3000 update_ops=30
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,3000,1056.7,908,2089
+range_read,raw_autocommit,100000,3000,2848.7,2620,4920
+point_read,raw_read_txn,100000,3000,881.0,790,1770
+range_read,raw_read_txn,100000,3000,2629.9,2458,5858
+update_one,raw_autocommit,100000,30,550558.3,429965,2122444
+point_read,relational_typed,100000,3000,1511.1,1356,2691
+range_read,relational_typed,100000,3000,7811.0,7108,35505
+update_one,relational_typed,100000,30,437212.1,407798,865682
+point_read,sql_unprepared,100000,3000,4059.5,3612,10499
+range_read,sql_unprepared,100000,3000,10599.6,9721,27596
+update_one,sql_unprepared,100000,30,792784.1,681302,2214405
+point_read,sql_prepared,100000,3000,1086.8,987,1973
+range_read,sql_prepared,100000,3000,6690.9,6300,14981
+range_read,sql_visit,100000,3000,5650.7,5310,12394
+range_read,sql_visit_ref,100000,3000,4374.3,4127,9497
+update_one,sql_prepared,100000,30,571804.3,474845,1500048

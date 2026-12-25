@@ -258,8 +258,8 @@ fn compile(parsed: &ParsedStatement, catalog: &mut dyn Catalog) -> Result<Compil
 /// `DROP TABLE IF EXISTS` depend on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TableGuard {
-    schema: String,
-    name: String,
+    schema: Arc<str>,
+    name: Arc<str>,
     stamp: Option<SchemaStamp>,
     require_same_object: bool,
 }
@@ -296,8 +296,8 @@ impl TableGuard {
     fn lookup(catalog: &mut dyn Catalog, schema: &str, name: &str) -> Result<Self> {
         let stamp = catalog.table(schema, name)?.map(|table| table.stamp);
         Ok(Self {
-            schema: schema.to_owned(),
-            name: name.to_owned(),
+            schema: schema.into(),
+            name: name.into(),
             stamp,
             require_same_object: false,
         })

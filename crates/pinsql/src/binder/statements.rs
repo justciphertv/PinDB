@@ -74,16 +74,16 @@ impl Binder<'_> {
     }
 
     /// Validates the schema and table names and applies the `public` default.
-    fn qualified_name(&self, table: &TableName) -> Result<(String, String)> {
+    fn qualified_name<'t>(&self, table: &'t TableName) -> Result<(&'t str, &'t str)> {
         let schema = match &table.schema {
             Some(schema) => {
                 check_name(schema)?;
-                schema.name.clone()
+                schema.name.as_str()
             }
-            None => DEFAULT_SCHEMA.to_owned(),
+            None => DEFAULT_SCHEMA,
         };
         check_name(&table.name)?;
-        Ok((schema, table.name.name.clone()))
+        Ok((schema, table.name.name.as_str()))
     }
 
     /// Records that the statement depends on this table version.
@@ -106,12 +106,12 @@ impl Binder<'_> {
 
     fn resolve_table(&mut self, table: &TableName) -> Result<BoundTableRef> {
         let (schema, name) = self.qualified_name(table)?;
-        match self.catalog.table(&schema, &name)? {
+        match self.catalog.table(schema, name)? {
             Some(found) => {
                 self.depend(&found);
                 Ok(found)
             }
-            None => Err(self.unknown_table(&schema, &name, table.span)?),
+            None => Err(self.unknown_table(schema, name, table.span)?),
         }
     }
 
@@ -130,7 +130,7 @@ impl Binder<'_> {
 
     fn create_table(&mut self, create: &CreateTable) -> Result<BoundCreateTable> {
         let (schema, name) = self.qualified_name(&create.table)?;
-        if !self.catalog.schema_exists(&schema)? {
+        if !self.catalog.schema_exists(schema)? {
             return Err(Error::at(
                 ErrorKind::UnknownTable,
                 create.table.span,
@@ -138,7 +138,7 @@ impl Binder<'_> {
             ));
         }
         let mut already_exists = false;
-        if let Some(existing) = self.catalog.table(&schema, &name)? {
+        if let Some(existing) = self.catalog.table(schema, name)? {
             if !create.if_not_exists {
                 return Err(Error::at(
                     ErrorKind::Semantic,
@@ -150,10 +150,10 @@ impl Binder<'_> {
             already_exists = true;
         }
         let definition = self.table_definition(create)?;
-        let constraints = self.table_constraints(create, &schema, &name, &definition)?;
+        let constraints = self.table_constraints(create, schema, name, &definition)?;
         Ok(BoundCreateTable {
-            schema,
-            name,
+            schema: schema.to_owned(),
+            name: name.to_owned(),
             if_not_exists: create.if_not_exists,
             already_exists,
             definition,
@@ -353,7 +353,7 @@ impl Binder<'_> {
                 ));
             }
         }
-        Ok((parent_schema, parent_name))
+        Ok((parent_schema.to_owned(), parent_name.to_owned()))
     }
 
     fn table_definition(&mut self, create: &CreateTable) -> Result<TableDefinition> {
@@ -508,17 +508,17 @@ impl Binder<'_> {
 
     fn drop_table(&mut self, drop: &DropTable) -> Result<BoundDropTable> {
         let (schema, name) = self.qualified_name(&drop.table)?;
-        let existed = match self.catalog.table(&schema, &name)? {
+        let existed = match self.catalog.table(schema, name)? {
             Some(found) => {
                 self.depend(&found);
                 true
             }
             None if drop.if_exists => false,
-            None => return Err(self.unknown_table(&schema, &name, drop.table.span)?),
+            None => return Err(self.unknown_table(schema, name, drop.table.span)?),
         };
         Ok(BoundDropTable {
-            schema,
-            name,
+            schema: schema.to_owned(),
+            name: name.to_owned(),
             if_exists: drop.if_exists,
             existed,
         })
@@ -578,8 +578,8 @@ impl Binder<'_> {
 
     fn drop_index(&mut self, drop: &DropIndex) -> Result<BoundDropIndex> {
         let (schema, name) = self.qualified_name(&drop.name)?;
-        if !drop.if_exists && self.catalog.index_table(&schema, &name)?.is_none() {
-            let message = if self.catalog.schema_exists(&schema)? {
+        if !drop.if_exists && self.catalog.index_table(schema, name)?.is_none() {
+            let message = if self.catalog.schema_exists(schema)? {
                 format!("index `{name}` does not exist")
             } else {
                 format!("schema `{schema}` does not exist")
@@ -587,8 +587,8 @@ impl Binder<'_> {
             return Err(Error::at(ErrorKind::UnknownTable, drop.name.span, message));
         }
         Ok(BoundDropIndex {
-            schema,
-            name,
+            schema: schema.to_owned(),
+            name: name.to_owned(),
             if_exists: drop.if_exists,
         })
     }
@@ -679,7 +679,7 @@ impl Binder<'_> {
                 name: select
                     .from_alias
                     .as_ref()
-                    .map_or(table.name.as_str(), |alias| alias.name.as_str()),
+                    .map_or(&*table.name, |alias| alias.name.as_str()),
                 table: &table,
                 offset: 0,
                 padded: false,
@@ -690,7 +690,7 @@ impl Binder<'_> {
                 let name = join
                     .alias
                     .as_ref()
-                    .map_or(bound.name.as_str(), |alias| alias.name.as_str());
+                    .map_or(&*bound.name, |alias| alias.name.as_str());
                 if entries.iter().any(|entry| entry.name == name) {
                     return Err(Error::at(
                         ErrorKind::Semantic,

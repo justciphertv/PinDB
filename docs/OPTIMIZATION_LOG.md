@@ -266,3 +266,8 @@ Dec 25, 2026. Gate runs at 2fc02ac (two, 4 rounds each) on a VM that ran SQLite 
 run: 15-16 passed, 10-13 unresolved, 15-17 failed of 43 (792ebea: 24, 1, 18). The startup cells look worse but
 792ebea is just as slow on the same machine. unique_point at 1M 0.56x to 0.75x SQLite, pk_point at 1M 0.72x to 0.89x.
 [Raw results](../benchmarks/raw/gate-cloud-2fc02ac/README.md).
+
+Dec 25, 2026. A bound table and the prepared statement's table guards share the table's schema and name instead of
+copying them, and the name lookup borrows them: 12 fewer allocations and 3.1% fewer instructions per unprepared
+point-plus-range pair. Unprepared point reads 0.95 of before (7 of 8 rounds), first read after open 0.96 (5 of 8).
+[Raw results](../benchmarks/raw/plan-shared-names/README.md).

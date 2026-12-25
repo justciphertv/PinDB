@@ -1,0 +1,28 @@
+==7194== Callgrind, a call-graph generating cache profiler
+==7194== Copyright (C) 2002-2017, and GNU GPL'd, by Josef Weidendorfer et al.
+==7194== Using Valgrind-3.22.0 and LibVEX; rerun with -h for copyright info
+==7194== Command: /home/claude/sb-prof --rows 100000 --ops 1000 --trials 1 --update-ops 1 --cache-mib 16
+==7194== 
+==7194== For interactive control, run 'callgrind_control -h'.
+trial,workload,path,index,rows,ops,ns_per_op,p50_ns,p99_ns
+trial,point_read,raw_autocommit,0,100000,1000,152570.0,30254,471943
+trial,range_read,raw_autocommit,0,100000,1000,96744.2,71335,340913
+trial,point_read,raw_read_txn,0,100000,1000,12674.1,11803,31876
+trial,range_read,raw_read_txn,0,100000,1000,73885.1,70925,119557
+trial,update_one,raw_autocommit,0,100000,1,5781433.0,5781433,5781433
+trial,point_read,relational_typed,0,100000,1000,185499.4,88443,541877
+trial,range_read,relational_typed,0,100000,1000,313056.3,278607,622793
+trial,update_one,relational_typed,0,100000,1,6414523.0,6414523,6414523
+trial,point_read,sql_unprepared,0,100000,1000,440183.0,418518,890972
+trial,range_read,sql_unprepared,0,100000,1000,759876.1,648050,1618386
+trial,update_one,sql_unprepared,0,100000,1,21862806.0,21862806,21862806
+trial,point_read,sql_prepared,0,100000,1000,187290.5,254538,649224
+trial,range_read,sql_prepared,0,100000,1000,392531.4,325421,1036586
+trial,range_read,sql_visit,0,100000,1000,299696.3,257114,546685
+trial,range_read,sql_visit_ref,0,100000,1000,197128.6,183183,321489
+trial,update_one,sql_prepared,0,100000,1,5115839.0,5115839,5115839
+==7194== 
+==7194== Events    : Ir
+==7194== Collected : 121287491
+==7194== 
+==7194== I   refs:      121,287,491

@@ -151,7 +151,7 @@ fn unquoted_identifiers_are_folded() {
     let mut catalog = fixture();
     let statement = ok(&mut catalog, "SELECT ID, Name FROM ACCOUNTS");
     let select = select_of(&statement);
-    assert_eq!(select.table.name, "accounts");
+    assert_eq!(&*select.table.name, "accounts");
     let names: Vec<_> = select.projection.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["id", "name"]);
 }
@@ -182,7 +182,7 @@ fn quoted_keyword_is_a_valid_name() {
         r#"CREATE TABLE "select" (k BIGINT PRIMARY KEY)"#,
     );
     let statement = ok(&mut catalog, r#"SELECT k FROM "select""#);
-    assert_eq!(select_of(&statement).table.name, "select");
+    assert_eq!(&*select_of(&statement).table.name, "select");
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn unknown_table_and_schema_report_the_name() {
 fn public_schema_is_the_default() {
     let mut catalog = fixture();
     let statement = ok(&mut catalog, "SELECT id FROM public.accounts");
-    assert_eq!(select_of(&statement).table.schema, "public");
+    assert_eq!(&*select_of(&statement).table.schema, "public");
 }
 
 #[test]

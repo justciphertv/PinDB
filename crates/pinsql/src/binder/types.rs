@@ -278,8 +278,10 @@ const BOUND_MEMO: usize = 8;
 /// A table resolved in a catalog snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundTableRef {
-    pub schema: String,
-    pub name: String,
+    /// Shared so that the copies a statement keeps (its plan, its guards, the per-thread memo of
+    /// bound tables) do not each allocate the names again.
+    pub schema: Arc<str>,
+    pub name: Arc<str>,
     pub stamp: SchemaStamp,
     /// Shared so that cloning a bound table (once per bind of a cached descriptor) does not copy
     /// the column list.
@@ -299,8 +301,8 @@ impl BoundTableRef {
         let primary_key: Arc<[usize]> = definition.primary_key().into();
         let stamp = SchemaStamp::new(id, name, &columns, &primary_key);
         Self {
-            schema: schema.to_owned(),
-            name: name.to_owned(),
+            schema: schema.into(),
+            name: name.into(),
             stamp,
             columns,
             primary_key,
@@ -329,7 +331,7 @@ impl BoundTableRef {
         let hit = MEMO.with(|memo| {
             let memo = memo.try_borrow().ok()?;
             memo.iter()
-                .find(|bound| bound.schema == schema && bound.stamp.shares_descriptor(table))
+                .find(|bound| *bound.schema == *schema && bound.stamp.shares_descriptor(table))
                 .cloned()
         });
         if let Some(bound) = hit {

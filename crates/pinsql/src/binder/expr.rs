@@ -682,7 +682,7 @@ fn column_ref(
         )
     })?;
     if let Some(qualifier) = qualifier
-        && qualifier.name != table.name
+        && *qualifier.name != *table.name
     {
         return Err(Error::at(
             ErrorKind::UnknownTable,
