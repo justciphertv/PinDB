@@ -1,0 +1,9 @@
+# joinbench customers=10000 orders=200000 trials=1 ops=200 scan_ops=10
+workload,ops,rows_per_op,checksum,us_per_op
+pk_join,200,1000,30826843856,779.87
+pk_lookups,200,1000,30826843856,921.98
+left_join,200,2075,63847765347,2563.11
+group_join,200,92,20432476458,2308.42
+group_scan,10,9000,100405961390,53602.77
+top_k,10,10,20677730,11800.96
+full_scan,10,0,0,11333.38

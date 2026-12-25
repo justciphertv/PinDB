@@ -32,7 +32,7 @@ rows, 3.4 s at 10M on Windows NVMe). [Startup profile](../benchmarks/raw/startup
 
 PinDB previously joined the coordinator in `Shared::drop`. During Windows process exit the OS
 can terminate the worker before running the exiting thread's TLS destructors. A database held
-in TLS then entered Rust's `JoinHandle::join` with no worker result. The pinned Rust 1.98.1
+in TLS then entered Rust's `JoinHandle::join` with no worker result. The then-pinned Rust 1.98.1
 runtime reported `threads should not terminate unexpectedly` and aborted because the panic
 occurred inside a TLS destructor. The failure reproduces with a database handle alone.
 [Windows process exit](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess) ·

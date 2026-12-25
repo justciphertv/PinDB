@@ -172,7 +172,7 @@ pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
 /// Adds one chunk to the process-wide total if it stays within `limit`.
 fn reserve_process(limit: usize) -> bool {
     RETAINED
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
             held.checked_add(CHUNK_BYTES).filter(|&next| next <= limit)
         })
         .is_ok()

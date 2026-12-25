@@ -1,0 +1,28 @@
+total 22744
+-rwxr-xr-x 1 boxd boxd 3996832 Dec 25 11:49 new-idxbench
+-rwxr-xr-x 1 boxd boxd 3753856 Dec 25 11:49 new-joinbench
+-rw-r--r-- 1 boxd boxd    1703 Dec 25 11:49 new.log
+-rwxr-xr-x 1 boxd boxd 3996784 Dec 25 11:49 old-idxbench
+-rwxr-xr-x 1 boxd boxd 3770664 Dec 25 11:49 old-joinbench
+-rw-r--r-- 1 boxd boxd     351 Dec 25 11:49 old.log
+-rwxr-xr-x 1 boxd boxd 3996784 Dec 25 11:49 sam-idxbench
+-rwxr-xr-x 1 boxd boxd 3770664 Dec 25 11:49 sam-joinbench
+round 1 18s
+round 2 38s
+round 3 59s
+round 4 79s
+round 5 97s
+round 6 117s
+round 7 135s
+round 8 151s
+round 9 169s
+round 10 186s
+round 11 203s
+round 12 219s
+round 13 235s
+round 14 250s
+round 15 266s
+round 16 282s
+round 17 298s
+round 18 313s
+TIME_DONE

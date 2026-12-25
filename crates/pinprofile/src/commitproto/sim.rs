@@ -552,8 +552,7 @@ pub fn reorder_across_records() -> Check {
     let full = w.wal.durable.clone();
     let id = w.id;
     let all = recover(&full, id, None).map_err(|e| format!("{e:?}"))?;
-    for k in 0..all.commits.len() - 1 {
-        let c = &all.commits[k];
+    for (k, c) in all.commits[..all.commits.len() - 1].iter().enumerate() {
         for torn in [false, true] {
             let mut image = full.clone();
             let (from, to) = (c.offset, c.offset + c.aligned_len());

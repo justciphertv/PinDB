@@ -4,7 +4,7 @@
   <h1>Embedded database infrastructure in Rust</h1>
   <p>PinDB runs in-process. It provides transactional, typed tables over the PinCore storage engine by Hive Foundry LLC.</p>
 
-  <a href="../rust-toolchain.toml"><img src="branding/rust.svg" alt="Pinned Rust 1.98.1"></a>
+  <a href="../rust-toolchain.toml"><img src="branding/rust.svg" alt="Pinned Rust 1.101.0"></a>
   <a href="../LICENSE"><img src="branding/license.svg" alt="Mozilla Public License 2.0"></a>
   <a href="#development-status"><img src="branding/stage.svg" alt="Development status: in development"></a>
 
@@ -24,7 +24,7 @@ PinCore is a dependency-free Rust library for local data. It combines an 8 KiB p
 
 ## Getting started
 
-From a checkout, use [rustup](https://rustup.rs/) and a platform linker. The [toolchain file](../rust-toolchain.toml) pins Rust 1.98.1. Build the workspace and run a small in-memory workload from the repository root.
+From a checkout, use [rustup](https://rustup.rs/) and a platform linker. The [toolchain file](../rust-toolchain.toml) pins Rust 1.101.0. Build the workspace and run a small in-memory workload from the repository root.
 
 ```sh
 cargo build --workspace --locked --offline

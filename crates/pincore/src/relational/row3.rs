@@ -155,9 +155,9 @@ impl Plan {
             Ok(value)
         };
         let mut body_len = 0usize;
-        for index in 0..columns.len() {
+        for (index, ordinal) in self.ordinal.iter().enumerate() {
             let value = value_at(index)?;
-            if self.ordinal[index].is_some() {
+            if ordinal.is_some() {
                 body_len = body_len
                     .checked_add(encoded_size(value))
                     .ok_or_else(|| Error::RowTooLarge)?;

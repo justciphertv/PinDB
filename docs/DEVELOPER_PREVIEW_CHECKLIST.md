@@ -9,7 +9,7 @@ started.
 
 | Item | Status | What exists | What a preview still needs |
 |---|---|---|---|
-| Installation | Partial | Workspace builds with the pinned toolchain (`rust-toolchain.toml`, Rust 1.98.1); all crates are `publish = false` | Decide the published crate set and names (`pincore`, `pinsql`, `pindb-types`); a facade crate; a minimum supported Rust version; `cargo add` instructions |
+| Installation | Partial | Workspace builds with the pinned toolchain (`rust-toolchain.toml`, Rust 1.101.0); all crates are `publish = false` | Decide the published crate set and names (`pincore`, `pinsql`, `pindb-types`); a facade crate; a minimum supported Rust version; `cargo add` instructions |
 | Quickstart | Partial | `docs/README.md` "Getting started" has storage, table and PinSQL snippets | A runnable `examples/quickstart.rs` checked by CI; open → create table → insert → query → checkpoint → shutdown, including error handling |
 | Working SQL examples | Partial | `SQL_DIALECT.md` lists statements; tests contain many | A short cookbook: DDL with constraints, indexes, prepared statements, transactions, streaming visits, `EXPLAIN` |
 | SQL compatibility matrix | Done | `SQL_DIALECT.md` support table and intentional differences from SQLite | Keep current as Phase 14 adds operators |

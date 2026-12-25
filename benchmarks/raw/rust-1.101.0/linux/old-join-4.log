@@ -1,0 +1,8 @@
+workload,trial,us_per_op
+pk_join,0,662.41
+pk_lookups,0,875.47
+left_join,0,2214.69
+group_join,0,2734.45
+group_scan,0,56607.95
+top_k,0,11810.88
+full_scan,0,10809.51
