@@ -17,8 +17,9 @@
 //! that is current.
 //!
 //! The cache is direct-mapped by page id with `capacity` slots per database per thread, and
-//! keeps entries for a few databases at once. A dropped database's entries are freed the next
-//! time that thread misses.
+//! keeps entries for a few databases at once. A slot keeps the copy it holds unless the node
+//! that misses there is higher in the tree, or both are leaves and the new one missed twice.
+//! A dropped database's entries are freed the next time that thread misses.
 //!
 //! [`NodeCache`]: crate::btree::NodeCache
 
@@ -38,6 +39,8 @@ pub(super) struct Version {
 
 struct Slot {
     page: PageRef,
+    /// The copy's height in the tree, 0 for a leaf.
+    level: u16,
     node: Arc<Node>,
 }
 
@@ -126,12 +129,30 @@ impl<T> ReaderCache<T> {
             local.seen = vec![None; slots].into_boxed_slice();
         }
         let slot = local.index(page);
+        let level = node.level();
+        let held = local.slots[slot]
+            .as_ref()
+            .map(|held| (held.page, held.level));
+        if held.is_some_and(|(held, _)| held == page) {
+            return;
+        }
+        // A large tree has more interior nodes than there are slots, and copying each one as
+        // it passes cost a page copy on most lookups for few hits. So a copy is displaced only
+        // by a node higher in the tree (the root by nothing), and a leaf, copied on its second
+        // miss in a row at the slot, displaces only another leaf. Copies of interior nodes
+        // stay until the next commit replaces them all.
+        if let Some((_, held)) = held
+            && (held > level || (held == level && level > 0))
+        {
+            return;
+        }
         if second_touch && local.seen[slot] != Some(page) {
             local.seen[slot] = Some(page);
             return;
         }
         local.slots[slot] = Some(Slot {
             page,
+            level,
             // A copy of its own, so this thread's hits never touch the shared node's count.
             node: Arc::new(node.clone()),
         });
@@ -209,6 +230,51 @@ mod tests {
         assert!(cache.get(&owner, V1, page(5, 1)).is_none());
         cache.insert(&owner, V1, 16, page(5, 1), &node(), true);
         assert!(cache.get(&owner, V1, page(5, 1)).is_some());
+    }
+
+    /// A node of the given height.
+    fn node_at(level: u16) -> Node {
+        let mut node = node();
+        node.set_level_for_tests(level);
+        node
+    }
+
+    #[test]
+    fn a_slot_keeps_its_copy_unless_a_higher_node_misses_there() {
+        let owner = Arc::new(());
+        let mut cache = ReaderCache::default();
+        // 16 slots: pages 2, 18, 34 and 50 share a slot.
+        cache.insert(&owner, V1, 16, page(2, 1), &node_at(1), false);
+        // Another interior node of the same height does not displace it, however often it
+        // misses, and neither does a leaf.
+        for _ in 0..3 {
+            cache.insert(&owner, V1, 16, page(18, 1), &node_at(1), false);
+            cache.insert(&owner, V1, 16, page(34, 1), &node_at(0), true);
+        }
+        assert!(cache.get(&owner, V1, page(2, 1)).is_some());
+        assert!(cache.get(&owner, V1, page(18, 1)).is_none());
+        assert!(cache.get(&owner, V1, page(34, 1)).is_none());
+        // A higher node does, at once.
+        cache.insert(&owner, V1, 16, page(50, 1), &node_at(2), false);
+        assert!(cache.get(&owner, V1, page(50, 1)).is_some());
+        assert!(cache.get(&owner, V1, page(2, 1)).is_none());
+        // A new version starts over with empty slots.
+        cache.insert(&owner, V2, 16, page(18, 1), &node_at(1), false);
+        assert!(cache.get(&owner, V2, page(18, 1)).is_some());
+    }
+
+    #[test]
+    fn a_leaf_displaces_a_leaf_on_its_second_miss() {
+        let owner = Arc::new(());
+        let mut cache = ReaderCache::default();
+        cache.insert(&owner, V1, 16, page(3, 1), &node_at(0), true);
+        cache.insert(&owner, V1, 16, page(3, 1), &node_at(0), true);
+        assert!(cache.get(&owner, V1, page(3, 1)).is_some());
+        cache.insert(&owner, V1, 16, page(19, 1), &node_at(0), true);
+        assert!(cache.get(&owner, V1, page(3, 1)).is_some());
+        cache.insert(&owner, V1, 16, page(19, 1), &node_at(0), true);
+        assert!(cache.get(&owner, V1, page(19, 1)).is_some());
+        assert!(cache.get(&owner, V1, page(3, 1)).is_none());
     }
 
     #[test]

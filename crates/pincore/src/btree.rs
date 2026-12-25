@@ -1873,6 +1873,16 @@ impl Node {
         self.level == 0
     }
 
+    /// Height above the leaves: 0 for a leaf.
+    pub(crate) fn level(&self) -> u16 {
+        self.level
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_level_for_tests(&mut self, level: u16) {
+        self.level = level;
+    }
+
     /// Checks a non-root node against the node that points to it.
     fn check_parent(&self, parent: &Self) -> Result<()> {
         if self.root_entries != 0 {

@@ -1,0 +1,10 @@
+workload,before_ns,after_ns,after_over_before,rounds_faster,paired_median,sqlite_ns,sqlite_over_before,sqlite_over_after
+pk_point,5816,5573,0.96,4/8,0.97,4908,0.84,0.88
+unique_point,11943,11164,0.93,5/8,0.98,8628,0.72,0.77
+prefix_eq16,7529,7676,1.02,3/8,1.02,5136,0.68,0.67
+composite_eq_range,7038,6361,0.90,5/8,0.91,4273,0.61,0.67
+range32,10038,11072,1.10,4/8,1.01,6874,0.68,0.62
+range1024,136514,150106,1.10,4/8,0.99,168712,1.24,1.12
+update_indexed,679608,606504,0.89,4/8,0.85,505727,0.74,0.83
+insert_indexed,10410,10296,0.99,6/8,0.97,5572,0.54,0.54
+insert_plain,3230,3533,1.09,3/8,1.09,2310,0.72,0.65

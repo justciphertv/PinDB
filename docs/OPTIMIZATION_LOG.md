@@ -255,3 +255,9 @@ fewer instructions with a warm cache, 7% with a 1 MiB cache; 100k rows 0.84 of b
 paired rounds), about SQLite's speed; 1M rows level, where page misses dominate. A larger per-thread
 copy cache for interior pages (64, 128 pages) was tried and was no faster.
 [Raw results](../benchmarks/raw/unique-point-reads/README.md).
+
+Dec 25, 2026. A reading thread's private copy of an interior node is displaced only by a node higher
+in the tree, instead of by every node that misses in its slot: at 1M rows most lookups had copied an
+8 KiB interior page and discarded another. 1M-row `unique_point` 5.3% fewer instructions; timing
+0.89 (paired, 10 rounds) and 0.98 (8 rounds, noisier VM); inserts level.
+[Raw results](../benchmarks/raw/reader-cache-keeps-interior/README.md).

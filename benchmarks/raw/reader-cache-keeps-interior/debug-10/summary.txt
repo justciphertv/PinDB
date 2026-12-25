@@ -1,0 +1,10 @@
+workload,before_ns,after_ns,after_over_before,rounds_faster,paired_median
+pk_point,5424,5176,0.95,8/10,0.98
+unique_point,11318,10244,0.91,9/10,0.89
+prefix_eq16,8672,7276,0.84,7/10,0.89
+composite_eq_range,6328,5240,0.83,9/10,0.83
+range32,10626,8682,0.82,8/10,0.84
+range1024,168149,148563,0.88,9/10,0.83
+update_indexed,502802,650574,1.29,3/10,1.27
+insert_indexed,9105,8608,0.95,6/10,0.98
+insert_plain,2974,3164,1.06,2/10,1.10

@@ -1,0 +1,96 @@
+rc calls 5000 leaf 2534 interior 2466 evict_other 4787 same_page 0 leaf_copy 2460
+rc calls 10000 leaf 5046 interior 4954 evict_other 9598 same_page 0 leaf_copy 4916
+rc calls 15000 leaf 7567 interior 7433 evict_other 14318 same_page 0 leaf_copy 7355
+rc calls 20000 leaf 10083 interior 9917 evict_other 19093 same_page 0 leaf_copy 9805
+rc calls 25000 leaf 12594 interior 12406 evict_other 23942 same_page 0 leaf_copy 12270
+rc calls 30000 leaf 15122 interior 14878 evict_other 28591 same_page 0 leaf_copy 14684
+rc calls 35000 leaf 17644 interior 17356 evict_other 33288 same_page 0 leaf_copy 17116
+rc calls 40000 leaf 20152 interior 19848 evict_other 38183 same_page 0 leaf_copy 19592
+rc calls 45000 leaf 22664 interior 22336 evict_other 43015 same_page 0 leaf_copy 22054
+rc calls 50000 leaf 25179 interior 24821 evict_other 47805 same_page 0 leaf_copy 24507
+rc calls 55000 leaf 27689 interior 27311 evict_other 52654 same_page 0 leaf_copy 26971
+rc calls 60000 leaf 30199 interior 29801 evict_other 57512 same_page 0 leaf_copy 29439
+rc calls 65000 leaf 32710 interior 32290 evict_other 62365 same_page 0 leaf_copy 31906
+rc calls 70000 leaf 35217 interior 34783 evict_other 67274 same_page 0 leaf_copy 34383
+rc calls 75000 leaf 37731 interior 37269 evict_other 72077 same_page 0 leaf_copy 36839
+rc calls 80000 leaf 40238 interior 39762 evict_other 76977 same_page 0 leaf_copy 39316
+rc calls 85000 leaf 42742 interior 42258 evict_other 81921 same_page 0 leaf_copy 41802
+rc calls 90000 leaf 45258 interior 44742 evict_other 86705 same_page 0 leaf_copy 44252
+rc calls 95000 leaf 47630 interior 47370 evict_other 91512 same_page 0 leaf_copy 46558
+rc calls 100000 leaf 47642 interior 52358 evict_other 96497 same_page 0 leaf_copy 46564
+rc calls 105000 leaf 47654 interior 57346 evict_other 101482 same_page 0 leaf_copy 46570
+rc calls 110000 leaf 47666 interior 62334 evict_other 106467 same_page 0 leaf_copy 46576
+rc calls 115000 leaf 47678 interior 67322 evict_other 111452 same_page 0 leaf_copy 46582
+rc calls 120000 leaf 47690 interior 72310 evict_other 116437 same_page 0 leaf_copy 46588
+rc calls 125000 leaf 47702 interior 77298 evict_other 121422 same_page 0 leaf_copy 46594
+rc calls 130000 leaf 47714 interior 82286 evict_other 126407 same_page 0 leaf_copy 46600
+rc calls 135000 leaf 48524 interior 86476 evict_other 131394 same_page 0 leaf_copy 47404
+rc calls 140000 leaf 50723 interior 89277 evict_other 136213 same_page 0 leaf_copy 49545
+rc calls 145000 leaf 53236 interior 91764 evict_other 141040 same_page 0 leaf_copy 52006
+rc calls 150000 leaf 55745 interior 94255 evict_other 145901 same_page 0 leaf_copy 54473
+rc calls 155000 leaf 58250 interior 96750 evict_other 150846 same_page 0 leaf_copy 56960
+rc calls 160000 leaf 60759 interior 99241 evict_other 155721 same_page 0 leaf_copy 59431
+rc calls 165000 leaf 63278 interior 101722 evict_other 160470 same_page 0 leaf_copy 61876
+rc calls 170000 leaf 65787 interior 104213 evict_other 165344 same_page 0 leaf_copy 64347
+rc calls 175000 leaf 68301 interior 106699 evict_other 170154 same_page 0 leaf_copy 66805
+rc calls 180000 leaf 70825 interior 109175 evict_other 174822 same_page 0 leaf_copy 69231
+rc calls 185000 leaf 73332 interior 111668 evict_other 179724 same_page 0 leaf_copy 71708
+rc calls 190000 leaf 75842 interior 114158 evict_other 184592 same_page 0 leaf_copy 74178
+rc calls 195000 leaf 78351 interior 116649 evict_other 189470 same_page 0 leaf_copy 76649
+rc calls 200000 leaf 80861 interior 119139 evict_other 194323 same_page 0 leaf_copy 79115
+rc calls 205000 leaf 83373 interior 121627 evict_other 199159 same_page 0 leaf_copy 81577
+rc calls 210000 leaf 85886 interior 124114 evict_other 203990 same_page 0 leaf_copy 84040
+rc calls 215000 leaf 88424 interior 126576 evict_other 208457 same_page 0 leaf_copy 86422
+rc calls 220000 leaf 90931 interior 129069 evict_other 213364 same_page 0 leaf_copy 88901
+rc calls 225000 leaf 93441 interior 131559 evict_other 218223 same_page 0 leaf_copy 91369
+rc calls 230000 leaf 95945 interior 134055 evict_other 223170 same_page 0 leaf_copy 93855
+rc calls 235000 leaf 98454 interior 136546 evict_other 228054 same_page 0 leaf_copy 96328
+rc calls 240000 leaf 100961 interior 139039 evict_other 232956 same_page 0 leaf_copy 98805
+rc calls 245000 leaf 103465 interior 141535 evict_other 237899 same_page 0 leaf_copy 101291
+rc calls 250000 leaf 105975 interior 144025 evict_other 242758 same_page 0 leaf_copy 103757
+rc calls 255000 leaf 108489 interior 146511 evict_other 247588 same_page 0 leaf_copy 106213
+rc calls 260000 leaf 110995 interior 149005 evict_other 252501 same_page 0 leaf_copy 108691
+rc calls 265000 leaf 113500 interior 151500 evict_other 257439 same_page 0 leaf_copy 111176
+rc calls 270000 leaf 116015 interior 153985 evict_other 262235 same_page 0 leaf_copy 113631
+rc calls 275000 leaf 118523 interior 156477 evict_other 267128 same_page 0 leaf_copy 116107
+rc calls 280000 leaf 121029 interior 158971 evict_other 272037 same_page 0 leaf_copy 118585
+rc calls 285000 leaf 123543 interior 161457 evict_other 276845 same_page 0 leaf_copy 121042
+rc calls 290000 leaf 126043 interior 163957 evict_other 281561 same_page 0 leaf_copy 123468
+rc calls 295000 leaf 128543 interior 166457 evict_other 286263 same_page 0 leaf_copy 125891
+rc calls 300000 leaf 131043 interior 168957 evict_other 291027 same_page 0 leaf_copy 128330
+rc calls 305000 leaf 133543 interior 171457 evict_other 295755 same_page 0 leaf_copy 130759
+rc calls 310000 leaf 136043 interior 173957 evict_other 300539 same_page 0 leaf_copy 133203
+rc calls 315000 leaf 138543 interior 176457 evict_other 305247 same_page 0 leaf_copy 135627
+rc calls 320000 leaf 141043 interior 178957 evict_other 310153 same_page 0 leaf_copy 138102
+rc calls 325000 leaf 143543 interior 181457 evict_other 314881 same_page 0 leaf_copy 140531
+rc calls 330000 leaf 146043 interior 183957 evict_other 319647 same_page 0 leaf_copy 142970
+rc calls 335000 leaf 148543 interior 186457 evict_other 324355 same_page 0 leaf_copy 145394
+rc calls 340000 leaf 151043 interior 188957 evict_other 328779 same_page 0 leaf_copy 147747
+rc calls 345000 leaf 153543 interior 191457 evict_other 333523 same_page 0 leaf_copy 150181
+rc calls 350000 leaf 156043 interior 193957 evict_other 337933 same_page 0 leaf_copy 152529
+rc calls 355000 leaf 158543 interior 196457 evict_other 342415 same_page 0 leaf_copy 154897
+rc calls 360000 leaf 161043 interior 198957 evict_other 347043 same_page 0 leaf_copy 157301
+trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns
+rc calls 365000 leaf 164225 interior 200775 evict_other 351117 same_page 0 leaf_copy 157777
+trial,pk_point,pindb_prepared,0,3000,50274.5,47145,169290
+pool,pk_point,0,1801,2693,55,2637
+trial,pk_point,pindb_visit_ref,0,3000,4400.8,4166,14564
+rc calls 370000 leaf 167567 interior 202433 evict_other 355167 same_page 0 leaf_copy 157789
+trial,pk_point,pindb_prepared,1,3000,35271.8,43942,145980
+pool,pk_point,1,2130,2344,23,2321
+rc calls 375000 leaf 170920 interior 204080 evict_other 359425 same_page 0 leaf_copy 157805
+trial,pk_point,pindb_visit_ref,1,3000,4141.0,3980,12601
+rc calls 380000 leaf 174266 interior 205734 evict_other 363850 same_page 0 leaf_copy 157819
+trial,pk_point,pindb_prepared,2,3000,26134.4,6627,147084
+pool,pk_point,2,2183,2267,20,2247
+rc calls 385000 leaf 177622 interior 207378 evict_other 368424 same_page 0 leaf_copy 157830
+trial,pk_point,pindb_visit_ref,2,3000,4241.6,4148,12913
+trial,update_indexed,pindb_prepared,0,2,1842811.0,1104137,2581485
+trial,update_indexed,pindb_prepared,1,2,660635.0,452837,868433
+trial,update_indexed,pindb_prepared,2,2,1175212.5,858857,1491568
+trial,insert_indexed,pindb_prepared,0,1,11348.0,11348,11348
+trial,insert_indexed,pindb_prepared,1,1,10440.0,10440,10440
+trial,insert_indexed,pindb_prepared,2,1,11105.0,11105,11105
+trial,insert_plain,pindb_prepared,0,1,2744.0,2744,2744
+trial,insert_plain,pindb_prepared,1,1,2280.0,2280,2280
+trial,insert_plain,pindb_prepared,2,1,2847.0,2847,2847
