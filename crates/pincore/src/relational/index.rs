@@ -158,6 +158,36 @@ pub(crate) fn prefix(format: KeyFormat, id: IndexId) -> Vec<u8> {
     bytes
 }
 
+/// The key of the unique-form entry whose components equal `equal`, one value per index
+/// column, or `None` when no entry can have it: a value is NULL (comparisons never match NULL)
+/// or the key is longer than any stored key. Such an entry stores its row's primary-key suffix
+/// as its value, so a point read of this key finds the one row `bounds` would select.
+pub(crate) fn unique_key(
+    index: &Index,
+    table: &TableDefinition,
+    equal: &[ValueRef<'_>],
+) -> Result<Option<Vec<u8>>> {
+    let columns = index.columns();
+    if !index.is_unique() || equal.len() != columns.len() {
+        return Err(Error::FieldCount);
+    }
+    let format = table.key_format();
+    let mut key = prefix(format, index.id);
+    for (ordinal, (&position, &value)) in columns.iter().zip(equal).enumerate() {
+        if matches!(value, ValueRef::Null) {
+            return Ok(None);
+        }
+        table.columns()[position].validate_value(value)?;
+        component(
+            format,
+            framing(index, table, ordinal, false),
+            &mut key,
+            value,
+        )?;
+    }
+    Ok((key.len() <= MAX_KEY_SIZE).then_some(key))
+}
+
 /// Exclusive end of every entry of the index.
 pub(crate) fn fence(format: KeyFormat, id: IndexId) -> Vec<u8> {
     key::namespace_fence(format, INDEX_TAG, id.0)

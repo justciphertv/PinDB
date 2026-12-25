@@ -248,3 +248,10 @@ Dec 24, 2026. A page that a read snapshot loads is read into a heap buffer that 
 zeroed stack buffer whose area was then copied into the node. At 1M rows with a 16 MiB cache: pk_point and
 unique_point 0.89 of before (9 of 12 rounds), prefix_eq16 0.95, ranges and writes level (commit-thread instruction
 counts level). [Raw results](../benchmarks/raw/page-copy-once/README.md).
+
+Dec 24, 2026. An equality on every column of a unique index reads the entry by its exact key and then
+its row, instead of opening an index cursor over the range. `unique_point` work per operation: 18%
+fewer instructions with a warm cache, 7% with a 1 MiB cache; 100k rows 0.84 of before (17 of 20
+paired rounds), about SQLite's speed; 1M rows level, where page misses dominate. A larger per-thread
+copy cache for interior pages (64, 128 pages) was tried and was no faster.
+[Raw results](../benchmarks/raw/unique-point-reads/README.md).

@@ -261,6 +261,16 @@ mod read {
     ) -> Result<()> {
         let handle = snapshot.open_table(&table.schema, &table.name)?;
         let id = index_id(handle.definition(), index)?;
+        if !covering && unique_point(handle.definition(), id, equal, &lower, &upper) {
+            // At most one row: two point reads, the entry and then its row, with no cursor.
+            if let Some(step) =
+                handle.with_unique_row(id, equal, |row| Ok(visit(ScanRow::Borrowed(row))))?
+            {
+                // One row at most: whether it asked to stop changes nothing.
+                let _ = step?;
+            }
+            return Ok(());
+        }
         let Some(mut cursor) = handle.scan_index(id, equal, lower, upper)? else {
             return Ok(());
         };
@@ -424,6 +434,23 @@ impl Store for RelationalWrite<'_> {
             }
         }
     }
+}
+
+/// Whether a scan of index `id` is an equality on every column of a unique index, which
+/// selects at most one row.
+fn unique_point(
+    descriptor: &Table,
+    id: IndexId,
+    equal: &[ValueRef<'_>],
+    lower: &Bound<ValueRef<'_>>,
+    upper: &Bound<ValueRef<'_>>,
+) -> bool {
+    matches!((lower, upper), (Bound::Unbounded, Bound::Unbounded))
+        && descriptor.indexes().iter().any(|candidate| {
+            candidate.id() == id
+                && candidate.is_unique()
+                && candidate.columns().len() == equal.len()
+        })
 }
 
 /// `pincore` spells an unbounded side as an empty tuple.

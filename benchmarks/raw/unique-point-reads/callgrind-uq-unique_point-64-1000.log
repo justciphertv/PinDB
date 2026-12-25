@@ -1,0 +1,21 @@
+==23392== Callgrind, a call-graph generating cache profiler
+==23392== Copyright (C) 2002-2017, and GNU GPL'd, by Josef Weidendorfer et al.
+==23392== Using Valgrind-3.22.0 and LibVEX; rerun with -h for copyright info
+==23392== Command: /home/claude/ib-prof12 --rows 100000 --trials 1 --update-ops 2 --insert-batches 1 --cache-mib 64 --key-format 2 --row-format 3 --wal 2 --ops 1000
+==23392== 
+==23392== For interactive control, run 'callgrind_control -h'.
+trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns
+==23392== brk segment overflow in thread #1: can't grow to 0x4852000
+==23392== (see section Limitations in user manual)
+==23392== NOTE: further instances of this message will not be shown
+trial,unique_point,pindb_prepared,0,1000,693939.8,321506,4820019
+pool,unique_point,0,1959,888,5,882
+trial,unique_point,pindb_visit_ref,0,1000,126305.2,72004,1063226
+trial,update_indexed,pindb_prepared,0,2,36841772.5,16703608,56979937
+trial,insert_indexed,pindb_prepared,0,1,429663.0,429663,429663
+trial,insert_plain,pindb_prepared,0,1,157280.0,157280,157280
+==23392== 
+==23392== Events    : Ir
+==23392== Collected : 14401751
+==23392== 
+==23392== I   refs:      14,401,751

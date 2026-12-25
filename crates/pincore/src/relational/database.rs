@@ -772,16 +772,7 @@ impl ReadTable<'_> {
         lower: Bound<ValueRef<'_>>,
         upper: Bound<ValueRef<'_>>,
     ) -> Result<Option<IndexCursor<'_>>> {
-        let position = self
-            .table
-            .indexes
-            .iter()
-            .position(|index| index.id == id)
-            .ok_or_else(|| Error::NotFound)?;
-        let index = &self.table.indexes[position];
-        if !index.is_ready() {
-            return Err(Error::InvalidDefinition("index is still being built"));
-        }
+        let index = self.ready_index(id)?;
         let definition = self.table.layout.definition();
         let Some((lower, upper)) = index::bounds(index, definition, equal, lower, upper)? else {
             return Ok(None);
@@ -796,6 +787,69 @@ impl ReadTable<'_> {
             row_key,
             integers: index::IntegerEntries::new(index, definition),
         }))
+    }
+
+    /// A ready index of this table.
+    fn ready_index(&self, id: IndexId) -> Result<&Index> {
+        let index = self
+            .table
+            .indexes
+            .iter()
+            .find(|index| index.id == id)
+            .ok_or_else(|| Error::NotFound)?;
+        if !index.is_ready() {
+            return Err(Error::InvalidDefinition("index is still being built"));
+        }
+        Ok(index)
+    }
+
+    /// Lends `use_row` the row whose entry in the ready unique index `id` equals `equal`, one
+    /// value per index column: the row [`ReadTable::scan_index`] with these values and no range
+    /// would return, found by two point reads (the entry, then its row) instead of a cursor.
+    /// `None` when there is no such row; a NULL in `equal` matches nothing.
+    pub fn with_unique_row<T>(
+        &self,
+        id: IndexId,
+        equal: &[ValueRef<'_>],
+        use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let index = self.ready_index(id)?;
+        let definition = self.table.layout.definition();
+        let Some(mut row_key) = index::unique_key(index, definition, equal)? else {
+            return Ok(None);
+        };
+        // The entry was found by its exact key, so its components are the ones just encoded
+        // and only its value, the row's primary-key suffix, needs a look. A short suffix (a
+        // BIGINT key takes at most 9 bytes) waits on the stack while the entry's buffer is
+        // rewritten as the row key.
+        let mut short = [0_u8; 32];
+        let found = self
+            .transaction
+            .with_value(&row_key, |value| match value.len() {
+                0 => Err(Error::Corrupt("index entry without a primary key")),
+                len if len <= short.len() => {
+                    short[..len].copy_from_slice(value);
+                    Ok((len, None))
+                }
+                len => Ok((len, Some(value.to_vec()))),
+            })?;
+        let (len, long) = match found {
+            None => return Ok(None),
+            Some(suffix) => suffix?,
+        };
+        row_key.clear();
+        key::put_namespace(
+            self.table.key_format(),
+            &mut row_key,
+            key::ROW_TAG,
+            self.table.id.0,
+        );
+        row_key.extend_from_slice(long.as_deref().unwrap_or(&short[..len]));
+        let layout = &self.table.layout;
+        self.transaction
+            .with_value(&row_key, |bytes| use_row(layout.decode(&row_key, bytes)?))?
+            .ok_or_else(|| Error::Corrupt("index entry without a row"))?
+            .map(Some)
     }
 
     pub fn scan(

@@ -1,0 +1,18 @@
+==28315== Callgrind, a call-graph generating cache profiler
+==28315== Copyright (C) 2002-2017, and GNU GPL'd, by Josef Weidendorfer et al.
+==28315== Using Valgrind-3.22.0 and LibVEX; rerun with -h for copyright info
+==28315== Command: /home/claude/ib-prof14 --rows 100000 --trials 1 --update-ops 2 --insert-batches 1 --cache-mib 1 --key-format 2 --row-format 3 --wal 2 --ops 3000
+==28315== 
+==28315== For interactive control, run 'callgrind_control -h'.
+trial,workload,path,index,ops,ns_per_op,p50_ns,p99_ns
+trial,unique_point,pindb_prepared,0,3000,500146.1,545376,809972
+pool,unique_point,0,3317,5233,72,5160
+trial,unique_point,pindb_visit_ref,0,3000,511167.6,567833,825677
+trial,update_indexed,pindb_prepared,0,2,18640041.5,5488690,31791393
+trial,insert_indexed,pindb_prepared,0,1,237092.0,237092,237092
+trial,insert_plain,pindb_prepared,0,1,69096.0,69096,69096
+==28315== 
+==28315== Events    : Ir
+==28315== Collected : 133511595
+==28315== 
+==28315== I   refs:      133,511,595

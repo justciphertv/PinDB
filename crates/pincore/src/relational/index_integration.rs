@@ -833,3 +833,90 @@ fn both_key_formats_persist_and_answer_scans_identically() {
     assert!(answers[0].iter().any(|rows| !rows.is_empty()));
     assert_eq!(answers[0], answers[1], "formats disagree");
 }
+
+/// A unique lookup by point reads returns exactly the rows a scan with the same values would,
+/// in both key formats: text values that are prefixes or extensions of stored ones (format 2
+/// leaves the last unique text component unterminated), NULL, missing values, and a
+/// two-column unique index.
+#[test]
+fn unique_point_reads_match_unique_scans() {
+    let emails = ["", "a", "a\0", "a\0b", "ab", "b"];
+    for format in [KeyFormat::V1, KeyFormat::V2] {
+        let files = files();
+        let db = RelationalDatabase::create_with_key_format(
+            &files.tree.path,
+            &files.wal.path,
+            4096,
+            files.start,
+            TransactionConfig::default(),
+            format,
+        )
+        .unwrap();
+        setup(&db);
+        let mut tx = db.begin_write().unwrap();
+        for (name, definition) in [
+            ("by_email", IndexDefinition::new(vec![1]).unique()),
+            (
+                "by_status_balance",
+                IndexDefinition::new(vec![2, 3]).unique(),
+            ),
+        ] {
+            tx.create_index("public", "accounts", name, definition)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        for (n, email) in emails.iter().enumerate() {
+            let id = i64::try_from(n).unwrap();
+            insert(&db, &row(id, Some(email), ["a", "a\0", "b"][n % 3], id * 3)).unwrap();
+        }
+        insert(&db, &row(100, None, "a", 1)).unwrap();
+        insert(&db, &row(101, None, "a", 2)).unwrap();
+
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("public", "accounts").unwrap();
+        let point = |name: &str, equal: &[Value]| {
+            let id = table.definition().index(name).unwrap().id();
+            table
+                .with_unique_row(id, &refs(equal), |row| row.to_owned())
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let text = |s: &str| Value::Text(s.into());
+        let mut probes: Vec<Vec<Value>> = emails.iter().map(|e| vec![text(e)]).collect();
+        probes.extend([vec![text("a\0\0")], vec![text("c")], vec![Value::Null]]);
+        let mut found = 0;
+        for probe in &probes {
+            let rows = point("by_email", probe);
+            assert_eq!(
+                rows,
+                scan(&db, "by_email", probe, Unbounded, Unbounded),
+                "{format:?} {probe:?}"
+            );
+            found += rows.len();
+        }
+        assert_eq!(found, emails.len());
+        for status in ["a", "a\0", "b", "c"] {
+            for balance in [0, 1, 3, 6, 9, 12, 15, 16] {
+                let probe = [text(status), Value::Int64(balance)];
+                assert_eq!(
+                    point("by_status_balance", &probe),
+                    scan(&db, "by_status_balance", &probe, Unbounded, Unbounded),
+                    "{format:?} {probe:?}"
+                );
+            }
+        }
+        assert!(point("by_status_balance", &[text("a"), Value::Null]).is_empty());
+        assert!(matches!(
+            table.with_unique_row(
+                table.definition().index("by_email").unwrap().id(),
+                &[],
+                |row| row.to_owned()
+            ),
+            Err(Error::FieldCount)
+        ));
+        drop(table);
+        drop(read);
+        db.shutdown().unwrap();
+    }
+}
