@@ -261,3 +261,8 @@ in the tree, instead of by every node that misses in its slot: at 1M rows most l
 8 KiB interior page and discarded another. 1M-row `unique_point` 5.3% fewer instructions; timing
 0.89 (paired, 10 rounds) and 0.98 (8 rounds, noisier VM); inserts level.
 [Raw results](../benchmarks/raw/reader-cache-keeps-interior/README.md).
+
+Dec 25, 2026. Gate runs at 2fc02ac (two, 4 rounds each) on a VM that ran SQLite 20-55% slower than for the 792ebea
+run: 15-16 passed, 10-13 unresolved, 15-17 failed of 43 (792ebea: 24, 1, 18). The startup cells look worse but
+792ebea is just as slow on the same machine. unique_point at 1M 0.56x to 0.75x SQLite, pk_point at 1M 0.72x to 0.89x.
+[Raw results](../benchmarks/raw/gate-cloud-2fc02ac/README.md).

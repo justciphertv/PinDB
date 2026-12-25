@@ -1,0 +1,7 @@
+   Compiling libc v0.2.192
+   Compiling getrandom v0.4.3
+   Compiling cfg-if v1.0.5
+   Compiling pindb-types v0.1.0 (/home/claude/sb-wt/crates/pindb-types)
+   Compiling pincore v0.1.0 (/home/claude/sb-wt/crates/pincore)
+   Compiling pinsql v0.1.0 (/home/claude/sb-wt/crates/pinsql)
+    Finished `latency` profile [optimized] target(s) in 55.20s
