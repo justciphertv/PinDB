@@ -814,3 +814,38 @@ fn defaults_and_not_null_through_sql_and_typed_api() {
         "CREATE TABLE bad (id BIGINT PRIMARY KEY, a INT DEFAULT 'text')",
     );
 }
+
+/// Generated names keep their numbering, and naming thousands of constraints takes time in
+/// proportion to their number.
+#[test]
+fn generated_constraint_names_are_numbered_in_linear_time() {
+    let scratch = Scratch::new("names");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    // An explicit name in the way of a generated one is skipped.
+    run(
+        &mut s,
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, qty INT, CHECK (qty > 0), \
+         CONSTRAINT c_check1 CHECK (qty < 9), CHECK (qty <> 3), CHECK (qty <> 4))",
+    );
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "c").unwrap();
+    let checks: Vec<_> = table
+        .definition()
+        .checks()
+        .iter()
+        .map(|c| c.name().to_owned())
+        .collect();
+    assert_eq!(checks, ["c_check", "c_check1", "c_check2", "c_check3"]);
+    drop(table);
+    drop(read);
+
+    let sql = format!(
+        "CREATE TABLE d (id BIGINT PRIMARY KEY, qty INT, {})",
+        vec!["CHECK (qty > 0)"; 4_000].join(", ")
+    );
+    let started = std::time::Instant::now();
+    s.prepare(&sql).unwrap();
+    // A quadratic search over 4,000 names took over a minute in a debug build.
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}

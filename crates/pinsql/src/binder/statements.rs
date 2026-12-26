@@ -172,7 +172,7 @@ impl Binder<'_> {
         definition: &TableDefinition,
     ) -> Result<TableConstraints> {
         let mut constraints = TableConstraints::new();
-        let mut taken: Vec<String> = Vec::new();
+        let mut taken = ConstraintNames::default();
         let columns_of = |list: &[Ident]| -> Result<Vec<usize>> {
             let mut positions = Vec::with_capacity(list.len());
             for ident in list {
@@ -1123,6 +1123,14 @@ fn column_level_check(create: &CreateTable, span: Span) -> Option<&Ident> {
         .map(|column| &column.name)
 }
 
+/// The constraint names of one table so far, and for each generated base name the next number
+/// to try, so that naming each constraint takes constant time.
+#[derive(Default)]
+struct ConstraintNames {
+    taken: std::collections::HashSet<String>,
+    next: std::collections::HashMap<String, usize>,
+}
+
 /// The constraint's own name, or a generated `table[_cols]_suffix` not used yet in this table.
 fn constraint_name(
     explicit: Option<String>,
@@ -1130,7 +1138,7 @@ fn constraint_name(
     columns: &[Ident],
     suffix: &str,
     span: Span,
-    taken: &mut Vec<String>,
+    names: &mut ConstraintNames,
 ) -> Result<String> {
     let name = match explicit {
         Some(name) => name,
@@ -1142,11 +1150,18 @@ fn constraint_name(
             }
             base.push('_');
             base.push_str(suffix);
+            // The first of `base`, `base1`, `base2`, ... not taken. Numbers below the one
+            // remembered for `base` are all taken already, and names are never released.
             let mut candidate = base.clone();
-            let mut n = 1;
-            while taken.contains(&candidate) {
-                candidate = format!("{base}{n}");
-                n += 1;
+            if names.taken.contains(&candidate) {
+                let n = names.next.entry(base.clone()).or_insert(1);
+                loop {
+                    candidate = format!("{base}{n}");
+                    *n += 1;
+                    if !names.taken.contains(&candidate) {
+                        break;
+                    }
+                }
             }
             if candidate.len() > 63 {
                 return Err(Error::at(
@@ -1161,14 +1176,14 @@ fn constraint_name(
             candidate
         }
     };
-    if taken.contains(&name) {
+    if names.taken.contains(&name) {
         return Err(Error::at(
             ErrorKind::Semantic,
             span,
             format!("constraint `{name}` is declared twice"),
         ));
     }
-    taken.push(name.clone());
+    names.taken.insert(name.clone());
     Ok(name)
 }
 

@@ -237,13 +237,12 @@ impl RelationalWrite<'_> {
             .map(|(name, _)| name.as_str())
             .chain(checks.iter().map(|check| check.name.as_str()))
             .chain(foreign_keys.iter().map(|fk| fk.name.as_str()));
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for constraint in names {
             identifier(constraint)?;
-            if seen.contains(&constraint) {
+            if !seen.insert(constraint) {
                 return Err(Error::InvalidDefinition("duplicate constraint name"));
             }
-            seen.push(constraint);
         }
         if unique.len() + foreign_keys.len() > MAX_INDEXES {
             return Err(Error::LimitExceeded);
