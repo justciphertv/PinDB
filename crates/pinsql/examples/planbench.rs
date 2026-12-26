@@ -17,6 +17,10 @@
 //!   planner considered and reports which it chose, which measured fastest, and the rule plan.
 //!
 //! * `planning`: microseconds to prepare each suite query without and with statistics.
+//! * `explain` (Phase 14H): microseconds per execution of 32-row reads, plain and under
+//!   `EXPLAIN ANALYZE`, in alternating rounds, with the median ratio; and the plan run unmeasured
+//!   and measured, rows discarded. With `PLANBENCH_AA` set, both of the last two runs are
+//!   unmeasured, which shows the method's spread.
 //!
 //! Output: `#` header lines, then CSV rows. The work directory must come from
 //! `PINBENCH_WORK_DIR`.
@@ -37,7 +41,7 @@ use pincore::{
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
 };
-use pinsql::{PreparedStatement, Session};
+use pinsql::{PreparedStatement, QueryResult, Session};
 
 type BenchResult<T> = Result<T, Box<dyn Error>>;
 
@@ -66,7 +70,7 @@ fn parse_args() -> BenchResult<Config> {
             other => {
                 return Err(format!(
                     "unknown flag {other}; usage: planbench [--rows N] [--trials N] \
-                     [--mode suite|calibrate] [--only QUERY]"
+                     [--mode suite|calibrate|planning|explain] [--only QUERY]"
                 )
                 .into());
             }
@@ -585,6 +589,90 @@ fn planning(db: &RelationalDatabase, config: &Config) -> BenchResult<()> {
     Ok(())
 }
 
+/// `EXPLAIN ANALYZE` against the plain statement: each round times both, alternating, and the
+/// ratio is taken per round.
+fn explain(db: &RelationalDatabase, config: &Config) -> BenchResult<()> {
+    let mut s = Session::new(db);
+    s.execute("ANALYZE", &[])?;
+    let reads = [
+        (
+            "pk_range32",
+            "SELECT id, a FROM t WHERE id >= $1 AND id < $2",
+        ),
+        (
+            "index_range32_covering",
+            "SELECT id, c FROM t WHERE c >= $1 AND c < $2",
+        ),
+        (
+            "pk_range32_filter",
+            "SELECT id, a FROM t WHERE id >= $1 AND id < $2 AND e >= 0",
+        ),
+    ];
+    let span = config.rows - 64;
+    let bounds = |op: usize| {
+        let low = (mix(op as u64) % span as u64) as i64;
+        [Value::Int64(low), Value::Int64(low + 32)]
+    };
+    println!("read,plain_us,analyze_us,ratio,tree_us,tree_profiled_us,profiled_ratio,rows");
+    for (name, sql) in reads {
+        if config.only.as_deref().is_some_and(|only| only != name) {
+            continue;
+        }
+        let mut plain = s.prepare(sql)?;
+        let mut analyzed = s.prepare(&format!("EXPLAIN ANALYZE {sql}"))?;
+        let check = s.execute_prepared(&mut plain, &bounds(1))?;
+        let QueryResult::Select { rows, .. } = check else {
+            return Err("expected rows".into());
+        };
+        let count = rows.into_vecs().len();
+        let mut ratios = Vec::new();
+        let mut tree_ratios = Vec::new();
+        let (mut plain_times, mut analyze_times) = (Vec::new(), Vec::new());
+        let (mut tree_times, mut profiled_times) = (Vec::new(), Vec::new());
+        for _ in 0..config.trials.max(3) * 2 {
+            let p = time(1, 2_000, |op| {
+                s.execute_prepared(&mut plain, &bounds(op))
+                    .map(drop)
+                    .map_err(Into::into)
+            })?;
+            let a = time(1, 2_000, |op| {
+                s.execute_prepared(&mut analyzed, &bounds(op))
+                    .map(drop)
+                    .map_err(Into::into)
+            })?;
+            ratios.push(a / p);
+            plain_times.push(p);
+            analyze_times.push(a);
+            let mut tree = |profiled: bool| {
+                time(1, 2_000, |op| {
+                    s.run_discarding(&mut plain, &bounds(op), profiled)
+                        .map(drop)
+                        .map_err(Into::into)
+                })
+            };
+            let t = tree(false)?;
+            let q = tree(std::env::var_os("PLANBENCH_AA").is_none())?;
+            tree_ratios.push(q / t);
+            tree_times.push(t);
+            profiled_times.push(q);
+        }
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        println!(
+            "{name},{:.2},{:.2},{:.3},{:.2},{:.2},{:.3},{count}",
+            median(plain_times),
+            median(analyze_times),
+            median(ratios),
+            median(tree_times),
+            median(profiled_times),
+            median(tree_ratios)
+        );
+    }
+    Ok(())
+}
+
 fn main() -> BenchResult<()> {
     let config = parse_args()?;
     let base = PathBuf::from(
@@ -603,6 +691,7 @@ fn main() -> BenchResult<()> {
         "calibrate" => calibrate(&db, &config),
         "suite" => suite(&db, &config),
         "planning" => planning(&db, &config),
+        "explain" => explain(&db, &config),
         other => Err(format!("unknown mode {other}").into()),
     }
 }

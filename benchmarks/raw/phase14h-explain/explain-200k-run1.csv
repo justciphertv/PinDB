@@ -1,0 +1,5 @@
+# planbench rows=200000 trials=6 mode=explain
+read,plain_us,analyze_us,ratio,tree_us,tree_profiled_us,profiled_ratio,rows
+pk_range32,4.11,7.41,1.798,3.25,3.33,1.024,32
+index_range32_covering,5.75,8.92,1.504,4.82,4.97,1.034,32
+pk_range32_filter,5.14,9.87,1.940,4.23,4.36,1.029,32

@@ -1,0 +1,12 @@
+point_read             raw_autocommit     base     599.2 new     587.4 ratio 0.984 faster_rounds 5/8
+range_read             raw_autocommit     base    1463.0 new    1437.8 ratio 0.993 faster_rounds 5/8
+point_read             raw_read_txn       base     507.1 new     483.5 ratio 0.945 faster_rounds 7/8
+range_read             raw_read_txn       base    1349.8 new    1336.7 ratio 0.986 faster_rounds 6/8
+point_read             relational_typed   base     837.5 new     860.1 ratio 1.024 faster_rounds 3/8
+range_read             relational_typed   base    6267.1 new    6252.5 ratio 1.007 faster_rounds 4/8
+point_read             sql_unprepared     base    3909.8 new    3840.5 ratio 1.003 faster_rounds 3/8
+range_read             sql_unprepared     base   10082.4 new   10137.5 ratio 1.009 faster_rounds 3/8
+point_read             sql_prepared       base    1011.8 new     979.2 ratio 0.964 faster_rounds 6/8
+range_read             sql_prepared       base    6503.2 new    6514.8 ratio 1.007 faster_rounds 3/8
+range_read             sql_visit          base    5206.4 new    5218.8 ratio 1.006 faster_rounds 3/8
+range_read             sql_visit_ref      base    4154.8 new    4088.3 ratio 0.994 faster_rounds 6/8
