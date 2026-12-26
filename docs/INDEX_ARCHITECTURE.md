@@ -34,7 +34,8 @@ Storage           one B+ tree: catalog (0x00-0x06), rows (0x20), index entries (
 5. Entry keys order exactly as the documented relational comparison, NULL first.
 
 Invariant 1 is checked by `ReadTable::verify_indexes`, which walks rows and entries with
-memory bounded by one record each.
+memory bounded by one record each. It also re-encodes each row's own primary-key columns and
+counts a row stored under any other key as `misplaced`.
 
 ## Limits
 

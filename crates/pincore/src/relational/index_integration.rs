@@ -1204,3 +1204,48 @@ fn index_keys_that_reach_the_size_limit_part_way_are_refused() {
         "{stored} stored, {refused} refused"
     );
 }
+
+#[test]
+fn verification_finds_a_row_stored_under_another_key() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    let mut tx = db.begin_write().unwrap();
+    let named = TableDefinition::new(
+        vec![
+            Column::new("name", DataType::Text),
+            Column::new("v", DataType::Int64),
+        ],
+        vec![0],
+    )
+    .unwrap();
+    tx.create_table("public", "named", named).unwrap();
+    tx.open_table("public", "named")
+        .unwrap()
+        .insert(&[ValueRef::Text("a"), ValueRef::Int64(1)])
+        .unwrap();
+    tx.commit().unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "named").unwrap();
+    let a = table.prepare_key(&[ValueRef::Text("a")]).unwrap();
+    let b = table.prepare_key(&[ValueRef::Text("b")]).unwrap();
+    drop(table);
+    drop(read);
+    // Move row "a", whose stored bytes hold its own name, under the key of "b".
+    let mut tx = db.begin_write().unwrap();
+    let storage = tx.storage_mut_for_test();
+    let bytes = storage.get(a.as_bytes()).unwrap().unwrap();
+    storage.delete_reserved(a.as_bytes()).unwrap();
+    storage.put_reserved(b.as_bytes(), &bytes).unwrap();
+    tx.commit().unwrap();
+    // An index built afterwards agrees with the key, so only the row itself shows the damage.
+    db.create_index("public", "named", "named_v", IndexDefinition::new(vec![1]))
+        .unwrap();
+    let read = db.begin_read().unwrap();
+    let report = read
+        .open_table("public", "named")
+        .unwrap()
+        .verify_indexes()
+        .unwrap();
+    assert_eq!(report.misplaced, 1, "{report:?}");
+    assert!(!report.is_consistent());
+}

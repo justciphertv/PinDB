@@ -122,6 +122,11 @@ impl RelationalWrite<'_> {
         self.tx()
     }
 
+    #[cfg(test)]
+    pub(crate) fn storage_mut_for_test(&mut self) -> &mut WriteTransaction {
+        self.tx_mut()
+    }
+
     fn tx(&self) -> &WriteTransaction {
         match &self.handle {
             WriteHandle::Owned(tx) => tx,

@@ -719,9 +719,20 @@ impl ReadTable<'_> {
             Bound::Included(&self.table.row_prefix()),
             Bound::Excluded(&self.table.row_fence()),
         )?;
+        let primary = definition.primary_key();
         while let Some((row_key, bytes)) = rows.next_entry()? {
             report.rows += 1;
             let row = self.table.layout.decode(row_key, bytes)?;
+            // A row's own key columns must encode to the key it is stored under.
+            let own = key::encode(
+                self.table.id,
+                self.identity,
+                definition,
+                primary.iter().map(|&c| row.get(c)),
+            );
+            if !own.is_ok_and(|own| own.as_bytes() == row_key) {
+                report.misplaced += 1;
+            }
             for index in &self.table.indexes {
                 let (key, value) = index::entry(
                     index,
@@ -1149,11 +1160,13 @@ pub struct IndexCheck {
     pub mismatched: u64,
     /// Entries whose row does not exist.
     pub unexpected: u64,
+    /// Rows whose own primary-key columns do not match the key they are stored under.
+    pub misplaced: u64,
 }
 
 impl IndexCheck {
     /// Whether every ready index exactly matches the table.
     pub fn is_consistent(&self) -> bool {
-        self.missing == 0 && self.mismatched == 0 && self.unexpected == 0
+        self.missing == 0 && self.mismatched == 0 && self.unexpected == 0 && self.misplaced == 0
     }
 }
