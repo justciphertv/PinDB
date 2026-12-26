@@ -21,6 +21,8 @@
 //!   `EXPLAIN ANALYZE`, in alternating rounds, with the median ratio; and the plan run unmeasured
 //!   and measured, rows discarded. With `PLANBENCH_AA` set, both of the last two runs are
 //!   unmeasured, which shows the method's spread.
+//! * `spill` (Phase 14I): a full sort and a hash join, in memory and spilling to temporary files
+//!   at a tenth of their size, with what each costs and checks that both give the same rows.
 //!
 //! Output: `#` header lines, then CSV rows. The work directory must come from
 //! `PINBENCH_WORK_DIR`.
@@ -41,7 +43,7 @@ use pincore::{
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
 };
-use pinsql::{PreparedStatement, QueryResult, Session};
+use pinsql::{Limits, PreparedStatement, QueryResult, Session};
 
 type BenchResult<T> = Result<T, Box<dyn Error>>;
 
@@ -70,7 +72,7 @@ fn parse_args() -> BenchResult<Config> {
             other => {
                 return Err(format!(
                     "unknown flag {other}; usage: planbench [--rows N] [--trials N] \
-                     [--mode suite|calibrate|planning|explain] [--only QUERY]"
+                     [--mode suite|calibrate|planning|explain|spill] [--only QUERY]"
                 )
                 .into());
             }
@@ -673,6 +675,118 @@ fn explain(db: &RelationalDatabase, config: &Config) -> BenchResult<()> {
     Ok(())
 }
 
+/// A full sort and a hash join, each run with room in memory and with a spill threshold of
+/// about a tenth of what it holds. Rows are visited, not collected.
+fn spill(db: &RelationalDatabase, config: &Config) -> BenchResult<()> {
+    let roomy = Limits {
+        max_result_bytes: 1 << 30,
+        spill_threshold_bytes: usize::MAX,
+        ..Limits::DEFAULT
+    };
+    let mut setup = Session::with_limits(db, roomy);
+    setup.execute(
+        "CREATE TABLE r (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, w TEXT NOT NULL)",
+        &[],
+    )?;
+    let users = config.rows / 4;
+    let mut id = 0;
+    while id < users {
+        let end = (id + 200).min(users);
+        let values: Vec<String> = (id..end)
+            .map(|n| {
+                format!(
+                    "({n}, {}, 'w-{n:0>40}')",
+                    mix(n as u64 ^ 9) % config.rows as u64
+                )
+            })
+            .collect();
+        setup.execute(&format!("INSERT INTO r VALUES {}", values.join(", ")), &[])?;
+        id = end;
+    }
+    let reads = [
+        ("full_sort", "SELECT id, e, pad FROM t ORDER BY e, pad"),
+        (
+            "hash_join",
+            "SELECT t.id, t.pad, r.w FROM t JOIN r ON r.k = t.c",
+        ),
+    ];
+    println!("read,rows,memory_ms,spill_ms,ratio,threshold_bytes,row_bytes");
+    for (name, sql) in reads {
+        if config.only.as_deref().is_some_and(|only| only != name) {
+            continue;
+        }
+        let plan = setup.execute(&format!("EXPLAIN {sql}"), &[])?;
+        if let QueryResult::Select { rows, .. } = plan {
+            for line in rows.into_vecs() {
+                println!("# plan {name}: {:?}", line[0]);
+            }
+        }
+        let mut held = 0usize;
+        let mut statement = setup.prepare(sql)?;
+        let checksum = |s: &mut Session<'_>, statement: &mut PreparedStatement| {
+            let mut rows = 0u64;
+            let mut sum = 0u64;
+            let mut bytes = 0usize;
+            s.visit_prepared_ref(statement, &[], 1 << 20, |_, row| {
+                rows += 1;
+                for value in row {
+                    bytes += 16;
+                    match value {
+                        ValueRef::Int64(v) => {
+                            sum = sum.wrapping_mul(31).wrapping_add(*v as u64);
+                        }
+                        ValueRef::Text(t) => {
+                            bytes += t.len();
+                            sum = sum.wrapping_mul(31).wrapping_add(t.len() as u64);
+                        }
+                        _ => {}
+                    }
+                }
+                ControlFlow::Continue(())
+            })?;
+            BenchResult::Ok((rows, sum, bytes))
+        };
+        let (rows, expected, bytes) = checksum(&mut setup, &mut statement)?;
+        held = held.max(bytes);
+        let threshold = (held / 10).max(1 << 16);
+        let mut spilling = Session::with_limits(
+            db,
+            Limits {
+                spill_threshold_bytes: threshold,
+                ..roomy
+            },
+        );
+        let mut spilled_statement = spilling.prepare(sql)?;
+        let (_, got, _) = checksum(&mut spilling, &mut spilled_statement)?;
+        if got != expected {
+            return Err(format!("{name}: spilled rows differ").into());
+        }
+        let (mut memory, mut spill, mut ratios) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..config.trials.max(3) {
+            let start = Instant::now();
+            checksum(&mut setup, &mut statement)?;
+            let m = start.elapsed().as_secs_f64() * 1e3;
+            let start = Instant::now();
+            checksum(&mut spilling, &mut spilled_statement)?;
+            let p = start.elapsed().as_secs_f64() * 1e3;
+            ratios.push(p / m);
+            memory.push(m);
+            spill.push(p);
+        }
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        println!(
+            "{name},{rows},{:.1},{:.1},{:.3},{threshold},{held}",
+            median(memory),
+            median(spill),
+            median(ratios)
+        );
+    }
+    Ok(())
+}
+
 fn main() -> BenchResult<()> {
     let config = parse_args()?;
     let base = PathBuf::from(
@@ -692,6 +806,7 @@ fn main() -> BenchResult<()> {
         "suite" => suite(&db, &config),
         "planning" => planning(&db, &config),
         "explain" => explain(&db, &config),
+        "spill" => spill(&db, &config),
         other => Err(format!("unknown mode {other}").into()),
     }
 }

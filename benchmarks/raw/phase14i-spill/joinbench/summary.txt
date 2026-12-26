@@ -1,0 +1,7 @@
+pk_join                200                base     576.5 new     560.6 ratio 0.968 faster_rounds 4/6
+pk_lookups             200                base     857.7 new     828.1 ratio 0.963 faster_rounds 6/6
+left_join              200                base    1700.5 new    1652.6 ratio 0.983 faster_rounds 5/6
+group_join             200                base    1879.0 new    1820.7 ratio 0.980 faster_rounds 4/6
+group_scan             10                 base   49423.8 new   50848.7 ratio 1.024 faster_rounds 2/6
+top_k                  10                 base   11311.9 new   11936.3 ratio 1.020 faster_rounds 1/6
+full_scan              10                 base   10076.0 new   10318.4 ratio 1.037 faster_rounds 2/6

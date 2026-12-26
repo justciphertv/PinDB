@@ -1,0 +1,12 @@
+pk_point               pindb_prepared     base    1179.5 new    1260.0 ratio 1.064 faster_rounds 2/8
+pk_point               pindb_visit_ref    base    1157.9 new    1270.8 ratio 1.043 faster_rounds 2/8
+unique_point           pindb_prepared     base    2646.3 new    2659.5 ratio 0.991 faster_rounds 5/8
+unique_point           pindb_visit_ref    base    2402.6 new    2513.2 ratio 1.013 faster_rounds 3/8
+prefix_eq16            pindb_prepared     base    4453.7 new    4387.8 ratio 0.961 faster_rounds 6/8
+prefix_eq16            pindb_visit_ref    base    3632.8 new    3736.9 ratio 1.026 faster_rounds 1/8
+composite_eq_range     pindb_prepared     base    3125.9 new    3127.3 ratio 0.994 faster_rounds 5/8
+composite_eq_range     pindb_visit_ref    base    2566.7 new    2697.3 ratio 1.017 faster_rounds 1/8
+range32                pindb_prepared     base    6883.6 new    6733.6 ratio 0.969 faster_rounds 6/8
+range32                pindb_visit_ref    base    5486.6 new    5668.7 ratio 1.033 faster_rounds 3/8
+range1024              pindb_prepared     base  175808.2 new  167532.8 ratio 0.945 faster_rounds 7/8
+range1024              pindb_visit_ref    base  138778.1 new  142627.0 ratio 0.996 faster_rounds 5/8

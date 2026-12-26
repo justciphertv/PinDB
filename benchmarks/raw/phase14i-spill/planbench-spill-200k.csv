@@ -1,0 +1,11 @@
+# planbench rows=200000 trials=5 mode=spill
+read,rows,memory_ms,spill_ms,ratio,threshold_bytes,row_bytes
+# plan full_sort: Text("Project [id, e, pad]")
+# plan full_sort: Text("  Sort [e ASC, pad ASC]")
+# plan full_sort: Text("    Scan public.t FullScan")
+full_sort,200000,324.9,216.6,0.663,1760000,17600000
+# plan hash_join: Text("Project [t.id AS id, t.pad AS pad, r.w AS w]")
+# plan hash_join: Text("  Join hash [c = k]")
+# plan hash_join: Text("    Scan public.t FullScan")
+# plan hash_join: Text("    Scan public.r FullScan")
+hash_join,50000,100.2,220.7,2.208,650000,6500000

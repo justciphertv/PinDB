@@ -7,10 +7,12 @@
 //! differential scope) for what the generator leaves out and why.
 //!
 //! Usage: `sqldiff --seed N --count M --out DIR --work DIR [--profile base|indexed|query]
-//! [--analyze-every N]`
+//! [--analyze-every N] [--spill-threshold BYTES]`
 //!
 //! `--analyze-every N` makes PinSQL alone run `ANALYZE` before every `N`th statement (outside a
 //! transaction), so later statements are planned by the cost model. Results must not change.
+//! `--spill-threshold BYTES` sets PinSQL's [`Limits::spill_threshold_bytes`], so with a small
+//! value every full sort and hash join writes temporary files. Results must not change either.
 //!
 //! The `query` profile uses the `indexed` schema and gives every SELECT a total `ORDER BY`, so
 //! results compare exactly (no `--unordered`), `LIMIT` and `OFFSET` included: plain SELECTs end
@@ -129,6 +131,9 @@ static QUERY: AtomicBool = AtomicBool::new(false);
 /// `N`th statement, so the cost-based planner (Phase 14F) plans the rest. The script and SQLite
 /// are unchanged; `ANALYZE` changes plans, never results.
 static ANALYZE_EVERY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Set by `--spill-threshold BYTES` (Phase 14I).
+static SPILL_THRESHOLD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 fn query() -> bool {
     QUERY.load(Ordering::Relaxed)
@@ -850,7 +855,18 @@ fn run_in(lines: &[String], directory: &Path) -> BenchResult<String> {
         start,
         TransactionConfig::default(),
     )?;
-    let mut session = Session::new(&db);
+    let spill = SPILL_THRESHOLD.load(Ordering::Relaxed);
+    let mut session = if spill == usize::MAX {
+        Session::new(&db)
+    } else {
+        Session::with_limits(
+            &db,
+            pinsql::Limits {
+                spill_threshold_bytes: spill,
+                ..pinsql::Limits::DEFAULT
+            },
+        )
+    };
     let mut out = String::new();
     let every = ANALYZE_EVERY.load(Ordering::Relaxed);
     for (index, line) in lines.iter().enumerate() {
@@ -893,6 +909,7 @@ fn arguments() -> BenchResult<(u64, usize, PathBuf, PathBuf)> {
             "--out" => out = Some(PathBuf::from(value)),
             "--work" => work = Some(PathBuf::from(value)),
             "--analyze-every" => ANALYZE_EVERY.store(value.parse()?, Ordering::Relaxed),
+            "--spill-threshold" => SPILL_THRESHOLD.store(value.parse()?, Ordering::Relaxed),
             "--profile" => match value.as_str() {
                 "base" => {}
                 "indexed" => INDEXED.store(true, Ordering::Relaxed),
