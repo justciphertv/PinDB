@@ -131,6 +131,8 @@ that table is the right side of a LEFT JOIN; a `WHERE` conjunct that reads a LEF
 side stays in a filter above that join, since below it a removed row would become a padded one;
 anything else goes to the join that brings in the last table it reads. A LEFT JOIN's own `ON`
 conjuncts that read only its right table go to the right scan; the rest stay at that join.
+Conjuncts are placed without regard to whether they can fail, so a conjunct on one table can run
+before, and is not guarded by, a conjunct on another (SQL_DIALECT.md).
 
 The strategy of each join is a fixed rule, in this order:
 

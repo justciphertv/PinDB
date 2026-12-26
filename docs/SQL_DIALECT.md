@@ -173,8 +173,13 @@ PinSQL is not SQLite-compatible. These are deliberate:
   order, and the rows a `LIMIT` keeps, of a statement that does not pin its order. SQLite also
   gives no order guarantee without `ORDER BY`.
 - **Both operands of `AND` and `OR` are always evaluated.** An error in the right operand is raised
-  even when the left operand decides the result. Within `WHERE`, conjuncts are evaluated in order,
-  and a row rejected by an earlier conjunct is not evaluated by later ones.
+  even when the left operand decides the result. On one table, `WHERE` conjuncts are evaluated
+  in order, and a row rejected by an earlier conjunct is not evaluated by later ones. In a join
+  that order does not hold: each conjunct goes to the scan or join that first has every column
+  it reads (INDEX_QUERY_PLANNING.md, Joins), so a guard on one table, such as `b.d <> 0`, does
+  not protect an expression that reads only another table, such as `a.x / a.d`. A guard works
+  when it reads the same table as the expression and comes before it. SQLite does not promise an
+  order either.
 - **`UPDATE` is row-at-a-time in primary-key order, whatever the access path.** Targets read
   through a secondary index are put back into primary-key order before the first write, so an
   index never changes whether an `UPDATE` succeeds. The target rows are collected before any write

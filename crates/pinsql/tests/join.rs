@@ -693,3 +693,20 @@ fn joined_rows_are_charged_to_the_budget() {
         ErrorKind::LimitExceeded
     );
 }
+
+#[test]
+fn a_guard_protects_a_join_expression_that_reads_its_table() {
+    let scratch = Scratch::new("guard");
+    let db = scratch.database();
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE ga (id BIGINT PRIMARY KEY, d BIGINT)");
+    run(&mut s, "CREATE TABLE gb (id BIGINT PRIMARY KEY, x BIGINT)");
+    run(&mut s, "INSERT INTO ga VALUES (1, 0), (2, 2)");
+    run(&mut s, "INSERT INTO gb VALUES (1, 4), (2, 6)");
+    // The guard reads `ga`, so it runs in `ga`'s scan before the join tests the division.
+    let found = rows(
+        &mut s,
+        "SELECT ga.id, gb.id FROM ga JOIN gb ON gb.id = ga.id WHERE ga.d <> 0 AND gb.x / ga.d > 2",
+    );
+    assert_eq!(found, [vec![int(2), int(2)]]);
+}
