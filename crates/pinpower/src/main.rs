@@ -9,11 +9,12 @@
 //! pinpower init         --db DIR
 //! pinpower run          --db DIR (--ledger FILE | --ledger-tcp HOST:PORT) [--writers N]
 //!                       [--seconds S] [--allow-same-device] [--checkpoint-mib M] [--wal v1|v2] [--no-wal-reuse]
+//!                       [--one-flush]
 //! pinpower verify       --db DIR --ledger FILE [--cycles K]
 //! pinpower ledger-server --listen ADDR --ledger FILE
 //! pinpower kill-cycles  --db DIR --ledger FILE [--cycles N] [--writers N]
 //!                       [--min-ms MS] [--max-ms MS] [--seed S] [--checkpoint-mib M]
-//!                       [--wal v1|v2] [--no-wal-reuse]
+//!                       [--wal v1|v2] [--no-wal-reuse] [--one-flush]
 //! ```
 //!
 //! Output is `key=value` lines ending in `verdict=PASS` or `verdict=FAIL`; the process exits
@@ -48,7 +49,10 @@ impl Args {
             let name = flag
                 .strip_prefix("--")
                 .ok_or_else(|| format!("unexpected argument {flag}"))?;
-            if matches!(name, "allow-same-device" | "wal-reuse" | "no-wal-reuse") {
+            if matches!(
+                name,
+                "allow-same-device" | "wal-reuse" | "no-wal-reuse" | "one-flush"
+            ) {
                 map.insert(name.to_owned(), String::new());
             } else {
                 let value = items
@@ -179,6 +183,8 @@ fn run(args: &Args) -> Fallible<bool> {
         checkpoint_mib,
         wal_format(args)?,
         !args.has("no-wal-reuse"),
+        args.has("one-flush")
+            .then_some(pincore::wal_tree::AnchorLag::DEFAULT),
     )?;
     #[cfg(feature = "test-hooks")]
     if let Some(marker) = std::env::var_os("PINPOWER_TEST_STALL") {
@@ -278,6 +284,9 @@ fn kill_cycles(args: &Args) -> Fallible<bool> {
         }
         if args.has("no-wal-reuse") {
             command.arg("--no-wal-reuse");
+        }
+        if args.has("one-flush") {
+            command.arg("--one-flush");
         }
         let mut child = command
             .arg("--db")

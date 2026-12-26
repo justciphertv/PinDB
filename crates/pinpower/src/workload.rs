@@ -24,6 +24,7 @@ use pincore::wal::WalIdentity;
 use pincore::wal_file::{WalPosition, WalStart};
 use pincore::{
     database::{CheckpointPolicy, DatabaseError, TransactionConfig},
+    wal_tree::AnchorLag,
     wal_v2::WalFormat,
 };
 
@@ -120,22 +121,31 @@ pub fn create(dir: &Path) -> Fallible<()> {
 /// Opens with the engine's defaults, which include WAL space reuse.
 pub fn open(dir: &Path) -> Result<RelationalDatabase, Error> {
     let defaults = TransactionConfig::default();
-    open_with(dir, None, defaults.wal_format, defaults.reuse_wal_space)
+    open_with(
+        dir,
+        None,
+        defaults.wal_format,
+        defaults.reuse_wal_space,
+        defaults.one_flush_commit,
+    )
 }
 
 /// Opens with an automatic checkpoint every `checkpoint_mib` MiB of WAL, so a short run
 /// rotates the WAL often and a kill can land inside an automatic checkpoint or rotation.
 /// `None` keeps the default policy. `wal_format` selects the record format later commits use;
 /// recovery reads every format. `reuse_wal_space` writes new generations over the retired log.
+/// `one_flush_commit` selects the opt-in one-flush commit (ADR 0028).
 pub fn open_with(
     dir: &Path,
     checkpoint_mib: Option<u64>,
     wal_format: WalFormat,
     reuse_wal_space: bool,
+    one_flush_commit: Option<AnchorLag>,
 ) -> Result<RelationalDatabase, Error> {
     let mut config = TransactionConfig {
         wal_format,
         reuse_wal_space,
+        one_flush_commit,
         ..TransactionConfig::default()
     };
     if let Some(mib) = checkpoint_mib {

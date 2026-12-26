@@ -34,7 +34,8 @@
 //!
 //! Usage: `concbench [--rows N] [--threads 1,4,8,16] [--read-ops N] [--update-ops N]
 //! [--cache-mib N] [--wal 1|2] [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3]
-//! [--startup-trials N]`. The work directory comes from `PINBENCH_WORK_DIR`.
+//! [--startup-trials N] [--commit-flushes 1|2]`. `--commit-flushes 1` selects the opt-in one-flush
+//! commit (ADR 0028) with its default lag; the default 2 is the two-flush commit. The work directory comes from `PINBENCH_WORK_DIR`.
 
 use std::{
     env,
@@ -56,6 +57,7 @@ use pincore::{
     relational::{KeyFormat, RelationalDatabase, RowFormat, Value, ValueRef},
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
+    wal_tree::AnchorLag,
     wal_v2::WalFormat,
 };
 use pinsql::{QueryResult, Session};
@@ -88,6 +90,7 @@ struct Config {
     key_format: u64,
     row_format: u64,
     startup_trials: usize,
+    commit_flushes: u64,
 }
 
 fn parse_args() -> BenchResult<Config> {
@@ -102,6 +105,7 @@ fn parse_args() -> BenchResult<Config> {
         key_format: 1,
         row_format: 1,
         startup_trials: 5,
+        commit_flushes: 2,
     };
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -124,6 +128,7 @@ fn parse_args() -> BenchResult<Config> {
             "--key-format" if matches!(number, 1 | 2) => config.key_format = number,
             "--row-format" if matches!(number, 1 | 3) => config.row_format = number,
             "--startup-trials" if number > 0 => config.startup_trials = number.try_into()?,
+            "--commit-flushes" if matches!(number, 1 | 2) => config.commit_flushes = number,
             _ => return Err(format!("unknown or invalid flag {flag} {value}").into()),
         }
     }
@@ -181,6 +186,7 @@ fn config_of(options: &Config) -> TransactionConfig {
             wal_bytes: Some(options.checkpoint_mib << 20),
             ..CheckpointPolicy::default()
         },
+        one_flush_commit: (options.commit_flushes == 1).then_some(AnchorLag::DEFAULT),
         ..TransactionConfig::default()
     }
 }
@@ -487,7 +493,7 @@ fn main() -> BenchResult<()> {
     let dir = work.join(format!("concbench-{}-{nanos}", std::process::id()));
     println!(
         "# concbench engine=pindb revision={} rows={} threads={:?} read_ops={} update_ops={} \
-         cache_mib={} wal={} checkpoint_mib={} key_format={} row_format={}",
+         cache_mib={} wal={} checkpoint_mib={} key_format={} row_format={} commit_flushes={}",
         revision(),
         config.rows,
         config.threads,
@@ -498,6 +504,7 @@ fn main() -> BenchResult<()> {
         config.checkpoint_mib,
         config.key_format,
         config.row_format,
+        config.commit_flushes,
     );
     println!("mode,threads,ops,per_s,p50_ns,p99_ns,peak_rss_kib,conflicts");
     fs::create_dir(&dir)?;

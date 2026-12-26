@@ -29,7 +29,9 @@
 //!
 //! Usage: `idxbench [--rows N] [--trials T] [--ops N] [--update-ops N] [--insert-batches N]
 //! [--cache-mib N] [--cache-ways 1|4] [--wal 1|2] [--wal-reuse 0|1]
-//! [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3] [--analyze 0|1]` (buffer pool size, default 16; WAL record revision, default 1).
+//! [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3] [--analyze 0|1]
+//! [--commit-flushes 1|2]` (buffer pool size, default 16; WAL record revision, default 1;
+//! `--commit-flushes 1` is the opt-in one-flush commit of ADR 0028, default 2).
 //! Output as in `sqlbench`: a `#` header (including the `EXPLAIN` of each read), then
 //! `workload,path,rows,ops,ns_per_op,p50_ns,p99_ns` medians on stdout and per-trial rows on
 //! stderr, along with `pool,` rows: buffer-pool hits, misses, internal and leaf loads of each
@@ -56,7 +58,7 @@ use std::sync::{
 
 use pincore::{
     database::{CommitGroupSample, Database},
-    wal_tree::WalTree,
+    wal_tree::{AnchorLag, WalTree},
 };
 
 static SAMPLES: OnceLock<Mutex<Receiver<CommitGroupSample>>> = OnceLock::new();
@@ -127,6 +129,9 @@ struct Config {
     /// `--analyze 1`: run `ANALYZE` before the reads are prepared, so the cost-based planner
     /// (Phase 14F) plans them. Default 0: the rule planner, as before Phase 14F.
     analyze: bool,
+    /// `--commit-flushes 1`: the opt-in one-flush commit (ADR 0028) with its default lag.
+    /// Default 2: the two-flush commit.
+    commit_flushes: u64,
 }
 
 fn parse_args() -> BenchResult<Config> {
@@ -144,6 +149,7 @@ fn parse_args() -> BenchResult<Config> {
         key_format: 1,
         row_format: 1,
         analyze: false,
+        commit_flushes: 2,
     };
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -171,6 +177,7 @@ fn parse_args() -> BenchResult<Config> {
             "--key-format" if matches!(value, 1 | 2) => config.key_format = value,
             "--row-format" if matches!(value, 1 | 3) => config.row_format = value,
             "--analyze" if matches!(value, 0 | 1) => config.analyze = value == 1,
+            "--commit-flushes" if matches!(value, 1 | 2) => config.commit_flushes = value,
             _ => return Err(format!("unknown flag {flag}").into()),
         }
     }
@@ -422,6 +429,7 @@ fn database(dir: &PathBuf, options: &Config) -> BenchResult<RelationalDatabase> 
             WalFormat::V1
         },
         reuse_wal_space: options.wal_reuse,
+        one_flush_commit: (options.commit_flushes == 1).then_some(AnchorLag::DEFAULT),
         checkpoint: CheckpointPolicy {
             wal_bytes: Some(options.checkpoint_mib << 20),
             ..CheckpointPolicy::default()
@@ -768,6 +776,7 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
     println!("# commit={}", git_commit());
     println!("# os={} arch={}", env::consts::OS, env::consts::ARCH);
     println!("# wal_revision={}", config.wal);
+    println!("# commit_flushes={}", config.commit_flushes);
     println!(
         "# wal_reuse={} checkpoint_mib={}",
         config.wal_reuse, config.checkpoint_mib
