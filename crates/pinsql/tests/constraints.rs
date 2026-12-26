@@ -849,3 +849,52 @@ fn generated_constraint_names_are_numbered_in_linear_time() {
     // A quadratic search over 4,000 names took over a minute in a debug build.
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
+
+#[test]
+fn self_referencing_delete_does_not_depend_on_row_order() {
+    // Each table chains 1 <- 2 <- 3 (row 2 refers to 1, row 3 to 2). References are checked
+    // once the statement has removed its rows, so the order the plan visits them in (key order,
+    // or the reverse through the index) never decides the outcome.
+    for (index, action) in [
+        (false, "NO ACTION"),
+        (true, "NO ACTION"),
+        (false, "RESTRICT"),
+        (true, "RESTRICT"),
+    ] {
+        let scratch = Scratch::new(&format!("self-delete-{index}-{}", action.replace(' ', "-")));
+        let db = database(&scratch);
+        let mut s = Session::new(&db);
+        run(
+            &mut s,
+            &format!(
+                "CREATE TABLE t (id BIGINT PRIMARY KEY, parent BIGINT REFERENCES t ON DELETE {action}, rank BIGINT)"
+            ),
+        );
+        if index {
+            run(&mut s, "CREATE INDEX t_rank ON t (rank)");
+        }
+        run(
+            &mut s,
+            "INSERT INTO t VALUES (1, NULL, 30), (2, 1, 20), (3, 2, 10)",
+        );
+        let scan = if index { "rank > 0" } else { "id > 0" };
+
+        // Removing a parent while its child stays is refused, and changes nothing.
+        let error = fail(&mut s, &format!("DELETE FROM t WHERE {scan} AND id < 3"));
+        assert!(
+            matches!(engine(&error), EngineError::ForeignKeyViolation(_)),
+            "{action}, index {index}: {error}"
+        );
+        assert_eq!(count(&mut s, "SELECT id FROM t"), 3);
+
+        // Removing every row at once leaves nothing referenced.
+        assert!(
+            matches!(
+                run(&mut s, &format!("DELETE FROM t WHERE {scan}")),
+                QueryResult::Affected(3)
+            ),
+            "{action}, index {index}"
+        );
+        assert_eq!(count(&mut s, "SELECT id FROM t"), 0);
+    }
+}

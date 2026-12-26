@@ -94,7 +94,8 @@ ordering semantics are designed.
   disagree.
 * `UPDATE` targets read through an index are sorted back into primary-key order before the
   first write, so the choice of index never changes whether an `UPDATE` succeeds (writes are
-  row-at-a-time and checked immediately). `DELETE` needs no reordering.
+  row-at-a-time and checked immediately). `DELETE` needs no reordering: it checks references
+  once all of its rows are removed, so its outcome does not depend on the visiting order.
 * Without `ORDER BY`, rows come back in the order of the access path: index order for index
   paths. See SQL_DIALECT.md.
 

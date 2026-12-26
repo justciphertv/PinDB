@@ -67,7 +67,9 @@ referencing rows through that index without scanning the catalog.
   and rows staged by the same batch (so a batch may insert a parent and its child, and a row
   may reference itself).
 * **Parent side.** Deleting a referenced row, or changing its primary key, fails while a
-  referencing row is visible. Changing non-key columns is unrestricted.
+  referencing row is visible. Changing non-key columns is unrestricted. A multi-row `DELETE`
+  (SQL, or `WriteTable::delete_batch`) checks references after all of its rows are removed,
+  so rows that refer to each other can be deleted together in any order.
 * **Actions.** `NO ACTION` and `RESTRICT` are accepted and behave the same, because checks are
   immediate. `CASCADE`, `SET NULL`, `SET DEFAULT` and deferred checking are rejected.
 * **DDL.** A table referenced by another table cannot be dropped; dropping the child removes

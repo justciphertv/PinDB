@@ -103,21 +103,21 @@ pub(crate) fn update(
     Ok(count)
 }
 
-/// Deletes the target rows by primary key. Returns the number of rows removed.
+/// Deletes the target rows by primary key. Returns the number of rows removed. `NO ACTION`
+/// foreign keys are checked once every target is gone, so the result does not depend on the
+/// order the plan produced the rows in.
 pub(crate) fn delete(
     tx: &mut RelationalWrite<'_>,
     table: &BoundTableRef,
     targets: Vec<Vec<Value>>,
 ) -> Result<u64> {
-    let mut count = 0_u64;
-    for row in targets {
-        let key = primary_key(table, &row);
-        let mut handle = tx.open_table(&table.schema, &table.name)?;
-        if handle.delete(&refs(&key))? {
-            count += 1;
-        }
-    }
-    Ok(count)
+    let keys = targets
+        .iter()
+        .map(|row| primary_key(table, row))
+        .collect::<Vec<_>>();
+    let keys = keys.iter().map(|key| refs(key)).collect::<Vec<_>>();
+    let mut handle = tx.open_table(&table.schema, &table.name)?;
+    Ok(handle.delete_batch(keys.iter().map(Vec::as_slice))?)
 }
 
 /// Defence in depth: the binder types every value and the check before execution refuses most

@@ -1437,6 +1437,41 @@ impl WriteTable<'_> {
         Ok(true)
     }
 
+    /// Deletes the rows with these primary keys as one statement and returns how many existed.
+    /// References to the deleted rows are checked once every row is gone, so the order of the
+    /// keys does not decide whether rows that refer to each other can be deleted together. On
+    /// an error some rows may already be deleted: run it inside a savepoint to undo them.
+    pub fn delete_batch<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a [ValueRef<'a>]>,
+    ) -> Result<u64> {
+        let _scope = profile::scope(Phase::Overlay);
+        let mut deleted = Vec::new();
+        for values in keys {
+            let key = self.key(values)?.0;
+            if !self.has(&key)? {
+                continue;
+            }
+            let mut writes = Writes::new();
+            let prior = self.prior(&key)?;
+            self.stage_indexes(
+                &mut writes,
+                prior.as_deref().map(|bytes| (key.as_slice(), bytes)),
+                None,
+            )?;
+            writes.insert(key.clone(), None);
+            self.tx.apply(writes, Some(self.schema_key()))?;
+            deleted.push((key, prior));
+        }
+        let count = deleted.len() as u64;
+        for (key, prior) in deleted {
+            if let Some(bytes) = prior {
+                self.check_children(&Writes::new(), &key, &bytes)?;
+            }
+        }
+        Ok(count)
+    }
+
     /// Validates and stages the entire batch or leaves the overlay untouched.
     pub fn insert_batch<'a>(
         &mut self,

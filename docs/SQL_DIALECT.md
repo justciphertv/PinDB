@@ -199,7 +199,9 @@ PinSQL is not SQLite-compatible. These are deliberate:
   A failed row fails the statement; inside `BEGIN` only that statement is undone. Nothing is
   deferred to `COMMIT`, so `NO ACTION` and `RESTRICT` behave identically, and a parent row
   must exist before its child is inserted (or be inserted by the same multi-row `INSERT`
-  through the typed batch API). A CHECK passes unless its expression is FALSE; NULL passes.
+  through the typed batch API). The one exception is `DELETE`: references to the rows it
+  removes are checked after all of them are gone, so `DELETE FROM t` on a table that refers to
+  itself succeeds whichever order the plan visits the rows in. A CHECK passes unless its expression is FALSE; NULL passes.
   CHECK expressions may use columns, literals and the operators of the dialect, but not
   parameters. Errors while evaluating a CHECK (division by zero, overflow) fail the statement.
 - **Unnamed constraints get PostgreSQL-style names**: `t_a_b_key` (UNIQUE), `t_a_fkey`
