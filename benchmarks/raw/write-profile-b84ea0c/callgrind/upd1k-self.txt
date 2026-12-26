@@ -1,0 +1,120 @@
+--------------------------------------------------------------------------------
+Profile data file '~/cg/upd1k.out' (creator: callgrind-3.22.0)
+--------------------------------------------------------------------------------
+I1 cache: 
+D1 cache: 
+LL cache: 
+Timerange: Basic block 0 - 226734874
+Trigger: Program termination
+Profiled target:  target/latency/examples/idxbench --rows 10000 --ops 1 --trials 1 --update-ops 1000 --insert-batches 1 --cache-mib 16 --key-format 2 --row-format 3 --wal 2 --commit-flushes 1 (PID 6874, part 1)
+Events recorded:  Ir
+Events shown:     Ir
+Event sort order: Ir
+Thresholds:       99
+Include dirs:     
+User annotated:   
+Auto-annotation:  on
+
+--------------------------------------------------------------------------------
+Ir                   
+--------------------------------------------------------------------------------
+827,719,162 (100.0%)  PROGRAM TOTALS
+
+--------------------------------------------------------------------------------
+Ir                   file:function
+--------------------------------------------------------------------------------
+78,617,986 ( 9.50%)  ./string/../sysdeps/x86_64/multiarch/memset-vec-unaligned-erms.S:__memset_avx2_unaligned_erms [/usr/lib/x86_64-linux-gnu/libc.so.6]
+70,146,806 ( 8.47%)  ./string/../sysdeps/x86_64/multiarch/memcmp-avx2-movbe.S:__memcmp_avx2_movbe [/usr/lib/x86_64-linux-gnu/libc.so.6]
+48,560,339 ( 5.87%)  ./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S:__memcpy_avx_unaligned_erms [/usr/lib/x86_64-linux-gnu/libc.so.6]
+39,356,641 ( 4.75%)  crates/pincore/src/wal_v2.rs:<pincore::wal_file::PreparedWalGroup>::push
+30,518,393 ( 3.69%)  ./malloc/./malloc/malloc.c:_int_malloc [/usr/lib/x86_64-linux-gnu/libc.so.6]
+22,078,981 ( 2.67%)  ./malloc/./malloc/malloc.c:_int_free [/usr/lib/x86_64-linux-gnu/libc.so.6]
+21,706,456 ( 2.62%)  crates/pincore/src/btree.rs:<pincore::btree::Node>::search [target/latency/examples/idxbench]
+16,217,433 ( 1.96%)  ./malloc/./malloc/malloc.c:malloc [/usr/lib/x86_64-linux-gnu/libc.so.6]
+15,386,480 ( 1.86%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/cmp.rs:<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert
+13,665,493 ( 1.65%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/array/equality.rs:<pincore::wal_file::PreparedWalGroup>::push
+12,394,924 ( 1.50%)  crates/pincore/src/slotted.rs:<pincore::slotted::SlottedPage>::insert_space [target/latency/examples/idxbench]
+10,589,162 ( 1.28%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/../../stdarch/crates/core_arch/src/x86_64/sse42.rs:pincore::format::accelerated::x86
+ 9,776,524 ( 1.18%)  crates/pincore/src/slotted.rs:<pincore::btree::Node>::search
+ 9,207,383 ( 1.11%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/iter/macros.rs:<pincore::slotted::SlottedPage>::live_bytes
+ 8,889,764 ( 1.07%)  ./malloc/./malloc/malloc.c:free [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 8,820,244 ( 1.07%)  crates/pincore/src/btree.rs:<pincore::btree::Node>::check_order_at [target/latency/examples/idxbench]
+ 8,745,652 ( 1.06%)  crates/pincore/src/relational/row3.rs:<pincore::relational::row::RowLayout>::encode_into
+ 8,223,610 ( 0.99%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/index.rs:<pincore::btree::Node>::search
+ 8,047,028 ( 0.97%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/search.rs:<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert
+ 7,835,399 ( 0.95%)  ./malloc/./malloc/malloc.c:malloc_consolidate [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 7,693,240 ( 0.93%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/cmp.rs:<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert
+ 7,315,084 ( 0.88%)  crates/pincore/src/slotted.rs:<pincore::slotted::SlottedPage>::live_bytes [target/latency/examples/idxbench]
+ 6,661,405 ( 0.80%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/cmp.rs:idxbench::run
+ 5,951,275 ( 0.72%)  ???:malloc [/usr/local/lib/stops-python-without-memory.so]
+ 5,648,630 ( 0.68%)  crates/pincore/src/slotted.rs:pincore::slotted::check_area [target/latency/examples/idxbench]
+ 5,478,495 ( 0.66%)  crates/pincore/src/slotted.rs:<pincore::btree::Node>::check_order_at
+ 5,470,796 ( 0.66%)  crates/pincore/src/btree.rs:<pincore::btree::BTree>::insert_entry::<pincore::write_back::NodeBuffer<pincore::file_pager::StagedPager>> [target/latency/examples/idxbench]
+ 5,435,199 ( 0.66%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/option.rs:<pincore::btree::Node>::search
+ 5,228,586 ( 0.63%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/index.rs:<pincore::btree::Node>::check_order_at
+ 5,112,329 ( 0.62%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/mod.rs:<pincore::btree::Node>::search
+ 5,002,977 ( 0.60%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/search.rs:idxbench::run
+ 4,969,152 ( 0.60%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/iter/adapters/zip.rs:pincore::format::accelerated::x86
+ 4,962,868 ( 0.60%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/iter/macros.rs:<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert
+ 4,517,790 ( 0.55%)  ./malloc/./malloc/malloc.c:unlink_chunk.isra.0 [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 4,406,823 ( 0.53%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/index.rs:<pincore::slotted::SlottedPage>::insert_space
+ 4,293,109 ( 0.52%)  crates/pincore/src/btree.rs:<pincore::btree::BTree>::read_leaf::<pincore::database::SnapshotPager> [target/latency/examples/idxbench]
+ 4,245,801 ( 0.51%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/iter/adapters/zip.rs:<pincore::btree::Node>::search
+ 4,040,812 ( 0.49%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/map.rs:<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert [target/latency/examples/idxbench]
+ 3,953,440 ( 0.48%)  crates/pincore/src/btree.rs:<pincore::btree::Node>::with_area [target/latency/examples/idxbench]
+ 3,669,726 ( 0.44%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/ptr/non_null.rs:<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert
+ 3,599,900 ( 0.43%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/iter/traits/accum.rs:<pincore::slotted::SlottedPage>::live_bytes
+ 3,494,000 ( 0.42%)  crates/pincore/src/relational/index.rs:<pincore::relational::write::WriteTable>::stage_indexes
+ 3,475,665 ( 0.42%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/cmp.rs:idxbench::run
+ 3,352,995 ( 0.41%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/num/uint_macros.rs:<pincore::slotted::SlottedPage>::insert_space
+ 3,320,542 ( 0.40%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/map/entry.rs:<alloc::collections::btree::map::entry::VacantEntry<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert_entry [target/latency/examples/idxbench]
+ 3,259,350 ( 0.39%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/cmp.rs:<pincore::btree::Node>::search
+ 3,189,347 ( 0.39%)  ./malloc/./malloc/malloc.c:_int_free_merge_chunk [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 3,105,828 ( 0.38%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/num/uint_macros.rs:<pincore::btree::Node>::search
+ 3,058,822 ( 0.37%)  crates/pincore/src/slotted.rs:<pincore::slotted::SlottedPage>::get [target/latency/examples/idxbench]
+ 3,009,613 ( 0.36%)  crates/pincore/src/relational/key.rs:pincore::relational::key::encode_value_limited [target/latency/examples/idxbench]
+ 2,891,070 ( 0.35%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/mod.rs:<pincore::btree::Node>::check_order_at
+ 2,402,418 ( 0.29%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/node.rs:<alloc::collections::btree::map::entry::VacantEntry<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert_entry
+ 2,051,091 ( 0.25%)  crates/pincore/src/btree.rs:<pincore::btree::BTree>::descend::<pincore::write_back::NodeBuffer<pincore::file_pager::StagedPager>> [target/latency/examples/idxbench]
+ 2,036,594 ( 0.25%)  ./malloc/./malloc/arena.c:free
+ 1,992,824 ( 0.24%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/vec/mod.rs:<pincore::relational::row::RowLayout>::encode_into
+ 1,962,422 ( 0.24%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/ptr/non_null.rs:idxbench::run
+ 1,915,973 ( 0.23%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/iter/macros.rs:idxbench::run
+ 1,885,486 ( 0.23%)  crates/pincore/src/database.rs:<pincore::database::WriteTransaction>::apply [target/latency/examples/idxbench]
+ 1,882,352 ( 0.23%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/index.rs:<pincore::slotted::SlottedPage>::get
+ 1,834,863 ( 0.22%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/iter/adapters/enumerate.rs:<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert
+ 1,756,052 ( 0.21%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/num/uint_macros.rs:<pincore::btree::Node>::check_order_at
+ 1,699,524 ( 0.21%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/fmt/mod.rs:core::fmt::write [target/latency/examples/idxbench]
+ 1,694,409 ( 0.20%)  crates/pincore/src/btree.rs:<pincore::btree::Node>::insert_record [target/latency/examples/idxbench]
+ 1,676,216 ( 0.20%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/convert/num.rs:<pincore::slotted::SlottedPage>::insert_space
+ 1,676,216 ( 0.20%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/ptr/mod.rs:<pincore::slotted::SlottedPage>::insert_space
+ 1,676,112 ( 0.20%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/search.rs:<pincore::write_back::NodeBuffer<pincore::file_pager::StagedPager> as pincore::btree::NodeStore>::own
+ 1,674,855 ( 0.20%)  crates/pincore/src/relational/write.rs:<pincore::relational::write::WriteTable>::stage_indexes [target/latency/examples/idxbench]
+ 1,673,528 ( 0.20%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/cmp.rs:<pincore::relational::write::WriteTable>::stage_indexes
+ 1,628,000 ( 0.20%)  crates/pincore/src/relational/types.rs:<pincore::relational::row::RowLayout>::encode_into
+ 1,599,728 ( 0.19%)  crates/pincore/src/relational/key.rs:pincore::relational::key::put_namespace [target/latency/examples/idxbench]
+ 1,568,073 ( 0.19%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/fmt/mod.rs:<core::fmt::Formatter>::pad_integral [target/latency/examples/idxbench]
+ 1,540,720 ( 0.19%)  crates/pincore/src/database.rs:<pincore::database::WriteTransaction>::insert_write [target/latency/examples/idxbench]
+ 1,526,653 ( 0.18%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/option.rs:<pincore::btree::Node>::check_order_at
+ 1,503,737 ( 0.18%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/remove.rs:<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, (u64, u64), (pincore::pager::PageRef, alloc::rcs::arc::Arc<pincore::btree::Node>), alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::KV>>::remove_leaf_kv::<<alloc::collections::btree::map::entry::OccupiedEntry<(u64, u64), (pincore::pager::PageRef, alloc::rcs::arc::Arc<pincore::btree::Node>)>>::remove_kv::{closure#0}, alloc::alloc::Global> [target/latency/examples/idxbench]
+ 1,442,469 ( 0.17%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/iter/adapters/mod.rs:<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <pincore::database::pins::Pins>::lock_all::{closure#0}>, core::result::Result<!, pincore::file_pages::FilePageError>> as core::iter::traits::iterator::Iterator>::next [target/latency/examples/idxbench]
+ 1,431,756 ( 0.17%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/raw_vec/mod.rs:<alloc::raw_vec::RawVecInner>::finish_grow [target/latency/examples/idxbench]
+ 1,431,168 ( 0.17%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/option.rs:<pincore::btree::Node>::with_area
+ 1,417,135 ( 0.17%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/map.rs:<alloc::collections::btree::map::IntoIter<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::dying_next [target/latency/examples/idxbench]
+ 1,401,765 ( 0.17%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/tuple.rs:<pincore::btree::BTree>::insert_entry::<pincore::write_back::NodeBuffer<pincore::file_pager::StagedPager>>
+ 1,390,559 ( 0.17%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/search.rs:<pincore::btree::BTree>::insert_entry::<pincore::write_back::NodeBuffer<pincore::file_pager::StagedPager>>
+ 1,388,253 ( 0.17%)  crates/pincore/src/write_back.rs:<pincore::write_back::NodeBuffer<pincore::file_pager::StagedPager> as pincore::btree::NodeStore>::node [target/latency/examples/idxbench]
+ 1,378,390 ( 0.17%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/mod.rs:<pincore::btree::Node>::with_area
+ 1,363,782 ( 0.16%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/tuple.rs:<pincore::write_back::NodeBuffer<pincore::file_pager::StagedPager> as pincore::btree::NodeStore>::own
+ 1,323,917 ( 0.16%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/collections/btree/node.rs:<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, core::option::Option<alloc::vec::Vec<u8>>>>::insert
+ 1,303,593 ( 0.16%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/iter/macros.rs:<pincore::relational::write::WriteTable>::stage_indexes
+ 1,281,143 ( 0.15%)  crates/pincore/src/database.rs:<pincore::database::SnapshotPager>::load [target/latency/examples/idxbench]
+ 1,270,751 ( 0.15%)  crates/pincore/src/btree.rs:pincore::btree::own_node [target/latency/examples/idxbench]
+ 1,257,162 ( 0.15%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/mod.rs:<pincore::slotted::SlottedPage>::insert_space
+ 1,245,141 ( 0.15%)  crates/pincore/src/format/accelerated.rs:pincore::format::accelerated::x86 [target/latency/examples/idxbench]
+ 1,210,000 ( 0.15%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/iter/macros.rs:<pincore::relational::row::RowLayout>::encode_into
+ 1,206,274 ( 0.15%)  crates/pincore/src/slotted.rs:<pincore::btree::Node>::with_area
+ 1,193,136 ( 0.14%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/alloc/src/string.rs:<alloc::string::String as core::fmt::Write>::write_char [target/latency/examples/idxbench]
+ 1,171,767 ( 0.14%)  ./malloc/./malloc/malloc.c:_int_free_maybe_consolidate [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 1,165,903 ( 0.14%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/slice/cmp.rs:<pincore::btree::BTree>::insert_entry::<pincore::write_back::NodeBuffer<pincore::file_pager::StagedPager>>
+ 1,162,955 ( 0.14%)  /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/ptr/non_null.rs:<pincore::btree::Node>::with_area

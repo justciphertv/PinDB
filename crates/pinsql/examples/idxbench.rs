@@ -90,8 +90,10 @@ fn print_samples(workload: &str, samples: &[CommitGroupSample]) {
     };
     let zero = std::time::Duration::ZERO;
     println!(
-        "# commit_phases {workload} n={} service_us={} reservation_us={} capture_us={} staging_us={} wal_append_us={} wal_sync_us={} journal_us={} publication_us={} gate_us={} visibility_us={} pin_release_us={}",
+        "# commit_phases {workload} n={} queue_ns={} formation_ns={} service_us={} reservation_us={} capture_us={} staging_us={} wal_append_us={} wal_sync_us={} journal_us={} publication_us={} gate_us={} visibility_us={} pin_release_us={}",
         samples.len(),
+        median(&|s| s.max_queue_wait * 1000),
+        median(&|s| s.formation * 1000),
         median(&|s| s.service),
         median(&|s| s.history_reservation),
         median(&|s| s.history_capture),
@@ -612,6 +614,7 @@ fn run_writes(
     let mut update = s.prepare("UPDATE items SET score = $2 WHERE id = $1")?;
     let mut next_score = fx.rows;
     let before = db.stats()?.checkpoint;
+    drain_samples(false);
     for trial in 0..config.trials {
         let ids = draws(0x0B_0000 + trial as u64, fx.rows, config.update_ops);
         let mut lat = time_ops(config.update_ops, |i| {
@@ -639,6 +642,7 @@ fn run_writes(
             / (config.trials * config.update_ops).max(1) as u64,
         after.automatic - before.automatic
     );
+    print_samples("update_indexed", &drain_samples(true));
 
     let mut next_id = fx.rows * 2;
     for table in ["items", "plain"] {

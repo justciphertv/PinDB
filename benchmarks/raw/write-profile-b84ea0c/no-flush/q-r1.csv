@@ -1,0 +1,50 @@
+# idxbench (PinSQL Phase 13)
+# commit=unknown
+# os=linux arch=x86_64
+# wal_revision=2
+# commit_flushes=1
+# wal_reuse=true checkpoint_mib=64
+# key_format=2
+# row_format=3
+# rows=100000 trials=3 ops=300 update_ops=1000 insert_batches=20x500 cache_mib=16 cache_policy=Direct
+# load_s=0.6
+# footprint_pages=2416 footprint_bytes=19791872
+# analyze=0
+# plan pk_point: Project [id, score]
+# plan pk_point:   Scan public.items PointLookup [id: $1]
+# plan unique_point: Project [id, score]
+# plan unique_point:   Scan public.items UniqueIndex by_email [email: $1]
+# plan prefix_eq16: Project [id, score]
+# plan prefix_eq16:   Scan public.items Index by_grp_score [grp: $1] covering
+# plan composite_eq_range: Project [id, score]
+# plan composite_eq_range:   Scan public.items Index by_grp_score [grp: $1] score<$2 covering
+# plan range32: Project [id, score]
+# plan range32:   Scan public.items Index by_score [] score>=$1 score<$2 covering
+# plan range1024: Project [id, score]
+# plan range1024:   Scan public.items Index by_score [] score>=$1 score<$2 covering
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+# wal_bytes_per_commit update_indexed=4862 checkpoints=0
+# commit_phases update_indexed n=3000 queue_ns=12657 formation_ns=112 service_us=45 reservation_us=0 capture_us=0 staging_us=23 wal_append_us=2 wal_sync_us=0 journal_us=0 publication_us=7 gate_us=0 visibility_us=0 pin_release_us=0
+# wal_bytes_per_commit insert_indexed=128140 checkpoints=0
+# staging_per_commit insert_indexed stage_us=0 read_us=0 flush_us=0 alloc_us=0 frames_us=0 prepare_us=0 base_reads=3 allocations=0 node_copies=38
+# commit_phases insert_indexed n=60 queue_ns=48349 formation_ns=151 service_us=986 reservation_us=14 capture_us=1 staging_us=793 wal_append_us=42 wal_sync_us=0 journal_us=0 publication_us=102 gate_us=0 visibility_us=0 pin_release_us=0
+# commit_us_median insert_indexed=1155
+# wal_bytes_per_commit insert_plain=32060 checkpoints=0
+# staging_per_commit insert_plain stage_us=0 read_us=0 flush_us=0 alloc_us=0 frames_us=0 prepare_us=0 base_reads=0 allocations=0 node_copies=3
+# commit_phases insert_plain n=60 queue_ns=20246 formation_ns=85 service_us=124 reservation_us=1 capture_us=1 staging_us=82 wal_append_us=12 wal_sync_us=0 journal_us=0 publication_us=15 gate_us=0 visibility_us=0 pin_release_us=0
+# commit_us_median insert_plain=166
+pk_point,pindb_prepared,100000,300,4039.4,4902,6873
+pk_point,pindb_visit_ref,100000,300,932.1,880,1660
+unique_point,pindb_prepared,100000,300,4141.2,2107,12006
+unique_point,pindb_visit_ref,100000,300,1649.0,1596,2764
+prefix_eq16,pindb_prepared,100000,300,3712.5,2648,9019
+prefix_eq16,pindb_visit_ref,100000,300,1978.0,1810,3223
+composite_eq_range,pindb_prepared,100000,300,1794.2,1682,4736
+composite_eq_range,pindb_visit_ref,100000,300,1432.7,1290,2183
+range32,pindb_prepared,100000,300,4979.2,4066,10533
+range32,pindb_visit_ref,100000,300,2943.9,2794,4471
+range1024,pindb_prepared,100000,30,91620.8,88080,125035
+range1024,pindb_visit_ref,100000,30,64768.0,63619,83665
+update_indexed,pindb_prepared,100000,1000,80175.1,74970,141943
+insert_indexed,pindb_prepared,100000,20,3768.2,3738,4076
+insert_plain,pindb_prepared,100000,20,870.4,854,1037

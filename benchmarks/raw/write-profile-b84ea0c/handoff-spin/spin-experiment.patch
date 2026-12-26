@@ -1,0 +1,52 @@
+diff --git a/crates/pincore/src/database.rs b/crates/pincore/src/database.rs
+index 8f43ee4..0ff6f36 100644
+--- a/crates/pincore/src/database.rs
++++ b/crates/pincore/src/database.rs
+@@ -2019,9 +2019,23 @@ impl WriteTransaction {
+             reply,
+             submitted: db.shared.profiled.then(Instant::now),
+         }))?;
+-        let (outcome, spent) = result
+-            .recv()
+-            .map_err(|_| DatabaseError::OutcomeUnknown(None))?;
++        let (outcome, spent) = {
++            let spin_until = Instant::now() + Duration::from_micros(SPIN_US);
++            loop {
++                match result.try_recv() {
++                    Ok(value) => break value,
++                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
++                        return Err(DatabaseError::OutcomeUnknown(None));
++                    }
++                    Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < spin_until => {
++                        std::hint::spin_loop();
++                    }
++                    Err(std::sync::mpsc::TryRecvError::Empty) => {
++                        break result.recv().map_err(|_| DatabaseError::OutcomeUnknown(None))?;
++                    }
++                }
++            }
++        };
+         // Freed here, on the thread that allocated it; see `CommitReply`.
+         drop(spent);
+         outcome
+@@ -2454,13 +2468,20 @@ enum Next {
+     AnchorDue,
+ }
+ 
++const SPIN_US: u64 = 200;
++
+ fn next_command(pending: &Receiver<Command>, anchor_due: Option<Instant>) -> Next {
++    let mut spun = 0_u64;
+     // Parking outside the channel keeps its receiver-waiter lock off the
+     // destruction path. Unpark supplies a token even before the worker parks.
+     loop {
+         match pending.try_recv() {
+             Ok(command) => return Next::Command(command),
+             Err(TryRecvError::Disconnected) => return Next::Closed,
++            Err(TryRecvError::Empty) if spun < SPIN_US * 20 => {
++                spun += 1;
++                std::hint::spin_loop();
++            }
+             Err(TryRecvError::Empty) => match anchor_due {
+                 None => thread::park(),
+                 Some(due) => {
