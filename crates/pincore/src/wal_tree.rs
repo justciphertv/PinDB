@@ -597,16 +597,20 @@ impl WalTree {
             .into());
         }
 
-        let primary = WalFile::lock_existing(wal_path)?;
         let (active_file, standby) = if rotation_enabled {
-            let alternate = WalFile::lock_existing(alternate_wal_path(wal_path))?;
-            if (active.start.identity.epoch - expected.identity.epoch).is_multiple_of(2) {
-                (primary, Some(alternate))
-            } else {
-                (alternate, Some(primary))
-            }
+            // A rotation writes over the standby, so neither log may be another file.
+            let primary = WalFile::lock_existing_owned(wal_path)?;
+            let alternate = WalFile::lock_existing_owned(alternate_wal_path(wal_path))?;
+            let (active_file, standby) =
+                if (active.start.identity.epoch - expected.identity.epoch).is_multiple_of(2) {
+                    (primary, alternate)
+                } else {
+                    (alternate, primary)
+                };
+            WalFile::check_standby(&standby, &expected.identity.database_id)?;
+            (active_file, Some(standby))
         } else {
-            (primary, None)
+            (WalFile::lock_existing(wal_path)?, None)
         };
 
         lap(&mut timings.files);
@@ -3187,5 +3191,72 @@ mod tests {
         drop(pager);
         let recovered = WalTree::open(&main.path, &log.path, 4, START).unwrap();
         assert_eq!(recovered.validate().unwrap().entries, 4);
+    }
+
+    /// The standby log name holds another file: the open refuses, before any rotation can
+    /// write over it, and the file is unchanged.
+    #[test]
+    fn a_standby_log_that_is_another_file_is_refused() {
+        const VICTIM: &[u8] = b"a file that is not part of the database";
+        let mut cases = vec!["copy"];
+        if cfg!(unix) {
+            cases.extend(["hard link", "symbolic link"]);
+        }
+        for case in cases {
+            let main = TempFile::new();
+            let mut log = temp_log();
+            let alternate = alternate_wal_path(&log.path);
+            let victim = log.path.with_file_name("victim");
+            log.track_extra(victim.clone());
+            let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+            tree.insert(1, b"key", b"value").unwrap();
+            drop(tree);
+            fs::write(&victim, VICTIM).unwrap();
+            fs::remove_file(&alternate).unwrap();
+            match case {
+                "copy" => drop(fs::copy(&victim, &alternate).unwrap()),
+                "hard link" => fs::hard_link(&victim, &alternate).unwrap(),
+                _ => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&victim, &alternate).unwrap();
+                }
+            }
+            if let Ok(mut tree) = WalTree::open(&main.path, &log.path, 16, START) {
+                tree.insert(2, b"key", b"other").unwrap();
+                tree.checkpoint().unwrap();
+                let rotated = tree.rotate_wal();
+                drop(tree);
+                panic!(
+                    "{case}: opened, rotation {rotated:?}, file now {:?}",
+                    fs::read(&victim)
+                );
+            }
+            assert_eq!(fs::read(&victim).unwrap(), VICTIM, "{case}");
+        }
+    }
+
+    /// A standby log that a rotation cut short, or a fresh one, still opens.
+    #[test]
+    fn a_standby_log_cut_inside_its_header_opens() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        tree.checkpoint().unwrap();
+        tree.rotate_wal().unwrap().unwrap();
+        tree.insert(2, b"key", b"newer").unwrap();
+        drop(tree);
+        // After one rotation the first log is the standby. Keep a prefix of its header.
+        for keep in [0, 3, 7, 20] {
+            let file = fs::OpenOptions::new().write(true).open(&log.path).unwrap();
+            let length = file.metadata().unwrap().len();
+            file.set_len(keep.min(length)).unwrap();
+            drop(file);
+            let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+            assert_eq!(
+                tree.get(b"key").unwrap().as_deref(),
+                Some(b"newer".as_slice())
+            );
+        }
     }
 }

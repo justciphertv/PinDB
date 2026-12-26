@@ -237,10 +237,15 @@ pub(crate) fn write(tree: &Path, record: &CleanClose) -> io::Result<()> {
     let target = path_for(tree);
     let temporary = temporary_path(&target);
     let result = (|| {
+        // A new file, never one already at that name: a leftover is removed first, and a
+        // name that reappears fails the write.
+        match fs::remove_file(&temporary) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&temporary)?;
         file.write_all(&record.encode())?;
         file.sync_all()?;
@@ -376,5 +381,40 @@ mod tests {
         assert_eq!(read(&tree), None);
         remove(&tree).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file left at the temporary name is replaced by a new one, never written through:
+    /// a copy, a hard link or a symbolic link to another file all leave that file unchanged.
+    #[test]
+    fn a_file_at_the_temporary_name_is_not_written_through() {
+        const OTHER: &[u8] = b"a file that is not part of the database";
+        let mut cases = vec!["copy"];
+        if cfg!(unix) {
+            cases.extend(["hard link", "symbolic link"]);
+        }
+        for case in cases {
+            let dir = std::env::temp_dir().join(format!(
+                "pindb-clean-tmp-{}-{}",
+                std::process::id(),
+                case.replace(' ', "-")
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let tree = dir.join("tree");
+            let other = dir.join("other");
+            let temporary = temporary_path(&path_for(&tree));
+            fs::write(&other, OTHER).unwrap();
+            match case {
+                "copy" => drop(fs::copy(&other, &temporary).unwrap()),
+                "hard link" => fs::hard_link(&other, &temporary).unwrap(),
+                _ => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&other, &temporary).unwrap();
+                }
+            }
+            write(&tree, &sample()).unwrap();
+            assert_eq!(fs::read(&other).unwrap(), OTHER, "{case}");
+            assert_eq!(read(&tree), Some(sample()), "{case}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

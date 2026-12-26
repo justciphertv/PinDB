@@ -5,7 +5,7 @@
 
 use std::{
     fmt,
-    fs::{File, TryLockError},
+    fs::{self, File, TryLockError},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
@@ -327,6 +327,54 @@ impl WalFile {
         Ok(Self { file, state })
     }
 
+    /// [`Self::lock_existing`] for a log a later rotation may write over. The name must not
+    /// be a symbolic link and, where the platform reports it, the file must have no other
+    /// name, so a rotation writes only to this database's own file.
+    pub(crate) fn lock_existing_owned(path: impl AsRef<Path>) -> Result<File, WalFileError> {
+        let path = path.as_ref();
+        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(not_owned());
+        }
+        let file = Self::lock_existing(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if file.metadata()?.nlink() != 1 {
+                return Err(not_owned());
+            }
+        }
+        Ok(file)
+    }
+
+    /// Checks the standby log before a rotation can write over it: it is empty or starts as a
+    /// log header of `database_id` does. A shorter file must be a prefix of one, as a cut or an
+    /// interrupted rewrite leaves it.
+    pub(crate) fn check_standby(file: &File, database_id: &[u8; 16]) -> Result<(), WalFileError> {
+        const CHECKED: usize = 24;
+        let mut start = Vec::with_capacity(CHECKED);
+        let mut reader = file;
+        reader.seek(SeekFrom::Start(0))?;
+        reader.take(CHECKED as u64).read_to_end(&mut start)?;
+        let mut expected = [0; CHECKED];
+        expected[..4].copy_from_slice(FILE_MAGIC);
+        expected[8..24].copy_from_slice(database_id);
+        let version_ok = |version: [u8; 2]| {
+            [FILE_VERSION, SALTED_FILE_VERSION]
+                .iter()
+                .any(|known| known.to_le_bytes() == version)
+        };
+        let matches = start.iter().enumerate().all(|(at, &byte)| match at {
+            4 | 5 => true,
+            _ => byte == expected[at],
+        }) && (start.len() < 6 || version_ok([start[4], start[5]]));
+        if !matches {
+            return Err(WalFileError::Format(Error::Corruption(
+                "standby WAL is not a log of this database",
+            )));
+        }
+        Ok(())
+    }
+
     /// Reserves the alternate WAL name and lock for the lifetime of the tree.
     pub(crate) fn create_standby(path: impl AsRef<Path>) -> Result<File, WalFileError> {
         let file = File::options()
@@ -589,6 +637,14 @@ impl WalFile {
         };
         Ok((metadata, boundary))
     }
+}
+
+fn not_owned() -> WalFileError {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "WAL file must be a regular file with a single name",
+    )
+    .into()
 }
 
 fn lock(file: &File) -> Result<(), WalFileError> {
