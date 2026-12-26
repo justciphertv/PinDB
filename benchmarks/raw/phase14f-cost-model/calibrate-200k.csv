@@ -1,0 +1,12 @@
+# planbench rows=200000 trials=5 mode=calibrate
+path,rows_per_op,us_per_op,ns_per_row
+full_scan_filter,200000,14563.86,72.8
+pk_range,20000,953.31,47.7
+index_fetch,200,143.47,717.3
+index_covered,20000,2333.18,116.7
+point_lookup,1,1.07,1065.6
+unique_lookup,1,1.39,1386.9
+join_pk_probe,1000,1120.53,1120.5
+hash_probe_scan,200000,50518.33,252.6
+sort,200000,361896.04,1809.5
+hash_group,200000,37429.67,187.1

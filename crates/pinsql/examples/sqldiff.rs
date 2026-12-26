@@ -6,7 +6,11 @@
 //! script through SQLite and diffs the two result files. See `docs/SQL_DIALECT.md` (SQLite
 //! differential scope) for what the generator leaves out and why.
 //!
-//! Usage: `sqldiff --seed N --count M --out DIR --work DIR [--profile base|indexed|query]`
+//! Usage: `sqldiff --seed N --count M --out DIR --work DIR [--profile base|indexed|query]
+//! [--analyze-every N]`
+//!
+//! `--analyze-every N` makes PinSQL alone run `ANALYZE` before every `N`th statement (outside a
+//! transaction), so later statements are planned by the cost model. Results must not change.
 //!
 //! The `query` profile uses the `indexed` schema and gives every SELECT a total `ORDER BY`, so
 //! results compare exactly (no `--unordered`), `LIMIT` and `OFFSET` included: plain SELECTs end
@@ -121,6 +125,10 @@ const TABLES: [&Table; 3] = [&T1, &T2, &T3];
 static INDEXED: AtomicBool = AtomicBool::new(false);
 /// Set by `--profile query`: SELECTs carry `ORDER BY` (Phase 14).
 static QUERY: AtomicBool = AtomicBool::new(false);
+/// Set by `--analyze-every N`: PinSQL runs `ANALYZE` (outside any transaction) before every
+/// `N`th statement, so the cost-based planner (Phase 14F) plans the rest. The script and SQLite
+/// are unchanged; `ANALYZE` changes plans, never results.
+static ANALYZE_EVERY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn query() -> bool {
     QUERY.load(Ordering::Relaxed)
@@ -844,8 +852,12 @@ fn run_in(lines: &[String], directory: &Path) -> BenchResult<String> {
     )?;
     let mut session = Session::new(&db);
     let mut out = String::new();
+    let every = ANALYZE_EVERY.load(Ordering::Relaxed);
     for (index, line) in lines.iter().enumerate() {
         let number = index + 1;
+        if every > 0 && index % every == 0 && !session.in_transaction() {
+            session.execute("ANALYZE", &[])?;
+        }
         match session.execute(line, &[]) {
             Ok(QueryResult::Select { rows, .. }) => {
                 write!(out, "{number}\tselect\t{}", rows.len())?;
@@ -880,6 +892,7 @@ fn arguments() -> BenchResult<(u64, usize, PathBuf, PathBuf)> {
             "--count" => count = Some(value.parse()?),
             "--out" => out = Some(PathBuf::from(value)),
             "--work" => work = Some(PathBuf::from(value)),
+            "--analyze-every" => ANALYZE_EVERY.store(value.parse()?, Ordering::Relaxed),
             "--profile" => match value.as_str() {
                 "base" => {}
                 "indexed" => INDEXED.store(true, Ordering::Relaxed),

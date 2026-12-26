@@ -29,7 +29,7 @@
 //!
 //! Usage: `idxbench [--rows N] [--trials T] [--ops N] [--update-ops N] [--insert-batches N]
 //! [--cache-mib N] [--cache-ways 1|4] [--wal 1|2] [--wal-reuse 0|1]
-//! [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3]` (buffer pool size, default 16; WAL record revision, default 1).
+//! [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3] [--analyze 0|1]` (buffer pool size, default 16; WAL record revision, default 1).
 //! Output as in `sqlbench`: a `#` header (including the `EXPLAIN` of each read), then
 //! `workload,path,rows,ops,ns_per_op,p50_ns,p99_ns` medians on stdout and per-trial rows on
 //! stderr, along with `pool,` rows: buffer-pool hits, misses, internal and leaf loads of each
@@ -124,6 +124,9 @@ struct Config {
     checkpoint_mib: u64,
     key_format: u64,
     row_format: u64,
+    /// `--analyze 1`: run `ANALYZE` before the reads are prepared, so the cost-based planner
+    /// (Phase 14F) plans them. Default 0: the rule planner, as before Phase 14F.
+    analyze: bool,
 }
 
 fn parse_args() -> BenchResult<Config> {
@@ -140,6 +143,7 @@ fn parse_args() -> BenchResult<Config> {
         checkpoint_mib: 64,
         key_format: 1,
         row_format: 1,
+        analyze: false,
     };
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -166,6 +170,7 @@ fn parse_args() -> BenchResult<Config> {
             "--checkpoint-mib" if value > 0 => config.checkpoint_mib = value,
             "--key-format" if matches!(value, 1 | 2) => config.key_format = value,
             "--row-format" if matches!(value, 1 | 3) => config.row_format = value,
+            "--analyze" if matches!(value, 0 | 1) => config.analyze = value == 1,
             _ => return Err(format!("unknown flag {flag}").into()),
         }
     }
@@ -514,6 +519,9 @@ fn run_reads(
     results: &mut Results,
 ) -> BenchResult<()> {
     let mut s = Session::new(db);
+    if config.analyze {
+        s.execute("ANALYZE", &[])?;
+    }
     for read in reads(config) {
         let mut stmt: PreparedStatement = s.prepare(read.sql)?;
         for trial in 0..config.trials {
@@ -781,6 +789,10 @@ fn run(config: &Config, scratch: &std::path::Path) -> BenchResult<()> {
     println!("# footprint_pages={} footprint_bytes={tree}", tree / 8192);
     {
         let mut s = Session::new(&db);
+        if config.analyze {
+            s.execute("ANALYZE", &[])?;
+        }
+        println!("# analyze={}", u8::from(config.analyze));
         for read in reads(config) {
             for line in explain(&mut s, read.sql)? {
                 println!("# plan {}: {line}", read.name);
