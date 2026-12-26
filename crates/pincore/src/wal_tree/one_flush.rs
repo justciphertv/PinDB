@@ -136,10 +136,12 @@ fn a_torn_append_after_unrecorded_commits_is_cut_and_they_survive() {
     ));
     let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
     assert!(tree.open_timings().unwrap().cut_tail.is_some());
-    assert_eq!(fs::read(&log.path).unwrap(), complete);
     for key in 1..=3_u8 {
         assert_eq!(tree.get(&[key]).unwrap(), Some(vec![key; 40]));
     }
+    // Windows refuses reads of a range the open tree has locked.
+    drop(tree);
+    assert_eq!(fs::read(&log.path).unwrap(), complete);
 }
 
 /// The window the lag gives up: a device that drops flushed WAL bytes of groups after the
@@ -296,35 +298,41 @@ fn a_failed_anchor_requires_reopen_and_keeps_the_acknowledged_commits() {
 /// tree are as the previous commit left them and the WAL holds part of the next group.
 #[test]
 fn every_cut_inside_the_unrecorded_window_recovers_the_acknowledged_prefix() {
-    let main = TempFile::new();
-    let log = temp_log();
-    let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
-    tree.set_anchor_lag(lag(3)).unwrap();
-    let capture = || {
+    // The files after `count` commits, read once the tree is closed (Windows refuses reads of
+    // a range an open tree has locked). Every run writes the same bytes.
+    let run = |count: u8| {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+        tree.set_anchor_lag(lag(3)).unwrap();
+        for key in 1..=count {
+            // Unequal sizes put the groups' ends at different offsets within a page.
+            tree.insert(u64::from(key), &[key], &vec![key; 30 * usize::from(key)])
+                .unwrap();
+        }
+        assert_eq!(
+            sequence(tree.journal.recorded().unwrap()),
+            (count >= 3).then_some(3)
+        );
+        drop(tree);
         (
             fs::read(&main.path).unwrap(),
             fs::read(&log.path).unwrap(),
             fs::read(journal_path(&log.path)).unwrap(),
+            fs::read(alternate_wal_path(&log.path)).unwrap(),
         )
     };
-    let mut images = vec![capture()];
-    let mut models = vec![Vec::new()];
-    for key in 1..=5_u8 {
-        // Unequal sizes put the groups' ends at different offsets within a page.
-        tree.insert(u64::from(key), &[key], &vec![key; 30 * usize::from(key)])
-            .unwrap();
-        images.push(capture());
-        let mut model = models.last().unwrap().clone();
-        model.push(key);
-        models.push(model);
+    let images: Vec<_> = (0..=5).map(run).collect();
+    for pair in images.windows(2) {
+        assert!(pair[1].1.starts_with(&pair[0].1));
     }
-    assert_eq!(sequence(tree.journal.recorded().unwrap()), Some(3));
-    drop(tree);
 
+    let main = TempFile::new();
+    let log = temp_log();
     let mut cases = 0;
-    for group in 4..=5 {
-        let (tree_image, _, journal_image) = &images[group - 1];
-        let before = images[group - 1].1.len();
+    for group in 4..=5_usize {
+        let (tree_image, before, journal_image, alternate_image) = &images[group - 1];
+        let before = before.len();
         let full = &images[group].1;
         // Every byte near the batch's ends, where its header and CRC marker are, and a sample
         // in between, which keeps the case count near a few hundred.
@@ -333,6 +341,7 @@ fn every_cut_inside_the_unrecorded_window_recovers_the_acknowledged_prefix() {
         for cut in cuts {
             fs::write(&main.path, tree_image).unwrap();
             fs::write(journal_path(&log.path), journal_image).unwrap();
+            fs::write(alternate_wal_path(&log.path), alternate_image).unwrap();
             fs::write(&log.path, &full[..cut]).unwrap();
             let complete = cut == full.len();
             if !complete {
@@ -345,11 +354,11 @@ fn every_cut_inside_the_unrecorded_window_recovers_the_acknowledged_prefix() {
                 );
             }
             let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
-            let expected = &models[if complete { group } else { group - 1 }];
+            let last = if complete { group } else { group - 1 };
             for key in 1..=5_u8 {
                 assert_eq!(
                     tree.get(&[key]).unwrap().is_some(),
-                    expected.contains(&key),
+                    usize::from(key) <= last,
                     "group {group} cut {cut} key {key}"
                 );
             }
