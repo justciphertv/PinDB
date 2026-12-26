@@ -861,3 +861,72 @@ fn randomized_concurrent_writers_preserve_constraints() {
     assert_consistent(&db);
     db.shutdown().unwrap();
 }
+
+/// A table can reference two tables with the same name in different schemas, and each key
+/// points at its own one.
+#[test]
+fn foreign_keys_to_same_named_tables_in_two_schemas() {
+    let files = files();
+    let db = create(&files);
+    let mut tx = db.begin_write().unwrap();
+    tx.create_schema("a").unwrap();
+    tx.create_schema("b").unwrap();
+    tx.create_table("a", "p", parents()).unwrap();
+    tx.create_table("b", "p", parents()).unwrap();
+    let definition = TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("to_a", DataType::Int64).nullable(),
+            Column::new("to_b", DataType::Int64).nullable(),
+        ],
+        vec![0],
+    )
+    .unwrap();
+    let key = |name: &str, column: usize, schema: &str| ForeignKeyDefinition {
+        columns: vec![column],
+        parent_schema: schema.into(),
+        ..fk(name, "p")
+    };
+    tx.create_table_with(
+        "public",
+        "c",
+        definition,
+        TableConstraints::new()
+            .foreign_key(key("c_to_a", 1, "a"))
+            .foreign_key(key("c_to_b", 2, "b")),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let mut tx = db.begin_write().unwrap();
+    tx.open_table("a", "p")
+        .unwrap()
+        .insert(&refs(&parent(1)))
+        .unwrap();
+    tx.open_table("b", "p")
+        .unwrap()
+        .insert(&refs(&parent(2)))
+        .unwrap();
+    tx.commit().unwrap();
+    let child = |id: i64, to_a: i64, to_b: i64| {
+        vec![Value::Int64(id), Value::Int64(to_a), Value::Int64(to_b)]
+    };
+    let insert = |values: Vec<Value>| -> Result<()> {
+        let mut tx = db.begin_write()?;
+        tx.open_table("public", "c")?.insert(&refs(&values))?;
+        tx.commit()?;
+        Ok(())
+    };
+    // A valid row: a.p has 1 and b.p has 2.
+    insert(child(1, 1, 2)).unwrap();
+    // b.p has no 1, even though a.p does.
+    assert!(matches!(
+        insert(child(2, 1, 1)),
+        Err(Error::ForeignKeyViolation(name)) if name == "c_to_b"
+    ));
+    // b.p cannot be dropped while c references it.
+    let mut tx = db.begin_write().unwrap();
+    assert!(tx.drop_table("b", "p").is_err());
+    drop(tx);
+    db.shutdown().unwrap();
+}

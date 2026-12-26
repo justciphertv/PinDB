@@ -311,8 +311,8 @@ impl RelationalWrite<'_> {
         let mut parents: BTreeMap<u64, Table> = BTreeMap::new();
         for fk in &foreign_keys {
             let self_reference = fk.parent_schema == schema && fk.parent_table == name;
-            let parent_definition = if self_reference {
-                definition.clone()
+            let (parent_definition, parent_id) = if self_reference {
+                (definition.clone(), table_id)
             } else {
                 let parent = match parents.values().find(|parent| {
                     parent.name == fk.parent_table
@@ -322,8 +322,9 @@ impl RelationalWrite<'_> {
                     None => Arc::unwrap_or_clone(self.table(&fk.parent_schema, &fk.parent_table)?),
                 };
                 let layout_definition = parent.layout.definition().clone();
-                parents.entry(parent.id.0).or_insert(parent);
-                layout_definition
+                let parent_id = parent.id;
+                parents.entry(parent_id.0).or_insert(parent);
+                (layout_definition, parent_id)
             };
             let parent_key = parent_definition.primary_key();
             if fk.columns.len() != parent_key.len() {
@@ -348,15 +349,11 @@ impl RelationalWrite<'_> {
                 &fk.name,
                 IndexDefinition::new(fk.columns.clone()),
             )?;
-            let parent_id = if self_reference {
+            if self_reference {
                 self_references.push(fk.name.clone());
-                table_id
             } else {
-                let parent_id = parents
-                    .values()
-                    .find(|parent| parent.name == fk.parent_table)
-                    .map(|parent| parent.id)
-                    .ok_or(Error::NotFound)?;
+                // The table found above, by schema and name. Two schemas can each have a
+                // table with this name.
                 parents
                     .get_mut(&parent_id.0)
                     .ok_or(Error::NotFound)?
@@ -366,8 +363,7 @@ impl RelationalWrite<'_> {
                         child: table_id,
                         name: fk.name.clone(),
                     });
-                parent_id
-            };
+            }
             keys.push(ForeignKey {
                 name: fk.name.clone(),
                 columns: fk.columns.clone(),
