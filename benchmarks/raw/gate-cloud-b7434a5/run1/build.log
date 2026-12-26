@@ -1,0 +1,12 @@
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.5
+  Downloaded getrandom v0.4.3
+  Downloaded libc v0.2.192
+   Compiling libc v0.2.192
+   Compiling getrandom v0.4.3
+   Compiling cfg-if v1.0.5
+   Compiling pindb-types v0.1.0 (/home/claude/pindb/crates/pindb-types)
+   Compiling pincore v0.1.0 (/home/claude/pindb/crates/pincore)
+   Compiling pinsql v0.1.0 (/home/claude/pindb/crates/pinsql)
+    Finished `latency` profile [optimized] target(s) in 43.31s

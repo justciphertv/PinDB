@@ -1,0 +1,13 @@
+# sqlite-sqlbench (SQLite counterpart of sqlbench)
+# sqlite=3.45.1 source_id=2024-01-30 16:01:20 e876e51a0ed5c5b3126f52e532044363a014bc594cfefa87ffb5b82257ccalt1
+# journal_mode=wal synchronous=full page_size=8192
+# work_dir=/home/claude/gate-work/gate-20261226-173502-11967
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=3 read_ops=3000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,sqlite_unprepared,100000,3000,3551.7,3306,8224
+range_read,sqlite_unprepared,100000,3000,8817.8,8278,24547
+update_one,sqlite_unprepared,100000,300,323032.1,259208,973330
+point_read,sqlite_prepared,100000,3000,1487.2,1388,2326
+range_read,sqlite_prepared,100000,3000,5976.4,5557,12586
+update_one,sqlite_prepared,100000,300,318621.2,258823,893580

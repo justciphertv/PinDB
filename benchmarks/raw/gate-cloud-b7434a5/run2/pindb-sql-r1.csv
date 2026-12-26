@@ -1,0 +1,23 @@
+# sqlbench (PinSQL Phase 11.9)
+# commit=b7434a5
+# os=linux arch=x86_64
+# work_dir=/home/claude/gate-work/gate-20261226-173502-11967 drive=unknown
+# device=unspecified (see env CSV from bench-env.ps1)
+# cache_mib=16 rows=100000 trials=3 read_ops=3000 update_ops=300
+workload,path,rows,ops,ns_per_op,p50_ns,p99_ns
+point_read,raw_autocommit,100000,3000,931.5,828,1563
+range_read,raw_autocommit,100000,3000,2899.2,2529,4065
+point_read,raw_read_txn,100000,3000,749.5,692,1272
+range_read,raw_read_txn,100000,3000,2527.8,2378,3322
+update_one,raw_autocommit,100000,300,423402.6,367050,1153573
+point_read,relational_typed,100000,3000,906.5,817,1463
+range_read,relational_typed,100000,3000,5888.8,5607,12229
+update_one,relational_typed,100000,300,518476.9,397988,1779803
+point_read,sql_unprepared,100000,3000,4591.1,3605,13090
+range_read,sql_unprepared,100000,3000,11688.4,10029,36764
+update_one,sql_unprepared,100000,300,525020.1,480829,1385836
+point_read,sql_prepared,100000,3000,1590.1,1445,2807
+range_read,sql_prepared,100000,3000,10492.6,9565,34532
+range_read,sql_visit,100000,3000,7940.1,7382,28371
+range_read,sql_visit_ref,100000,3000,6427.4,5843,16204
+update_one,sql_prepared,100000,300,427257.7,376745,1118858
