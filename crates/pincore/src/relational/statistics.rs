@@ -107,10 +107,14 @@ pub struct ColumnStatistics {
     nulls: u64,
     distinct: u64,
     common: Vec<(Value, u64)>,
-    /// The smallest sampled value that is not a common value: the lower end of the first
-    /// bucket.
+    /// The smallest sampled value that is not a common value, or the column's smallest value
+    /// when known: the lower end of the first bucket.
     lowest: Option<Value>,
     histogram: Vec<Bucket>,
+    /// The smallest and largest non-NULL values of the column, exact (TEXT and BLOB cut as in
+    /// the sample).
+    min: Option<Value>,
+    max: Option<Value>,
 }
 
 /// One equi-depth histogram bucket: the values above the previous bucket's `upper` (or every
@@ -140,6 +144,16 @@ impl ColumnStatistics {
 
     pub fn histogram(&self) -> &[Bucket] {
         &self.histogram
+    }
+
+    /// The smallest non-NULL value, exact (cut to [`SAMPLE_BYTES`] for TEXT and BLOB).
+    pub fn min(&self) -> Option<&Value> {
+        self.min.as_ref()
+    }
+
+    /// The largest non-NULL value, exact (cut to [`SAMPLE_BYTES`] for TEXT and BLOB).
+    pub fn max(&self) -> Option<&Value> {
+        self.max.as_ref()
     }
 
     /// Non-NULL rows: the common values plus the histogram.
@@ -323,6 +337,8 @@ struct ColumnCollector {
     sketch: Sketch,
     sample: Vec<Value>,
     seen: u64,
+    min: Option<Value>,
+    max: Option<Value>,
 }
 
 impl<'t> Collector<'t> {
@@ -336,6 +352,8 @@ impl<'t> Collector<'t> {
                 sketch: Sketch::new(),
                 sample: Vec::new(),
                 seen: 0,
+                min: None,
+                max: None,
             })
             .collect();
         let indexes = table
@@ -380,6 +398,16 @@ impl<'t> Collector<'t> {
             hashes[position] = hash;
             column.sketch.add(hash);
             column.seen += 1;
+            let below = |bound: &Option<Value>, order: Ordering| match bound {
+                Some(bound) => value.compare(bound.as_ref()).ok() == Some(order),
+                None => true,
+            };
+            if below(&column.min, Ordering::Less) {
+                column.min = Some(sample_value(value));
+            }
+            if below(&column.max, Ordering::Greater) {
+                column.max = Some(sample_value(value));
+            }
             if column.sample.len() < SAMPLE_SIZE {
                 column.sample.push(sample_value(value));
             } else {
@@ -439,12 +467,25 @@ impl<'t> Collector<'t> {
                     .min(non_null)
                     .max(u64::from(non_null > 0));
                 let (common, lowest, histogram) = summarize(column.sample, non_null, distinct);
+                // The exact minimum starts the first bucket, unless it is a common value.
+                let lowest = match (&column.min, lowest) {
+                    (Some(min), Some(sampled))
+                        if !common.iter().any(|(value, _)| value == min)
+                            && min.as_ref().compare(sampled.as_ref()).ok()
+                                == Some(Ordering::Less) =>
+                    {
+                        Some(min.clone())
+                    }
+                    (_, lowest) => lowest,
+                };
                 ColumnStatistics {
                     nulls: column.nulls,
                     distinct,
                     common,
                     lowest,
                     histogram,
+                    min: column.min,
+                    max: column.max,
                 }
             })
             .collect();
@@ -693,6 +734,8 @@ mod tests {
             common,
             lowest,
             histogram,
+            min: Some(Value::Int64(0)),
+            max: Some(Value::Int64(5_115)),
         };
         assert!((4_900.0..=5_100.0).contains(&stats.equal_rows(ValueRef::Int64(7))));
         let one = stats.equal_rows(ValueRef::Int64(15));

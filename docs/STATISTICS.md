@@ -31,6 +31,7 @@ One pass over the table's rows, in primary-key order:
 | Distinct non-NULL values per column | HyperLogLog, 2,048 one-byte registers, with linear counting for small counts | about 2% (test: under 6% from 1 to 1M values) |
 | Most common values per column (up to 16) | sample of 2,048 values (reservoir, fixed seed) | sampling error |
 | Equi-depth histogram per column (up to 64 buckets) over the values that are not common | same sample | sampling error |
+| Minimum and maximum non-NULL value per column (14G); the first histogram bucket starts at the minimum | compared with every row | exact (TEXT and BLOB cut to 64 bytes) |
 | Distinct values of each leading prefix of the primary key | compared with the previous row | exact |
 | Distinct values of each leading prefix of every ready index, and the rows where the prefix has no NULL | HyperLogLog of the combined values | about 2% |
 
