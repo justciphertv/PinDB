@@ -892,7 +892,7 @@ fn coalescing_stops_at_the_first_maintenance_barrier() {
         let later_id = later.id;
         send.send(Command::Write(later)).unwrap();
 
-        let barrier = drain_group(&pending, &mut group, window);
+        let barrier = drain_group(&pending, &db.shared.read, &mut group, window);
         assert!(matches!(barrier, Some(Command::Checkpoint(_))));
         assert_eq!(group.len(), 2);
         assert_eq!(group[1].id, second_id);
@@ -3510,4 +3510,121 @@ fn one_flush_commits_survive_a_stop_without_shutdown() {
     for key in 0..5_u8 {
         assert_eq!(read.get(&[b'k', key]).unwrap().unwrap(), vec![key; 100]);
     }
+}
+
+#[test]
+fn an_idle_database_commits_on_the_calling_thread() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        policy(CheckpointPolicy::MANUAL),
+    )
+    .unwrap();
+    // The first commit starts the worker and goes through it.
+    for i in 0..20u32 {
+        put(&db, &i.to_be_bytes(), b"value");
+    }
+    let stats = db.stats().unwrap();
+    assert!(stats.caller_commits >= 18, "{}", stats.caller_commits);
+    assert_eq!(stats.commit_sequence, 20);
+    // Maintenance still goes through the worker, in order with the commits.
+    db.checkpoint().unwrap();
+    put(&db, b"after", b"checkpoint");
+    db.shutdown().unwrap();
+    let reopened = Database::open(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        policy(CheckpointPolicy::MANUAL),
+    )
+    .unwrap();
+    let reader = reopened.begin_read().unwrap();
+    for i in 0..20u32 {
+        assert_eq!(reader.get(&i.to_be_bytes()).unwrap().unwrap(), b"value");
+    }
+    assert_eq!(reader.get(b"after").unwrap().unwrap(), b"checkpoint");
+}
+
+#[test]
+fn a_conflict_is_reported_the_same_on_the_calling_thread() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        256,
+        start,
+        policy(CheckpointPolicy::MANUAL),
+    )
+    .unwrap();
+    put(&db, b"k", b"0");
+    let mut first = db.begin_write().unwrap();
+    let mut second = db.begin_write().unwrap();
+    assert_eq!(first.get(b"k").unwrap().unwrap(), b"0");
+    assert_eq!(second.get(b"k").unwrap().unwrap(), b"0");
+    first.put(b"k", b"1").unwrap();
+    second.put(b"k", b"2").unwrap();
+    first.commit().unwrap();
+    assert!(matches!(second.commit(), Err(DatabaseError::Conflict)));
+    assert!(db.stats().unwrap().caller_commits >= 1);
+    assert_eq!(db.begin_read().unwrap().get(b"k").unwrap().unwrap(), b"1");
+}
+
+#[test]
+fn threshold_checkpoints_run_while_threads_commit_on_their_own() {
+    let (main, wal, start) = files();
+    let config = policy(CheckpointPolicy {
+        commits: Some(50),
+        ..CheckpointPolicy::MANUAL
+    });
+    let db = Database::create(&main.path, &wal.path, 4096, start, config).unwrap();
+    std::thread::scope(|scope| {
+        for thread in 0..4u32 {
+            let db = db.clone();
+            scope.spawn(move || {
+                for i in 0..150u32 {
+                    let key = [thread.to_be_bytes(), i.to_be_bytes()].concat();
+                    put(&db, &key, &[thread as u8; 24]);
+                }
+            });
+        }
+    });
+    let stats = settled(&db, |stats| stats.commits_since < 50);
+    assert!(stats.automatic >= 10, "{stats:?}");
+    assert!(stats.commits_since < 50, "{stats:?}");
+    assert_eq!(stats.failures, 0);
+    assert_eq!(db.stats().unwrap().commit_sequence, 600);
+    crash(db);
+    let reopened = Database::open(&main.path, &wal.path, 4096, start, config).unwrap();
+    let reader = reopened.begin_read().unwrap();
+    for thread in 0..4u32 {
+        for i in 0..150u32 {
+            let key = [thread.to_be_bytes(), i.to_be_bytes()].concat();
+            assert_eq!(reader.get(&key).unwrap().unwrap(), [thread as u8; 24]);
+        }
+    }
+}
+
+#[test]
+fn a_commit_on_the_calling_thread_wakes_the_worker_for_the_delayed_journal_record() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        64,
+        start,
+        one_flush(1000, std::time::Duration::from_millis(2)),
+    )
+    .unwrap();
+    put(&db, b"first", b"through the worker");
+    let first = settled(&db, |stats| stats.delayed_anchors >= 1);
+    assert_eq!(first.delayed_anchors, 1);
+    // The worker is parked with nothing waiting; this commit runs here and must wake it.
+    put(&db, b"second", b"on this thread");
+    assert!(db.stats().unwrap().caller_commits >= 1);
+    let stats = settled(&db, |stats| stats.delayed_anchors >= 2);
+    assert_eq!(stats.delayed_anchors, 2, "{stats:?}");
 }

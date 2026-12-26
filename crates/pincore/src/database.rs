@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
@@ -297,6 +297,9 @@ pub struct TransactionStats {
     pub page_load_retries: u64,
     /// Loads that fell back to reading storage under the history lock.
     pub locked_page_loads: u64,
+    /// Commits made on the thread that committed, with no hand-off to the commit worker,
+    /// because nothing else was committing or queued (ADR 0029).
+    pub caller_commits: u64,
     pub buffer_pool: BufferPoolStats,
     pub checkpoint: CheckpointStats,
 }
@@ -336,6 +339,8 @@ struct Shared {
     worker: OnceLock<JoinHandle<()>>,
     /// What the coordinator needs until it starts; empty once it has.
     idle: Mutex<Option<IdleWorker>>,
+    /// The files and bookkeeping the coordinator owns, which a committing thread may borrow.
+    coordinator: SharedCoordinator,
     profiled: bool,
     config: TransactionConfig,
     next_id: AtomicU64,
@@ -349,27 +354,29 @@ struct Shared {
 /// starts with the first command (a commit, checkpoint, rotation or verify). A shutdown that
 /// finds it never started runs the final checkpoint on the calling thread instead.
 struct IdleWorker {
-    tree: WalTree,
+    coordinator: SharedCoordinator,
     pending: Receiver<Command>,
-    history_limit: usize,
-    policy: CheckpointPolicy,
-    samples: Option<SyncSender<CommitGroupSample>>,
     window: Duration,
 }
 
 impl IdleWorker {
     fn run(self, read: &ReadState) {
-        coordinate(
-            self.tree,
-            read,
-            self.pending,
-            self.history_limit,
-            self.policy,
-            self.samples,
-            self.window,
-        );
+        coordinate(&self.coordinator, read, self.pending, self.window);
     }
 }
+
+/// What the commit worker owns: the files and the checkpoint bookkeeping. The worker holds it
+/// while it serves a command. While it holds nothing and no command waits, a committing thread
+/// takes it and commits its own transaction itself, which saves the two thread wake-ups of a
+/// hand-off (ADR 0029). The worker empties it when it stops, which closes the files.
+struct Coordinator {
+    tree: WalTree,
+    tracker: CheckpointTracker,
+    history_limit: usize,
+    samples: Option<SyncSender<CommitGroupSample>>,
+}
+
+type SharedCoordinator = Arc<Mutex<Option<Coordinator>>>;
 
 impl Shared {
     /// Sends one maintenance command and waits for its reply, blocking on a full queue.
@@ -379,11 +386,12 @@ impl Shared {
     ) -> Result<(), DatabaseError> {
         self.start_worker()?;
         let (reply, receive) = sync_channel(1);
-        self.commands
-            .as_ref()
-            .ok_or(DatabaseError::Closed)?
-            .send(command(reply))
-            .map_err(|_| DatabaseError::Closed)?;
+        let commands = self.commands.as_ref().ok_or(DatabaseError::Closed)?;
+        self.read.queued.fetch_add(1, Ordering::AcqRel);
+        if commands.send(command(reply)).is_err() {
+            self.read.queued.fetch_sub(1, Ordering::AcqRel);
+            return Err(DatabaseError::Closed);
+        }
         self.unpark();
         receive.recv().map_err(|_| DatabaseError::Closed)?
     }
@@ -417,6 +425,44 @@ impl Shared {
         if let Some(worker) = self.worker.get() {
             worker.thread().unpark();
         }
+    }
+
+    /// Commits `request` on this thread if the coordinator is free and no command is queued,
+    /// as the worker would commit a group of one, and returns `None`; otherwise hands it back
+    /// to be queued. The worker keeps checkpoints and the delayed journal record: this thread
+    /// wakes it when one is now due.
+    fn commit_here(&self, request: WriteRequest) -> Option<WriteRequest> {
+        if self.commands.is_none()
+            || self.read.queued.load(Ordering::Acquire) != 0
+            || self.start_worker().is_err()
+        {
+            return Some(request);
+        }
+        let Ok(mut guard) = self.coordinator.try_lock() else {
+            return Some(request);
+        };
+        // Checked again under the lock: a command queued meanwhile goes first, and so does a
+        // checkpoint an earlier commit made due, which the worker runs before the next commit.
+        let Some(coordinator) = guard.as_mut().filter(|coordinator| {
+            self.read.queued.load(Ordering::Acquire) == 0
+                && (self.read.failed.load(Ordering::Acquire)
+                    || !coordinator.tracker.due(&coordinator.tree))
+        }) else {
+            return Some(request);
+        };
+        let anchor_waited = coordinator.tree.anchor_due().is_some();
+        let started = coordinator.samples.as_ref().map(|_| Instant::now());
+        self.read.caller_commits.fetch_add(1, Ordering::Relaxed);
+        serve_group(coordinator, &self.read, vec![request], started);
+        let wake = (!anchor_waited && coordinator.tree.anchor_due().is_some())
+            || (!self.read.failed.load(Ordering::Acquire)
+                && coordinator.tracker.due(&coordinator.tree));
+        drop(guard);
+        if wake {
+            self.read.nudged.store(true, Ordering::Release);
+            self.unpark();
+        }
+        None
     }
 
     fn close_commands(&mut self) {
@@ -571,6 +617,9 @@ impl Database {
             checkpoints: CheckpointCounters::default(),
             load_gates: std::array::from_fn(|_| Mutex::new(())),
             failed: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
+            nudged: AtomicBool::new(false),
+            caller_commits: AtomicU64::new(0),
             #[cfg(test)]
             publication_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -598,15 +647,19 @@ impl Database {
         });
         // The coordinator publishes these itself once it starts; until then stats read the
         // values it would publish first.
-        CheckpointTracker::new(config.checkpoint, &tree).publish(&tree, &read.checkpoints);
+        let tracker = CheckpointTracker::new(config.checkpoint, &tree);
+        tracker.publish(&tree, &read.checkpoints);
         let (commands, pending) = sync_channel(config.max_pending_writes);
         let profiled = samples.is_some();
-        let idle = IdleWorker {
+        let coordinator = Arc::new(Mutex::new(Some(Coordinator {
             tree,
-            pending,
+            tracker,
             history_limit: config.max_history_bytes,
-            policy: config.checkpoint,
             samples,
+        })));
+        let idle = IdleWorker {
+            coordinator: Arc::clone(&coordinator),
+            pending,
             window,
         };
         let database = Self {
@@ -615,6 +668,7 @@ impl Database {
                 commands: Some(commands),
                 worker: OnceLock::new(),
                 idle: Mutex::new(Some(idle)),
+                coordinator,
                 profiled,
                 config,
                 next_id: AtomicU64::new(1),
@@ -725,6 +779,7 @@ impl Database {
             unlocked_page_loads: self.shared.read.unlocked_loads.load(Ordering::Relaxed),
             page_load_retries: self.shared.read.load_retries.load(Ordering::Relaxed),
             locked_page_loads: self.shared.read.locked_loads.load(Ordering::Relaxed),
+            caller_commits: self.shared.read.caller_commits.load(Ordering::Relaxed),
             buffer_pool: state.cache.details(),
             checkpoint: self.shared.read.checkpoints.snapshot(),
         })
@@ -760,6 +815,7 @@ impl Database {
                     .ok_or(DatabaseError::Closed)?
                     .try_send(Command::Final(reply))
                     .map_err(|_| DatabaseError::Closed)?;
+                shared.read.queued.fetch_add(1, Ordering::AcqRel);
                 Some(receive)
             } else {
                 None
@@ -787,15 +843,23 @@ impl Database {
 
     fn send(&self, command: Command) -> Result<(), DatabaseError> {
         self.shared.start_worker()?;
-        self.shared
+        let queued = &self.shared.read.queued;
+        queued.fetch_add(1, Ordering::AcqRel);
+        let sent = self
+            .shared
             .commands
             .as_ref()
-            .ok_or(DatabaseError::Closed)?
-            .try_send(command)
-            .map_err(|error| match error {
-                TrySendError::Full(_) => DatabaseError::QueueFull,
-                TrySendError::Disconnected(_) => DatabaseError::Closed,
-            })?;
+            .ok_or(DatabaseError::Closed)
+            .and_then(|commands| {
+                commands.try_send(command).map_err(|error| match error {
+                    TrySendError::Full(_) => DatabaseError::QueueFull,
+                    TrySendError::Disconnected(_) => DatabaseError::Closed,
+                })
+            });
+        if sent.is_err() {
+            queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        sent?;
         self.shared.unpark();
         Ok(())
     }
@@ -840,6 +904,14 @@ struct ReadState {
     /// taken before, never while holding, the history lock.
     load_gates: [Mutex<()>; LOAD_GATES],
     failed: AtomicBool,
+    /// Commands sent to the coordinator and not yet taken off its queue. A committing thread
+    /// commits on its own only while this is zero, so queued work keeps its order and groups.
+    queued: AtomicUsize,
+    /// Set by a thread that committed on its own and left the worker something to do: a
+    /// checkpoint threshold reached, or a journal record now waiting for its delay.
+    nudged: AtomicBool,
+    /// Commits made on the committing thread rather than the worker.
+    caller_commits: AtomicU64,
     #[cfg(test)]
     publication_hook: std::sync::Mutex<Option<PublicationHook>>,
     /// Runs twice while the next publication holds the history gate and has written no image:
@@ -2010,7 +2082,7 @@ impl WriteTransaction {
         let ReadTransaction { pager, shared } = read;
         let db = Database { shared };
         let (reply, result) = sync_channel(1);
-        db.send(Command::Write(WriteRequest {
+        let request = WriteRequest {
             snapshot: pager,
             id,
             writes,
@@ -2018,7 +2090,10 @@ impl WriteTransaction {
             ranges,
             reply,
             submitted: db.shared.profiled.then(Instant::now),
-        }))?;
+        };
+        if let Some(request) = db.shared.commit_here(request) {
+            db.send(Command::Write(request))?;
+        }
         let (outcome, spent) = result
             .recv()
             .map_err(|_| DatabaseError::OutcomeUnknown(None))?;
@@ -2260,142 +2335,81 @@ fn checkpoint_or_rotate(read: &ReadState, tree: &mut WalTree) -> Result<(), WalT
 }
 
 fn coordinate(
-    mut tree: WalTree,
+    state: &SharedCoordinator,
     read: &ReadState,
     pending: Receiver<Command>,
-    history_limit: usize,
-    policy: CheckpointPolicy,
-    samples: Option<SyncSender<CommitGroupSample>>,
     window: Duration,
 ) {
-    let mut barrier = None;
     let counters = &read.checkpoints;
-    let mut tracker = CheckpointTracker::new(policy, &tree);
-    tracker.publish(&tree, counters);
+    let mut barrier = None;
     loop {
+        // Read under the lock, then released while waiting, so a committing thread can take it.
+        let anchor_due = match state.lock() {
+            Ok(guard) => guard.as_ref().and_then(|state| state.tree.anchor_due()),
+            Err(_) => return,
+        };
         let command = match barrier.take() {
             Some(command) => Some(command),
-            None => match next_command(&pending, tree.anchor_due()) {
+            None => match next_command(&pending, read, anchor_due) {
                 Next::Command(command) => Some(command),
                 Next::Closed => None,
-                Next::AnchorDue => {
-                    // The commits are acknowledged and their WAL bytes synced; only the journal
-                    // record naming them waited. A failure closes the database like a failed
-                    // checkpoint.
-                    if !read.failed.load(Ordering::Acquire) {
-                        match maintenance(read, || tree.anchor()) {
-                            Ok(()) => counters.delayed_anchors.fetch_add(1, Ordering::Relaxed),
-                            Err(_) => counters.failures.fetch_add(1, Ordering::Relaxed),
-                        };
+                Next::AnchorDue | Next::Nudged => {
+                    let Ok(mut guard) = state.lock() else {
+                        return;
+                    };
+                    if let Some(state) = guard.as_mut() {
+                        idle_work(state, read);
                     }
                     continue;
                 }
             },
         };
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        let Some(coordinator) = guard.as_mut() else {
+            return;
+        };
+        let Coordinator { tree, tracker, .. } = coordinator;
         match command {
             Some(Command::Write(first)) => {
+                // A commit made on its own thread may have reached a threshold; its checkpoint
+                // runs before the next group, as it would have run right after that commit.
+                maintain_if_due(coordinator, read);
                 let mut group = Vec::with_capacity(MAX_GROUP_COMMITS);
-                let drain_start = samples.as_ref().map(|_| Instant::now());
+                let drain_start = coordinator.samples.as_ref().map(|_| Instant::now());
                 group.push(first);
-                barrier = drain_group(&pending, &mut group, window);
-                let started = samples.as_ref().map(|_| Instant::now());
-                let mut sample = started.map(|start| CommitGroupSample {
-                    requests: group.len(),
-                    first_transaction_id: group[0].id,
-                    formation: drain_start.map_or(Duration::ZERO, |received| start - received),
-                    max_queue_wait: group
-                        .iter()
-                        .filter_map(|request| request.submitted)
-                        .map(|submitted| start.saturating_duration_since(submitted))
-                        .max()
-                        .unwrap_or_default(),
-                    ..CommitGroupSample::default()
-                });
-                match commit_group(&mut tree, read, &group, history_limit, sample.as_mut()) {
-                    Ok(outcomes) => {
-                        let _tail = profile::scope(Phase::CommitTail);
-                        for (request, outcome) in group.into_iter().zip(outcomes) {
-                            if outcome.is_ok() {
-                                tracker.commits += 1;
-                            }
-                            request.answer(outcome, sample.as_mut());
-                        }
-                    }
-                    Err(NotPersisted(error)) if group.len() == 1 => {
-                        let request = group.pop().expect("single request");
-                        request.answer(Err(error), sample.as_mut());
-                    }
-                    Err(NotPersisted(_)) => {
-                        // The failed attempt did not append WAL. Resolve each
-                        // accepted request independently in admission order.
-                        if let Some(sample) = &mut sample {
-                            sample.retried = true;
-                        }
-                        for request in group {
-                            let outcome = commit_group(
-                                &mut tree,
-                                read,
-                                std::slice::from_ref(&request),
-                                history_limit,
-                                None,
-                            )
-                            .map_err(|NotPersisted(error)| error)
-                            .and_then(|mut result| result.pop().expect("single outcome"));
-                            if outcome.is_ok() {
-                                tracker.commits += 1;
-                            }
-                            request.answer(outcome, sample.as_mut());
-                        }
-                    }
-                }
-                if let (Some(samples), Some(started), Some(mut sample)) =
-                    (&samples, started, sample)
-                {
-                    sample.service = started.elapsed();
-                    let _ = samples.try_send(sample);
-                }
-                tracker.publish(&tree, counters);
+                barrier = drain_group(&pending, read, &mut group, window);
+                serve_group(coordinator, read, group, drain_start);
                 // Never start maintenance ahead of a queued command (maintenance or a write
                 // that already closed the drain). The next group re-checks the thresholds.
-                if barrier.is_none() && !read.failed.load(Ordering::Acquire) && tracker.due(&tree) {
-                    tracker.note(&tree);
-                    let began = Instant::now();
-                    let result = maintenance(read, || checkpoint_or_rotate(read, &mut tree));
-                    counters.record_duration(began, true);
-                    match result {
-                        Ok(()) => {
-                            counters.automatic.fetch_add(1, Ordering::Relaxed);
-                            tracker.reset(&tree, counters);
-                        }
-                        Err(_) => {
-                            counters.failures.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                if barrier.is_none() {
+                    maintain_if_due(coordinator, read);
                 }
             }
             Some(Command::Checkpoint(reply)) => {
-                tracker.note(&tree);
+                tracker.note(tree);
                 let began = Instant::now();
                 let result = maintenance(read, || tree.checkpoint());
                 counters.record_duration(began, false);
-                record_manual(&result, &mut tracker, &tree, counters);
+                record_manual(&result, tracker, tree, counters);
                 let _ = reply.send(result);
             }
             Some(Command::Rotate(reply)) => {
-                tracker.note(&tree);
+                tracker.note(tree);
                 let began = Instant::now();
                 let result = maintenance(read, || tree.rotate_wal());
                 counters.record_duration(began, false);
-                record_manual(&result, &mut tracker, &tree, counters);
+                record_manual(&result, tracker, tree, counters);
                 let _ = reply.send(result);
             }
             Some(Command::Final(reply)) => {
                 let result = if read.failed.load(Ordering::Acquire) {
                     Err(DatabaseError::Closed)
                 } else {
-                    tracker.note(&tree);
+                    tracker.note(tree);
                     let began = Instant::now();
-                    let result = maintenance(read, || checkpoint_or_rotate(read, &mut tree));
+                    let result = maintenance(read, || checkpoint_or_rotate(read, tree));
                     counters.record_duration(began, false);
                     // Only a checkpoint that left nothing after it may be recorded. A failed
                     // write costs the next open its fast path, not this shutdown.
@@ -2406,7 +2420,7 @@ fn coordinate(
                     }
                     result
                 };
-                record_manual(&result, &mut tracker, &tree, counters);
+                record_manual(&result, tracker, tree, counters);
                 let _ = reply.send(result);
             }
             Some(Command::Verify(reply)) => {
@@ -2423,10 +2437,126 @@ fn coordinate(
                 if !read.failed.load(Ordering::Acquire) {
                     let _ = tree.anchor();
                 }
+                // Dropping the tree here closes the files, as when the worker owned it.
+                *guard = None;
                 return;
             }
         }
     }
+}
+
+/// Commits one group of requests and answers each, then publishes the checkpoint counters.
+/// The worker calls it for a drained group, a committing thread for its own request.
+fn serve_group(
+    coordinator: &mut Coordinator,
+    read: &ReadState,
+    mut group: Vec<WriteRequest>,
+    drain_start: Option<Instant>,
+) {
+    let Coordinator {
+        tree,
+        tracker,
+        history_limit,
+        samples,
+    } = coordinator;
+    let history_limit = *history_limit;
+    let started = samples.as_ref().map(|_| Instant::now());
+    let mut sample = started.map(|start| CommitGroupSample {
+        requests: group.len(),
+        first_transaction_id: group[0].id,
+        formation: drain_start.map_or(Duration::ZERO, |received| start - received),
+        max_queue_wait: group
+            .iter()
+            .filter_map(|request| request.submitted)
+            .map(|submitted| start.saturating_duration_since(submitted))
+            .max()
+            .unwrap_or_default(),
+        ..CommitGroupSample::default()
+    });
+    match commit_group(tree, read, &group, history_limit, sample.as_mut()) {
+        Ok(outcomes) => {
+            let _tail = profile::scope(Phase::CommitTail);
+            for (request, outcome) in group.into_iter().zip(outcomes) {
+                if outcome.is_ok() {
+                    tracker.commits += 1;
+                }
+                request.answer(outcome, sample.as_mut());
+            }
+        }
+        Err(NotPersisted(error)) if group.len() == 1 => {
+            let request = group.pop().expect("single request");
+            request.answer(Err(error), sample.as_mut());
+        }
+        Err(NotPersisted(_)) => {
+            // The failed attempt did not append WAL. Resolve each
+            // accepted request independently in admission order.
+            if let Some(sample) = &mut sample {
+                sample.retried = true;
+            }
+            for request in group {
+                let outcome = commit_group(
+                    tree,
+                    read,
+                    std::slice::from_ref(&request),
+                    history_limit,
+                    None,
+                )
+                .map_err(|NotPersisted(error)| error)
+                .and_then(|mut result| result.pop().expect("single outcome"));
+                if outcome.is_ok() {
+                    tracker.commits += 1;
+                }
+                request.answer(outcome, sample.as_mut());
+            }
+        }
+    }
+    if let (Some(samples), Some(started), Some(mut sample)) = (samples.as_ref(), started, sample) {
+        sample.service = started.elapsed();
+        let _ = samples.try_send(sample);
+    }
+    tracker.publish(tree, &read.checkpoints);
+}
+
+/// Runs an automatic checkpoint or rotation if a threshold is reached.
+fn maintain_if_due(coordinator: &mut Coordinator, read: &ReadState) {
+    let Coordinator { tree, tracker, .. } = coordinator;
+    let counters = &read.checkpoints;
+    if read.failed.load(Ordering::Acquire) || !tracker.due(tree) {
+        return;
+    }
+    tracker.note(tree);
+    let began = Instant::now();
+    let result = maintenance(read, || checkpoint_or_rotate(read, tree));
+    counters.record_duration(began, true);
+    match result {
+        Ok(()) => {
+            counters.automatic.fetch_add(1, Ordering::Relaxed);
+            tracker.reset(tree, counters);
+        }
+        Err(_) => {
+            counters.failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What the worker does with no command waiting: write a journal record whose delay has
+/// passed, and run maintenance that a commit on another thread left due.
+fn idle_work(coordinator: &mut Coordinator, read: &ReadState) {
+    let counters = &read.checkpoints;
+    if !read.failed.load(Ordering::Acquire)
+        && coordinator
+            .tree
+            .anchor_due()
+            .is_some_and(|due| due <= Instant::now())
+    {
+        // The commits are acknowledged and their WAL bytes synced; only the journal record
+        // naming them waited. A failure closes the database like a failed checkpoint.
+        match maintenance(read, || coordinator.tree.anchor()) {
+            Ok(()) => counters.delayed_anchors.fetch_add(1, Ordering::Relaxed),
+            Err(_) => counters.failures.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+    maintain_if_due(coordinator, read);
 }
 
 fn record_manual<T>(
@@ -2452,38 +2582,56 @@ enum Next {
     Closed,
     /// No command arrived before the waiting journal record was due.
     AnchorDue,
+    /// A thread that committed on its own left the worker something to do.
+    Nudged,
 }
 
-fn next_command(pending: &Receiver<Command>, anchor_due: Option<Instant>) -> Next {
+fn next_command(
+    pending: &Receiver<Command>,
+    read: &ReadState,
+    anchor_due: Option<Instant>,
+) -> Next {
     // Parking outside the channel keeps its receiver-waiter lock off the
     // destruction path. Unpark supplies a token even before the worker parks.
     loop {
         match pending.try_recv() {
-            Ok(command) => return Next::Command(command),
+            Ok(command) => {
+                read.queued.fetch_sub(1, Ordering::AcqRel);
+                return Next::Command(command);
+            }
             Err(TryRecvError::Disconnected) => return Next::Closed,
-            Err(TryRecvError::Empty) => match anchor_due {
-                None => thread::park(),
-                Some(due) => {
-                    let now = Instant::now();
-                    if now >= due {
-                        return Next::AnchorDue;
-                    }
-                    thread::park_timeout(due - now);
+            Err(TryRecvError::Empty) => {
+                if read.nudged.swap(false, Ordering::AcqRel) {
+                    return Next::Nudged;
                 }
-            },
+                match anchor_due {
+                    None => thread::park(),
+                    Some(due) => {
+                        let now = Instant::now();
+                        if now >= due {
+                            return Next::AnchorDue;
+                        }
+                        thread::park_timeout(due - now);
+                    }
+                }
+            }
         }
     }
 }
 
 fn drain_group(
     pending: &Receiver<Command>,
+    read: &ReadState,
     group: &mut Vec<WriteRequest>,
     window: Duration,
 ) -> Option<Command> {
     let mut idle_since = None;
     while group.len() < MAX_GROUP_COMMITS {
         let command = match pending.try_recv() {
-            Ok(command) => command,
+            Ok(command) => {
+                read.queued.fetch_sub(1, Ordering::AcqRel);
+                command
+            }
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) if group.len() >= 2 && !window.is_zero() => {
                 let idle = idle_since.get_or_insert_with(Instant::now);
