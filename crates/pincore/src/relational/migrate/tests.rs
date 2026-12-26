@@ -615,3 +615,37 @@ fn rows_that_refer_to_themselves_or_each_other_migrate() {
         assert_eq!(count, rows.len(), "batch_rows {batch_rows}");
     }
 }
+
+#[test]
+fn a_nan_column_default_migrates() {
+    let source_files = files();
+    let source = create(&source_files, KeyFormat::V1);
+    let mut tx = source.begin_write().unwrap();
+    tx.create_table(
+        "public",
+        "readings",
+        TableDefinition::new(
+            vec![
+                Column::new("id", DataType::Int64),
+                Column::new("value", DataType::Float64).with_default(Value::Float64(f64::NAN)),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    tx.open_table("public", "readings")
+        .unwrap()
+        .insert(&[ValueRef::Int64(1), ValueRef::Float64(f64::NAN)])
+        .unwrap();
+    tx.commit().unwrap();
+    let dest = destination();
+    copy_database(
+        &source,
+        &dest.tree.path,
+        &dest.wal.path,
+        options(KeyFormat::V2),
+    )
+    .unwrap();
+    verify_copy(&source, &open(&dest, 77)).unwrap();
+}

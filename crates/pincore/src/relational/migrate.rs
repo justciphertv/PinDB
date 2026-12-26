@@ -24,8 +24,9 @@ use std::{
 };
 
 use super::{
-    Error, ForeignKeyDefinition, IndexDefinition, IndexState, KeyFormat, RelationalDatabase,
-    RelationalRead, Result, RowFormat, Table, TableConstraints, TableId, Value, ValueRef,
+    Column, Error, ForeignKeyDefinition, IndexDefinition, IndexState, KeyFormat,
+    RelationalDatabase, RelationalRead, Result, RowFormat, Table, TableConstraints,
+    TableDefinition, TableId, Value, ValueRef,
 };
 use crate::{database::TransactionConfig, wal_file::WalStart};
 
@@ -449,7 +450,7 @@ fn same_metadata(
     our_names: &HashMap<TableId, (&str, &str)>,
     their_names: &HashMap<TableId, (&str, &str)>,
 ) -> Result<()> {
-    if ours.layout().definition() != theirs.layout().definition() {
+    if !same_definition(ours.layout().definition(), theirs.layout().definition()) {
         return Err(Error::Migration("table definitions differ"));
     }
     let indexes = |table: &Table| {
@@ -496,6 +497,24 @@ fn same_metadata(
         return Err(Error::Migration("foreign keys differ"));
     }
     Ok(())
+}
+
+/// Definition equality with column defaults compared as [`same_row`] compares values, so a NaN
+/// default equals itself.
+fn same_definition(a: &TableDefinition, b: &TableDefinition) -> bool {
+    let owned = |column: &Column| column.default_value().map(|value| value.to_owned());
+    a.primary_key() == b.primary_key()
+        && a.columns().len() == b.columns().len()
+        && a.columns().iter().zip(b.columns()).all(|(x, y)| {
+            x.name() == y.name()
+                && x.data_type() == y.data_type()
+                && x.is_nullable() == y.is_nullable()
+                && match (owned(x), owned(y)) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => same_row(&[x], &[y]),
+                    _ => false,
+                }
+        })
 }
 
 /// Row equality that compares floats by bit pattern, so NaN payloads and -0.0 must match.
