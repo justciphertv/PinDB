@@ -280,16 +280,18 @@ fn copy_rows(
             let values = row.to_owned()?;
             let refs: Vec<ValueRef<'_>> = values.iter().map(Value::as_ref).collect();
             let mut target = tx.open_table(&plan.schema, name)?;
-            if pass > 0 {
-                let key: Vec<ValueRef<'_>> = primary.iter().map(|&c| refs[c]).collect();
-                if target.get(&key)?.is_some() {
-                    continue;
-                }
+            let key: Vec<ValueRef<'_>> = primary.iter().map(|&c| refs[c]).collect();
+            if pass > 0 && target.get(&key)?.is_some() {
+                continue;
             }
             let mut parents_present = true;
             for columns in &self_fks {
                 let parent: Vec<ValueRef<'_>> = columns.iter().map(|&c| refs[c]).collect();
                 if parent.iter().any(|value| matches!(value, ValueRef::Null)) {
+                    continue;
+                }
+                // A row that refers to its own key is its own parent.
+                if source.prepare_key(&parent)?.as_bytes() == source.prepare_key(&key)?.as_bytes() {
                     continue;
                 }
                 if target.get(&parent)?.is_none() {
@@ -320,11 +322,63 @@ fn copy_rows(
             return Ok(());
         }
         if inserted == 0 {
-            return Err(Error::Migration("self-referencing rows cannot be ordered"));
+            // Every row left waits on another row left: the rows refer to each other in a
+            // cycle (or hang off one). One batch checks references after staging all of them.
+            return copy_cycle(&source_rows(snapshot, plan, dest)?, dest, plan, report);
         }
         pass += 1;
         report.extra_passes += 1;
     }
+}
+
+/// The rows of `plan`'s table in `snapshot` that `dest` does not have yet.
+fn source_rows(
+    snapshot: &RelationalRead,
+    plan: &Plan,
+    dest: &RelationalDatabase,
+) -> Result<Vec<Vec<Value>>> {
+    let primary = plan.table.layout().definition().primary_key();
+    let source = snapshot.open_table(&plan.schema, plan.table.name())?;
+    let copy = dest.begin_read()?;
+    let target = copy.open_table(&plan.schema, plan.table.name())?;
+    let mut cursor = source.scan(Included(&[]), Included(&[]))?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next_row()? {
+        let values = row.to_owned()?;
+        let key: Vec<ValueRef<'_>> = primary.iter().map(|&c| values[c].as_ref()).collect();
+        if target.get(&key)?.is_none() {
+            rows.push(values);
+        }
+    }
+    Ok(rows)
+}
+
+/// Inserts `rows`, which refer to each other, in one transaction and one batch.
+fn copy_cycle(
+    rows: &[Vec<Value>],
+    dest: &RelationalDatabase,
+    plan: &Plan,
+    report: &mut MigrationReport,
+) -> Result<()> {
+    let refs: Vec<Vec<ValueRef<'_>>> = rows
+        .iter()
+        .map(|row| row.iter().map(Value::as_ref).collect())
+        .collect();
+    let mut tx = dest.begin_write()?;
+    let mut target = tx.open_table(&plan.schema, plan.table.name())?;
+    match target.insert_batch(refs.iter().map(Vec::as_slice)) {
+        Err(Error::LimitExceeded) => {
+            return Err(Error::Migration(
+                "rows that refer to each other do not fit in one transaction",
+            ));
+        }
+        result => result?,
+    }
+    drop(target);
+    tx.commit()?;
+    report.batches += 1;
+    report.extra_passes += 1;
+    Ok(())
 }
 
 fn verify_snapshot(source: &RelationalRead, dest: &RelationalDatabase) -> Result<MigrationReport> {

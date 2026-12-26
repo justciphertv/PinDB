@@ -43,9 +43,11 @@ From one MVCC snapshot of the source, in this order:
    table's rows are in place. Index ids are new; names, columns and uniqueness are preserved.
 
 A table with a self-referencing foreign key may hold rows whose parent sorts after them. Such
-rows are skipped and the table is scanned again until every row is in (`extra_passes`). The
-source satisfies its constraints, so each pass inserts at least one row; if one does not, the
-copy fails with `Error::Migration`.
+rows are skipped and the table is scanned again until every row is in (`extra_passes`). A row
+that refers to its own key is inserted at once. When a pass inserts nothing, the rows left refer
+to each other in a cycle (or hang off one); they are inserted together in one transaction and one
+batch, which checks references after staging every row. If they do not fit in one transaction
+the copy fails with `Error::Migration`.
 
 Dropped tables and indexes awaiting purge are not copied.
 

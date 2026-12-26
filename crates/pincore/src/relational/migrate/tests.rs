@@ -549,3 +549,69 @@ fn migration_into_and_out_of_row_format_3_is_verified() {
     v3.shutdown().unwrap();
     source.shutdown().unwrap();
 }
+
+#[test]
+fn rows_that_refer_to_themselves_or_each_other_migrate() {
+    let source_files = files();
+    let source = create(&source_files, KeyFormat::V1);
+    let mut tx = source.begin_write().unwrap();
+    tx.create_table_with(
+        "public",
+        "nodes",
+        TableDefinition::new(
+            vec![
+                Column::new("id", DataType::Int64),
+                Column::new("parent", DataType::Int64).nullable(),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+        TableConstraints::new().foreign_key(ForeignKeyDefinition {
+            name: "nodes_parent".into(),
+            columns: vec![1],
+            parent_schema: "public".into(),
+            parent_table: "nodes".into(),
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        }),
+    )
+    .unwrap();
+    // 1 refers to itself; 2 and 3 refer to each other; 4 hangs off that cycle; 5 has none.
+    let rows = [
+        [Value::Int64(1), Value::Int64(1)],
+        [Value::Int64(2), Value::Int64(3)],
+        [Value::Int64(3), Value::Int64(2)],
+        [Value::Int64(4), Value::Int64(2)],
+        [Value::Int64(5), Value::Null],
+    ];
+    let refs: Vec<Vec<ValueRef<'_>>> = rows.iter().map(|row| refs(row)).collect();
+    tx.open_table("public", "nodes")
+        .unwrap()
+        .insert_batch(refs.iter().map(Vec::as_slice))
+        .unwrap();
+    tx.commit().unwrap();
+
+    for batch_rows in [0, 1] {
+        let dest = destination();
+        copy_database(
+            &source,
+            &dest.tree.path,
+            &dest.wal.path,
+            MigrationOptions {
+                batch_rows,
+                ..options(KeyFormat::V2)
+            },
+        )
+        .unwrap();
+        let copy = open(&dest, 77);
+        verify_copy(&source, &copy).unwrap();
+        let read = copy.begin_read().unwrap();
+        let table = read.open_table("public", "nodes").unwrap();
+        let mut cursor = table.scan(Unbounded, Unbounded).unwrap();
+        let mut count = 0;
+        while cursor.next_row().unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, rows.len(), "batch_rows {batch_rows}");
+    }
+}
