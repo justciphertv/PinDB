@@ -414,6 +414,14 @@ impl Drop for Shared {
 }
 
 impl Database {
+    /// Runs `hook` twice during the next publication, while it holds the history gate and
+    /// has written no image: with `false` before it counts snapshots, and with `true` once
+    /// that is settled.
+    #[cfg(test)]
+    pub(crate) fn set_gated_hook(&self, hook: impl FnMut(bool) + Send + 'static) {
+        *self.shared.read.gated_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
     pub fn create(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -2764,6 +2772,21 @@ fn persist_commit(
         if let Some(hook) = &mut gated {
             hook(false);
         }
+        // A schema change is recorded before any snapshot can start at `end`: a snapshot that
+        // starts there and reads the old value would trust a table descriptor it validated
+        // before this commit. Older snapshots that read the new value only re-read the
+        // catalog. The write set is ordered, so a catalog key is among its first two (after an
+        // empty key).
+        if selected.iter().zip(&sequences).any(|(&index, sequence)| {
+            sequence.is_some()
+                && group[index]
+                    .writes
+                    .keys()
+                    .take(2)
+                    .any(|key| is_catalog_key(key))
+        }) {
+            read.epoch.catalog.store(end, Ordering::Release);
+        }
         // Without captured versions, the boundary has to move before any image is written, and
         // only while no other snapshot exists. One that arrives later starts at the new
         // boundary and waits for this gate. One that arrived just before it is served by
@@ -2789,17 +2812,6 @@ fn persist_commit(
         read.epoch
             .publications
             .store(state.publications, Ordering::Release);
-        // The write set is ordered, so a catalog key is among its first two (after an empty key).
-        if selected.iter().zip(&sequences).any(|(&index, sequence)| {
-            sequence.is_some()
-                && group[index]
-                    .writes
-                    .keys()
-                    .take(2)
-                    .any(|key| is_catalog_key(key))
-        }) {
-            read.epoch.catalog.store(end, Ordering::Release);
-        }
         {
             let _scope = profile::scope(Phase::PubInvalidate);
             state.cache.invalidate(stage.frames().map(|frame| frame.id));

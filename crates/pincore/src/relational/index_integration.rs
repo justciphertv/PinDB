@@ -920,3 +920,72 @@ fn unique_point_reads_match_unique_scans() {
         db.shutdown().unwrap();
     }
 }
+
+/// A writer that starts while a schema change is being published, on a thread that opened
+/// the table before it, uses the new descriptor. The commit is paused once new snapshots can
+/// start at it and before its pages are written.
+#[test]
+fn writer_starting_during_an_index_publication_sees_the_index() {
+    use std::sync::mpsc::{channel, sync_channel};
+    use std::time::Duration;
+    const WAIT: Duration = Duration::from_secs(10);
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, None, "a", 0)).unwrap();
+
+    // The writer thread validates the descriptor without the index first.
+    let (go, wait_go) = channel::<()>();
+    let (opened, wait_opened) = channel::<()>();
+    let writer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let mut tx = db.begin_write().unwrap();
+            tx.open_table("public", "accounts").unwrap();
+            drop(tx);
+            opened.send(()).unwrap();
+            wait_go.recv().unwrap();
+            let mut tx = db.begin_write().unwrap();
+            let mut table = tx.open_table("public", "accounts").unwrap();
+            opened.send(()).unwrap();
+            table.insert(&refs(&row(2, None, "b", 0))).unwrap();
+            tx.commit().map(|_| ())
+        })
+    };
+    wait_opened.recv_timeout(WAIT).unwrap();
+
+    let (arrived, wait_arrived) = sync_channel(1);
+    let (resume, release) = sync_channel::<()>(1);
+    db.storage().set_gated_hook(move |settled| {
+        if settled {
+            arrived.send(()).unwrap();
+            release.recv().unwrap();
+        }
+    });
+    let ddl = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let mut tx = db.begin_write().unwrap();
+            tx.create_index(
+                "public",
+                "accounts",
+                "by_status",
+                IndexDefinition::new(vec![2]),
+            )
+            .unwrap();
+            tx.commit().map(|_| ())
+        })
+    };
+    wait_arrived.recv_timeout(WAIT).unwrap();
+    go.send(()).unwrap();
+    // A writer that has to read the catalog waits for the publication, so it may not get here
+    // until the commit resumes.
+    let _ = wait_opened.recv_timeout(Duration::from_millis(500));
+    resume.send(()).unwrap();
+    ddl.join().unwrap().unwrap();
+    writer.join().unwrap().unwrap();
+    let report = verify(&db);
+    assert_eq!(report.rows, 2);
+    assert_eq!(report.entries, 2);
+    db.shutdown().unwrap();
+}

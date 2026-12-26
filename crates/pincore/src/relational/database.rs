@@ -251,6 +251,11 @@ impl RelationalDatabase {
         &self.cache
     }
 
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> &Database {
+        &self.storage
+    }
+
     pub fn checkpoint(&self) -> Result<Option<WalCheckpoint>> {
         Ok(self.storage.checkpoint()?)
     }
