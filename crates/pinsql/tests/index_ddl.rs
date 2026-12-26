@@ -252,3 +252,33 @@ fn prepared_index_ddl_rechecks_existence_at_execution() {
         assert!(indexes(&db).is_empty());
     }
 }
+
+#[test]
+fn create_index_outside_begin_builds_a_large_table_in_steps() {
+    let scratch = Scratch::new("steps");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT)");
+    for chunk in 0..10 {
+        let values: Vec<String> = (0..500)
+            .map(|i| format!("({}, {})", chunk * 500 + i, (chunk * 500 + i) % 97))
+            .collect();
+        run(
+            &mut s,
+            &format!("INSERT INTO big VALUES {}", values.join(", ")),
+        );
+    }
+    // Inside BEGIN the build is one transaction, which 5,000 entries do not fit.
+    run(&mut s, "BEGIN");
+    assert!(s.execute("CREATE INDEX big_v ON big (v)", &[]).is_err());
+    run(&mut s, "ROLLBACK");
+    // Outside BEGIN it builds in steps.
+    run(&mut s, "CREATE INDEX big_v ON big (v)");
+    run(&mut s, "CREATE INDEX IF NOT EXISTS big_v ON big (v)");
+    assert!(s.execute("CREATE INDEX big_v ON big (v)", &[]).is_err());
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "big").unwrap();
+    let report = table.verify_indexes().unwrap();
+    assert!(report.is_consistent(), "{report:?}");
+    assert_eq!((report.rows, report.entries), (5000, 5000));
+}

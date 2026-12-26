@@ -207,9 +207,9 @@ PinSQL is not SQLite-compatible. These are deliberate:
   must exist before its child is inserted (or be inserted by the same multi-row `INSERT`
   through the typed batch API). The one exception is `DELETE`: references to the rows it
   removes are checked after all of them are gone, so `DELETE FROM t` on a table that refers to
-  itself succeeds whichever order the plan visits the rows in. A CHECK passes unless its expression is FALSE; NULL passes.
-  CHECK expressions may use columns, literals and the operators of the dialect, but not
-  parameters. Errors while evaluating a CHECK (division by zero, overflow) fail the statement.
+  itself succeeds whichever order the plan visits the rows in. A CHECK passes unless its
+  expression is FALSE; NULL passes. CHECK expressions may use columns, literals and the
+  operators of the dialect, but not parameters. Errors while evaluating a CHECK (division by zero, overflow) fail the statement.
 - **Unnamed constraints get PostgreSQL-style names**: `t_a_b_key` (UNIQUE), `t_a_fkey`
   (FOREIGN KEY), `t_a_check` (column CHECK) or `t_check` (table CHECK), with a number appended
   on a repeat. UNIQUE and FOREIGN KEY constraints are backed by indexes of the same name, which
@@ -217,9 +217,10 @@ PinSQL is not SQLite-compatible. These are deliberate:
   foreign key cannot be dropped.
 - **Index names are per schema.** As in PostgreSQL, an index name is unique within its table's
   schema, and `DROP INDEX` takes the schema, not the table.
-- **SQL `CREATE INDEX` builds in the statement's transaction.** The whole build must fit the
-  transaction write limits; larger tables use the bounded `RelationalDatabase::create_index`
-  build (see INDEX_MAINTENANCE.md).
+- **SQL `CREATE INDEX` outside `BEGIN` builds in bounded steps**, as
+  `RelationalDatabase::create_index` does, so any table can be indexed (see
+  INDEX_MAINTENANCE.md). Inside `BEGIN` it builds in the open transaction, so the whole build
+  must fit the transaction write limits.
 
 ## Execution limits of this phase
 

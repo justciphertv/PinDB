@@ -221,6 +221,9 @@ impl<'db> Session<'db> {
                 cancel,
             );
         }
+        if matches!(stmt.plan().root, PlanNode::CreateIndex(_)) {
+            return self.create_index_in_steps(stmt, params);
+        }
         let mut tx = self.db.begin_write()?;
         stmt.validated_plan(&mut tx)?;
         stmt.check_parameters(params)?;
@@ -360,6 +363,54 @@ impl<'db> Session<'db> {
             cancel,
             &mut visit,
         )
+    }
+
+    /// `CREATE INDEX` outside `BEGIN`: the bounded build of
+    /// [`RelationalDatabase::create_index`], which fills the index in steps that each fit the
+    /// transaction limits, so the table need not fit one transaction.
+    fn create_index_in_steps(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        let mut read = self.db.begin_read()?;
+        stmt.validated_plan(&mut read)?;
+        stmt.check_parameters(params)?;
+        let PlanNode::CreateIndex(create) = &stmt.plan().root else {
+            return Err(Error::new(
+                ErrorKind::Semantic,
+                "internal error: not a CREATE INDEX",
+            ));
+        };
+        let table = &create.table;
+        let exists = || {
+            Error::new(
+                ErrorKind::Semantic,
+                format!("index `{}` already exists", create.name),
+            )
+        };
+        if read.index_table(&table.schema, &create.name)?.is_some() {
+            return if create.if_not_exists {
+                Ok(QueryResult::Ddl)
+            } else {
+                Err(exists())
+            };
+        }
+        drop(read);
+        match self.db.create_index(
+            &table.schema,
+            &table.name,
+            &create.name,
+            create.definition.clone(),
+        ) {
+            Ok(_) => Ok(QueryResult::Ddl),
+            // Another session created the name since the check above.
+            Err(pincore::relational::Error::AlreadyExists) if create.if_not_exists => {
+                Ok(QueryResult::Ddl)
+            }
+            Err(pincore::relational::Error::AlreadyExists) => Err(exists()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn control(&mut self, control: TransactionControl) -> Result<QueryResult> {
