@@ -1,4 +1,4 @@
-# Cost-based planning (Phase 14F)
+# Cost-based planning (Phases 14F and 14G)
 
 With [statistics](STATISTICS.md) on every table a statement reads, the planner compares the
 estimated cost of several complete plans and keeps the cheapest. Without them, or when any table
@@ -61,7 +61,8 @@ rows, everything cached (`benchmarks/raw/phase14f-cost-model/calibrate-200k.csv`
 | `FETCH` | 500 | non-covering index equality minus `INDEX_ENTRY` (717 measured on scattered rows; 500 fits the suite better) |
 | `FETCH_IN_ORDER` | 350 | the same when every index column is fixed, rows then come in key order |
 | `SEEK` | 700 | point lookup |
-| `HASH_PROBE`, `HASH_BUILD` | 150, 200 | hash join over a full scan |
+| `HASH_PROBE`, `HASH_BUILD` | 150, 300 | hash join over a full scan (`HASH_BUILD` raised from 200 in 14G) |
+| `HASH_SETUP` | 20,000 | 14G: fixed cost of building a hash table, so a small build side does not win over a few index probes |
 | `AGGREGATE_ROW` | 130 | hash `GROUP BY` minus the scan |
 | `SORT_STEP` | 100 | full sort of 200,000 rows / (n log2 n) |
 | `OUTPUT_ROW`, `WRITE_ROW` | 20, 2,000 | estimates |
@@ -112,6 +113,31 @@ takes 3 to 4 µs more than with the rules for one table (one to two plans), up t
 `ORDER BY` or `GROUP BY` (four or five plans), and about 100 µs for a three-table join (six
 orders). A statement that reads one row by key costs 0.5 µs more. Prepared statements pay this
 once.
+
+## Phase 14G: pushdown and index choice
+
+* **Covering reads under joins and aggregates.** Each table's scan is told which of its columns
+  the rest of the plan reads; an index that holds all of them is read without fetching rows,
+  also on the right side of a join and under `GROUP BY`. With statistics, an access path is
+  costed as covering when it covers.
+* **`ORDER BY` through joins.** Joins keep the order of their first table, so `ORDER BY` keys that
+  read only that table are provided by its scan and the sort (or top-k) is dropped.
+* **Comparisons carried across equi-joins.** `t.a = u.tid AND t.a = 5` gives `u.tid = 5` too, so
+  both tables can use an index. A carried copy that no index uses is dropped again from the
+  residual filter of a right-side table, where it would only cost time.
+* **`HAVING` on a group column** (`group column op literal or parameter`) is moved into `WHERE`,
+  so it filters rows before grouping and can pick an index.
+* **Estimates.** `ANALYZE` records each column's exact minimum and maximum; the first histogram
+  bucket starts at the exact minimum. Distinct counts in join estimates are capped by the input
+  rows. A predicate that repeats one already applied by the scan below (by its constants'
+  positions in the statement) is not counted twice.
+
+`EXPLAIN` shows pushed predicates on the scans, and `covering` where an index read covers.
+
+Results (`benchmarks/raw/phase14g-pushdown/`, provisional): planbench 28 of 28 within 10% of the
+fastest plan. Against the 14F build: the new join queries are 3x (covering), 7,600x (`ORDER BY
+... LIMIT` without a sort), 930x (carried comparison) and 3x (`HAVING`) faster. `joinbench`,
+`sqlbench` and `idxbench` within 3.1%.
 
 ## Limits
 

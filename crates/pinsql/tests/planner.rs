@@ -388,3 +388,144 @@ fn stale_statistics_change_plans_not_results() {
         .unwrap();
     assert!(alternatives.len() > 1);
 }
+
+#[test]
+fn covering_reads_apply_under_joins_and_aggregates() {
+    let scratch = Scratch::new("covering");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let joined = "SELECT u.id, t.id FROM u JOIN t ON t.a = u.w ORDER BY u.id, t.id";
+    let grouped = "SELECT COUNT(*), SUM(t.id) FROM u JOIN t ON t.a = u.tid";
+    let before = (rows(&mut session, joined), rows(&mut session, grouped));
+    for analyzed in [false, true] {
+        if analyzed {
+            run(&mut session, "ANALYZE");
+        }
+        // The index on t(a) holds a and the primary key: everything read from t.
+        for sql in [joined, grouped] {
+            let plan = explain(&mut session, sql);
+            let line = plan
+                .lines()
+                .find(|line| line.contains("Scan public.t"))
+                .unwrap();
+            // With statistics the planner may prefer another path; any read of t_a covers.
+            assert!(
+                (analyzed || line.contains("Index t_a"))
+                    && (!line.contains("Index t_a") || line.ends_with("covering")),
+                "analyzed {analyzed}: {plan}"
+            );
+        }
+        assert_eq!(
+            (rows(&mut session, joined), rows(&mut session, grouped)),
+            before
+        );
+    }
+}
+
+#[test]
+fn order_by_over_the_first_table_needs_no_sort_after_a_join() {
+    let scratch = Scratch::new("join-order");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let sql = "SELECT u.id, t.pad FROM u JOIN t ON t.id = u.tid ORDER BY u.id LIMIT 7";
+    let plan = explain(&mut session, sql);
+    assert!(!plan.contains("Sort") && !plan.contains("TopK"), "{plan}");
+    let expected: Vec<Vec<Value>> = {
+        let all = rows(
+            &mut session,
+            "SELECT u.id, t.pad FROM u JOIN t ON t.id = u.tid",
+        );
+        let mut all = all;
+        all.sort_by_key(|row| match row[0] {
+            Value::Int64(id) => id,
+            _ => 0,
+        });
+        all.truncate(7);
+        all
+    };
+    assert_eq!(rows(&mut session, sql), expected);
+    // A key over the second table still sorts.
+    let plan = explain(
+        &mut session,
+        "SELECT u.id, t.pad FROM u JOIN t ON t.id = u.tid ORDER BY t.pad LIMIT 7",
+    );
+    assert!(plan.contains("TopK"), "{plan}");
+}
+
+#[test]
+fn comparisons_flow_across_join_equalities() {
+    let scratch = Scratch::new("transitive");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let sql = "SELECT u.id, t.e FROM u JOIN t ON t.id = u.tid WHERE u.tid = 1234";
+    let plan = explain(&mut session, sql);
+    assert!(plan.contains("PointLookup [id: 1234]"), "{plan}");
+    let left = "SELECT u.id, t.e FROM u LEFT JOIN t ON t.id = u.tid WHERE u.tid = 1234";
+    let plan = explain(&mut session, left);
+    // A LEFT JOIN's right table gets nothing copied from the left side's WHERE.
+    assert!(plan.contains("LeftJoin"), "{plan}");
+    let model: Vec<Vec<Value>> = {
+        let all = rows(
+            &mut session,
+            "SELECT u.id, t.e, u.tid FROM u JOIN t ON t.id = u.tid",
+        );
+        all.into_iter()
+            .filter(|row| row[2] == Value::Int64(1234))
+            .map(|row| row[..2].to_vec())
+            .collect()
+    };
+    assert_eq!(sorted_rows(&mut session, sql), {
+        let mut model = model;
+        model.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        model
+    });
+    for sql in [sql, left] {
+        let before = sorted_rows(&mut session, sql);
+        run(&mut session, "ANALYZE");
+        assert_eq!(sorted_rows(&mut session, sql), before, "{sql}");
+    }
+}
+
+#[test]
+fn having_on_a_group_column_filters_rows_first() {
+    let scratch = Scratch::new("having");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let sql = "SELECT b, COUNT(*), SUM(e) FROM t GROUP BY b HAVING b = 1 AND COUNT(*) > 10";
+    let plan = explain(&mut session, sql);
+    assert!(plan.contains("Index t_b [b: 1]"), "{plan}");
+    // The aggregate's own condition stays above the aggregation.
+    assert!(
+        plan.lines()
+            .any(|l| l.trim_start().starts_with("Filter") && l.contains("COUNT(*) > 10")),
+        "{plan}"
+    );
+    let all = rows(&mut session, "SELECT b, COUNT(*), SUM(e) FROM t GROUP BY b");
+    let expected: Vec<Vec<Value>> = all
+        .into_iter()
+        .filter(|row| row[0] == Value::Int64(1))
+        .collect();
+    assert_eq!(rows(&mut session, sql), expected);
+    // A computed comparison stays in HAVING, where it cannot fail on rows WHERE would drop.
+    let plan = explain(
+        &mut session,
+        "SELECT b, COUNT(*) FROM t WHERE b <> 0 GROUP BY b HAVING 6 / b > 2",
+    );
+    assert!(
+        plan.lines()
+            .any(|l| l.trim_start().starts_with("Filter") && l.contains("6 / b")),
+        "{plan}"
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT b, COUNT(*) FROM t WHERE b <> 0 GROUP BY b HAVING 6 / b > 2 ORDER BY b"
+        )
+        .len(),
+        2
+    );
+}

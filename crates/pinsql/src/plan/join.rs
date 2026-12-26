@@ -43,11 +43,15 @@ struct Slot {
 }
 
 /// Plans `first` joined with `joins` under `filter`.
+///
+/// `above`: the expressions the nodes over the join evaluate (projection, sort keys, grouping),
+/// for the columns each table must provide.
 pub(super) fn plan_from(
     first: BoundTableRef,
     joins: Vec<BoundJoin>,
     filter: Option<BoundExpr>,
     choice: Choice,
+    above: &[&BoundExpr],
 ) -> PlanNode {
     let costed = choice != Choice::Rules;
     let mut slots = vec![Slot {
@@ -64,6 +68,26 @@ pub(super) fn plan_from(
         });
     }
     let tables = slots.len();
+    // The columns of each table the statement reads, in that table's own space.
+    let mut needed: Vec<Vec<bool>> = slots.iter().map(|slot| vec![false; slot.width]).collect();
+    {
+        let mut mark = |expr: &BoundExpr| {
+            expr.visit_columns(&mut |position| {
+                if let Some(table) = slots
+                    .iter()
+                    .position(|slot| (slot.offset..slot.offset + slot.width).contains(&position))
+                {
+                    needed[table][position - slots[table].offset] = true;
+                }
+            });
+        };
+        above.iter().copied().for_each(&mut mark);
+        filter.iter().for_each(&mut mark);
+        joins
+            .iter()
+            .filter_map(|join| join.on.as_ref())
+            .for_each(&mut mark);
+    }
     // Conjuncts each table's scan enforces, in that table's own column space.
     let mut scans: Vec<Vec<BoundExpr>> = (0..tables).map(|_| Vec::new()).collect();
     // Conjuncts each join tests, in the combined space. Index 0 is unused.
@@ -90,12 +114,24 @@ pub(super) fn plan_from(
             conditions[last].push(conjunct);
         }
     };
+    let mut where_conjuncts = Vec::new();
     if let Some(filter) = filter {
-        let mut conjuncts = Vec::new();
-        access::split_conjuncts(filter, &mut conjuncts);
-        for conjunct in conjuncts {
-            place(conjunct, 0, true);
-        }
+        access::split_conjuncts(filter, &mut where_conjuncts);
+    }
+    let derived = transitive(&where_conjuncts, &joins, &slots);
+    // Copies in each table's own column space, to recognize them in residual filters later.
+    let derived_local: Vec<BoundExpr> = derived
+        .iter()
+        .filter_map(|copy| {
+            let read = tables_read(copy, &slots);
+            let [table] = read.as_slice() else {
+                return None;
+            };
+            Some(shift(copy.clone(), slots[*table].offset))
+        })
+        .collect();
+    for conjunct in where_conjuncts.into_iter().chain(derived) {
+        place(conjunct, 0, true);
     }
     let mut left_ons = Vec::new();
     for (index, join) in joins.iter().enumerate() {
@@ -125,24 +161,37 @@ pub(super) fn plan_from(
     }
 
     let mut scans = scans.into_iter();
-    let mut node = scan_with_conjuncts(first, scans.next().unwrap_or_default(), choice);
-    for ((join, table_conjuncts), (condition, slot)) in joins
+    let mut needs = needed.into_iter();
+    let first_needed = needs.next().unwrap_or_default();
+    let mut node = scan_with_conjuncts(
+        first,
+        scans.next().unwrap_or_default(),
+        choice,
+        Some(&first_needed),
+    );
+    for (((join, table_conjuncts), (condition, slot)), needed) in joins
         .into_iter()
         .zip(scans)
         .zip(conditions.into_iter().skip(1).zip(slots.iter().skip(1)))
+        .zip(needs)
     {
         node = if costed {
-            cheapest_join(node, join, table_conjuncts, condition, slot)
+            cheapest_join(node, join, table_conjuncts, condition, slot, &needed)
         } else {
+            let strategy = Strategy::Rules;
             join_node(
                 node,
                 join,
                 table_conjuncts,
                 condition,
                 slot,
-                Strategy::Rules,
+                strategy,
+                &needed,
             )
         };
+    }
+    if !derived_local.is_empty() {
+        drop_unused_copies(&mut node, &derived_local);
     }
     if !residual.is_empty() {
         node = PlanNode::Filter {
@@ -151,6 +200,29 @@ pub(super) fn plan_from(
         };
     }
     node
+}
+
+/// Removes the copied comparisons of [`transitive`] that a later table's scan could not use as
+/// a key and kept as a residual filter: the table they were copied from already enforced the
+/// original before the join reached this one, so testing the copy again on every row only costs.
+/// The first table keeps its copies, which filter rows before any join work.
+fn drop_unused_copies(node: &mut PlanNode, copies: &[BoundExpr]) {
+    let PlanNode::Join { left, right, .. } = node else {
+        return;
+    };
+    drop_unused_copies(left, copies);
+    if let PlanNode::Filter { input, predicates } = right.as_mut()
+        && matches!(**input, PlanNode::Scan { .. })
+    {
+        predicates.retain(|predicate| !copies.contains(predicate));
+        if predicates.is_empty() {
+            let scan = std::mem::replace(
+                input.as_mut(),
+                PlanNode::Transaction(super::TransactionControl::Begin),
+            );
+            **right = scan;
+        }
+    }
 }
 
 /// Which strategy [`join_node`] builds.
@@ -171,6 +243,7 @@ fn cheapest_join(
     local: Vec<BoundExpr>,
     condition: Vec<BoundExpr>,
     slot: &Slot,
+    needed: &[bool],
 ) -> PlanNode {
     let index = join_node(
         left.clone(),
@@ -179,8 +252,9 @@ fn cheapest_join(
         condition.clone(),
         slot,
         Strategy::IndexNestedLoop,
+        needed,
     );
-    let hash = join_node(left, join, local, condition, slot, Strategy::Hash);
+    let hash = join_node(left, join, local, condition, slot, Strategy::Hash, needed);
     let is_inlj = matches!(
         index,
         PlanNode::Join {
@@ -204,6 +278,7 @@ fn join_node(
     condition: Vec<BoundExpr>,
     slot: &Slot,
     strategy: Strategy,
+    needed: &[bool],
 ) -> PlanNode {
     let BoundJoin { kind, table, .. } = join;
     let right_width = slot.width;
@@ -222,7 +297,7 @@ fn join_node(
         .collect();
     let mut candidates = local.clone();
     candidates.extend(probes);
-    let (path, rest) = access::choose(&table, candidates, choice);
+    let (path, rest) = access::choose(&table, candidates, choice, Some(needed));
     if strategy != Strategy::Hash && reads_outer_path(&path) {
         let mut right_filter = Vec::new();
         let mut kept = Vec::new();
@@ -254,7 +329,7 @@ fn join_node(
         };
     }
 
-    let right = scan_with_conjuncts(table, local, choice);
+    let right = scan_with_conjuncts(table, local, choice, Some(needed));
     // 2. Hash join on the equalities between the two sides.
     let mut left_keys = Vec::new();
     let mut right_keys = Vec::new();
@@ -284,6 +359,126 @@ fn join_node(
         condition: kept,
         right_width,
     }
+}
+
+/// Comparisons implied by column equalities between tables (Phase 14G): from `a.x = b.y` and
+/// `a.x op v`, with `v` a literal or a parameter, follows `b.y op v`, which `b`'s scan can then use
+/// as a key bound or filter. Only `WHERE` and inner `ON` conjuncts take part, only columns of one
+/// type, and never a column of a LEFT JOIN's right table, whose padded NULLs would not satisfy
+/// a copied comparison. The copies are implied by the conjuncts that remain, so the rows are the
+/// same.
+fn transitive(
+    where_conjuncts: &[BoundExpr],
+    joins: &[BoundJoin],
+    slots: &[Slot],
+) -> Vec<BoundExpr> {
+    let mut conjuncts: Vec<&BoundExpr> = where_conjuncts.iter().collect();
+    let mut inner_ons = Vec::new();
+    for join in joins {
+        if join.kind == JoinKind::Inner
+            && let Some(on) = join.on.clone()
+        {
+            access::split_conjuncts(on, &mut inner_ons);
+        }
+    }
+    conjuncts.extend(inner_ons.iter());
+    let table_of = |position: usize| {
+        slots
+            .iter()
+            .position(|slot| (slot.offset..slot.offset + slot.width).contains(&position))
+    };
+    let usable = |position: usize| table_of(position).is_some_and(|table| !slots[table].padded);
+    // Classes of equal columns, as pairs; small, so a fixed-point over pairs is enough.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for conjunct in &conjuncts {
+        if let BoundExprKind::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = &conjunct.kind
+            && let (BoundExprKind::Column(a), BoundExprKind::Column(b)) = (&left.kind, &right.kind)
+            && left.ty == right.ty
+            && table_of(*a) != table_of(*b)
+            && usable(*a)
+            && usable(*b)
+        {
+            pairs.push((*a, *b));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let class_of = |start: usize| {
+        let mut class = vec![start];
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for &(a, b) in &pairs {
+                for (x, y) in [(a, b), (b, a)] {
+                    if class.contains(&x) && !class.contains(&y) {
+                        class.push(y);
+                        grew = true;
+                    }
+                }
+            }
+        }
+        class
+    };
+    let mut derived: Vec<BoundExpr> = Vec::new();
+    for conjunct in &conjuncts {
+        let BoundExprKind::Binary { op, left, right } = &conjunct.kind else {
+            continue;
+        };
+        if !matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+        ) {
+            continue;
+        }
+        let constant = |e: &BoundExpr| {
+            matches!(
+                e.kind,
+                BoundExprKind::Literal(_) | BoundExprKind::Parameter(_)
+            ) && !matches!(
+                e.kind,
+                BoundExprKind::Literal(pincore::relational::Value::Null)
+            )
+        };
+        let (column, column_expr, column_left) = match (&left.kind, &right.kind) {
+            (BoundExprKind::Column(c), _) if constant(right) => (*c, left, true),
+            (_, BoundExprKind::Column(c)) if constant(left) => (*c, right, false),
+            _ => continue,
+        };
+        if !usable(column) {
+            continue;
+        }
+        for other in class_of(column) {
+            if other == column {
+                continue;
+            }
+            let replaced = BoundExpr {
+                kind: BoundExprKind::Column(other),
+                ..(**column_expr).clone()
+            };
+            let (l, r) = if column_left {
+                (replaced, (**right).clone())
+            } else {
+                ((**left).clone(), replaced)
+            };
+            let copy = BoundExpr {
+                kind: BoundExprKind::Binary {
+                    op: *op,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                },
+                ..(*conjunct).clone()
+            };
+            if !conjuncts.contains(&&copy) && !derived.contains(&copy) {
+                derived.push(copy);
+            }
+        }
+    }
+    derived
 }
 
 /// The tables a conjunct reads, by index, in ascending order.

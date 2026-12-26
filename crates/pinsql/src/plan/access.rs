@@ -206,10 +206,14 @@ pub(super) enum Choice {
 
 /// Chooses the access path for a table and the conjuncts of its filter. Returns the path and
 /// the residual predicates that must still be applied to the rows it produces.
+///
+/// `needed`, when known, are the table's columns the statement reads: [`Choice::Cost`] prices an
+/// index whose entries hold them all as a covering read.
 pub(super) fn choose(
     table: &BoundTableRef,
     conjuncts: Vec<BoundExpr>,
     choice: Choice,
+    needed: Option<&[bool]>,
 ) -> (AccessPath, Vec<BoundExpr>) {
     let found: Vec<Option<Comparison>> = conjuncts
         .iter()
@@ -237,7 +241,18 @@ pub(super) fn choose(
                     candidate.used.iter().filter(|used| !**used).count() as f64
                 };
                 let cost = |candidate: &Candidate| {
-                    let estimate = super::cost::scan(table, &candidate.access);
+                    let estimate = match (&candidate.access, needed) {
+                        (AccessPath::Index { index, .. }, Some(needed))
+                            if covers(table, index, needed) =>
+                        {
+                            let mut covered = candidate.access.clone();
+                            if let AccessPath::Index { covering, .. } = &mut covered {
+                                *covering = true;
+                            }
+                            super::cost::scan(table, &covered)
+                        }
+                        (access, _) => super::cost::scan(table, access),
+                    };
                     estimate.total + estimate.rows * residual(candidate) * super::cost::PREDICATE
                 };
                 (0..all.len()).min_by(|&a, &b| {
@@ -261,6 +276,14 @@ pub(super) fn choose(
         .filter_map(|(conjunct, used)| (!used).then_some(conjunct))
         .collect();
     (access, residual)
+}
+
+/// Whether the entries of `index` hold every `needed` column: the index columns and the
+/// primary key.
+fn covers(table: &BoundTableRef, index: &BoundIndex, needed: &[bool]) -> bool {
+    needed.iter().enumerate().all(|(position, &read)| {
+        !read || index.columns.contains(&position) || table.primary_key.contains(&position)
+    })
 }
 
 /// Whether the rules find a path that reads at most one row: equalities on the whole primary

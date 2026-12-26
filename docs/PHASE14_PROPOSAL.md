@@ -1,6 +1,6 @@
 # Phase 14 proposal: relational query execution and cost-based planning
 
-Status: **14A to 14F done; 14G to 14I in progress.** The owner authorized Phase 14 on Dec 23,
+Status: **14A to 14G done; 14H and 14I in progress.** The owner authorized Phase 14 on Dec 23,
 2026, for stages 14A to 14D, and stages 14E to 14I on Dec 25, 2026. Nothing here changes the
 on-disk format, the WAL, or the default two-flush commit protocol: the owner chose in-memory
 statistics for 14E rather than a catalog section.
@@ -13,6 +13,7 @@ statistics for 14E rather than a catalog section.
 | 14D Joins | Done: inner, LEFT and CROSS joins in written table order; index nested loop, hash and nested-loop strategies by fixed rule; predicate placement that keeps LEFT JOIN meaning |
 | 14E Statistics | Done, in memory only ([STATISTICS.md](STATISTICS.md)): `ANALYZE`, row and NULL counts, distinct estimates, common values, histograms, key-prefix distinct counts |
 | 14F Cost model | Done ([COST_MODEL.md](COST_MODEL.md)): estimates per operator, whole-plan search over access paths and join orders, strategies by cost; 24 of 24 suite queries pick the fastest plan |
+| 14G Pushdown and index choice | Done ([COST_MODEL.md](COST_MODEL.md#phase-14g-pushdown-and-index-choice)): covering reads under joins and aggregates, `ORDER BY` through joins, comparisons carried across join equalities, `HAVING` on group columns moved into `WHERE`; 28 of 28 suite queries pick the fastest plan |
 
 14A results (cloud VM, provisional): `sqlbench`, 8 alternating rounds of 5 trials against
 fe210a2: prepared point read 0.996x, prepared 32-row range 0.980x, streamed 32-row range

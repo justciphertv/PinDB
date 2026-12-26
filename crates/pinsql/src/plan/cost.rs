@@ -19,6 +19,7 @@
 use pincore::relational::{ColumnStatistics, KeyStatistics, Value};
 
 use super::{AccessPath, AggregateStrategy, JoinStrategy, KeyBound, PlanNode};
+use crate::Span;
 use crate::ast::{BinaryOp, JoinKind};
 use crate::binder::{BoundExpr, BoundExprKind, BoundTableRef};
 
@@ -36,7 +37,9 @@ pub(crate) const SEEK: f64 = 700.0;
 /// Evaluating one predicate for one row.
 pub(crate) const PREDICATE: f64 = 25.0;
 /// Inserting one row into a hash table (join build side, DISTINCT).
-pub(crate) const HASH_BUILD: f64 = 200.0;
+pub(crate) const HASH_BUILD: f64 = 300.0;
+/// Setting up a hash join: its table and the build pass.
+pub(crate) const HASH_SETUP: f64 = 20_000.0;
 /// Probing a hash table with one row.
 pub(crate) const HASH_PROBE: f64 = 150.0;
 /// Adding one row to a hash aggregation group.
@@ -83,28 +86,35 @@ type Sources<'a> = Vec<Option<(&'a BoundTableRef, usize)>>;
 
 /// The estimate for `node`.
 pub fn estimate(node: &PlanNode) -> Estimate {
-    walk(node, &mut |_, _| {}).0
+    walk(node, &mut |_, _| {}, &mut Vec::new()).0
 }
 
 /// [`estimate`], calling `visit` with every node's estimate, children first.
 pub fn estimate_each(node: &PlanNode, visit: &mut dyn FnMut(&PlanNode, &Estimate)) -> Estimate {
-    walk(node, visit).0
+    walk(node, visit, &mut Vec::new()).0
 }
 
+/// `applied` collects the spans of the constants of every comparison already counted below: a
+/// comparison copied across a join equality (`plan/join.rs`, `transitive`) keeps its original's
+/// spans, and counting both would count one condition twice.
 fn walk<'a>(
     node: &'a PlanNode,
     visit: &mut dyn FnMut(&PlanNode, &Estimate),
+    applied: &mut Vec<Span>,
 ) -> (Estimate, Sources<'a>) {
     let (estimate, sources) = match node {
         PlanNode::Scan { table, access, .. } => {
             let sources = (0..table.columns.len()).map(|c| Some((table, c))).collect();
+            for expr in super::join::path_exprs(access) {
+                applied.push(expr.span);
+            }
             (scan(table, access), sources)
         }
         PlanNode::Filter { input, predicates } => {
-            let (input, sources) = walk(input, visit);
+            let (input, sources) = walk(input, visit, applied);
             let keep: f64 = predicates
                 .iter()
-                .map(|p| selectivity(p, &sources))
+                .map(|p| fresh(p, applied, |p| selectivity(p, &sources)))
                 .product();
             let work = input.rows * predicates.len() as f64 * PREDICATE;
             (
@@ -113,7 +123,7 @@ fn walk<'a>(
             )
         }
         PlanNode::Project { input, columns } => {
-            let (input, _) = walk(input, visit);
+            let (input, _) = walk(input, visit, applied);
             let estimate = Estimate::new(
                 input.rows,
                 input.startup,
@@ -122,7 +132,7 @@ fn walk<'a>(
             (estimate, vec![None; columns.len()])
         }
         PlanNode::Sort { input, top, .. } => {
-            let (input, sources) = walk(input, visit);
+            let (input, sources) = walk(input, visit, applied);
             let n = input.rows.max(1.0);
             let levels = match top {
                 Some(top) => limit_rows(&top.count, top.offset.as_ref())
@@ -139,7 +149,7 @@ fn walk<'a>(
             aggregates,
             strategy,
         } => {
-            let (input, sources) = walk(input, visit);
+            let (input, sources) = walk(input, visit, applied);
             let groups = if group_by.is_empty() {
                 1.0
             } else {
@@ -159,7 +169,7 @@ fn walk<'a>(
             (Estimate::new(groups, startup, total), vec![None; width])
         }
         PlanNode::Distinct { input } => {
-            let (input, sources) = walk(input, visit);
+            let (input, sources) = walk(input, visit, applied);
             (
                 Estimate::new(
                     input.rows,
@@ -174,7 +184,7 @@ fn walk<'a>(
             count,
             offset,
         } => {
-            let (input, sources) = walk(input, visit);
+            let (input, sources) = walk(input, visit, applied);
             let wanted = match count {
                 Some(count) => limit_rows(count, offset.as_ref()),
                 None => f64::INFINITY,
@@ -197,11 +207,18 @@ fn walk<'a>(
             condition,
             ..
         } => {
-            let (left, left_sources) = walk(left, visit);
-            let (right, right_sources) = walk(right, visit);
+            let (left, left_sources) = walk(left, visit, applied);
+            let (right, right_sources) = walk(right, visit, applied);
             let mut sources = left_sources.clone();
             sources.extend(right_sources.iter().copied());
-            let keep: f64 = condition.iter().map(|p| selectivity(p, &sources)).product();
+            let keep: f64 = condition
+                .iter()
+                .map(|p| {
+                    fresh(p, applied, |p| {
+                        join_selectivity(p, &sources, left_sources.len(), left.rows, right.rows)
+                    })
+                })
+                .product();
             let (matches, startup, total) = match strategy {
                 JoinStrategy::IndexNestedLoop => {
                     let pairs = left.rows * right.rows;
@@ -214,9 +231,16 @@ fn walk<'a>(
                 } => {
                     let mut keys = 1.0;
                     for (l, r) in left_keys.iter().zip(right_keys) {
-                        keys *= equi_selectivity(l, &left_sources, r, &right_sources);
+                        keys *= equi_selectivity(
+                            l,
+                            &left_sources,
+                            left.rows,
+                            r,
+                            &right_sources,
+                            right.rows,
+                        );
                     }
-                    let build = right.total + right.rows * HASH_BUILD;
+                    let build = HASH_SETUP + right.total + right.rows * HASH_BUILD;
                     let total = left.total + build + left.rows * HASH_PROBE;
                     (left.rows * right.rows * keys, left.startup + build, total)
                 }
@@ -235,7 +259,7 @@ fn walk<'a>(
             (Estimate::new(rows, startup, total), sources)
         }
         PlanNode::Update { input, .. } | PlanNode::Delete { input, .. } => {
-            let (input, _) = walk(input, visit);
+            let (input, _) = walk(input, visit, applied);
             (
                 Estimate::new(
                     input.rows,
@@ -246,7 +270,7 @@ fn walk<'a>(
             )
         }
         PlanNode::Explain(inner) => {
-            let (inner, _) = walk(inner, visit);
+            let (inner, _) = walk(inner, visit, applied);
             (inner, Vec::new())
         }
         PlanNode::Insert { rows, .. } => (
@@ -520,17 +544,123 @@ fn constant(expr: &BoundExpr) -> bool {
     }
 }
 
-/// `left = right` between the two sides of a hash join: `1 / max(distinct)`.
+/// `left = right` between the two sides of a join: `1 / max(distinct)`, where a side holds at
+/// most as many distinct values as it has rows (its filters have already kept only some).
 fn equi_selectivity(
     left: &BoundExpr,
     left_sources: &Sources<'_>,
+    left_rows: f64,
     right: &BoundExpr,
     right_sources: &Sources<'_>,
+    right_rows: f64,
 ) -> f64 {
-    match (distinct(left, left_sources), distinct(right, right_sources)) {
+    let cap = |distinct: Option<f64>, rows: f64| distinct.map(|d| d.min(rows.max(1.0)));
+    match (
+        cap(distinct(left, left_sources), left_rows),
+        cap(distinct(right, right_sources), right_rows),
+    ) {
         (Some(l), Some(r)) => 1.0 / l.max(r),
         (Some(d), None) | (None, Some(d)) => 1.0 / d,
         (None, None) => 0.1,
+    }
+}
+
+/// [`selectivity`] for a join condition over the combined row, whose first `width` columns are
+/// the left side's: an equality between a left and a right column uses [`equi_selectivity`].
+fn join_selectivity(
+    expr: &BoundExpr,
+    sources: &Sources<'_>,
+    width: usize,
+    left_rows: f64,
+    right_rows: f64,
+) -> f64 {
+    if let BoundExprKind::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    } = &expr.kind
+        && let (Some(l), Some(r)) = (column_position(left), column_position(right))
+        && (l < width) != (r < width)
+    {
+        let (l, r) = if l < width {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let (left_sources, right_sources) = sources.split_at(width.min(sources.len()));
+        let shifted = shift_column(r, width);
+        return equi_selectivity(
+            l,
+            &left_sources.to_vec(),
+            left_rows,
+            &shifted,
+            &right_sources.to_vec(),
+            right_rows,
+        );
+    }
+    selectivity(expr, sources)
+}
+
+fn column_position(expr: &BoundExpr) -> Option<usize> {
+    match &expr.kind {
+        BoundExprKind::Column(position) => Some(*position),
+        BoundExprKind::Widen(inner) => column_position(inner),
+        _ => None,
+    }
+}
+
+/// A bare column moved `by` positions down, for reading it in the right side's own space.
+fn shift_column(expr: &BoundExpr, by: usize) -> BoundExpr {
+    match &expr.kind {
+        BoundExprKind::Column(position) => BoundExpr {
+            kind: BoundExprKind::Column(position - by),
+            ..expr.clone()
+        },
+        BoundExprKind::Widen(inner) => BoundExpr {
+            kind: BoundExprKind::Widen(Box::new(shift_column(inner, by))),
+            ..expr.clone()
+        },
+        _ => expr.clone(),
+    }
+}
+
+/// The selectivity of a predicate, or 1 when its constant was already counted below (a copy
+/// across a join equality). Records its constants for the nodes above.
+fn fresh(
+    expr: &BoundExpr,
+    applied: &mut Vec<Span>,
+    selectivity: impl Fn(&BoundExpr) -> f64,
+) -> f64 {
+    let mut constants = Vec::new();
+    constant_spans(expr, &mut constants);
+    if !constants.is_empty() && constants.iter().all(|span| applied.contains(span)) {
+        return 1.0;
+    }
+    applied.extend(constants);
+    selectivity(expr)
+}
+
+/// The spans of the literal and parameter operands of the comparisons in `expr`.
+fn constant_spans(expr: &BoundExpr, out: &mut Vec<Span>) {
+    let BoundExprKind::Binary { op, left, right } = &expr.kind else {
+        return;
+    };
+    match op {
+        BinaryOp::And => {
+            constant_spans(left, out);
+            constant_spans(right, out);
+        }
+        BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+            for side in [left, right] {
+                if matches!(
+                    side.kind,
+                    BoundExprKind::Literal(_) | BoundExprKind::Parameter(_)
+                ) {
+                    out.push(side.span);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

@@ -55,6 +55,25 @@ pub(super) fn provide(node: &mut PlanNode, keys: &[BoundOrder], limited: bool) -
     false
 }
 
+/// The first table's scan (or the filter directly over it) at the bottom of the left spine of a
+/// join tree: the node whose order a left-deep join tree keeps. `node` itself when it is not a
+/// join.
+pub(super) fn leftmost(node: &mut PlanNode) -> &mut PlanNode {
+    let descend = match node {
+        PlanNode::Join { .. } => true,
+        PlanNode::Filter { input, .. } => matches!(**input, PlanNode::Join { .. }),
+        _ => false,
+    };
+    if !descend {
+        return node;
+    }
+    match node {
+        PlanNode::Join { left, .. } => leftmost(left),
+        PlanNode::Filter { input, .. } => leftmost(input),
+        other => other,
+    }
+}
+
 /// The columns an access path orders by, most significant first, and the columns it fixes.
 /// `None` when the path reads at most one row.
 fn delivered(table: &BoundTableRef, access: &AccessPath) -> Option<(Vec<usize>, Vec<usize>)> {

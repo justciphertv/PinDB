@@ -408,10 +408,23 @@ fn plan_select(select: BoundSelect, choice: Choice) -> PlanNode {
         offset,
     } = select;
     let rewrite = choice == Choice::Rules;
+    let (filter, having) = match &aggregation {
+        Some(aggregation) if !aggregation.group_by.is_empty() => {
+            push_having(filter, having, &aggregation.group_by)
+        }
+        _ => (filter, having),
+    };
+    let joined = !joins.is_empty();
     let mut node = if joins.is_empty() {
-        scan_with_filter(table, filter, choice)
+        let needed = columns_read(
+            &above(&projection, &order_by, aggregation.as_ref()),
+            filter.as_ref(),
+            table.columns.len(),
+        );
+        scan_with_filter(table, filter, choice, Some(&needed))
     } else {
-        join::plan_from(table, joins, filter, choice)
+        let above = above(&projection, &order_by, aggregation.as_ref());
+        join::plan_from(table, joins, filter, choice, &above)
     };
     let mut sorted = order_by.is_empty();
     match aggregation {
@@ -433,7 +446,7 @@ fn plan_select(select: BoundSelect, choice: Choice) -> PlanNode {
                 AggregateStrategy::Hash
             };
             used::mark_used(&mut node, used.iter().copied());
-            mark_covering(&mut node, used.into_iter());
+            cover(&mut node);
             node = PlanNode::Aggregate {
                 input: Box::new(node),
                 group_by,
@@ -449,7 +462,13 @@ fn plan_select(select: BoundSelect, choice: Choice) -> PlanNode {
         }
         None => {
             if !distinct && !sorted {
-                sorted = order::provide(&mut node, &order_by, limit.is_some() && rewrite);
+                sorted = if joined {
+                    // Joins keep the left row order, so keys over the first table alone are
+                    // served by that table's path, as for a single table (no rewrite).
+                    order::provide(order::leftmost(&mut node), &order_by, false)
+                } else {
+                    order::provide(&mut node, &order_by, limit.is_some() && rewrite)
+                };
             }
             let used = || {
                 projection
@@ -458,7 +477,7 @@ fn plan_select(select: BoundSelect, choice: Choice) -> PlanNode {
                     .chain(order_by.iter().map(|key| &key.expr).filter(|_| !distinct))
             };
             used::mark_used(&mut node, used());
-            mark_covering(&mut node, used());
+            cover(&mut node);
         }
     }
     let top = || {
@@ -512,7 +531,7 @@ fn plan_update(update: BoundUpdate, choice: Choice) -> PlanNode {
         filter,
     } = update;
     PlanNode::Update {
-        input: Box::new(scan_with_filter(table.clone(), filter, choice)),
+        input: Box::new(scan_with_filter(table.clone(), filter, choice, None)),
         table,
         assignments,
     }
@@ -521,21 +540,42 @@ fn plan_update(update: BoundUpdate, choice: Choice) -> PlanNode {
 fn plan_delete(delete: BoundDelete, choice: Choice) -> PlanNode {
     let BoundDelete { table, filter } = delete;
     PlanNode::Delete {
-        input: Box::new(scan_with_filter(table.clone(), filter, choice)),
+        input: Box::new(scan_with_filter(table.clone(), filter, choice, None)),
         table,
     }
 }
 
-/// Marks a SELECT's index path as covering when the index entry holds every column the
-/// statement reads: `used` (the projection and the sort keys) and the residual predicates. Index
-/// entries store the index columns and the primary key, so those are the columns available
-/// without the row.
-fn mark_covering<'e>(node: &mut PlanNode, used: impl Iterator<Item = &'e BoundExpr>) {
-    let (scan, predicates) = match node {
-        PlanNode::Filter { input, predicates } => (input.as_mut(), predicates.as_slice()),
-        scan => (scan, &[][..]),
-    };
-    let PlanNode::Scan { table, access, .. } = scan else {
+/// Marks every index scan of a SELECT's `FROM` tree as covering when its index entries hold
+/// every column read from it: the columns the nodes above read (the scan's `used`, set by
+/// `plan/used.rs`) and those of the residual filter directly over it. Index entries store the
+/// index columns and the primary key. Under joins and aggregations too (Phase 14G).
+fn cover(node: &mut PlanNode) {
+    match node {
+        PlanNode::Filter { input, predicates } if matches!(**input, PlanNode::Scan { .. }) => {
+            cover_scan(input, predicates);
+        }
+        PlanNode::Scan { .. } => cover_scan(node, &[]),
+        PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Aggregate { input, .. }
+        | PlanNode::Distinct { input }
+        | PlanNode::Limit { input, .. } => cover(input),
+        PlanNode::Join { left, right, .. } => {
+            cover(left);
+            cover(right);
+        }
+        _ => {}
+    }
+}
+
+fn cover_scan(scan: &mut PlanNode, predicates: &[BoundExpr]) {
+    let PlanNode::Scan {
+        table,
+        access,
+        used,
+    } = scan
+    else {
         return;
     };
     let AccessPath::Index {
@@ -547,33 +587,158 @@ fn mark_covering<'e>(node: &mut PlanNode, used: impl Iterator<Item = &'e BoundEx
     let available = |position: usize| {
         index.columns.contains(&position) || table.primary_key.contains(&position)
     };
-    let mut all = true;
-    for expr in used {
-        expr.visit_columns(&mut |position| all &= available(position));
-    }
-    for expr in predicates {
-        expr.visit_columns(&mut |position| all &= available(position));
+    let mut all = if used.is_empty() {
+        (0..table.columns.len()).all(available)
+    } else {
+        used.iter()
+            .enumerate()
+            .all(|(position, &read)| !read || available(position))
+    };
+    for predicate in predicates {
+        predicate.visit_columns(&mut |position| all &= available(position));
     }
     *covering = all;
 }
 
+/// The expressions evaluated over the `FROM` rows above the filter: the group expressions and
+/// aggregate arguments of a grouped SELECT, else its projection and `ORDER BY` keys.
+fn above<'e>(
+    projection: &'e [BoundProjection],
+    order_by: &'e [BoundOrder],
+    aggregation: Option<&'e BoundAggregation>,
+) -> Vec<&'e BoundExpr> {
+    match aggregation {
+        Some(aggregation) => aggregation
+            .group_by
+            .iter()
+            .chain(aggregation.aggregates.iter().filter_map(|a| a.arg.as_ref()))
+            .collect(),
+        None => projection
+            .iter()
+            .map(|column| &column.expr)
+            .chain(order_by.iter().map(|key| &key.expr))
+            .collect(),
+    }
+}
+
+/// The columns of a `width`-column row that `exprs` and `filter` read.
+fn columns_read(exprs: &[&BoundExpr], filter: Option<&BoundExpr>, width: usize) -> Vec<bool> {
+    let mut read = vec![false; width];
+    for expr in exprs.iter().copied().chain(filter) {
+        expr.visit_columns(&mut |position| {
+            if let Some(slot) = read.get_mut(position) {
+                *slot = true;
+            }
+        });
+    }
+    read
+}
+
+/// Moves the conjuncts of `having` that only compare a group column with a literal or a
+/// parameter into the WHERE clause, rewritten over the input row (Phase 14G): a group's value of
+/// that column is every one of its rows' value, so filtering rows first drops exactly the
+/// groups HAVING would drop, before they are built. Such a comparison cannot fail, so moving it
+/// never raises an error HAVING would not. The rest of `having` stays.
+fn push_having(
+    filter: Option<BoundExpr>,
+    having: Option<BoundExpr>,
+    group_by: &[BoundExpr],
+) -> (Option<BoundExpr>, Option<BoundExpr>) {
+    let Some(having) = having else {
+        return (filter, None);
+    };
+    let mut conjuncts = Vec::new();
+    access::split_conjuncts(having, &mut conjuncts);
+    let mut pushed: Vec<BoundExpr> = Vec::new();
+    let mut kept: Vec<BoundExpr> = Vec::new();
+    for conjunct in conjuncts {
+        match group_comparison(&conjunct, group_by) {
+            Some(rewritten) => pushed.push(rewritten),
+            None => kept.push(conjunct),
+        }
+    }
+    let and = |left: BoundExpr, right: BoundExpr| BoundExpr {
+        nullable: left.nullable || right.nullable,
+        span: left.span,
+        ty: left.ty,
+        kind: crate::binder::BoundExprKind::Binary {
+            op: crate::ast::BinaryOp::And,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+    };
+    let filter = filter.into_iter().chain(pushed).reduce(and);
+    (filter, kept.into_iter().reduce(and))
+}
+
+/// `group column op value` in the aggregation's output space, rewritten over the input row,
+/// when the group expression is a bare input column and `value` a literal or parameter.
+fn group_comparison(expr: &BoundExpr, group_by: &[BoundExpr]) -> Option<BoundExpr> {
+    use crate::ast::BinaryOp;
+    use crate::binder::BoundExprKind as K;
+    let K::Binary { op, left, right } = &expr.kind else {
+        return None;
+    };
+    if !matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+    ) {
+        return None;
+    }
+    let constant = |e: &BoundExpr| matches!(e.kind, K::Literal(_) | K::Parameter(_));
+    let group = |e: &BoundExpr| match e.kind {
+        K::Column(position) => group_by
+            .get(position)
+            .filter(|g| matches!(g.kind, K::Column(_)))
+            .cloned(),
+        _ => None,
+    };
+    let (new_left, new_right) = match (group(left), group(right)) {
+        (Some(column), None) if constant(right) => (column, (**right).clone()),
+        (None, Some(column)) if constant(left) => ((**left).clone(), column),
+        _ => return None,
+    };
+    Some(BoundExpr {
+        kind: K::Binary {
+            op: *op,
+            left: Box::new(new_left),
+            right: Box::new(new_right),
+        },
+        ..expr.clone()
+    })
+}
+
 /// The row source for a table with an optional WHERE clause.
-fn scan_with_filter(table: BoundTableRef, filter: Option<BoundExpr>, choice: Choice) -> PlanNode {
+fn scan_with_filter(
+    table: BoundTableRef,
+    filter: Option<BoundExpr>,
+    choice: Choice,
+    needed: Option<&[bool]>,
+) -> PlanNode {
     let mut conjuncts = Vec::new();
     if let Some(filter) = filter {
         access::split_conjuncts(filter, &mut conjuncts);
     }
-    scan_with_conjuncts(table, conjuncts, choice)
+    scan_with_conjuncts(table, conjuncts, choice, needed)
 }
 
 /// [`scan_with_filter`] for a filter already split into conjuncts. A list, not a rebuilt AND
 /// tree, so its length is not limited by the expression depth.
+///
+/// `needed`: the table's columns the statement reads, if known; an index whose entries hold them
+/// all is costed as covering when the path is chosen by cost.
 fn scan_with_conjuncts(
     table: BoundTableRef,
     conjuncts: Vec<BoundExpr>,
     choice: Choice,
+    needed: Option<&[bool]>,
 ) -> PlanNode {
-    let (access, residual) = access::choose(&table, conjuncts, choice);
+    let (access, residual) = access::choose(&table, conjuncts, choice, needed);
     let scan = PlanNode::Scan {
         table,
         access: Box::new(access),
