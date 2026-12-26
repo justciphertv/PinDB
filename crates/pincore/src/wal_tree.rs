@@ -3336,8 +3336,11 @@ mod tests {
         let journal = journal_path(&log.path);
         let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
         tree.insert(1, b"a", b"first").unwrap();
+        // The journal is read with the tree closed: Windows does not share a locked file.
+        drop(tree);
         let recorded = fs::read(&journal).unwrap();
         let committed = fs::metadata(&log.path).unwrap().len();
+        let mut tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
         tree.insert(2, b"b", b"second").unwrap();
         drop(tree);
         let log_bytes = fs::read(&log.path).unwrap();
@@ -3369,8 +3372,10 @@ mod tests {
             let journal = journal_path(&log.path);
             let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
             tree.insert(1, b"a", b"first").unwrap();
+            drop(tree);
             let recorded = fs::read(&journal).unwrap();
             let committed = fs::metadata(&log.path).unwrap().len() as usize;
+            let mut tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
             tree.insert(2, b"b", b"second").unwrap();
             drop(tree);
             let mut bytes = fs::read(&log.path).unwrap();
