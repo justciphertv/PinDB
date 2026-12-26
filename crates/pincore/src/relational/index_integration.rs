@@ -1151,3 +1151,56 @@ fn bounded_build_steps_stay_within_the_byte_limit() {
     }
     assert_eq!(seen, rows);
 }
+
+#[test]
+fn index_keys_that_reach_the_size_limit_part_way_are_refused() {
+    // Every length of the first column around the key limit, so that some row's entry reaches
+    // the limit exactly before the second column is added. Each row is stored or refused with
+    // KeyTooLarge; none may panic.
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    let mut tx = db.begin_write().unwrap();
+    let pair = TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Int64),
+            Column::new("x", DataType::Text).nullable(),
+            Column::new("y", DataType::Text).nullable(),
+        ],
+        vec![0],
+    )
+    .unwrap();
+    tx.create_table("public", "pair", pair).unwrap();
+    tx.create_index(
+        "public",
+        "pair",
+        "pair_xy",
+        IndexDefinition::new(vec![1, 2]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let (mut stored, mut refused) = (0, 0);
+    for (id, len) in (980..1040).enumerate() {
+        let values = [
+            Value::Int64(id as i64),
+            Value::Text("x".repeat(len)),
+            Value::Text("y".into()),
+        ];
+        let mut tx = db.begin_write().unwrap();
+        match tx
+            .open_table("public", "pair")
+            .unwrap()
+            .insert(&refs(&values))
+        {
+            Ok(()) => {
+                tx.commit().unwrap();
+                stored += 1;
+            }
+            Err(Error::KeyTooLarge) => refused += 1,
+            Err(error) => panic!("length {len}: {error:?}"),
+        }
+    }
+    assert!(
+        stored > 0 && refused > 0,
+        "{stored} stored, {refused} refused"
+    );
+}
