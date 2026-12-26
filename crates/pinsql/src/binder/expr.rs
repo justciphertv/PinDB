@@ -33,6 +33,18 @@ impl Scope<'_> {
         table: None,
         tables: &[],
     };
+
+    /// Whether an unqualified `name` is a column of some table in scope.
+    pub(crate) fn has_column(&self, name: &str) -> bool {
+        if self.tables.is_empty() {
+            self.table
+                .is_some_and(|table| table.column_position(name).is_some())
+        } else {
+            self.tables
+                .iter()
+                .any(|entry| entry.table.column_position(name).is_some())
+        }
+    }
 }
 
 /// One table of a multi-table scope.

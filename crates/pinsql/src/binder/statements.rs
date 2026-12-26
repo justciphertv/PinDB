@@ -742,7 +742,7 @@ impl Binder<'_> {
         let filter = self.filter(select.filter.as_ref(), scope)?;
         let mut group_by = Vec::with_capacity(select.group_by.len());
         for expr in &select.group_by {
-            let target = group_reference(expr, &select.items)?.unwrap_or(expr);
+            let target = group_reference(expr, &select.items, scope)?.unwrap_or(expr);
             let pre = self.expr(target, scope)?;
             group_by.push(self.default_pre(pre)?);
         }
@@ -1010,9 +1010,14 @@ fn placeholder() -> BoundExpr {
 }
 
 /// The select item a `GROUP BY` expression names, if it names one: a 1-based item number, or an
-/// unqualified name equal to an item's alias. The item is then grouped by as if written there.
-/// A select list with `*` has no item numbers.
-fn group_reference<'s>(expr: &Expr, items: &'s [SelectItem]) -> Result<Option<&'s Expr>> {
+/// unqualified name equal to an item's alias that is not also a column in `scope` (a column of
+/// the input wins, as in SQLite). The item is then grouped by as if written there. A select list
+/// with `*` has no item numbers.
+fn group_reference<'s>(
+    expr: &Expr,
+    items: &'s [SelectItem],
+    scope: Scope<'_>,
+) -> Result<Option<&'s Expr>> {
     let item_expr = |item: &'s SelectItem| match item {
         SelectItem::Expr { expr, .. } => Some(expr),
         _ => None,
@@ -1037,7 +1042,7 @@ fn group_reference<'s>(expr: &Expr, items: &'s [SelectItem]) -> Result<Option<&'
         ExprKind::Column {
             table: None,
             column,
-        } => Ok(items.iter().find_map(|item| match item {
+        } if !scope.has_column(&column.name) => Ok(items.iter().find_map(|item| match item {
             SelectItem::Expr {
                 expr,
                 alias: Some(alias),

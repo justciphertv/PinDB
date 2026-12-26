@@ -145,7 +145,8 @@ PinSQL is not SQLite-compatible. These are deliberate:
 - **A grouped query names only grouped values.** A column outside an aggregate must be a
   `GROUP BY` expression (or part of one's equal), as in standard SQL. SQLite accepts any column
   and returns a value from some row of the group. `GROUP BY` accepts a 1-based select item
-  number or an output alias, as SQLite does. `HAVING` without `GROUP BY` makes the whole input
+  number or an output alias, as SQLite does. A name that is both an alias and an input column
+  means the column, as in SQLite (unlike `ORDER BY`, where the alias wins). `HAVING` without `GROUP BY` makes the whole input
   one group.
 - **Aggregates are typed.** `COUNT` is BIGINT. `SUM` is BIGINT for signed integers, UBIGINT for
   UBIGINT and DOUBLE for floats, and fails with `NumericOverflow` when an integer total does not

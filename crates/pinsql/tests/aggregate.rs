@@ -695,3 +695,28 @@ fn min_and_max_values_are_charged_to_the_budget() {
         .unwrap();
     assert_eq!(delivered, 1);
 }
+
+#[test]
+fn group_by_prefers_an_input_column_over_an_alias_of_the_same_name() {
+    let scratch = Scratch::new("group-alias-column");
+    let db = scratch.database();
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE g (id BIGINT PRIMARY KEY, v BIGINT)");
+    run(
+        &mut s,
+        "INSERT INTO g VALUES (1, 1), (2, 11), (3, 2), (4, 12)",
+    );
+    // `v` is a column of `g`, so it groups by the column (four groups), as SQLite does, and
+    // not by the select item `v % 10` (two groups).
+    let grouped = rows(
+        &mut s,
+        "SELECT v % 10 AS v, COUNT(*) FROM g GROUP BY v ORDER BY 1, 2",
+    );
+    assert_eq!(grouped.len(), 4, "{grouped:?}");
+    // An alias that is not a column still names its item.
+    let by_alias = rows(
+        &mut s,
+        "SELECT v % 10 AS d, COUNT(*) FROM g GROUP BY d ORDER BY d",
+    );
+    assert_eq!(by_alias, [vec![int(1), int(2)], vec![int(2), int(2)]]);
+}
