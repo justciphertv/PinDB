@@ -748,11 +748,17 @@ impl SlotAllocator {
 
     fn free(&mut self, store: &mut impl SlotImages, page: PageRef) -> Result<(), FilePageError> {
         live_payload(&store.read_image(page.id())?, page)?;
+        // The count comes from the clean-close record when the open skipped the slot scan, so
+        // it is checked before it changes.
+        let live = self
+            .live_pages
+            .checked_sub(1)
+            .ok_or(Error::Corruption("live page count below the pages freed"))?;
         store.write_image(page.id(), &encode_free_slot(page.id(), page.generation())?)?;
         if page.generation().checked_next().is_some() {
             self.free_slots.push(page);
         }
-        self.live_pages -= 1;
+        self.live_pages = live;
         Ok(())
     }
 }
