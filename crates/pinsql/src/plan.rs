@@ -10,6 +10,9 @@
 //! revalidate it. See `docs/SQL_ARCHITECTURE.md`.
 
 mod access;
+pub mod cost;
+mod search;
+pub use search::Alternative;
 mod display;
 mod join;
 mod order;
@@ -25,6 +28,7 @@ use crate::binder::{
     BoundProjection, BoundSelect, BoundStatement, BoundStatementKind, BoundTableRef, BoundUpdate,
     ParameterSlot, SchemaStamp,
 };
+use access::Choice;
 
 /// A planned statement.
 ///
@@ -281,7 +285,7 @@ pub fn plan(bound: BoundStatement) -> LogicalPlan {
         parameters,
         dependencies,
     } = bound;
-    let root = plan_kind(kind);
+    let root = plan_kind(kind, true);
     LogicalPlan {
         root,
         parameters,
@@ -289,7 +293,45 @@ pub fn plan(bound: BoundStatement) -> LogicalPlan {
     }
 }
 
-fn plan_kind(kind: BoundStatementKind) -> PlanNode {
+/// Every whole plan the cost-based planner compares for a SELECT whose tables all have
+/// statistics, with a label and its estimate, followed by the rule planner's plan (labelled
+/// `rules`). Any other statement gets the rule plan alone. The plan [`plan`] returns is the
+/// cheapest of the cost alternatives. For `EXPLAIN`, tests and the planner benchmark.
+pub fn alternatives(bound: BoundStatement) -> Vec<Alternative> {
+    let rules = plan_with_rules(bound.clone()).root;
+    let mut out = match bound.kind {
+        BoundStatementKind::Select(select) if search::has_statistics(&select) => {
+            search::alternatives(*select)
+        }
+        _ => Vec::new(),
+    };
+    let estimate = cost::estimate(&rules);
+    out.push(Alternative {
+        label: "rules".to_owned(),
+        root: rules,
+        estimate,
+    });
+    out
+}
+
+/// Plans the statement with the fixed rules only, whatever statistics its tables have: the plan
+/// before Phase 14F. For tests and benchmarks.
+pub fn plan_with_rules(bound: BoundStatement) -> LogicalPlan {
+    let BoundStatement {
+        kind,
+        parameters,
+        dependencies,
+    } = bound;
+    LogicalPlan {
+        root: plan_kind(kind, false),
+        parameters,
+        dependencies,
+    }
+}
+
+/// Plans `kind`. With `costed`, statements whose every table has statistics are planned by
+/// estimated cost; the others, and every statement without `costed`, by the fixed rules.
+fn plan_kind(kind: BoundStatementKind, costed: bool) -> PlanNode {
     match kind {
         BoundStatementKind::CreateTable(create) => PlanNode::CreateTable(create),
         BoundStatementKind::DropTable(drop) => PlanNode::DropTable(drop),
@@ -299,9 +341,21 @@ fn plan_kind(kind: BoundStatementKind) -> PlanNode {
             table: insert.table,
             rows: insert.rows,
         },
-        BoundStatementKind::Select(select) => plan_select(*select),
-        BoundStatementKind::Update(update) => plan_update(*update),
-        BoundStatementKind::Delete(delete) => plan_delete(*delete),
+        BoundStatementKind::Select(select) => {
+            if costed && search::has_statistics(&select) {
+                search::cheapest(*select)
+            } else {
+                plan_select(*select, Choice::Rules)
+            }
+        }
+        BoundStatementKind::Update(update) => {
+            let choice = cost_choice(costed, &update.table);
+            plan_update(*update, choice)
+        }
+        BoundStatementKind::Delete(delete) => {
+            let choice = cost_choice(costed, &delete.table);
+            plan_delete(*delete, choice)
+        }
         BoundStatementKind::Begin => PlanNode::Transaction(TransactionControl::Begin),
         BoundStatementKind::Commit => PlanNode::Transaction(TransactionControl::Commit),
         BoundStatementKind::Rollback { savepoint: None } => {
@@ -316,8 +370,19 @@ fn plan_kind(kind: BoundStatementKind) -> PlanNode {
         BoundStatementKind::Release { name } => {
             PlanNode::Transaction(TransactionControl::Release { name })
         }
-        BoundStatementKind::Explain(inner) => PlanNode::Explain(Box::new(plan_kind(*inner))),
+        BoundStatementKind::Explain(inner) => {
+            PlanNode::Explain(Box::new(plan_kind(*inner, costed)))
+        }
         BoundStatementKind::Analyze(table) => PlanNode::Analyze { table },
+    }
+}
+
+/// [`Choice::Cost`] when costing is on and `table` has statistics, else the rules.
+fn cost_choice(costed: bool, table: &BoundTableRef) -> Choice {
+    if costed && table.statistics.is_some() {
+        Choice::Cost
+    } else {
+        Choice::Rules
     }
 }
 
@@ -325,7 +390,11 @@ fn plan_kind(kind: BoundStatementKind) -> PlanNode {
 /// query `Aggregate` and `Filter` for HAVING. Without DISTINCT: `Sort` for ORDER BY unless the
 /// access path already yields that order, then `Project`. With DISTINCT: `Project`, `Distinct`,
 /// then `Sort` over the output columns. `Limit` last.
-fn plan_select(select: BoundSelect) -> PlanNode {
+///
+/// `choice` picks the first table's access path. With any choice but [`Choice::Rules`], joins
+/// pick their strategies by estimated cost too, and the `ORDER BY ... LIMIT` and grouping
+/// rewrites of `plan/order.rs` are left to the candidates (a full index read is one of them).
+fn plan_select(select: BoundSelect, choice: Choice) -> PlanNode {
     let BoundSelect {
         table,
         joins,
@@ -338,10 +407,11 @@ fn plan_select(select: BoundSelect) -> PlanNode {
         limit,
         offset,
     } = select;
+    let rewrite = choice == Choice::Rules;
     let mut node = if joins.is_empty() {
-        scan_with_filter(table, filter)
+        scan_with_filter(table, filter, choice)
     } else {
-        join::plan_from(table, joins, filter)
+        join::plan_from(table, joins, filter, choice)
     };
     let mut sorted = order_by.is_empty();
     match aggregation {
@@ -357,7 +427,7 @@ fn plan_select(select: BoundSelect) -> PlanNode {
                         .filter_map(|aggregate| aggregate.arg.as_ref()),
                 )
                 .collect();
-            let strategy = if order::group_order(&mut node, &group_by, &used) {
+            let strategy = if order::group_order(&mut node, &group_by, &used, rewrite) {
                 AggregateStrategy::Ordered
             } else {
                 AggregateStrategy::Hash
@@ -379,7 +449,7 @@ fn plan_select(select: BoundSelect) -> PlanNode {
         }
         None => {
             if !distinct && !sorted {
-                sorted = order::provide(&mut node, &order_by, limit.is_some());
+                sorted = order::provide(&mut node, &order_by, limit.is_some() && rewrite);
             }
             let used = || {
                 projection
@@ -435,23 +505,23 @@ fn plan_select(select: BoundSelect) -> PlanNode {
     node
 }
 
-fn plan_update(update: BoundUpdate) -> PlanNode {
+fn plan_update(update: BoundUpdate, choice: Choice) -> PlanNode {
     let BoundUpdate {
         table,
         assignments,
         filter,
     } = update;
     PlanNode::Update {
-        input: Box::new(scan_with_filter(table.clone(), filter)),
+        input: Box::new(scan_with_filter(table.clone(), filter, choice)),
         table,
         assignments,
     }
 }
 
-fn plan_delete(delete: BoundDelete) -> PlanNode {
+fn plan_delete(delete: BoundDelete, choice: Choice) -> PlanNode {
     let BoundDelete { table, filter } = delete;
     PlanNode::Delete {
-        input: Box::new(scan_with_filter(table.clone(), filter)),
+        input: Box::new(scan_with_filter(table.clone(), filter, choice)),
         table,
     }
 }
@@ -488,18 +558,22 @@ fn mark_covering<'e>(node: &mut PlanNode, used: impl Iterator<Item = &'e BoundEx
 }
 
 /// The row source for a table with an optional WHERE clause.
-fn scan_with_filter(table: BoundTableRef, filter: Option<BoundExpr>) -> PlanNode {
+fn scan_with_filter(table: BoundTableRef, filter: Option<BoundExpr>, choice: Choice) -> PlanNode {
     let mut conjuncts = Vec::new();
     if let Some(filter) = filter {
         access::split_conjuncts(filter, &mut conjuncts);
     }
-    scan_with_conjuncts(table, conjuncts)
+    scan_with_conjuncts(table, conjuncts, choice)
 }
 
 /// [`scan_with_filter`] for a filter already split into conjuncts. A list, not a rebuilt AND
 /// tree, so its length is not limited by the expression depth.
-fn scan_with_conjuncts(table: BoundTableRef, conjuncts: Vec<BoundExpr>) -> PlanNode {
-    let (access, residual) = access::choose(&table, conjuncts);
+fn scan_with_conjuncts(
+    table: BoundTableRef,
+    conjuncts: Vec<BoundExpr>,
+    choice: Choice,
+) -> PlanNode {
+    let (access, residual) = access::choose(&table, conjuncts, choice);
     let scan = PlanNode::Scan {
         table,
         access: Box::new(access),

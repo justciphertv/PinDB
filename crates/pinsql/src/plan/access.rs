@@ -34,7 +34,10 @@
 //!    * has fewer columns;
 //!    * has the lower index id (oldest index), so the choice never depends on catalog order.
 //!
-//!    This is a fixed preference, not a cost model: it reads no statistics.
+//!    This is a fixed preference, not a cost model: it reads no statistics. With statistics
+//!    on every table of the statement the planner instead compares estimated costs
+//!    ([`Choice::Cost`], `plan/cost.rs`), and also considers the full scan and a full read of each
+//!    index.
 //! 7. Every conjunct not consumed by the chosen path stays in the residual filter, in its
 //!    original order.
 //!
@@ -188,26 +191,67 @@ struct Rank {
     older: std::cmp::Reverse<u64>,
 }
 
+/// How [`choose`] picks among the candidate paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Choice {
+    /// Rule 6: the candidate that constrains the most. Reads no statistics.
+    Rules,
+    /// The candidate with the lowest estimated cost (`plan/cost.rs`), counting the full scan
+    /// and an unconstrained read of every index as candidates too.
+    Cost,
+    /// Candidate `n` of the cost candidates, in the order [`candidates`] lists them. Used to plan
+    /// every alternative and keep the cheapest whole plan.
+    Candidate(usize),
+}
+
 /// Chooses the access path for a table and the conjuncts of its filter. Returns the path and
 /// the residual predicates that must still be applied to the rows it produces.
 pub(super) fn choose(
     table: &BoundTableRef,
     conjuncts: Vec<BoundExpr>,
+    choice: Choice,
 ) -> (AccessPath, Vec<BoundExpr>) {
     let found: Vec<Option<Comparison>> = conjuncts
         .iter()
         .map(|conjunct| comparison(conjunct, table))
         .collect();
 
-    let mut best = primary(table, &found);
-    for index in table.indexes.iter() {
-        if let Some(candidate) = secondary(index, &found)
-            && best.as_ref().is_none_or(|best| candidate.rank > best.rank)
-        {
-            best = Some(candidate);
+    let picked = match choice {
+        Choice::Rules => {
+            let mut best = primary(table, &found);
+            for index in table.indexes.iter() {
+                if let Some(candidate) = secondary(index, &found)
+                    && best.as_ref().is_none_or(|best| candidate.rank > best.rank)
+                {
+                    best = Some(candidate);
+                }
+            }
+            best
         }
-    }
-    let (access, used) = match best {
+        Choice::Cost => {
+            let all = candidates(table, &found);
+            // A path that reads at most one row cannot be beaten.
+            let single = all.iter().position(|c| c.rank.single_row);
+            let index = single.or_else(|| {
+                let residual = |candidate: &Candidate| {
+                    candidate.used.iter().filter(|used| !**used).count() as f64
+                };
+                let cost = |candidate: &Candidate| {
+                    let estimate = super::cost::scan(table, &candidate.access);
+                    estimate.total + estimate.rows * residual(candidate) * super::cost::PREDICATE
+                };
+                (0..all.len()).min_by(|&a, &b| {
+                    cost(&all[a])
+                        .partial_cmp(&cost(&all[b]))
+                        .unwrap_or(Ordering::Equal)
+                        .then(a.cmp(&b))
+                })
+            });
+            index.and_then(|index| all.into_iter().nth(index))
+        }
+        Choice::Candidate(n) => candidates(table, &found).into_iter().nth(n),
+    };
+    let (access, used) = match picked {
         Some(candidate) => (candidate.access, candidate.used),
         None => (AccessPath::FullScan, vec![false; conjuncts.len()]),
     };
@@ -217,6 +261,118 @@ pub(super) fn choose(
         .filter_map(|(conjunct, used)| (!used).then_some(conjunct))
         .collect();
     (access, residual)
+}
+
+/// Whether the rules find a path that reads at most one row: equalities on the whole primary
+/// key, or on every column of a unique index. Such a path is always the cheapest, so the planner
+/// takes it without costing anything. Allocates nothing.
+pub(super) fn single_row(table: &BoundTableRef, conjuncts: &[BoundExpr]) -> bool {
+    let mut equal = [false; 64];
+    for conjunct in conjuncts {
+        if let Some(found) = comparison(conjunct, table)
+            && found.op == Cmp::Eq
+            && let Some(slot) = equal.get_mut(found.column)
+        {
+            *slot = true;
+        }
+    }
+    let covered = |columns: &[usize]| {
+        !columns.is_empty()
+            && columns
+                .iter()
+                .all(|&c| equal.get(c).copied().unwrap_or(false))
+    };
+    covered(&table.primary_key)
+        || table
+            .indexes
+            .iter()
+            .any(|index| index.unique && covered(&index.columns))
+}
+
+/// What the search needs to know about the candidates [`Choice::Candidate`] can name.
+pub(super) struct CandidateCosts {
+    /// One entry per candidate, in [`Choice::Candidate`] order: the estimated cost of the scan
+    /// and its residual filter as if an index path were covering (a lower bound), the same
+    /// without covering (what it costs at worst), and whether the candidate is a full index read
+    /// (useful only for the order it yields).
+    pub(super) costs: Vec<(f64, f64, bool)>,
+}
+
+/// The candidates [`Choice::Candidate`] can name for `table` and `conjuncts`, with their costs.
+pub(super) fn candidate_costs(table: &BoundTableRef, conjuncts: &[BoundExpr]) -> CandidateCosts {
+    let found: Vec<Option<Comparison>> = conjuncts
+        .iter()
+        .map(|conjunct| comparison(conjunct, table))
+        .collect();
+    let all = candidates(table, &found);
+    let costs = all
+        .iter()
+        .map(|candidate| {
+            let residual = candidate.used.iter().filter(|used| !**used).count() as f64;
+            let plain = super::cost::scan(table, &candidate.access);
+            let filter = plain.rows * residual * super::cost::PREDICATE;
+            let mut covering = candidate.access.clone();
+            let full_read = match &mut covering {
+                AccessPath::Index {
+                    covering,
+                    equal,
+                    lower,
+                    upper,
+                    ..
+                } => {
+                    *covering = true;
+                    equal.is_empty() && lower.is_none() && upper.is_none()
+                }
+                _ => false,
+            };
+            let lower = super::cost::scan(table, &covering).total + filter;
+            (lower, plain.total + filter, full_read)
+        })
+        .collect();
+    CandidateCosts { costs }
+}
+
+/// Every path the cost model may choose: the primary-key candidate, each index candidate (rules
+/// 3 to 5), the full scan, and a full read of every index (which yields index order, for
+/// `ORDER BY ... LIMIT` and grouping).
+fn candidates(table: &BoundTableRef, found: &[Option<Comparison>]) -> Vec<Candidate> {
+    let mut all = Vec::new();
+    all.extend(primary(table, found));
+    all.extend(
+        table
+            .indexes
+            .iter()
+            .filter_map(|index| secondary(index, found)),
+    );
+    let unused = || vec![false; found.len()];
+    let rank = |primary: bool, unique: bool, columns: usize, id: u64| Rank {
+        single_row: false,
+        equalities: 0,
+        ranged: false,
+        primary,
+        unique,
+        fewer_columns: std::cmp::Reverse(columns),
+        older: std::cmp::Reverse(id),
+    };
+    all.push(Candidate {
+        access: AccessPath::FullScan,
+        used: unused(),
+        rank: rank(true, true, table.primary_key.len(), 0),
+    });
+    for index in table.indexes.iter() {
+        all.push(Candidate {
+            access: AccessPath::Index {
+                index: index.clone(),
+                equal: Vec::new(),
+                lower: None,
+                upper: None,
+                covering: false,
+            },
+            used: unused(),
+            rank: rank(false, index.unique, index.columns.len(), index.id.get()),
+        });
+    }
+    all
 }
 
 /// Equalities on `columns` in order, while they match (rules 3 and 5).

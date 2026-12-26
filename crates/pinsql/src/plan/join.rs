@@ -27,7 +27,8 @@
 //!    and one of the right table, of one type (or two integer types).
 //! 3. **Nested loop** otherwise: the right rows are read once and every pair is tested.
 
-use super::access;
+use super::access::{self, Choice};
+use super::cost;
 use super::{JoinStrategy, PlanNode, scan_with_conjuncts};
 use crate::ast::{BinaryOp, JoinKind};
 use crate::binder::{BoundExpr, BoundExprKind, BoundJoin, BoundTableRef, SqlType};
@@ -46,7 +47,9 @@ pub(super) fn plan_from(
     first: BoundTableRef,
     joins: Vec<BoundJoin>,
     filter: Option<BoundExpr>,
+    choice: Choice,
 ) -> PlanNode {
+    let costed = choice != Choice::Rules;
     let mut slots = vec![Slot {
         offset: 0,
         width: first.columns.len(),
@@ -122,13 +125,24 @@ pub(super) fn plan_from(
     }
 
     let mut scans = scans.into_iter();
-    let mut node = scan_with_conjuncts(first, scans.next().unwrap_or_default());
+    let mut node = scan_with_conjuncts(first, scans.next().unwrap_or_default(), choice);
     for ((join, table_conjuncts), (condition, slot)) in joins
         .into_iter()
         .zip(scans)
         .zip(conditions.into_iter().skip(1).zip(slots.iter().skip(1)))
     {
-        node = join_node(node, join, table_conjuncts, condition, slot);
+        node = if costed {
+            cheapest_join(node, join, table_conjuncts, condition, slot)
+        } else {
+            join_node(
+                node,
+                join,
+                table_conjuncts,
+                condition,
+                slot,
+                Strategy::Rules,
+            )
+        };
     }
     if !residual.is_empty() {
         node = PlanNode::Filter {
@@ -139,17 +153,66 @@ pub(super) fn plan_from(
     node
 }
 
-/// One join: the right scan and the strategy, per the module rules.
-fn join_node(
+/// Which strategy [`join_node`] builds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Strategy {
+    /// The module rules, in order; access paths by the fixed rules.
+    Rules,
+    /// Index nested loop, if the right path can read the left row; access paths by cost.
+    IndexNestedLoop,
+    /// Hash join on the equalities, or nested loop when there are none; access paths by cost.
+    Hash,
+}
+
+/// The cheapest of the strategies [`join_node`] can build for this join, by estimate.
+fn cheapest_join(
     left: PlanNode,
     join: BoundJoin,
     local: Vec<BoundExpr>,
     condition: Vec<BoundExpr>,
     slot: &Slot,
 ) -> PlanNode {
+    let index = join_node(
+        left.clone(),
+        join.clone(),
+        local.clone(),
+        condition.clone(),
+        slot,
+        Strategy::IndexNestedLoop,
+    );
+    let hash = join_node(left, join, local, condition, slot, Strategy::Hash);
+    let is_inlj = matches!(
+        index,
+        PlanNode::Join {
+            strategy: JoinStrategy::IndexNestedLoop,
+            ..
+        }
+    );
+    if !is_inlj {
+        return hash;
+    }
+    let (a, b) = (cost::estimate(&index), cost::estimate(&hash));
+    if b.total < a.total { hash } else { index }
+}
+
+/// One join: the right scan and the strategy, per the module rules (or, with a costed
+/// `strategy`, the one asked for where it applies).
+fn join_node(
+    left: PlanNode,
+    join: BoundJoin,
+    local: Vec<BoundExpr>,
+    condition: Vec<BoundExpr>,
+    slot: &Slot,
+    strategy: Strategy,
+) -> PlanNode {
     let BoundJoin { kind, table, .. } = join;
     let right_width = slot.width;
     let offset = slot.offset;
+    let choice = if strategy == Strategy::Rules {
+        Choice::Rules
+    } else {
+        Choice::Cost
+    };
 
     // 1. Index nested loop: the right path with left columns as per-row values.
     let probes: Vec<BoundExpr> = condition
@@ -159,8 +222,8 @@ fn join_node(
         .collect();
     let mut candidates = local.clone();
     candidates.extend(probes);
-    let (path, rest) = access::choose(&table, candidates);
-    if reads_outer_path(&path) {
+    let (path, rest) = access::choose(&table, candidates, choice);
+    if strategy != Strategy::Hash && reads_outer_path(&path) {
         let mut right_filter = Vec::new();
         let mut kept = Vec::new();
         for conjunct in rest {
@@ -191,7 +254,7 @@ fn join_node(
         };
     }
 
-    let right = scan_with_conjuncts(table, local);
+    let right = scan_with_conjuncts(table, local, choice);
     // 2. Hash join on the equalities between the two sides.
     let mut left_keys = Vec::new();
     let mut right_keys = Vec::new();

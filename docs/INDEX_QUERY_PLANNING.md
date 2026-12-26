@@ -1,11 +1,15 @@
 # Index Query Planning
 
+> **Phase 14F:** these fixed rules are the plan for every statement whose tables have no
+> statistics. When every table a statement reads has `ANALYZE` statistics, the planner compares
+> estimated costs instead; see [COST_MODEL.md](COST_MODEL.md).
+
 How PinSQL chooses between the primary key, secondary indexes and a full scan, how index-backed
 plans execute, and how prepared statements stay correct when indexes change. Storage-level index
 design is in INDEX_ARCHITECTURE.md and INDEX_KEY_ENCODING.md; DDL in SQL_DIALECT.md.
 
-The planner is a fixed rule set, not a cost model. It reads no statistics and never looks at
-data. The cost-based optimizer is Phase 14 work.
+Without statistics the planner is a fixed rule set, not a cost model: it reads no statistics and never looks at
+data. The cost-based planner (Phase 14F) is described in COST_MODEL.md.
 
 ## Access paths
 

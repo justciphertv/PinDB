@@ -155,13 +155,15 @@ fn leads(table: &BoundTableRef, index: &BoundIndex, keys: &[BoundOrder]) -> bool
 /// bare column and those columns, after the ones the path fixes, are the leading columns of its
 /// order in any arrangement.
 ///
-/// A full scan is switched to a secondary index whose leading columns are exactly the group
-/// columns when that index also covers every column the aggregation reads (`used`): the scan
-/// then reads index entries only, and the aggregation holds one group at a time.
+/// With `rewrite`, a full scan is switched to a secondary index whose leading columns are exactly
+/// the group columns when that index also covers every column the aggregation reads (`used`):
+/// the scan then reads index entries only, and the aggregation holds one group at a time. The
+/// cost-based planner passes no `rewrite`: a full index read is one of its candidates.
 pub(super) fn group_order(
     node: &mut PlanNode,
     group_by: &[BoundExpr],
     used: &[&BoundExpr],
+    rewrite: bool,
 ) -> bool {
     let mut columns = Vec::with_capacity(group_by.len());
     for expr in group_by {
@@ -185,7 +187,7 @@ pub(super) fn group_order(
     if groups_lead(&order, &fixed, &columns) {
         return true;
     }
-    if columns.is_empty() || !matches!(**access, AccessPath::FullScan) {
+    if !rewrite || columns.is_empty() || !matches!(**access, AccessPath::FullScan) {
         return false;
     }
     let mut read: Vec<usize> = Vec::new();

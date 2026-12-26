@@ -1,7 +1,9 @@
 # Phase 14 proposal: relational query execution and cost-based planning
 
-Status: **14A to 14D done.** The owner authorized Phase 14 on Dec 23, 2026, for stages 14A to
-14D first; the later stages wait for the owner's decision. Nothing here changes the on-disk format, the WAL, or the default two-flush commit protocol.
+Status: **14A to 14F done; 14G to 14I in progress.** The owner authorized Phase 14 on Dec 23,
+2026, for stages 14A to 14D, and stages 14E to 14I on Dec 25, 2026. Nothing here changes the
+on-disk format, the WAL, or the default two-flush commit protocol: the owner chose in-memory
+statistics for 14E rather than a catalog section.
 
 | Stage | State |
 |---|---|
@@ -9,6 +11,8 @@ Status: **14A to 14D done.** The owner authorized Phase 14 on Dec 23, 2026, for 
 | 14B `ORDER BY` | Done: in-memory sort, bounded top-k, sort elision, and an index read for `ORDER BY ... LIMIT` over a full scan |
 | 14C Aggregation | Done: aggregates with NULL semantics and checked overflow, hash and ordered `GROUP BY`, `HAVING`, `DISTINCT` and `DISTINCT` aggregates |
 | 14D Joins | Done: inner, LEFT and CROSS joins in written table order; index nested loop, hash and nested-loop strategies by fixed rule; predicate placement that keeps LEFT JOIN meaning |
+| 14E Statistics | Done, in memory only ([STATISTICS.md](STATISTICS.md)): `ANALYZE`, row and NULL counts, distinct estimates, common values, histograms, key-prefix distinct counts |
+| 14F Cost model | Done ([COST_MODEL.md](COST_MODEL.md)): estimates per operator, whole-plan search over access paths and join orders, strategies by cost; 24 of 24 suite queries pick the fastest plan |
 
 14A results (cloud VM, provisional): `sqlbench`, 8 alternating rounds of 5 trials against
 fe210a2: prepared point read 0.996x, prepared 32-row range 0.980x, streamed 32-row range

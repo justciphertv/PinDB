@@ -88,6 +88,13 @@ impl TableStatistics {
             .find_map(|(index, stats)| (*index == id).then_some(stats))
     }
 
+    /// [`Self::index`] by the index's raw id, [`IndexId::get`].
+    pub fn index_with_id(&self, id: u64) -> Option<&KeyStatistics> {
+        self.indexes
+            .iter()
+            .find_map(|(index, stats)| (index.get() == id).then_some(stats))
+    }
+
     /// Whether these statistics describe `table`'s current column definitions.
     pub fn describes(&self, table: &Table) -> bool {
         self.definition == *table.layout.definition()

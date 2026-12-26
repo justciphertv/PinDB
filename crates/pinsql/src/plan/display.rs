@@ -321,6 +321,11 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
     }
 }
 
+/// A scan's table and access path, as `EXPLAIN` prints them after `Scan`.
+pub(crate) fn access_summary(table: &BoundTableRef, access: &AccessPath) -> String {
+    format!("{} {}", table.name, access_path(access, table))
+}
+
 /// The rendering of one plan subtree, in the same format as [`LogicalPlan`]'s `Display`.
 pub(crate) fn render(node: &PlanNode) -> String {
     struct Node<'a>(&'a PlanNode);

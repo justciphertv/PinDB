@@ -148,3 +148,243 @@ fn analyze_stops_when_cancelled() {
     let error = session.execute("ANALYZE t", &[]).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Cancelled);
 }
+
+/// `t(id, a, b, e, pad)`: 4,000 rows; `a` has 400 values (index `t_a`), `b` 4 (index `t_b`).
+/// `u(id, tid, w)`: 1,000 rows referring to `t` (index `u_tid`). `v(id, label)`: 20 rows.
+fn fixture(session: &mut Session<'_>) {
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL, \
+         e BIGINT NOT NULL, pad TEXT NOT NULL)",
+        "CREATE INDEX t_b ON t (b)",
+        "CREATE INDEX t_a ON t (a)",
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, tid BIGINT NOT NULL, w BIGINT NOT NULL)",
+        "CREATE INDEX u_tid ON u (tid)",
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
+    ] {
+        run(session, sql);
+    }
+    let mix = |n: i64| ((n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20) as i64;
+    fill(session, "t", 4_000, |n| {
+        let h = mix(n);
+        format!(
+            "{n}, {}, {}, {}, 'pad-{n}'",
+            h % 400,
+            (h >> 12) % 4,
+            (h >> 24) % 20
+        )
+    });
+    fill(session, "u", 1_000, |n| {
+        let h = mix(n + 77);
+        format!("{n}, {}, {}", h % 4_000, (h >> 16) % 10)
+    });
+    fill(session, "v", 20, |n| format!("{n}, 'label-{n}'"));
+}
+
+/// Rows of `sql` as a sorted list, for comparing plans whose row order may differ.
+fn sorted_rows(session: &mut Session<'_>, sql: &str) -> Vec<Vec<Value>> {
+    let mut rows = rows(session, sql);
+    rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows
+}
+
+#[test]
+fn plans_follow_the_statistics() {
+    let scratch = Scratch::new("choices");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let unselective = "SELECT SUM(e) FROM t WHERE a >= 10 AND a < 390";
+    let pk_range = "SELECT SUM(e) FROM t WHERE b = 1 AND id < 40";
+    let reordered = "SELECT COUNT(*) FROM u JOIN t ON t.id = u.tid WHERE t.a = 5";
+    let hashed = "SELECT SUM(t.e) FROM t JOIN v ON v.id = t.e";
+    // Without statistics: the fixed rules.
+    assert!(explain(&mut session, unselective).contains("Index t_a"));
+    assert!(explain(&mut session, pk_range).contains("Index t_b"));
+    assert!(explain(&mut session, reordered).starts_with("Project"));
+    let before: Vec<_> = [unselective, pk_range, reordered, hashed]
+        .iter()
+        .map(|sql| rows(&mut session, sql))
+        .collect();
+
+    run(&mut session, "ANALYZE");
+    // A range over most of the index reads every row twice: the full scan is cheaper.
+    assert!(
+        explain(&mut session, unselective).contains("Scan public.t FullScan"),
+        "{}",
+        explain(&mut session, unselective)
+    );
+    // Forty rows by primary key beat a thousand index entries.
+    let plan = explain(&mut session, pk_range);
+    assert!(plan.contains("Scan public.t Range"), "{plan}");
+    // The selective table goes first, through its index; `u` is probed per row.
+    let plan = explain(&mut session, reordered);
+    let t = plan.find("Scan public.t").unwrap();
+    let u = plan.find("Scan public.u").unwrap();
+    assert!(t < u, "{plan}");
+    assert!(plan.contains("Index t_a"), "{plan}");
+    // Probing `v` by primary key for every row of `t` costs more than hashing its 20 rows.
+    let plan = explain(&mut session, hashed);
+    assert!(plan.contains("Join hash"), "{plan}");
+    let after: Vec<_> = [unselective, pk_range, reordered, hashed]
+        .iter()
+        .map(|sql| rows(&mut session, sql))
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn every_alternative_returns_the_same_rows() {
+    let scratch = Scratch::new("alternatives");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    run(&mut session, "ANALYZE");
+    let queries = [
+        "SELECT id, e FROM t WHERE b = 2 AND a < 50",
+        "SELECT id FROM t WHERE a = 7 ORDER BY id LIMIT 3",
+        "SELECT a, COUNT(*), SUM(e) FROM t WHERE b <> 1 GROUP BY a",
+        "SELECT DISTINCT b FROM t WHERE e < 3",
+        "SELECT t.id, u.id FROM u JOIN t ON t.id = u.tid WHERE u.w = 3",
+        "SELECT t.id, v.label FROM t JOIN v ON v.id = t.e JOIN u ON u.tid = t.id \
+         WHERE t.b = 0",
+        "SELECT v.id, COUNT(u.id) FROM v JOIN t ON t.e = v.id JOIN u ON u.tid = t.id \
+         GROUP BY v.id",
+        "SELECT t.id, u.id FROM t CROSS JOIN u WHERE u.id < 3 AND t.id < 3",
+        "SELECT v.id, t.id FROM v LEFT JOIN t ON t.e = v.id AND t.a = 1",
+    ];
+    for sql in queries {
+        let mut statement = session.prepare(sql).unwrap();
+        let alternatives = {
+            let mut read = db.begin_read().unwrap();
+            statement.plan_alternatives(&mut read).unwrap()
+        };
+        assert!(!alternatives.is_empty());
+        let expected = {
+            let QueryResult::Select { rows, .. } =
+                session.execute_prepared(&mut statement, &[]).unwrap()
+            else {
+                panic!("{sql}");
+            };
+            let mut rows = rows.into_vecs();
+            rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            rows
+        };
+        for alternative in alternatives {
+            let mut forced = session.prepare(sql).unwrap();
+            forced.use_plan_root(alternative.root);
+            let QueryResult::Select { rows, .. } =
+                session.execute_prepared(&mut forced, &[]).unwrap()
+            else {
+                panic!("{sql}");
+            };
+            let mut rows = rows.into_vecs();
+            rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            assert_eq!(rows, expected, "{sql}: plan {}", alternative.label);
+        }
+    }
+}
+
+#[test]
+fn reordered_joins_keep_columns_and_order_by() {
+    let scratch = Scratch::new("reorder");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let sql = "SELECT u.id, t.pad, t.a, u.w FROM u JOIN t ON t.id = u.tid \
+               WHERE t.a < 20 ORDER BY t.a DESC, u.id LIMIT 30";
+    let before = rows(&mut session, sql);
+    let star = "SELECT * FROM u JOIN t ON t.id = u.tid JOIN v ON v.id = t.e WHERE t.a = 3";
+    let star_before = sorted_rows(&mut session, star);
+    run(&mut session, "ANALYZE");
+    assert_eq!(rows(&mut session, sql), before);
+    assert_eq!(sorted_rows(&mut session, star), star_before);
+    let QueryResult::Select { columns, .. } = run(&mut session, star) else {
+        panic!("select");
+    };
+    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["id", "tid", "w", "id", "a", "b", "e", "pad", "id", "label"]
+    );
+}
+
+#[test]
+fn left_joins_keep_their_order() {
+    let scratch = Scratch::new("left");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    run(&mut session, "ANALYZE");
+    let plan = explain(
+        &mut session,
+        "SELECT v.id, t.id FROM v LEFT JOIN t ON t.e = v.id WHERE v.id < 3",
+    );
+    let v = plan.find("Scan public.v").unwrap();
+    let t = plan.find("Scan public.t").unwrap();
+    assert!(v < t, "{plan}");
+    assert!(plan.contains("LeftJoin"), "{plan}");
+}
+
+#[test]
+fn many_table_joins_are_ordered_greedily() {
+    let scratch = Scratch::new("greedy");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let sql = "SELECT COUNT(*), SUM(t1.e + t2.e) FROM u \
+               JOIN t t1 ON t1.id = u.tid \
+               JOIN v v1 ON v1.id = t1.e \
+               JOIN t t2 ON t2.id = u.id \
+               JOIN v v2 ON v2.id = t2.e \
+               JOIN u u2 ON u2.id = u.id \
+               WHERE v1.id < 5";
+    let before = rows(&mut session, sql);
+    run(&mut session, "ANALYZE");
+    assert_eq!(rows(&mut session, sql), before);
+}
+
+#[test]
+fn stale_statistics_change_plans_not_results() {
+    let scratch = Scratch::new("stale");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    run(&mut session, "ANALYZE");
+    for low in (0..390).step_by(30) {
+        run(
+            &mut session,
+            &format!(
+                "DELETE FROM t WHERE a >= {low} AND a < {}",
+                (low + 30).min(390)
+            ),
+        );
+    }
+    run(&mut session, "BEGIN");
+    for n in 0..400 {
+        run(
+            &mut session,
+            &format!("INSERT INTO t VALUES ({}, 5, 1, 2, 'new')", 10_000 + n),
+        );
+    }
+    run(&mut session, "COMMIT");
+    let checks = [
+        ("SELECT COUNT(*) FROM t WHERE a = 5", 400),
+        ("SELECT COUNT(*) FROM t WHERE b = 1 AND a = 5", 400),
+        (
+            "SELECT COUNT(*) FROM u JOIN t ON t.id = u.tid WHERE t.a = 5",
+            0,
+        ),
+    ];
+    for (sql, expected) in checks {
+        assert_eq!(
+            rows(&mut session, sql),
+            vec![vec![Value::Int64(expected)]],
+            "{sql}"
+        );
+    }
+    let prepared = session.prepare("SELECT COUNT(*) FROM t").unwrap();
+    let alternatives = prepared
+        .plan_alternatives(&mut db.begin_read().unwrap())
+        .unwrap();
+    assert!(alternatives.len() > 1);
+}

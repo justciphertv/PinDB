@@ -199,6 +199,24 @@ impl PreparedStatement {
         Ok(&self.plan)
     }
 
+    /// Every plan the planner compares for this statement, bound against `catalog` (see
+    /// [`crate::plan::alternatives`]). For tests and benchmarks; the stored plan is unchanged.
+    #[doc(hidden)]
+    pub fn plan_alternatives(
+        &self,
+        catalog: &mut dyn Catalog,
+    ) -> Result<Vec<crate::plan::Alternative>> {
+        let bound = bind(&self.parsed, catalog)?;
+        Ok(crate::plan::alternatives(bound))
+    }
+
+    /// Replaces the stored plan's root with one of [`Self::plan_alternatives`], until the next
+    /// rebind. For tests and benchmarks: the caller must pass a plan of this same statement.
+    #[doc(hidden)]
+    pub fn use_plan_root(&mut self, root: PlanNode) {
+        self.plan.root = root;
+    }
+
     /// Forces the next [`revalidate`](Self::revalidate) to rebind, whatever the guards say.
     pub fn invalidate(&mut self) {
         self.invalidated = true;
