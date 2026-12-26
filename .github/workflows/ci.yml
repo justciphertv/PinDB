@@ -23,8 +23,14 @@ jobs:
         run: cargo fmt --all --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - name: Run Clippy with all features
+        run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
       - name: Run tests
         run: cargo test --workspace --all-targets --locked --offline
+      - name: Run tests with all features
+        run: cargo test --workspace --all-targets --all-features --locked --offline
+      - name: Run doc tests
+        run: cargo test --workspace --doc --locked --offline
       - name: Smoke-test PinBench memory reads
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --smoke
       - name: Smoke-test PinBench WAL reads and writes
