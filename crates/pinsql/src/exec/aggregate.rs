@@ -21,7 +21,7 @@ use pincore::relational::Value;
 
 use crate::binder::{AggregateFunction, BoundAggregate, BoundExpr};
 use crate::exec::context::{ExecContext, memory_limit};
-use crate::exec::eval::eval;
+use crate::exec::eval::{eval, payload_size};
 use crate::exec::ops::{Sink, produce};
 use crate::exec::order::compare_values;
 use crate::exec::run::row_cost;
@@ -127,32 +127,34 @@ impl AggregateState {
         }
     }
 
-    /// Adds one input row. `value` is the argument's value, or `None` for `COUNT(*)`.
+    /// Adds one input row. `value` is the argument's value, or `None` for `COUNT(*)`. Keeps
+    /// `charged`, the bytes this state holds against the meter, up to date.
     fn add(
         &mut self,
         aggregate: &BoundAggregate,
         value: Option<Value>,
         scratch: &mut Vec<u8>,
         ctx: &ExecContext<'_>,
-    ) -> Result<usize> {
+        charged: &mut usize,
+    ) -> Result<()> {
         let Some(value) = value else {
             if let Accumulator::Count(count) = &mut self.accumulator {
                 *count += 1;
             }
-            return Ok(0);
+            return Ok(());
         };
         if matches!(value, Value::Null) {
-            return Ok(0);
+            return Ok(());
         }
-        let mut charged = 0;
         if let Some(seen) = &mut self.seen {
             scratch.clear();
             encode(&value, scratch);
             if seen.contains(scratch.as_slice()) {
-                return Ok(0);
+                return Ok(());
             }
-            charged = scratch.len() + ENTRY_OVERHEAD;
-            ctx.meter.charge(charged)?;
+            let entry = scratch.len() + ENTRY_OVERHEAD;
+            ctx.meter.charge(entry)?;
+            *charged += entry;
             seen.try_reserve(1).map_err(|_| memory_limit())?;
             seen.insert(scratch.clone());
         }
@@ -199,11 +201,19 @@ impl AggregateState {
                     }
                 };
                 if replace {
-                    *best = Some(value);
+                    // The kept value's TEXT or BLOB bytes are held until the group ends.
+                    let size = payload_size(value.as_ref());
+                    ctx.meter.charge(size)?;
+                    *charged += size;
+                    if let Some(old) = best.replace(value) {
+                        let old = payload_size(old.as_ref());
+                        ctx.meter.release(old);
+                        *charged -= old;
+                    }
                 }
             }
         }
-        Ok(charged)
+        Ok(())
     }
 
     fn finish(self, aggregate: &BoundAggregate) -> Result<Value> {
@@ -308,7 +318,7 @@ impl Group {
                 None => None,
                 Some(arg) => Some(eval(arg, row, ctx.params)?),
             };
-            self.charged += state.add(aggregate, value, scratch, ctx)?;
+            state.add(aggregate, value, scratch, ctx, &mut self.charged)?;
         }
         Ok(())
     }

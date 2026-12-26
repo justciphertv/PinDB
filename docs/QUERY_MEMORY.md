@@ -230,8 +230,9 @@ never returns a partial result. Under `LIMIT`, the sort keeps at most `2 * (coun
 rows (at least 64) and releases the rest, so its memory does not grow with the input. Once it
 has cut the buffer, a row whose keys sort after every kept row is dropped before it is copied.
 `HashAggregate` charges each group when it first appears (its key encoding, its values and its
-aggregate states, plus 64 bytes of table overhead), and each value a `DISTINCT` aggregate
-remembers. `OrderedAggregate` holds one group and releases it once emitted. `SELECT DISTINCT`
+aggregate states, plus 64 bytes of table overhead), each value a `DISTINCT` aggregate
+remembers, and the TEXT or BLOB bytes of the value each `MIN` or `MAX` keeps (a replaced value
+is released). `OrderedAggregate` holds one group and releases it once emitted. `SELECT DISTINCT`
 charges each distinct row it remembers.
 
 Joins charge the side they hold. A hash join charges every right row and its key encoding (plus

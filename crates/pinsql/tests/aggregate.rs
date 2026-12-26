@@ -643,3 +643,55 @@ fn aggregate_row_visits_deliver_groups_and_stop_early() {
     assert_eq!(seen, vec![(Value::Null, int(1)), (text("a"), int(3))]);
     let _ = ValueRef::Null;
 }
+
+#[test]
+fn min_and_max_values_are_charged_to_the_budget() {
+    let scratch = Scratch::new("extreme");
+    let db = scratch.database();
+    let mut setup = Session::new(&db);
+    run(
+        &mut setup,
+        "CREATE TABLE w (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, body TEXT NOT NULL)",
+    );
+    // 200 groups of one 1,500-byte value each: 300 KB of kept values.
+    for chunk in 0..10 {
+        let values: Vec<String> = (0..20)
+            .map(|i| {
+                let id = chunk * 20 + i;
+                format!("({id}, {id}, '{}')", "x".repeat(1_500))
+            })
+            .collect();
+        run(
+            &mut setup,
+            &format!("INSERT INTO w VALUES {}", values.join(", ")),
+        );
+    }
+    let limits = Limits {
+        max_result_bytes: 64 << 10,
+        ..Limits::DEFAULT
+    };
+    let mut s = Session::with_limits(&db, limits);
+    for function in ["MIN", "MAX"] {
+        let sql = format!("SELECT g, {function}(body) FROM w GROUP BY g");
+        assert!(explain(&mut s, &sql).contains("HashAggregate"));
+        let mut statement = s.prepare(&sql).unwrap();
+        let visited = s.visit_prepared_ref(&mut statement, &[], 4 << 10, |_, _| {
+            ControlFlow::Continue(())
+        });
+        assert_eq!(
+            visited.unwrap_err().kind(),
+            ErrorKind::LimitExceeded,
+            "{function}"
+        );
+    }
+    // One group's values fit, and replacing the kept value releases the old one.
+    let mut statement = s
+        .prepare("SELECT MAX(body), MIN(body) FROM w WHERE g < 20")
+        .unwrap();
+    let delivered = s
+        .visit_prepared_ref(&mut statement, &[], 4 << 10, |_, _| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(delivered, 1);
+}
