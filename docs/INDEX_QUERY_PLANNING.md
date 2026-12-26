@@ -232,6 +232,47 @@ A `Filter` line holds the residual predicates. A prepared `EXPLAIN` is replanned
 plan it shows could change, indexes included, and inside a transaction it shows the plan as
 that transaction sees the schema.
 
+### EXPLAIN COSTS (Phase 14H)
+
+`EXPLAIN COSTS` prints the same lines, each followed by the planner's estimate for that node:
+the rows it produces and the time to produce them all ([COST_MODEL.md](COST_MODEL.md)). The right
+side of an index nested-loop join is estimated `per loop`, for one left row. When every table
+has statistics, `Rejected:` lines follow, cheapest first: each plan the search compared and did
+not choose, by what sets it apart (an access path, a join order, or the plan the rules would
+give), with its estimate. When a table has no statistics, a last line names it.
+
+```
+EXPLAIN COSTS SELECT t.id, u.w FROM t JOIN u ON u.tid = t.id WHERE t.a = 7
+
+Project [t.id AS id, u.w AS w]  (rows=10 cost=13.2us)
+  Join index_nested_loop  (rows=10 cost=13.0us)
+    Scan public.t Index t_a [a: 7] covering  (rows=9 cost=1.7us)
+    Scan public.u Index u_tid [tid: outer.id]  (rows=1 per loop cost=1.2us)
+Rejected: join order u, t  (rows=10 cost=219.9us)
+```
+
+### EXPLAIN ANALYZE (Phase 14H)
+
+`EXPLAIN ANALYZE SELECT ...` runs the statement in the snapshot it would run in, discards its
+rows, and adds to each line what the node did after its estimate:
+
+| Text | Meaning |
+| --- | --- |
+| `rows=N` | rows the node passed up, over every run |
+| `read=N` | for a scan, rows read from storage before any filter |
+| `loops=N` | runs; for the right side of an index join, one per left row |
+| `time=T` | the node's own time, without its inputs and without the nodes above |
+| `time counted above` | the node ran inside the node above, whose time includes it |
+| `memory=B` | the most statement memory the node held at once (sort buffers, hash tables) |
+| `not run` | the plan never needed the node |
+
+A last line gives the rows and the time of the whole run. A plain scan, filter, projection and
+limit run as one fused pipeline, as they do outside `EXPLAIN ANALYZE`, so the root holds the
+time and every row count is exact. Other plans run through the operator tree: rows reach a
+parent by a call into it, so an operator's own time is its run minus the time spent in its
+parent, measured on 1 row in 32 (and the first) and scaled; own times there are estimates,
+row counts are exact. See SQL_EXECUTION.md for the cost of measuring.
+
 ## Prepared statements
 
 A table's `SchemaStamp` includes an index section: id, uniqueness and columns of each ready

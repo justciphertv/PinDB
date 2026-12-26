@@ -63,11 +63,26 @@ pub enum Statement {
         table: Option<TableName>,
         span: Span,
     },
-    /// `EXPLAIN` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`.
+    /// `EXPLAIN [COSTS | ANALYZE]` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`
+    /// (`ANALYZE`: `SELECT` only).
     Explain {
         statement: Box<Statement>,
+        mode: ExplainMode,
         span: Span,
     },
+}
+
+/// What an `EXPLAIN` shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExplainMode {
+    /// `EXPLAIN`: the plan.
+    Plan,
+    /// `EXPLAIN COSTS`: the plan with estimated rows and cost per operator, and the plans the
+    /// planner compared and did not choose.
+    Costs,
+    /// `EXPLAIN ANALYZE`: runs the statement and shows estimated and actual rows, time and
+    /// memory per operator.
+    Analyze,
 }
 
 impl Statement {

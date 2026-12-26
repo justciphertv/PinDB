@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pincore::relational::Value;
 
+use crate::exec::profile::Profile;
 use crate::{Error, ErrorKind, Result};
 
 /// Rows an operator processes between two looks at the cancellation flag. One relaxed atomic
@@ -100,14 +101,17 @@ pub(crate) fn cancelled() -> Error {
 /// collected results) charges what it holds here and fails with `LimitExceeded` when the budget
 /// is spent, rather than growing without bound. It starts at
 /// [`Limits::max_result_bytes`](crate::Limits::max_result_bytes).
-pub(crate) struct MemoryMeter {
+pub(crate) struct MemoryMeter<'a> {
     remaining: Cell<usize>,
+    /// Under `EXPLAIN ANALYZE`: notes which operator holds what.
+    profile: Option<&'a Profile>,
 }
 
-impl MemoryMeter {
-    pub(crate) fn new(budget: usize) -> Self {
+impl<'a> MemoryMeter<'a> {
+    pub(crate) fn new(budget: usize, profile: Option<&'a Profile>) -> Self {
         Self {
             remaining: Cell::new(budget),
+            profile,
         }
     }
 
@@ -118,6 +122,9 @@ impl MemoryMeter {
             .checked_sub(bytes)
             .ok_or_else(memory_limit)?;
         self.remaining.set(left);
+        if let Some(profile) = self.profile {
+            profile.charge(bytes);
+        }
         Ok(())
     }
 
@@ -125,6 +132,9 @@ impl MemoryMeter {
     pub(crate) fn release(&self, bytes: usize) {
         self.remaining
             .set(self.remaining.get().saturating_add(bytes));
+        if let Some(profile) = self.profile {
+            profile.release(bytes);
+        }
     }
 }
 
@@ -138,16 +148,28 @@ pub(crate) fn memory_limit() -> Error {
 /// What every operator of one execution shares.
 pub(crate) struct ExecContext<'a> {
     pub(crate) params: &'a [Value],
-    pub(crate) meter: MemoryMeter,
+    pub(crate) meter: MemoryMeter<'a>,
     pub(crate) cancel: CancelCheck<'a>,
+    /// Under `EXPLAIN ANALYZE`: what each operator does.
+    pub(crate) profile: Option<&'a Profile>,
 }
 
 impl<'a> ExecContext<'a> {
     pub(crate) fn new(params: &'a [Value], budget: usize, cancel: Option<&'a CancelToken>) -> Self {
+        Self::profiled(params, budget, cancel, None)
+    }
+
+    pub(crate) fn profiled(
+        params: &'a [Value],
+        budget: usize,
+        cancel: Option<&'a CancelToken>,
+        profile: Option<&'a Profile>,
+    ) -> Self {
         Self {
             params,
-            meter: MemoryMeter::new(budget),
+            meter: MemoryMeter::new(budget, profile),
             cancel: CancelCheck::new(cancel.map(CancelToken::flag)),
+            profile,
         }
     }
 }

@@ -269,7 +269,7 @@ fn walk<'a>(
                 Vec::new(),
             )
         }
-        PlanNode::Explain(inner) => {
+        PlanNode::Explain { inner, .. } => {
             let (inner, _) = walk(inner, visit, applied);
             (inner, Vec::new())
         }

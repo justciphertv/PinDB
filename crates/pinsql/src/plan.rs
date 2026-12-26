@@ -21,7 +21,7 @@ pub(crate) use display::render;
 #[cfg(test)]
 mod tests;
 
-use crate::ast::JoinKind;
+use crate::ast::{ExplainMode, JoinKind};
 use crate::binder::{
     BoundAggregate, BoundAggregation, BoundAssignment, BoundCreateIndex, BoundCreateTable,
     BoundDelete, BoundDropIndex, BoundDropTable, BoundExpr, BoundIndex, BoundOrder,
@@ -46,9 +46,14 @@ pub struct LogicalPlan {
 /// A node of the plan tree. Rows flow from the leaves (scans) to the root.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlanNode {
-    /// `EXPLAIN`: the plan of the inner statement, returned as text rows. The inner statement
-    /// is never executed.
-    Explain(Box<PlanNode>),
+    /// `EXPLAIN`: the plan of the inner statement, returned as text rows. Only `EXPLAIN
+    /// ANALYZE` executes the inner statement, which is then a `SELECT`.
+    Explain {
+        inner: Box<PlanNode>,
+        mode: ExplainMode,
+        /// For `EXPLAIN COSTS` with statistics: the plans compared and not chosen.
+        rejected: Vec<Rejected>,
+    },
     CreateTable(Box<BoundCreateTable>),
     DropTable(BoundDropTable),
     CreateIndex(Box<BoundCreateIndex>),
@@ -298,8 +303,12 @@ pub fn plan(bound: BoundStatement) -> LogicalPlan {
 /// `rules`). Any other statement gets the rule plan alone. The plan [`plan`] returns is the
 /// cheapest of the cost alternatives. For `EXPLAIN`, tests and the planner benchmark.
 pub fn alternatives(bound: BoundStatement) -> Vec<Alternative> {
-    let rules = plan_with_rules(bound.clone()).root;
-    let mut out = match bound.kind {
+    alternatives_of(bound.kind)
+}
+
+fn alternatives_of(kind: BoundStatementKind) -> Vec<Alternative> {
+    let rules = plan_kind(kind.clone(), false);
+    let mut out = match kind {
         BoundStatementKind::Select(select) if search::has_statistics(&select) => {
             search::alternatives(*select)
         }
@@ -312,6 +321,64 @@ pub fn alternatives(bound: BoundStatement) -> Vec<Alternative> {
         estimate,
     });
     out
+}
+
+/// A node's inputs, in the order `EXPLAIN` prints them.
+pub(crate) fn children(node: &PlanNode) -> Vec<&PlanNode> {
+    let mut out = Vec::new();
+    visit_children(node, &mut |child| out.push(child));
+    out
+}
+
+/// Calls `visit` with each of a node's inputs, in the order `EXPLAIN` prints them.
+pub(crate) fn visit_children<'a>(node: &'a PlanNode, visit: &mut impl FnMut(&'a PlanNode)) {
+    match node {
+        PlanNode::Explain { inner, .. } => visit(inner),
+        PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Aggregate { input, .. }
+        | PlanNode::Distinct { input }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Update { input, .. }
+        | PlanNode::Delete { input, .. } => visit(input),
+        PlanNode::Join { left, right, .. } => {
+            visit(left);
+            visit(right);
+        }
+        _ => {}
+    }
+}
+
+/// The alternatives whose plans differ from `chosen`, each once, cheapest first.
+fn rejected(chosen: &PlanNode, alternatives: Vec<Alternative>) -> Vec<Rejected> {
+    let mut seen = vec![render(chosen)];
+    let mut out = Vec::new();
+    for alternative in alternatives {
+        let text = render(&alternative.root);
+        if seen.contains(&text) {
+            continue;
+        }
+        seen.push(text);
+        out.push(Rejected {
+            label: if alternative.label == "rules" {
+                "the plan without statistics".to_owned()
+            } else {
+                alternative.label
+            },
+            estimate: alternative.estimate,
+        });
+    }
+    out.sort_by(|a, b| a.estimate.total.total_cmp(&b.estimate.total));
+    out
+}
+
+/// A plan the cost planner compared for `EXPLAIN COSTS` and did not choose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rejected {
+    /// What sets it apart: its access path or join order.
+    pub label: String,
+    pub estimate: cost::Estimate,
 }
 
 /// Plans the statement with the fixed rules only, whatever statistics its tables have: the plan
@@ -370,8 +437,18 @@ fn plan_kind(kind: BoundStatementKind, costed: bool) -> PlanNode {
         BoundStatementKind::Release { name } => {
             PlanNode::Transaction(TransactionControl::Release { name })
         }
-        BoundStatementKind::Explain(inner) => {
-            PlanNode::Explain(Box::new(plan_kind(*inner, costed)))
+        BoundStatementKind::Explain { inner, mode } => {
+            let alternatives = if mode == ExplainMode::Costs && costed {
+                alternatives_of((*inner).clone())
+            } else {
+                Vec::new()
+            };
+            let inner = plan_kind(*inner, costed);
+            PlanNode::Explain {
+                rejected: rejected(&inner, alternatives),
+                inner: Box::new(inner),
+                mode,
+            }
         }
         BoundStatementKind::Analyze(table) => PlanNode::Analyze { table },
     }

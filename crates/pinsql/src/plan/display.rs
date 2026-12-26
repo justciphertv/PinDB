@@ -33,7 +33,7 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
     let pad = "  ".repeat(depth);
     let child = depth + 1;
     match node {
-        PlanNode::Explain(inner) => {
+        PlanNode::Explain { inner, .. } => {
             writeln!(f, "{pad}Explain")?;
             write_node(f, inner, child)
         }

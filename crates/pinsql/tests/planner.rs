@@ -529,3 +529,212 @@ fn having_on_a_group_column_filters_rows_first() {
         2
     );
 }
+
+/// The figure after `name=` in `text`, such as `rows` in `(rows=12 cost=3.1us)`.
+fn figure(text: &str, name: &str) -> Option<u64> {
+    let start = text.find(&format!("{name}="))? + name.len() + 1;
+    let digits: String = text[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// The `actual` part of a line of `EXPLAIN ANALYZE`.
+fn actual(line: &str) -> &str {
+    line.split("; actual")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{line}"))
+}
+
+fn count(session: &mut Session<'_>, sql: &str) -> u64 {
+    rows(session, sql).len() as u64
+}
+
+#[test]
+fn explain_costs_shows_estimates_and_the_plans_not_chosen() {
+    let scratch = Scratch::new("costs");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let join = "SELECT t.id, u.w FROM t JOIN u ON u.tid = t.id WHERE t.a = 7";
+    let shape = |line: &str| {
+        let (_, note) = line.rsplit_once("  (").unwrap_or_else(|| panic!("{line}"));
+        assert!(note.starts_with("rows="), "{line}");
+        assert!(note.contains(" cost=") && note.ends_with(')'), "{line}");
+    };
+
+    // Without statistics the estimates use defaults, and a line says so.
+    let text = explain(&mut session, &format!("COSTS {join}"));
+    let lines: Vec<&str> = text.lines().collect();
+    let plain = explain(&mut session, join);
+    assert_eq!(lines.len(), plain.lines().count() + 1, "{text}");
+    for (line, plain) in lines.iter().zip(plain.lines()) {
+        shape(line);
+        assert!(line.starts_with(plain), "{line} / {plain}");
+    }
+    assert!(
+        lines[lines.len() - 1].starts_with("Statistics: none for public.t, public.u"),
+        "{text}"
+    );
+    // The index join's right side is estimated per left row.
+    assert!(text.contains("per loop"), "{text}");
+
+    run(&mut session, "ANALYZE");
+    let text = explain(&mut session, &format!("COSTS {join}"));
+    assert!(!text.contains("Statistics:"), "{text}");
+    let rejected: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("Rejected: "))
+        .collect();
+    assert!(
+        rejected.iter().any(|line| line.contains("join order u, t")),
+        "{text}"
+    );
+    let plan_lines = text.lines().count() - rejected.len();
+    assert_eq!(plan_lines, explain(&mut session, join).lines().count());
+    for line in text.lines() {
+        shape(line);
+    }
+    // A single-table read names the access paths it did not take.
+    let text = explain(&mut session, "COSTS SELECT b, count(*) FROM t GROUP BY b");
+    assert!(text.contains("Rejected: t Index t_b"), "{text}");
+    // A write is explained too, and nothing is written.
+    let text = explain(&mut session, "COSTS DELETE FROM t WHERE a = 3");
+    assert!(text.starts_with("Delete public.t  (rows="), "{text}");
+    assert_eq!(count(&mut session, "SELECT id FROM t"), 4_000);
+}
+
+#[test]
+fn explain_analyze_reports_what_each_operator_did() {
+    let scratch = Scratch::new("analyze-explain");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    run(&mut session, "ANALYZE");
+
+    // The fused pipeline: rows per node, one time for the pipeline.
+    let sql = "SELECT id FROM t WHERE a = 5 AND e >= 10";
+    let expected = count(&mut session, sql);
+    let text = explain(&mut session, &format!("ANALYZE {sql}"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(figure(actual(lines[0]), "rows"), Some(expected), "{text}");
+    assert!(figure(actual(lines[0]), "time").is_some(), "{text}");
+    assert!(
+        lines[1..lines.len() - 1]
+            .iter()
+            .all(|line| line.ends_with("time counted above)"))
+    );
+    let scan = lines[lines.len() - 2];
+    assert_eq!(
+        figure(actual(scan), "read"),
+        Some(count(&mut session, "SELECT id FROM t WHERE a = 5")),
+        "{text}"
+    );
+    assert_eq!(
+        lines[lines.len() - 1].split(',').next(),
+        Some(&*format!("Execution: {expected} rows"))
+    );
+
+    // Aggregation through the operator tree: a time and the memory held per operator.
+    let text = explain(&mut session, "ANALYZE SELECT b, count(*) FROM t GROUP BY b");
+    let aggregate = text
+        .lines()
+        .find(|line| line.contains("Aggregate"))
+        .unwrap();
+    assert_eq!(figure(actual(aggregate), "rows"), Some(4), "{text}");
+    assert!(actual(aggregate).contains("time="), "{text}");
+    let scan = text.lines().find(|line| line.contains("Scan")).unwrap();
+    assert_eq!(figure(actual(scan), "read"), Some(4_000), "{text}");
+
+    // An index join probes its right side once per left row; a top-k holds rows.
+    let text = explain(
+        &mut session,
+        "ANALYZE SELECT t.id FROM t JOIN v ON v.id = t.e WHERE t.a = 9",
+    );
+    let left = count(&mut session, "SELECT id FROM t WHERE a = 9");
+    if text.contains("index_nested_loop") {
+        let right = text
+            .lines()
+            .find(|line| line.contains("Scan public.v"))
+            .unwrap();
+        assert_eq!(figure(actual(right), "loops"), Some(left), "{text}");
+    }
+    let text = explain(
+        &mut session,
+        "ANALYZE SELECT id FROM t ORDER BY e, id LIMIT 3",
+    );
+    let top = text.lines().find(|line| line.contains("TopK")).unwrap();
+    assert!(actual(top).contains("memory="), "{text}");
+    assert_eq!(figure(actual(top), "rows"), Some(3), "{text}");
+
+    // It runs the statement, so it needs its parameters, and it sees the open transaction.
+    let error = session
+        .execute("EXPLAIN ANALYZE SELECT id FROM t WHERE a = $1", &[])
+        .unwrap_err();
+    assert!(error.to_string().contains("parameter"), "{error}");
+    let text = rows(
+        &mut session,
+        "EXPLAIN ANALYZE SELECT id FROM v WHERE id >= 0",
+    );
+    assert!(format!("{text:?}").contains("Execution: 20 rows"));
+    run(&mut session, "BEGIN");
+    run(&mut session, "INSERT INTO v VALUES (100, 'new')");
+    let text = explain(&mut session, "ANALYZE SELECT id FROM v WHERE id >= 0");
+    assert!(text.contains("Execution: 21 rows"), "{text}");
+    run(&mut session, "ROLLBACK");
+
+    // A cancelled session stops it like any statement.
+    let token = pinsql::CancelToken::new();
+    session.set_cancel_token(Some(token.clone()));
+    token.cancel();
+    let error = session
+        .execute("EXPLAIN ANALYZE SELECT id FROM t", &[])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+}
+
+#[test]
+fn explain_analyze_counts_the_rows_the_statement_returns() {
+    let scratch = Scratch::new("analyze-counts");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let queries = [
+        "SELECT id FROM t WHERE a = 5",
+        "SELECT id FROM t WHERE a < 40 AND e = 3 LIMIT 7 OFFSET 2",
+        "SELECT id FROM t WHERE id >= 100 AND id < 132",
+        "SELECT b, count(*) FROM t GROUP BY b HAVING count(*) > 1",
+        "SELECT DISTINCT e FROM t WHERE b = 2",
+        "SELECT id FROM t ORDER BY e DESC, id LIMIT 11",
+        "SELECT t.id, u.w FROM t JOIN u ON u.tid = t.id WHERE t.a < 30",
+        "SELECT t.id, v.label FROM t LEFT JOIN v ON v.id = t.e WHERE t.b = 1",
+        "SELECT t.id FROM t JOIN u ON u.tid = t.id JOIN v ON v.id = t.e WHERE u.w = 4",
+        "SELECT u.w, count(*) FROM u JOIN t ON t.id = u.tid GROUP BY u.w",
+    ];
+    for analyzed in [false, true] {
+        if analyzed {
+            run(&mut session, "ANALYZE");
+        }
+        for sql in queries {
+            let expected = count(&mut session, sql);
+            let text = explain(&mut session, &format!("ANALYZE {sql}"));
+            let last = text.lines().last().unwrap();
+            assert!(
+                last.starts_with(&format!("Execution: {expected} rows,")),
+                "{sql}\n{text}"
+            );
+            let root = text.lines().next().unwrap();
+            assert_eq!(
+                figure(actual(root), "rows"),
+                Some(expected),
+                "{sql}\n{text}"
+            );
+            assert_eq!(
+                text.lines().count(),
+                explain(&mut session, sql).lines().count() + 1,
+                "{sql}\n{text}"
+            );
+        }
+    }
+}

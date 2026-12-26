@@ -1735,7 +1735,10 @@ fn create_and_drop_index() {
 fn explain_wraps_dml_only() {
     let parsed = parse("EXPLAIN SELECT a FROM t WHERE a = $1", &Limits::DEFAULT).unwrap();
     assert_eq!(parsed.parameter_count, 1);
-    let Statement::Explain { statement, span } = &parsed.statement else {
+    let Statement::Explain {
+        statement, span, ..
+    } = &parsed.statement
+    else {
         panic!("{:?}", parsed.statement);
     };
     assert!(matches!(statement.as_ref(), Statement::Select(_)));
@@ -1750,10 +1753,29 @@ fn explain_wraps_dml_only() {
             Statement::Explain { .. }
         ));
     }
+    for (sql, expected) in [
+        ("EXPLAIN COSTS SELECT a FROM t", ExplainMode::Costs),
+        ("explain costs delete from t", ExplainMode::Costs),
+        (
+            "EXPLAIN ANALYZE SELECT a FROM t WHERE a = $1",
+            ExplainMode::Analyze,
+        ),
+        ("EXPLAIN SELECT a FROM t", ExplainMode::Plan),
+    ] {
+        let Statement::Explain { mode, .. } = parse(sql, &Limits::DEFAULT).unwrap().statement
+        else {
+            panic!("{sql}");
+        };
+        assert_eq!(mode, expected, "{sql}");
+    }
     for sql in [
         "EXPLAIN COMMIT",
         "EXPLAIN EXPLAIN SELECT a FROM t",
         "EXPLAIN QUERY PLAN SELECT a FROM t",
+        "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+        "EXPLAIN ANALYZE UPDATE t SET a = 1",
+        "EXPLAIN COSTS ANALYZE SELECT a FROM t",
+        "EXPLAIN ANALYZE ANALYZE",
     ] {
         let error = parse(sql, &Limits::DEFAULT).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{sql}");

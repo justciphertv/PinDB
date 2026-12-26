@@ -67,9 +67,12 @@ impl Binder<'_> {
             Statement::Release { name, .. } => BoundStatementKind::Release {
                 name: name.name.clone(),
             },
-            Statement::Explain { statement, .. } => {
-                BoundStatementKind::Explain(Box::new(self.statement(statement)?))
-            }
+            Statement::Explain {
+                statement, mode, ..
+            } => BoundStatementKind::Explain {
+                inner: Box::new(self.statement(statement)?),
+                mode: *mode,
+            },
             Statement::Analyze { table, .. } => BoundStatementKind::Analyze(match table {
                 Some(table) => Some(self.resolve_table(table)?),
                 None => None,

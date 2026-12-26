@@ -36,8 +36,9 @@ with an `Unsupported` or `Syntax` error, so none of the later columns apply.
 | `CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a [ASC], ...)` | Yes | Yes | Yes | No | No |
 | `DESC` index columns, indexes on `REAL`/`DOUBLE` columns | Yes | No | No | No | Yes |
 | `DROP INDEX [IF EXISTS] [s.]i` | Yes | Yes | Yes | No | No |
-| `EXPLAIN` of `SELECT`/`INSERT`/`UPDATE`/`DELETE` | Yes | Yes | Yes | No | No |
-| `EXPLAIN` of other statements, `EXPLAIN ANALYZE`, `EXPLAIN QUERY PLAN` | Yes | No | No | No | Yes |
+| `EXPLAIN [COSTS]` of `SELECT`/`INSERT`/`UPDATE`/`DELETE` | Yes | Yes | Yes | No | No |
+| `EXPLAIN ANALYZE SELECT ...` | Yes | Yes | Yes | No | No |
+| `EXPLAIN` of other statements, `EXPLAIN ANALYZE` of writes, `EXPLAIN QUERY PLAN` | Yes | No | No | No | Yes |
 | `ANALYZE [[s.]t]` (statistics kept in memory; see STATISTICS.md) | Yes | Yes | Yes | Yes | No |
 | `INSERT INTO t [(cols)] VALUES (...), ...` | Yes | Yes | Yes | No | No |
 | `SELECT [DISTINCT \| ALL] list FROM t [WHERE e] [GROUP BY ...] [HAVING e] [ORDER BY ...] [LIMIT e [OFFSET e]]` | Yes | Yes | Yes | No | No |
@@ -199,8 +200,11 @@ PinSQL is not SQLite-compatible. These are deliberate:
 - **`EXPLAIN` returns the plan as rows.** One TEXT column, `plan`, one row per plan line in the
   format of INDEX_QUERY_PLANNING.md. The statement is planned against the snapshot it would run
   in and never executed. Parameter values may be omitted. The format is PinDB's own, not
-  SQLite's `EXPLAIN` bytecode or `EXPLAIN QUERY PLAN` output. `EXPLAIN` is a contextual word,
-  still usable as a name.
+  SQLite's `EXPLAIN` bytecode or `EXPLAIN QUERY PLAN` output. `EXPLAIN COSTS` adds estimated
+  rows and cost to each line and lists the plans the planner compared and did not choose.
+  `EXPLAIN ANALYZE` runs a `SELECT` (it needs its parameters), discards its rows and adds what
+  each operator did: rows, rows read, runs, time and memory. `EXPLAIN`, and `COSTS` or `ANALYZE`
+  right after it, are contextual words, still usable as names.
 - **`ANALYZE` statistics live in memory.** `ANALYZE t` (or `ANALYZE` for every table) reads one
   snapshot of the table and keeps row counts, NULL counts, distinct-value estimates and
   histograms in the database handle for the planner. Unlike SQLite's `sqlite_stat1`, nothing is

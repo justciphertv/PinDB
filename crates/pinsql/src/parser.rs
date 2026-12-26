@@ -17,9 +17,9 @@ use std::fmt::Display;
 
 use crate::ast::{
     Assignment, ColumnDef, ConstraintKind, CreateIndex, CreateTable, Delete, DropIndex, DropTable,
-    Expr, ExprKind, ForeignKeyClause, Ident, Insert, Join, JoinKind, Literal, OrderItem,
-    ParsedStatement, ReferentialAction, Select, SelectItem, Statement, TableConstraint, TableName,
-    TypeName, Update,
+    ExplainMode, Expr, ExprKind, ForeignKeyClause, Ident, Insert, Join, JoinKind, Literal,
+    OrderItem, ParsedStatement, ReferentialAction, Select, SelectItem, Statement, TableConstraint,
+    TableName, TypeName, Update,
 };
 use crate::lexer::{Keyword, Token, TokenKind, identifier_text, tokenize};
 use crate::{Error, ErrorKind, Limits, Result, Span};
@@ -131,13 +131,36 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `EXPLAIN statement`. The cursor is on `EXPLAIN`, a contextual word: it is only special at
-    /// the start of a statement. Only DML can be explained.
+    /// `EXPLAIN [COSTS | ANALYZE] statement`. The cursor is on `EXPLAIN`, a contextual word: it
+    /// is only special at the start of a statement, as are `COSTS` and `ANALYZE` right after it.
+    /// Only DML can be explained, and `EXPLAIN ANALYZE` runs only a `SELECT`.
     fn explain(&mut self) -> Result<Statement> {
         let start = self.advance();
+        let mut mode = ExplainMode::Plan;
+        if let Some(token) = self.peek() {
+            if self.is_word(token, "costs") {
+                mode = ExplainMode::Costs;
+            } else if self.is_word(token, "analyze") {
+                mode = ExplainMode::Analyze;
+            }
+            if mode != ExplainMode::Plan {
+                self.advance();
+            }
+        }
         let token = self
             .peek()
             .ok_or_else(|| self.unexpected("a statement to explain"))?;
+        if mode == ExplainMode::Analyze
+            && matches!(
+                token.kind,
+                TokenKind::Keyword(Keyword::Insert | Keyword::Update | Keyword::Delete)
+            )
+        {
+            return Err(unsupported_at(
+                token.span,
+                format!("EXPLAIN ANALYZE of {}", self.describe(token)),
+            ));
+        }
         let explainable = matches!(
             token.kind,
             TokenKind::Keyword(
@@ -145,8 +168,11 @@ impl<'a> Parser<'a> {
             )
         );
         if !explainable {
-            let what = if self.is_word(token, "explain") || self.is_word(token, "analyze") {
-                "EXPLAIN ANALYZE and nested EXPLAIN".to_owned()
+            let what = if self.is_word(token, "explain")
+                || self.is_word(token, "analyze")
+                || self.is_word(token, "costs")
+            {
+                "nested EXPLAIN".to_owned()
             } else {
                 format!("EXPLAIN of {}", self.describe(token))
             };
@@ -155,6 +181,7 @@ impl<'a> Parser<'a> {
         let statement = self.statement()?;
         Ok(Statement::Explain {
             statement: Box::new(statement),
+            mode,
             span: self.span_from(start),
         })
     }

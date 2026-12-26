@@ -29,6 +29,7 @@ use crate::exec::context::{ExecContext, MemoryMeter, memory_limit};
 use crate::exec::eval::{self, eval};
 use crate::exec::filter::Filter;
 use crate::exec::ops::{self, Sink, produce};
+use crate::exec::profile::NodeStats;
 use crate::exec::run;
 use crate::exec::store::{ScanRow, Store, Tuple};
 use crate::plan::{AccessPath, JoinStrategy, PlanNode};
@@ -62,6 +63,7 @@ pub(crate) fn join<S: Store + ?Sized>(
                 access,
                 filter,
                 used,
+                profiled: ctx.profile.and_then(|profile| profile.scan(access)),
             };
             if let Some(snapshot) = store.shared_read() {
                 let (mut outer, mut inner) = (snapshot, snapshot);
@@ -184,7 +186,7 @@ struct Pairs<'p> {
     kind: JoinKind,
     condition: &'p [BoundExpr],
     right_width: usize,
-    meter: &'p MemoryMeter,
+    meter: &'p MemoryMeter<'p>,
     /// Bytes of the combined row's slots charged to the meter; released when the join ends.
     held: Cell<usize>,
 }
@@ -272,6 +274,8 @@ struct Probe<'p> {
     filter: &'p [BoundExpr],
     /// Which right columns to copy; the rest are NULL. Empty: all.
     used: &'p [bool],
+    /// Under `EXPLAIN ANALYZE`: the right scan's entry.
+    profiled: Option<&'p NodeStats>,
 }
 
 impl Probe<'_> {
@@ -285,6 +289,9 @@ impl Probe<'_> {
         sink: &mut Sink<'_>,
     ) -> Result<ControlFlow<()>> {
         ctx.cancel.tick()?;
+        if let Some(stats) = self.profiled {
+            stats.scan_opened();
+        }
         let mut state = Matches::default();
         let filter = Filter::new(self.filter, ctx.params, usize::MAX);
         start_with(combined, left);
@@ -315,6 +322,9 @@ impl Probe<'_> {
         sink: &mut Sink<'_>,
     ) -> Result<ControlFlow<()>> {
         ctx.cancel.tick()?;
+        if let Some(stats) = self.profiled {
+            stats.scan_opened();
+        }
         let mut state = Matches::default();
         values.clear();
         for expr in key {
@@ -361,6 +371,9 @@ impl Probe<'_> {
         state: &mut Matches,
     ) -> Result<ControlFlow<()>> {
         ctx.cancel.tick()?;
+        if let Some(stats) = self.profiled {
+            stats.row_read();
+        }
         let width = self.table.columns.len();
         let value_at = |position| row.value(position);
         if !filter.passes(&value_at)? {

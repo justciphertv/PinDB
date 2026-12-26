@@ -335,7 +335,7 @@ fn guards_for_kind(
     Ok(match kind {
         // The plan shown depends on everything the inner statement's plan depends on, indexes
         // included, so EXPLAIN guards the full table stamp even for INSERT.
-        BoundStatementKind::Explain(inner) => match inner.as_ref() {
+        BoundStatementKind::Explain { inner, .. } => match inner.as_ref() {
             BoundStatementKind::Insert(insert) => vec![TableGuard::present(&insert.table)],
             other => guards_for_kind(other, catalog)?,
         },
@@ -377,7 +377,7 @@ fn result_columns(root: &PlanNode) -> Vec<ResultColumn> {
         PlanNode::Limit { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Distinct { input } => result_columns(input),
-        PlanNode::Explain(_) => vec![ResultColumn {
+        PlanNode::Explain { .. } => vec![ResultColumn {
             name: "plan".to_owned(),
             ty: SqlType::Known(pincore::relational::DataType::Text),
             nullable: false,

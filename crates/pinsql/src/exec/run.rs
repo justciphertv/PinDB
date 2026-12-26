@@ -10,12 +10,15 @@ use std::cmp::Ordering;
 use std::mem::size_of;
 use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
+use std::time::Instant;
 
 use pincore::relational::{RelationalWrite, Value, ValueRef};
 
 use crate::binder::{BoundExpr, BoundTableRef};
 use crate::exec::context::{CancelToken, ExecContext};
 use crate::exec::eval::{eval, payload_size};
+use crate::exec::explain;
+use crate::exec::profile::{NodeReport, Profile};
 use crate::exec::store::{ScanRow, Store, Tuple};
 use crate::exec::stream;
 use crate::exec::{QueryResult, Rows};
@@ -71,6 +74,127 @@ pub(crate) fn select<S: Store + ?Sized>(
         columns: Arc::clone(columns),
         rows,
     })
+}
+
+/// Runs a `SELECT` plan for `EXPLAIN ANALYZE`, discarding its rows, and returns the plan's
+/// text with what each operator did. A plan the fused pipeline in `stream` runs is measured
+/// there, as [`select`] runs it: rows per node, and one time for the whole pipeline. Any other
+/// plan runs through the operator tree in `ops`, with a time per operator.
+pub(crate) fn profile<S: Store + ?Sized>(
+    store: &mut S,
+    root: &PlanNode,
+    params: &[Value],
+    limits: &Limits,
+    cancel: Option<&CancelToken>,
+) -> Result<String> {
+    let (report, produced, elapsed) = measure(store, root, params, limits, cancel)?;
+    Ok(explain::analyze(root, &report, produced, elapsed))
+}
+
+/// What [`profile`] measures: a report per node in `EXPLAIN` order, the rows, the time.
+fn measure<S: Store + ?Sized>(
+    store: &mut S,
+    root: &PlanNode,
+    params: &[Value],
+    limits: &Limits,
+    cancel: Option<&CancelToken>,
+) -> Result<(Vec<NodeReport>, u64, u64)> {
+    let budget = limits.max_result_bytes;
+    if stream::fusable(root) {
+        let mut counts = stream::Counts::default();
+        let started = Instant::now();
+        let produced = stream::visit_plan_watched(
+            store,
+            root,
+            params,
+            budget,
+            cancel,
+            &mut counts,
+            &mut |_, _| Ok(ControlFlow::Continue(())),
+        )?;
+        let elapsed = nanos(started);
+        return Ok((
+            fused_report(root, &counts, produced, elapsed),
+            produced,
+            elapsed,
+        ));
+    }
+    let profile = Profile::new(root);
+    let mut produced = 0u64;
+    let started = Instant::now();
+    {
+        let ctx = ExecContext::profiled(params, budget, cancel, Some(&profile));
+        let _ = ops::produce(store, root, &ctx, &mut |_| {
+            produced += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+    }
+    let elapsed = nanos(started);
+    profile.root_done(produced, elapsed);
+    Ok((profile.report(), produced, elapsed))
+}
+
+/// The fused pipeline's nodes, `[Limit], Project, [Filter], Scan`: the root holds the time.
+fn fused_report(
+    root: &PlanNode,
+    counts: &stream::Counts,
+    produced: u64,
+    elapsed: u64,
+) -> Vec<NodeReport> {
+    let mut out = Vec::new();
+    let mut node = root;
+    loop {
+        let rows = match node {
+            PlanNode::Limit { .. } => produced,
+            PlanNode::Project { .. } | PlanNode::Filter { .. } => counts.passed,
+            _ => counts.read,
+        };
+        let scan = matches!(node, PlanNode::Scan { .. });
+        out.push(NodeReport {
+            loops: 1,
+            rows: Some(rows),
+            read: scan.then_some(counts.read),
+            own_ns: out.is_empty().then_some(elapsed),
+            peak_bytes: 0,
+        });
+        match crate::plan::children(node).first() {
+            Some(child) => node = child,
+            None => break,
+        }
+    }
+    out
+}
+
+fn nanos(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Runs a `SELECT` plan as [`select`] would and discards its rows, measured as for `EXPLAIN
+/// ANALYZE` or not. For benchmarks of what measuring costs.
+pub(crate) fn discard<S: Store + ?Sized>(
+    store: &mut S,
+    root: &PlanNode,
+    params: &[Value],
+    limits: &Limits,
+    cancel: Option<&CancelToken>,
+    profiled: bool,
+) -> Result<u64> {
+    if profiled {
+        return Ok(measure(store, root, params, limits, cancel)?.1);
+    }
+    let budget = limits.max_result_bytes;
+    if stream::fusable(root) {
+        return stream::visit_plan(store, root, params, budget, cancel, &mut |_, _| {
+            Ok(ControlFlow::Continue(()))
+        });
+    }
+    let ctx = ExecContext::new(params, budget, cancel);
+    let mut produced = 0u64;
+    let _ = ops::produce(store, root, &ctx, &mut |_| {
+        produced += 1;
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(produced)
 }
 
 /// Deducts one held row of `columns` values, whatever holds them, from a statement budget; see
@@ -221,7 +345,7 @@ pub(crate) fn write(
         | PlanNode::Aggregate { .. }
         | PlanNode::Transaction(_)
         | PlanNode::Analyze { .. }
-        | PlanNode::Explain(_) => Err(Error::new(
+        | PlanNode::Explain { .. } => Err(Error::new(
             ErrorKind::Semantic,
             "internal error: plan root is not a statement",
         )),

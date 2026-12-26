@@ -482,7 +482,10 @@ pub enum BoundStatementKind {
         name: String,
     },
     /// `EXPLAIN` of a bound DML statement.
-    Explain(Box<BoundStatementKind>),
+    Explain {
+        inner: Box<BoundStatementKind>,
+        mode: crate::ast::ExplainMode,
+    },
     /// `ANALYZE`: one resolved table, or every table when `None`.
     Analyze(Option<BoundTableRef>),
 }

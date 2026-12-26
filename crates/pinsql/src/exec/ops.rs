@@ -44,6 +44,18 @@ pub(crate) fn produce<S: Store + ?Sized>(
     ctx: &ExecContext<'_>,
     sink: &mut Sink<'_>,
 ) -> Result<ControlFlow<()>> {
+    match ctx.profile {
+        None => produce_node(store, node, ctx, sink),
+        Some(profile) => profile.run(node, sink, |sink| produce_node(store, node, ctx, sink)),
+    }
+}
+
+fn produce_node<S: Store + ?Sized>(
+    store: &mut S,
+    node: &PlanNode,
+    ctx: &ExecContext<'_>,
+    sink: &mut Sink<'_>,
+) -> Result<ControlFlow<()>> {
     match node {
         PlanNode::Scan {
             table,
@@ -186,8 +198,12 @@ fn sort<S: Store + ?Sized>(
             let width = table.columns.len();
             let mut buffer: Vec<Value> = Vec::with_capacity(width);
             let filter = Filter::new(predicates, ctx.params, usize::MAX);
+            let profiled = scan_stats(ctx, access);
             run::visit_scan(store, table, access, ctx.params, &[], &mut |row| {
                 ctx.cancel.tick()?;
+                if let Some(stats) = profiled {
+                    stats.row_read();
+                }
                 let value_at = |position| row.value(position);
                 if !filter.passes(&value_at)? || !held.admits(&value_at, ctx.params)? {
                     return Ok(ControlFlow::Continue(()));
@@ -409,8 +425,17 @@ fn scan<S: Store + ?Sized>(
     let mut buffer: Vec<Value> = Vec::with_capacity(width);
     let mut stopped = false;
     let filter = Filter::new(predicates, ctx.params, usize::MAX);
+    // Without predicates every row read is passed on, and the scan's own run counts it.
+    let profiled = if predicates.is_empty() {
+        None
+    } else {
+        scan_stats(ctx, access)
+    };
     run::visit_scan(store, table, access, ctx.params, &[], &mut |row| {
         ctx.cancel.tick()?;
+        if let Some(stats) = profiled {
+            stats.row_read();
+        }
         let value_at = |position| row.value(position);
         if !filter.passes(&value_at)? {
             return Ok(ControlFlow::Continue(()));
@@ -426,6 +451,14 @@ fn scan<S: Store + ?Sized>(
     } else {
         ControlFlow::Continue(())
     })
+}
+
+/// Under `EXPLAIN ANALYZE`, the entry of the scan by `access`, with one more scan noted.
+pub(super) fn scan_stats<'p>(
+    ctx: &ExecContext<'p>,
+    access: &AccessPath,
+) -> Option<&'p crate::exec::profile::NodeStats> {
+    ctx.profile?.scan(access).map(|stats| stats.scan_opened())
 }
 
 /// Copies a scanned row into `out`, one value per table column. A covering row holds only the

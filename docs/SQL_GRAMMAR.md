@@ -38,7 +38,9 @@ statement     = create_table | drop_table | create_index | drop_index
               | analyze | explain
 
 analyze       = ANALYZE [table_name]      (ANALYZE is a contextual word)
-explain       = EXPLAIN ( select | insert | update | delete )
+explain       = EXPLAIN [COSTS] ( select | insert | update | delete )
+              | EXPLAIN ANALYZE select
+                (EXPLAIN, COSTS and ANALYZE here are contextual words)
 
 create_table  = CREATE TABLE [IF NOT EXISTS] table_name
                 '(' table_element { ',' table_element } ')'

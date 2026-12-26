@@ -20,6 +20,7 @@ mod chunk_cache;
 mod context;
 mod dml;
 mod eval;
+mod explain;
 mod filter;
 mod join;
 mod ops;
@@ -27,6 +28,7 @@ mod ops;
 mod ops_tests;
 mod order;
 mod point;
+mod profile;
 mod rows;
 mod run;
 mod store;
@@ -43,7 +45,9 @@ pub use chunk_cache::{MAX_THREAD_CHUNKS, result_cache_retained_bytes, trim_resul
 pub use context::{CANCEL_CHECK_ROWS, CancelToken};
 pub use rows::{IntoIter as RowsIntoIter, Iter as RowsIter, Rows};
 
-use crate::ast::Statement;
+use crate::ast::{ExplainMode, Statement};
+use crate::binder::Catalog;
+use crate::exec::store::Store;
 use crate::plan::{PlanNode, TransactionControl};
 use crate::prepared::{PreparedStatement, ResultColumn, prepare_parsed};
 use crate::{Error, ErrorKind, Limits, Result, parse};
@@ -184,7 +188,7 @@ impl<'db> Session<'db> {
             stmt.check_parameters(params)?;
             return self.control(control);
         }
-        if matches!(stmt.plan().root, PlanNode::Explain(_)) {
+        if matches!(stmt.plan().root, PlanNode::Explain { .. }) {
             return self.explain(stmt, params);
         }
         if matches!(stmt.plan().root, PlanNode::Analyze { .. }) {
@@ -298,26 +302,18 @@ impl<'db> Session<'db> {
     }
 
     /// Runs an `EXPLAIN`: replans the inner statement against the snapshot it would run in (the
-    /// open transaction, or a fresh read snapshot) and returns its plan, one row per line. The
-    /// inner statement is not executed, and nothing is written. Parameter values are optional;
-    /// when given they are checked as for the statement itself.
+    /// open transaction, or a fresh read snapshot) and returns its plan, one row per line.
+    /// `EXPLAIN` and `EXPLAIN COSTS` do not execute the inner statement, and parameter values
+    /// are optional; when given they are checked as for the statement itself. `EXPLAIN ANALYZE`
+    /// runs the inner `SELECT` in the same snapshot, discarding its rows, so it needs them.
     fn explain(&mut self, stmt: &mut PreparedStatement, params: &[Value]) -> Result<QueryResult> {
-        if let Some(tx) = self.explicit.as_mut() {
-            stmt.validated_plan(&mut *tx)?;
+        let (limits, cancel) = (self.limits, self.cancel.as_ref());
+        let text = if let Some(tx) = self.explicit.as_mut() {
+            explain_text(tx, stmt, params, &limits, cancel)?
         } else {
             let mut read = self.db.begin_read()?;
-            stmt.validated_plan(&mut read)?;
-        }
-        if !params.is_empty() {
-            stmt.check_parameters(params)?;
-        }
-        let PlanNode::Explain(inner) = &stmt.plan().root else {
-            return Err(Error::new(
-                ErrorKind::Semantic,
-                "internal error: not an EXPLAIN",
-            ));
+            explain_text(&mut read, stmt, params, &limits, cancel)?
         };
-        let text = crate::plan::render(inner);
         let mut rows = Rows::with_limits(1, &self.limits);
         for line in text.lines() {
             rows.try_push(std::iter::once(Value::Text(line.to_owned())))
@@ -327,6 +323,43 @@ impl<'db> Session<'db> {
             columns: Arc::clone(stmt.shared_columns()),
             rows,
         })
+    }
+
+    /// Runs a prepared `SELECT` through the operator tree and discards its rows, with or without
+    /// the `EXPLAIN ANALYZE` measurements; returns the row count. For benchmarks of what
+    /// measuring costs.
+    #[doc(hidden)]
+    pub fn run_discarding(
+        &mut self,
+        statement: &mut PreparedStatement,
+        params: &[Value],
+        profiled: bool,
+    ) -> Result<u64> {
+        require_select(statement)?;
+        let (limits, cancel) = (self.limits, self.cancel.as_ref());
+        if let Some(tx) = self.explicit.as_mut() {
+            statement.validated_plan(&mut *tx)?;
+            statement.check_parameters(params)?;
+            return run::discard(
+                tx,
+                &statement.plan().root,
+                params,
+                &limits,
+                cancel,
+                profiled,
+            );
+        }
+        let mut read = self.db.begin_read()?;
+        statement.validated_plan(&mut read)?;
+        statement.check_parameters(params)?;
+        run::discard(
+            &mut read,
+            &statement.plan().root,
+            params,
+            &limits,
+            cancel,
+            profiled,
+        )
     }
 
     /// Visits a prepared SELECT in primary-key order without collecting its result.
@@ -503,6 +536,37 @@ impl<'db> Session<'db> {
             )),
         }
     }
+}
+
+/// The text of an `EXPLAIN` of any mode, planned (and for `ANALYZE` run) in `store`.
+fn explain_text<S: Store + Catalog>(
+    store: &mut S,
+    stmt: &mut PreparedStatement,
+    params: &[Value],
+    limits: &Limits,
+    cancel: Option<&CancelToken>,
+) -> Result<String> {
+    stmt.validated_plan(&mut *store)?;
+    let stmt: &PreparedStatement = stmt;
+    let PlanNode::Explain {
+        inner,
+        mode,
+        rejected,
+    } = &stmt.plan().root
+    else {
+        return Err(Error::new(
+            ErrorKind::Semantic,
+            "internal error: not an EXPLAIN",
+        ));
+    };
+    if *mode == ExplainMode::Analyze || !params.is_empty() {
+        stmt.check_parameters(params)?;
+    }
+    Ok(match mode {
+        ExplainMode::Plan => crate::plan::render(inner),
+        ExplainMode::Costs => explain::costs(inner, rejected),
+        ExplainMode::Analyze => run::profile(store, inner, params, limits, cancel)?,
+    })
 }
 
 fn no_transaction() -> Error {

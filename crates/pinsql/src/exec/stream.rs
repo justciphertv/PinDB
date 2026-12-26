@@ -88,6 +88,49 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
     cancel: Option<&CancelToken>,
     consume: &mut impl FnMut(&[ValueRef<'_>], usize) -> Result<ControlFlow<()>>,
 ) -> Result<u64> {
+    visit_plan_watched(store, root, params, max_row_bytes, cancel, &mut (), consume)
+}
+
+/// What the fused pipeline reports as it runs, for `EXPLAIN ANALYZE`. The unit type watches
+/// nothing and compiles away.
+pub(super) trait Watch {
+    /// One row read from the scan.
+    fn read(&mut self) {}
+    /// One row passed the residual filter.
+    fn passed(&mut self) {}
+}
+
+impl Watch for () {}
+
+/// Rows the fused pipeline read and kept.
+#[derive(Default)]
+pub(super) struct Counts {
+    pub(super) read: u64,
+    pub(super) passed: u64,
+}
+
+impl Watch for Counts {
+    #[inline]
+    fn read(&mut self) {
+        self.read += 1;
+    }
+
+    #[inline]
+    fn passed(&mut self) {
+        self.passed += 1;
+    }
+}
+
+/// [`visit_plan`], reporting to `watch`. Returns the rows delivered.
+pub(super) fn visit_plan_watched<S: Store + ?Sized, W: Watch>(
+    store: &mut S,
+    root: &PlanNode,
+    params: &[Value],
+    max_row_bytes: usize,
+    cancel: Option<&CancelToken>,
+    watch: &mut W,
+    consume: &mut impl FnMut(&[ValueRef<'_>], usize) -> Result<ControlFlow<()>>,
+) -> Result<u64> {
     let cancel = CancelCheck::new(cancel.map(CancelToken::flag));
     cancel.check()?;
     let (project, count, offset) = match root {
@@ -135,10 +178,12 @@ pub(super) fn visit_plan<S: Store + ?Sized>(
     let filter = Filter::new(predicates, params, max_row_bytes);
     run::visit_scan(store, table, access, params, &[], &mut |row| {
         cancel.tick()?;
+        watch.read();
         let value_at = |position| row.value(position);
         if !filter.passes(&value_at)? {
             return Ok(ControlFlow::Continue(()));
         }
+        watch.passed();
         if skip != 0 {
             skip -= 1;
             return Ok(ControlFlow::Continue(()));

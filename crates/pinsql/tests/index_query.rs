@@ -833,7 +833,8 @@ fn explain_rejects_what_it_cannot_explain() {
         "EXPLAIN CREATE TABLE z (a INT PRIMARY KEY)",
         "EXPLAIN DROP INDEX x",
         "EXPLAIN EXPLAIN SELECT id FROM accounts",
-        "EXPLAIN ANALYZE SELECT id FROM accounts",
+        "EXPLAIN ANALYZE DELETE FROM accounts",
+        "EXPLAIN COSTS EXPLAIN SELECT id FROM accounts",
     ] {
         let error = s.execute(sql, &[]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{sql}: {error}");

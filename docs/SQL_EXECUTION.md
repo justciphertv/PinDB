@@ -68,3 +68,19 @@ so a full scan stops within the time it takes to read that many rows: 0.26 ms at
 cloud VM for a 1M-row table (`examples/cancelbench.rs`). A cancelled write statement leaves no
 effects, and inside `BEGIN` the transaction stays open, as after any failed statement. A row
 visit that is cancelled may already have delivered rows, as after any later error.
+
+## EXPLAIN ANALYZE
+
+`EXPLAIN ANALYZE` (format in INDEX_QUERY_PLANNING.md) runs the `SELECT` as a plain execution
+would and discards its rows. A plan the fused pipeline runs is measured there: the pipeline
+counts rows read and kept through a generic hook that compiles to nothing for ordinary
+statements, and the whole run is timed once. Other plans run through the operator tree with a
+profile in the execution context: each operator's runs are timed, one call into its parent in 32
+is timed and scaled to estimate the time spent above it, memory charges go to the operator
+running at the time, and scans read inside another operator (a fused filter, a top-k, an index
+join's right side) count their rows and runs. The root's rows and time come from the caller.
+
+Measuring cost, `planbench --mode explain` (cloud VM, provisional,
+`benchmarks/raw/phase14h-explain/`): the measured run of a 32-row read is 0% to 4.6% slower than
+the same run unmeasured (an A/A run spreads under 1.5%). The whole `EXPLAIN ANALYZE` statement,
+with planning checks and the text it returns, takes 1.5x to 2x the plain statement's time.
