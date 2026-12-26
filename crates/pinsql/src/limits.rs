@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
+/// Most tables one `SELECT` can name: the `FROM` table and its joins. SQLite allows the same
+/// number.
+pub const MAX_JOINED_TABLES: usize = 64;
+
 /// Resource limits applied while lexing, parsing and binding SQL.
 ///
 /// Exceeding a limit returns [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded).

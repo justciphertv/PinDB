@@ -712,7 +712,8 @@ impl<'a> Parser<'a> {
         let from_alias = self.table_alias()?;
         let mut joins = Vec::new();
         while let Some(join) = self.join()? {
-            if joins.len() >= self.limits.max_list_items {
+            // The FROM table counts as one.
+            if joins.len() + 1 >= crate::limits::MAX_JOINED_TABLES {
                 return Err(Error::at(
                     ErrorKind::LimitExceeded,
                     join.span,

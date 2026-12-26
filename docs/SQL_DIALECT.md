@@ -160,6 +160,8 @@ PinSQL is not SQLite-compatible. These are deliberate:
   LEFT JOIN's `ON` decides which right rows match and never removes a left row; a `WHERE`
   condition on the right table filters after padding, so `WHERE b.x IS NULL` finds left rows
   with no match. Columns of a LEFT JOIN's right table are nullable. `CROSS JOIN` takes no `ON`.
+- **A `SELECT` names at most 64 tables**, the `FROM` table and its joins, as in SQLite
+  (`pinsql::MAX_JOINED_TABLES`). More is refused with `LimitExceeded`.
 - **Join output order follows the left table.** Without `ORDER BY`, each row of the first table
   comes out with its matches in turn, in the order of each side's access path; a hash join keeps
   that order too. SQLite may reorder the tables; PinSQL joins them in the written order.

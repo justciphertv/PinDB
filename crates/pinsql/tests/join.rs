@@ -585,3 +585,45 @@ fn hash_join_keys_never_match_null_or_nan() {
         ]
     );
 }
+
+/// `t t0 JOIN t t1 ON ... JOIN t t{n-1} ON ...`: `n` tables in all.
+fn chain(n: usize) -> String {
+    let mut sql = String::from("SELECT t0.id FROM t t0");
+    for i in 1..n {
+        sql.push_str(&format!(" JOIN t t{i} ON t{i}.id = t{}.id", i - 1));
+    }
+    sql
+}
+
+#[test]
+fn a_select_joins_at_most_64_tables() {
+    let scratch = Scratch::new("many");
+    let db = scratch.database();
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    run(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(pinsql::MAX_JOINED_TABLES, 64);
+    // The largest allowed statement runs, and explains, on a 2 MiB stack (Rust's default for
+    // spawned threads) in a debug build.
+    let found = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn_scoped(scope, || {
+                let mut s = Session::new(&db);
+                let sql = chain(64);
+                let found = rows(&mut s, &sql);
+                assert_eq!(explain(&mut s, &sql).matches("Join ").count(), 63);
+                found
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert_eq!(found, vec![vec![int(1)]]);
+    for sql in [chain(65), format!("EXPLAIN {}", chain(65))] {
+        assert_eq!(
+            s.execute(&sql, &[]).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
+}

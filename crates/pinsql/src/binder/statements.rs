@@ -666,6 +666,14 @@ impl Binder<'_> {
     }
 
     fn select(&mut self, select: &Select) -> Result<BoundSelect> {
+        // The parser refuses more; a statement built by hand is held to the same limit.
+        if select.joins.len() >= crate::limits::MAX_JOINED_TABLES {
+            return Err(Error::at(
+                ErrorKind::LimitExceeded,
+                select.span,
+                "too many joined tables",
+            ));
+        }
         let table = self.resolve_table(&select.from)?;
         let mut joined = Vec::with_capacity(select.joins.len());
         for join in &select.joins {
