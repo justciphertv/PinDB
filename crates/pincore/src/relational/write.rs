@@ -597,22 +597,27 @@ impl RelationalWrite<'_> {
         name: &str,
         definition: IndexDefinition,
     ) -> Result<IndexId> {
-        let (table_id, id) =
-            self.register_index(schema, table, name, definition, false, IndexState::Ready)?;
-        let table = self.table_by_id(table_id)?;
-        let index = table.index_by_id(id).ok_or(Error::NotFound)?.clone();
-        let limit = self.config.max_write_keys;
-        let mut after = None;
-        loop {
-            let (_, next) = self.backfill(&table, &index, after, limit)?;
-            match next {
-                Some(key) => after = Some(key),
-                None => break,
+        // The index is registered `Ready` before it is filled, so a failure part way must
+        // take the registration back too. Otherwise a caller that commits anyway publishes
+        // an index that misses rows.
+        self.with_savepoint(|tx| {
+            let (table_id, id) =
+                tx.register_index(schema, table, name, definition, false, IndexState::Ready)?;
+            let table = tx.table_by_id(table_id)?;
+            let index = table.index_by_id(id).ok_or(Error::NotFound)?.clone();
+            let limit = tx.config.max_write_keys;
+            let mut after = None;
+            loop {
+                let (_, next) = tx.backfill(&table, &index, after, limit)?;
+                match next {
+                    Some(key) => after = Some(key),
+                    None => break,
+                }
             }
-        }
-        self.tx_mut()
-            .check_range(table.row_prefix(), table.row_fence())?;
-        Ok(id)
+            tx.tx_mut()
+                .check_range(table.row_prefix(), table.row_fence())?;
+            Ok(id)
+        })
     }
 
     /// Adds an index to its table's descriptor without filling it. `Building` indexes are

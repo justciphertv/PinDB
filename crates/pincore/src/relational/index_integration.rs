@@ -1046,3 +1046,49 @@ fn unique_build_keeps_an_entry_another_row_holds() {
     ));
     db.shutdown().unwrap();
 }
+
+/// A failed index build inside a caller's transaction leaves nothing behind, even if the
+/// caller commits.
+#[test]
+fn failed_create_index_in_a_transaction_is_not_kept() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, None, "dup", 0)).unwrap();
+    insert(&db, &row(2, None, "dup", 0)).unwrap();
+
+    let mut tx = db.begin_write().unwrap();
+    assert!(matches!(
+        tx.create_index(
+            "public",
+            "accounts",
+            "by_status",
+            IndexDefinition::new(vec![2]).unique()
+        ),
+        Err(Error::UniqueViolation(_))
+    ));
+    tx.open_table("public", "accounts")
+        .unwrap()
+        .insert(&refs(&row(3, None, "c", 0)))
+        .unwrap();
+    tx.commit().unwrap();
+
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "accounts").unwrap();
+    assert!(table.definition().indexes().is_empty());
+    assert!(read.index_table("public", "by_status").unwrap().is_none());
+    drop(table);
+    drop(read);
+    // The name is free again.
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_status",
+        IndexDefinition::new(vec![2]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(verify(&db).entries, 3);
+    db.shutdown().unwrap();
+}
