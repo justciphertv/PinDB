@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-//! Planner benchmark (Phase 14F): does the cost-based planner pick the plan that measures fastest?
+//! Planner benchmark (Phases 14F and 14G): does the cost-based planner pick the plan that measures fastest?
 //!
 //! Builds `t(id BIGINT PRIMARY KEY, a, b, c, e BIGINT NOT NULL, pad TEXT NOT NULL)` with `--rows`
 //! rows (default 200,000): `a` has 1,000 values (index `t_a`), `b` 10 (index `t_b`), `c` is
@@ -374,6 +374,24 @@ fn queries(rows: i64) -> Vec<(&'static str, String, Vec<Value>)> {
             "q24_left_join",
             "SELECT COUNT(*) FROM v LEFT JOIN t ON t.e = v.id",
         ),
+        // Phase 14G: covering reads under a join, ORDER BY served through a join, comparisons
+        // copied across a join equality, and HAVING moved below the aggregation.
+        q(
+            "q25_join_covering",
+            "SELECT COUNT(*), SUM(t.id) FROM v JOIN t ON t.a = v.id",
+        ),
+        q(
+            "q26_join_order_limit",
+            "SELECT u.id, t.e FROM u JOIN t ON t.id = u.tid ORDER BY u.id LIMIT 10",
+        ),
+        q(
+            "q27_join_transitive",
+            "SELECT COUNT(*) FROM u JOIN t ON t.id = u.tid WHERE t.id < 400",
+        ),
+        q(
+            "q28_having_pushdown",
+            "SELECT b, COUNT(*), SUM(e) FROM t GROUP BY b HAVING b = 3",
+        ),
     ]
 }
 
@@ -472,6 +490,29 @@ fn suite(db: &RelationalDatabase, config: &Config) -> BenchResult<()> {
             .iter()
             .position(|p| p.1 == rules_text)
             .expect("rule plan");
+        if std::env::var_os("PLANBENCH_PLANS").is_some() {
+            for (label, plan_text, _, _) in &plans {
+                eprintln!("# {name} {label}\n{plan_text}");
+            }
+        }
+        if std::env::var_os("PLANBENCH_ESTIMATES").is_some() {
+            for alternative in &alternatives {
+                eprintln!("# estimates {}", alternative.label);
+                pinsql::plan::cost::estimate_each(&alternative.root, &mut |node, estimate| {
+                    let text = pinsql::LogicalPlan {
+                        root: node.clone(),
+                        parameters: Vec::new(),
+                        dependencies: Vec::new(),
+                    }
+                    .to_string();
+                    eprintln!(
+                        "#   {:?} <- {}",
+                        estimate,
+                        text.lines().next().unwrap_or("")
+                    );
+                });
+            }
+        }
         for (index, (label, plan_text, estimate, _)) in plans.iter().enumerate() {
             if results[index] != results[rules_index] {
                 return Err(format!(

@@ -1,0 +1,106 @@
+# planbench rows=200000 trials=3 mode=suite
+query,plan,chosen,rules,estimate_us,us,ratio_to_best,rows,checksum
+q01_low_sel_index,"t Index t_b [b: 3]",true,true,13800.3,16735.04,1.000,1,989366
+q02_high_sel_index,"t Index t_a [a: 5]",true,true,118.5,144.87,1.000,1,9359
+q03_pk_range_vs_eq,"t Range lower=unbounded upper<[id: 2000]",true,false,171.1,190.42,1.000,1,10379
+q03_pk_range_vs_eq,"rules",false,true,10787.1,12878.40,67.633,1,10379
+q04_two_indexes,"t Index t_a [a: 5]",true,false,95.9,90.57,1.000,1,1069
+q04_two_indexes,"rules",false,true,10755.6,10315.35,113.891,1,1069
+q05_wide_range,"t Index t_a [] a>=100 a<900",false,true,126108.5,146878.56,2.922,1,7918329
+q05_wide_range,"t FullScan",true,false,45799.5,50265.74,1.000,1,7918329
+q06_narrow_range,"t Index t_a [] a>=100 a<103",true,true,334.8,386.94,1.000,1,28822
+q07_covered_count,"t Index t_b [b: 3] covering",true,true,6041.5,5003.74,1.000,1,19989
+q08_unique,"single-row lookup",true,true,1.3,0.93,1.000,1,22
+q09_pk_tail,"t Range lower>[id: 190000] upper=unbounded",true,true,2097.0,2249.24,1.000,1,490480
+q10_limit_pk_order,"t Index t_b [b: 3]",true,true,5.5,5.33,1.000,10,1063
+q10_limit_pk_order,"t FullScan",false,false,6.5,7.67,1.439,10,1063
+q10_limit_pk_order,"t Index t_b []",false,false,134365.0,110202.63,20672.833,10,1063
+q10_limit_pk_order,"t Index t_a []",false,false,134365.0,151406.56,28402.247,10,1063
+q10_limit_pk_order,"t UniqueIndex t_c []",false,false,134365.0,170530.98,31989.783,10,1063
+q11_limit_index_first,"t Index t_a [a: 5]",true,true,5.5,4.98,1.000,10,52077
+q11_limit_index_first,"t FullScan",false,false,740.2,485.73,97.480,10,52077
+q11_limit_index_first,"t Index t_b []",false,false,127063.7,97160.02,19498.901,10,52077
+q11_limit_index_first,"t Index t_a []",false,false,127063.7,149896.15,30082.436,10,52077
+q11_limit_index_first,"t UniqueIndex t_c []",false,false,127063.7,173425.58,34804.524,10,52077
+q12_order_index_limit,"t FullScan",false,false,75438.8,12290.77,6051.482,10,91856
+q12_order_index_limit,"t Index t_b []",false,false,188439.5,95864.28,47199.729,10,91856
+q12_order_index_limit,"t Index t_a [] covering",true,true,2.0,2.03,1.000,10,91856
+q12_order_index_limit,"t UniqueIndex t_c []",false,false,188439.5,172272.68,84820.162,10,91856
+q13_group_indexed,"t FullScan",true,false,41500.2,36020.78,1.000,10,200045
+q13_group_indexed,"t Index t_b [] covering",false,true,54500.9,41027.59,1.139,10,200045
+q13_group_indexed,"t Index t_a []",false,false,154500.9,181145.76,5.029,10,200045
+q13_group_indexed,"t UniqueIndex t_c []",false,false,154500.9,221201.01,6.141,10,200045
+q14_group_filtered,"t Index t_b [b: 3]",true,true,13820.3,14915.85,1.000,1000,1488866
+q14_group_filtered,"t FullScan",false,false,17622.3,17716.10,1.188,1000,1488866
+q14_group_filtered,"t Index t_b []",false,false,130623.0,112691.79,7.555,1000,1488866
+q14_group_filtered,"t Index t_a []",false,false,130623.0,157117.74,10.534,1000,1488866
+q14_group_filtered,"t UniqueIndex t_c []",false,false,130623.0,181496.47,12.168,1000,1488866
+q15_join_selective_last,"join order u, t",false,false,9887.0,7100.92,36.101,1,50
+q15_join_selective_last,"join order t, u",true,false,216.7,196.69,1.000,1,50
+q15_join_selective_last,"rules",false,true,38508.7,51451.35,261.581,1,50
+q16_join_selective_first,"join order t, u",true,true,216.7,196.52,1.000,1,50
+q16_join_selective_first,"join order u, t",false,false,9887.0,7013.11,35.686,1,50
+q17_join_small_dimension,"join order t, v",true,false,39388.7,33867.36,1.000,1,1995
+q17_join_small_dimension,"join order v, t",false,false,69388.6,58936.86,1.740,1,1995
+q17_join_small_dimension,"rules",false,true,154365.0,71925.01,2.124,1,1995
+q18_join_every_row,"join order t, v",true,false,75193.1,75859.53,1.000,1,9901581
+q18_join_every_row,"join order v, t",false,false,105178.1,133087.76,1.754,1,9901581
+q18_join_every_row,"rules",false,true,185500.0,99086.96,1.306,1,9901581
+q19_three_tables,"join order u, t, v",false,false,3942.3,3246.00,1.000,1,6
+q19_three_tables,"join order u, v, t",true,false,3874.4,3284.19,1.012,1,6
+q19_three_tables,"join order t, u, v",false,false,42771.9,42609.52,13.127,1,6
+q19_three_tables,"join order t, v, u",false,false,41545.7,43041.59,13.260,1,6
+q19_three_tables,"join order v, t, u",false,false,71545.5,69120.28,21.294,1,6
+q19_three_tables,"join order v, u, t",false,false,3874.4,3339.63,1.029,1,6
+q19_three_tables,"rules",false,true,4188.7,3536.52,1.090,1,6
+q20_join_range,"join order u, t",true,true,503.1,466.92,1.000,1,500
+q20_join_range,"join order t, u",false,false,39306.4,33936.68,72.682,1,500
+q21_param_equality,"t Index t_a [a: $1]",true,true,125.1,121.64,1.000,1,9359
+q22_param_range_and_eq,"t Range lower=unbounded upper<[id: $2]",true,false,5750.7,155.35,1.000,1,10379
+q22_param_range_and_eq,"t Index t_b [b: $1]",false,true,10784.1,10143.09,65.292,1,10379
+q23_distinct,"t Index t_a [] a<50",true,true,7068.4,8006.17,1.000,10,45
+q23_distinct,"t FullScan",false,false,16431.9,12761.73,1.594,10,45
+q23_distinct,"t Index t_b []",false,false,129432.6,95744.76,11.959,10,45
+q23_distinct,"t Index t_a []",false,false,129432.6,154546.73,19.303,10,45
+q23_distinct,"t UniqueIndex t_c []",false,false,129432.6,170863.16,21.341,10,45
+q24_left_join,"join order v, t",true,true,105178.1,131302.36,1.000,1,200000
+q25_join_covering,"join order v, t",true,true,6568.0,6350.18,1.000,1,2010654339
+q25_join_covering,"join order t, v",false,false,43350.2,48223.70,7.594,1,2010654339
+q26_join_order_limit,"join order u, t",true,true,8.5,7.55,1.000,10,497
+q26_join_order_limit,"join order t, u",false,false,73879.8,84418.00,11185.635,10,497
+q27_join_transitive,"join order u, t",true,true,123.3,57.16,1.000,1,103
+q27_join_transitive,"join order t, u",false,false,168.3,132.38,2.316,1,103
+q28_having_pushdown,"t Index t_b [b: 3]",true,true,14520.9,15354.55,1.000,1,1009358
+q28_having_pushdown,"t FullScan",false,false,18323.0,18158.92,1.183,1,1009358
+q28_having_pushdown,"t Index t_b []",false,false,131323.7,109032.77,7.101,1,1009358
+q28_having_pushdown,"t Index t_a []",false,false,131323.7,163147.82,10.625,1,1009358
+# summary: query,chosen_vs_best,rules_vs_best,chosen_vs_rules
+# q01_low_sel_index,1.000,1.000,1.000
+# q02_high_sel_index,1.000,1.000,1.000
+# q03_pk_range_vs_eq,1.000,67.633,0.015
+# q04_two_indexes,1.000,113.891,0.009
+# q05_wide_range,1.000,2.922,0.342
+# q06_narrow_range,1.000,1.000,1.000
+# q07_covered_count,1.000,1.000,1.000
+# q08_unique,1.000,1.000,1.000
+# q09_pk_tail,1.000,1.000,1.000
+# q10_limit_pk_order,1.000,1.000,1.000
+# q11_limit_index_first,1.000,1.000,1.000
+# q12_order_index_limit,1.000,1.000,1.000
+# q13_group_indexed,1.000,1.139,0.878
+# q14_group_filtered,1.000,1.000,1.000
+# q15_join_selective_last,1.000,261.581,0.004
+# q16_join_selective_first,1.000,1.000,1.000
+# q17_join_small_dimension,1.000,2.124,0.471
+# q18_join_every_row,1.000,1.306,0.766
+# q19_three_tables,1.012,1.090,0.929
+# q20_join_range,1.000,1.000,1.000
+# q21_param_equality,1.000,1.000,1.000
+# q22_param_range_and_eq,1.000,65.292,0.015
+# q23_distinct,1.000,1.000,1.000
+# q24_left_join,1.000,1.000,1.000
+# q25_join_covering,1.000,1.000,1.000
+# q26_join_order_limit,1.000,1.000,1.000
+# q27_join_transitive,1.000,1.000,1.000
+# q28_having_pushdown,1.000,1.000,1.000
+# chosen within 10% of the fastest: 28 of 28; slower than the rule plan by over 10%: 0

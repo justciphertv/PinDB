@@ -1,0 +1,31 @@
+# planbench rows=200000 trials=3 mode=suite
+query,plan,chosen,rules,estimate_us,us,ratio_to_best,rows,checksum
+q25_join_covering,"join order v, t",true,true,13561.0,18434.44,1.000,1,2010654339
+q25_join_covering,"join order t, v",false,false,43320.2,44913.65,2.436,1,2010654339
+# summary: query,chosen_vs_best,rules_vs_best,chosen_vs_rules
+# q25_join_covering,1.000,1.000,1.000
+# chosen within 10% of the fastest: 1 of 1; slower than the rule plan by over 10%: 0
+# planbench rows=200000 trials=3 mode=suite
+query,plan,chosen,rules,estimate_us,us,ratio_to_best,rows,checksum
+q26_join_order_limit,"join order u, t",true,true,54859.8,57363.10,1.000,10,497
+q26_join_order_limit,"join order t, u",false,false,68859.8,85253.52,1.486,10,497
+# summary: query,chosen_vs_best,rules_vs_best,chosen_vs_rules
+# q26_join_order_limit,1.000,1.000,1.000
+# chosen within 10% of the fastest: 1 of 1; slower than the rule plan by over 10%: 0
+# planbench rows=200000 trials=3 mode=suite
+query,plan,chosen,rules,estimate_us,us,ratio_to_best,rows,checksum
+q27_join_transitive,"join order u, t",false,false,9783.8,7290.64,20.786,1,103
+q27_join_transitive,"join order t, u",true,false,168.5,350.74,1.000,1,103
+q27_join_transitive,"rules",false,true,38505.2,53362.04,152.139,1,103
+# summary: query,chosen_vs_best,rules_vs_best,chosen_vs_rules
+# q27_join_transitive,1.000,152.139,0.007
+# chosen within 10% of the fastest: 1 of 1; slower than the rule plan by over 10%: 0
+# planbench rows=200000 trials=3 mode=suite
+query,plan,chosen,rules,estimate_us,us,ratio_to_best,rows,checksum
+q28_having_pushdown,"t FullScan",true,true,48000.3,46493.04,1.000,1,1009358
+q28_having_pushdown,"t Index t_b []",false,false,161001.0,126448.65,2.720,1,1009358
+q28_having_pushdown,"t Index t_a []",false,false,161001.0,186090.40,4.003,1,1009358
+q28_having_pushdown,"t UniqueIndex t_c []",false,false,161001.0,203109.11,4.369,1,1009358
+# summary: query,chosen_vs_best,rules_vs_best,chosen_vs_rules
+# q28_having_pushdown,1.000,1.000,1.000
+# chosen within 10% of the fastest: 1 of 1; slower than the rule plan by over 10%: 0
