@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use pincore::relational::Value;
 
 use crate::exec::profile::Profile;
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, ErrorKind, Limits, Result};
 
 /// Rows an operator processes between two looks at the cancellation flag. One relaxed atomic
 /// load per this many rows keeps the check off the per-row path; a full scan of 1M rows checks
@@ -152,24 +152,37 @@ pub(crate) struct ExecContext<'a> {
     pub(crate) cancel: CancelCheck<'a>,
     /// Under `EXPLAIN ANALYZE`: what each operator does.
     pub(crate) profile: Option<&'a Profile>,
+    /// Bytes a sort or hash join holds before it writes temporary files
+    /// ([`Limits::spill_threshold_bytes`]); `usize::MAX` never.
+    pub(crate) spill_at: usize,
+    /// Most bytes of temporary files ([`Limits::max_spill_bytes`]), and what was written.
+    pub(crate) spill_cap: u64,
+    pub(crate) spilled: Cell<u64>,
 }
 
 impl<'a> ExecContext<'a> {
-    pub(crate) fn new(params: &'a [Value], budget: usize, cancel: Option<&'a CancelToken>) -> Self {
-        Self::profiled(params, budget, cancel, None)
+    pub(crate) fn new(
+        params: &'a [Value],
+        limits: &Limits,
+        cancel: Option<&'a CancelToken>,
+    ) -> Self {
+        Self::profiled(params, limits, cancel, None)
     }
 
     pub(crate) fn profiled(
         params: &'a [Value],
-        budget: usize,
+        limits: &Limits,
         cancel: Option<&'a CancelToken>,
         profile: Option<&'a Profile>,
     ) -> Self {
         Self {
             params,
-            meter: MemoryMeter::new(budget, profile),
+            meter: MemoryMeter::new(limits.max_result_bytes, profile),
             cancel: CancelCheck::new(cancel.map(CancelToken::flag)),
             profile,
+            spill_at: limits.spill_threshold_bytes,
+            spill_cap: limits.max_spill_bytes,
+            spilled: Cell::new(0),
         }
     }
 }

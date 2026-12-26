@@ -225,8 +225,10 @@ the work, or stream with `visit_prepared_ref`.
 Blocking operators charge what they hold to the same statement budget (`max_result_bytes`),
 through one per-statement meter that the collected result shares
 ([SQL_EXECUTION.md](SQL_EXECUTION.md#operators-memory-and-cancellation)). A full `ORDER BY` sort
-holds every input row and its key values, and fails with `LimitExceeded` when they do not fit; it
-never returns a partial result. Under `LIMIT`, the sort keeps at most `2 * (count + offset)`
+holds every input row and its key values; past `Limits::spill_threshold_bytes` (default 128 MiB)
+it writes them to temporary files in sorted runs and merges the runs (Phase 14I,
+[SQL_EXECUTION.md](SQL_EXECUTION.md#spilling-to-temporary-files)), and without a spill directory it
+fails with `LimitExceeded` when they do not fit; it never returns a partial result. Under `LIMIT`, the sort keeps at most `2 * (count + offset)`
 rows (at least 64) and releases the rest, so its memory does not grow with the input. Once it
 has cut the buffer, a row whose keys sort after every kept row is dropped before it is copied.
 `HashAggregate` charges each group when it first appears (its key encoding, its values and its
@@ -237,7 +239,8 @@ charges each distinct row it remembers.
 
 Joins charge the side they hold, and each join charges the slots of the one combined row it
 builds, as wide as every table joined so far. A hash join charges every right row and its key encoding (plus
-64 bytes per entry) before it reads the first left row; a nested-loop join charges every right
+64 bytes per entry) before it reads the first left row, and past the spill threshold partitions
+both sides to temporary files instead; a nested-loop join charges every right
 row. An index nested loop on a read snapshot holds nothing: each left row is probed as it
 arrives, through a second handle on the same snapshot. Inside `BEGIN` the transaction cannot be
 probed while one of its own scans is open, so the index nested loop first collects the left

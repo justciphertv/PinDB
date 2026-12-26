@@ -36,7 +36,7 @@ pub(super) fn visit<S: Store + Catalog>(
             root,
             params,
             max_row_bytes,
-            limits.max_result_bytes,
+            limits,
             cancel,
             &mut |row, _| Ok(consume(statement.result_columns(), row)),
         );
@@ -293,17 +293,17 @@ pub(super) fn fusable(root: &PlanNode) -> bool {
 
 /// Runs any SELECT plan through the operator tree and hands each output row to `consume` as
 /// borrowed values, with its byte cost as [`visit_plan`] reports it. Each row is checked against
-/// `max_row_bytes`; operator state is charged against `budget`.
+/// `max_row_bytes`; operator state is charged against `limits.max_result_bytes`.
 pub(super) fn visit_operators<S: Store + ?Sized>(
     store: &mut S,
     root: &PlanNode,
     params: &[Value],
     max_row_bytes: usize,
-    budget: usize,
+    limits: &Limits,
     cancel: Option<&CancelToken>,
     consume: &mut impl FnMut(&[ValueRef<'_>], usize) -> Result<ControlFlow<()>>,
 ) -> Result<u64> {
-    let ctx = ExecContext::new(params, budget, cancel);
+    let ctx = ExecContext::new(params, limits, cancel);
     let mut delivered = 0;
     let _ = ops::produce(store, root, &ctx, &mut |row| {
         let mut bytes = row

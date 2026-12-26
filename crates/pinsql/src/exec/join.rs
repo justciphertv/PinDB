@@ -12,7 +12,10 @@
 //!   whole visit, so the left rows are read first and charged to the statement budget.
 //! * **Hash join** reads the right rows into a hash table, charged to the budget, keyed by the
 //!   canonical encoding of the right keys, then streams the left side. A NULL or NaN key matches
-//!   nothing, as `=` does.
+//!   nothing, as `=` does. Past the statement's spill threshold the right rows go to partition
+//!   files by key instead (a Grace hash join): the left rows are partitioned the same way, each
+//!   pair of partitions is joined in memory, and a sort on the left row's position puts the
+//!   output back in the order above.
 //! * **Nested loop** reads the right rows once, charged to the budget, and tests every pair.
 
 use std::cell::Cell;
@@ -31,6 +34,7 @@ use crate::exec::filter::Filter;
 use crate::exec::ops::{self, Sink, produce};
 use crate::exec::profile::NodeStats;
 use crate::exec::run;
+use crate::exec::spill::{self, Partitions, Sorter, SpillFile};
 use crate::exec::store::{ScanRow, Store, Tuple};
 use crate::plan::{AccessPath, JoinStrategy, PlanNode};
 use crate::{Error, ErrorKind, Result};
@@ -112,7 +116,14 @@ pub(crate) fn join<S: Store + ?Sized>(
             left_keys,
             right_keys,
         } => {
-            let built = ops::collect(store, right, ctx)?;
+            let built = match build(store, right, right_keys, ctx)? {
+                Built::Memory(rows) => rows,
+                Built::Partitioned(partitions) => {
+                    return grace(
+                        store, left, left_keys, right_keys, partitions, &pairs, ctx, sink,
+                    );
+                }
+            };
             let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
             let mut key = Vec::new();
             for (index, row) in built.iter().enumerate() {
@@ -155,6 +166,254 @@ pub(crate) fn join<S: Store + ?Sized>(
             })
         }
     }
+}
+
+/// A hash join's right rows: in memory, or spread over partition files once they pass the
+/// statement's spill threshold.
+enum Built {
+    Memory(Vec<Vec<Value>>),
+    Partitioned(Vec<SpillFile>),
+}
+
+/// Reads the right side of a hash join. Past the spill threshold the rows read so far and every
+/// later row go to [`Partitions`] by key, each with its position in the right side's order; a
+/// row whose key is NULL or NaN matches nothing and is dropped.
+fn build<S: Store + ?Sized>(
+    store: &mut S,
+    right: &PlanNode,
+    right_keys: &[BoundExpr],
+    ctx: &ExecContext<'_>,
+) -> Result<Built> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut held = 0usize;
+    let mut partitions: Option<Partitions> = None;
+    let mut position = 0u64;
+    let mut key = Vec::new();
+    let _ = produce(store, right, ctx, &mut |row| {
+        let at = position;
+        position += 1;
+        if let Some(partitions) = &mut partitions {
+            if hash_key(right_keys, row, ctx, &mut key)? {
+                partitions.write(&key, at, row, ctx)?;
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+        let cost = run::row_cost(row.len(), row.iter().map(Value::as_ref))?;
+        if held.saturating_add(cost) > ctx.spill_at && !rows.is_empty() && spill::enabled(ctx) {
+            let mut spilled = Partitions::new(0)?;
+            for (earlier, held_row) in rows.iter().enumerate() {
+                if hash_key(right_keys, held_row, ctx, &mut key)? {
+                    spilled.write(&key, earlier as u64, held_row, ctx)?;
+                }
+            }
+            rows = Vec::new();
+            ctx.meter.release(held);
+            held = 0;
+            if hash_key(right_keys, row, ctx, &mut key)? {
+                spilled.write(&key, at, row, ctx)?;
+            }
+            partitions = Some(spilled);
+            return Ok(ControlFlow::Continue(()));
+        }
+        ctx.meter.charge(cost)?;
+        held += cost;
+        rows.try_reserve(1).map_err(|_| memory_limit())?;
+        rows.push(row.to_vec());
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(match partitions {
+        Some(partitions) => Built::Partitioned(partitions.finish()?),
+        None => Built::Memory(rows),
+    })
+}
+
+/// Partitions deeper than this are joined in memory however large: the rows share a key, or
+/// the hash keeps them together.
+const MAX_PARTITION_DEPTH: u64 = 3;
+
+/// A hash join whose right side was partitioned: the left rows are partitioned the same way,
+/// each pair of partitions is joined in memory, and the joined rows go through a sort on (left
+/// row, output of that left row) so they come out in the order the in-memory join gives.
+#[allow(clippy::too_many_arguments)]
+fn grace<S: Store + ?Sized>(
+    store: &mut S,
+    left: &PlanNode,
+    left_keys: &[BoundExpr],
+    right_keys: &[BoundExpr],
+    built: Vec<SpillFile>,
+    pairs: &Pairs<'_>,
+    ctx: &ExecContext<'_>,
+    sink: &mut Sink<'_>,
+) -> Result<ControlFlow<()>> {
+    let mut out = Sorter::new(spill::position_order);
+    let mut probed = Partitions::new(0)?;
+    let mut key = Vec::new();
+    let mut combined = Vec::new();
+    let mut position = 0u64;
+    let _ = produce(store, left, ctx, &mut |row| {
+        ctx.cancel.tick()?;
+        let at = position;
+        position += 1;
+        if hash_key(left_keys, row, ctx, &mut key)? {
+            probed.write(&key, at, row, ctx)?;
+            return Ok(ControlFlow::Continue(()));
+        }
+        // Matches nothing: a LEFT join pads it now.
+        emit_in_order(pairs, row, at, &[], &mut combined, &mut out, ctx)?;
+        Ok(ControlFlow::Continue(()))
+    })?;
+    let probed = probed.finish()?;
+    for (build_part, probe_part) in built.into_iter().zip(probed) {
+        join_partition(
+            build_part,
+            probe_part,
+            left_keys,
+            right_keys,
+            1,
+            pairs,
+            &mut combined,
+            &mut out,
+            ctx,
+        )?;
+    }
+    out.finish(ctx, sink)
+}
+
+/// Joins one partition: its right rows in a hash table, then its left rows probed in order.
+#[allow(clippy::too_many_arguments)]
+fn join_partition<O: Fn(&[Value], &[Value]) -> std::cmp::Ordering>(
+    mut build_part: SpillFile,
+    mut probe_part: SpillFile,
+    left_keys: &[BoundExpr],
+    right_keys: &[BoundExpr],
+    depth: u64,
+    pairs: &Pairs<'_>,
+    combined: &mut Vec<Value>,
+    out: &mut Sorter<O>,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+    let mut held = 0usize;
+    let mut key = Vec::new();
+    while let Some(record) = build_part.read()? {
+        ctx.cancel.tick()?;
+        let cost = run::row_cost(record.row.len(), record.row.iter().map(Value::as_ref))?;
+        if held.saturating_add(cost) > ctx.spill_at && depth < MAX_PARTITION_DEPTH {
+            // Still too large: split this partition again with another hash, both sides.
+            ctx.meter.release(held);
+            return split_partition(
+                build_part, probe_part, left_keys, right_keys, depth, pairs, combined, out, ctx,
+            );
+        }
+        if !hash_key(right_keys, &record.row, ctx, &mut key)? {
+            continue;
+        }
+        ctx.meter.charge(cost + key.len() + 64)?;
+        held += cost + key.len() + 64;
+        table.try_reserve(1).map_err(|_| memory_limit())?;
+        table.entry(key.clone()).or_default().push(rows.len());
+        rows.push(record.row);
+    }
+    while let Some(record) = probe_part.read()? {
+        ctx.cancel.tick()?;
+        let matches = if hash_key(left_keys, &record.row, ctx, &mut key)? {
+            table.get(key.as_slice()).map_or(&[][..], Vec::as_slice)
+        } else {
+            &[]
+        };
+        let candidates: Vec<&[Value]> = matches.iter().map(|&i| rows[i].as_slice()).collect();
+        emit_in_order(
+            pairs,
+            &record.row,
+            record.seq,
+            &candidates,
+            combined,
+            out,
+            ctx,
+        )?;
+    }
+    ctx.meter.release(held);
+    Ok(())
+}
+
+/// [`join_partition`] for a partition still too large: rewrites its right rows, read again from
+/// the start, and its left rows into sub-partitions by a hash with another seed, and joins each
+/// pair.
+#[allow(clippy::too_many_arguments)]
+fn split_partition<O: Fn(&[Value], &[Value]) -> std::cmp::Ordering>(
+    mut build_part: SpillFile,
+    mut probe_part: SpillFile,
+    left_keys: &[BoundExpr],
+    right_keys: &[BoundExpr],
+    depth: u64,
+    pairs: &Pairs<'_>,
+    combined: &mut Vec<Value>,
+    out: &mut Sorter<O>,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    build_part.rewind_reader()?;
+    let mut builds = Partitions::new(depth)?;
+    let mut key = Vec::new();
+    while let Some(record) = build_part.read()? {
+        ctx.cancel.tick()?;
+        if hash_key(right_keys, &record.row, ctx, &mut key)? {
+            builds.write(&key, record.seq, &record.row, ctx)?;
+        }
+    }
+    drop(build_part);
+    let mut probes = Partitions::new(depth)?;
+    while let Some(record) = probe_part.read()? {
+        ctx.cancel.tick()?;
+        if hash_key(left_keys, &record.row, ctx, &mut key)? {
+            probes.write(&key, record.seq, &record.row, ctx)?;
+        }
+    }
+    drop(probe_part);
+    for (build, probe) in builds.finish()?.into_iter().zip(probes.finish()?) {
+        join_partition(
+            build,
+            probe,
+            left_keys,
+            right_keys,
+            depth + 1,
+            pairs,
+            combined,
+            out,
+            ctx,
+        )?;
+    }
+    Ok(())
+}
+
+/// Emits `left` joined to `candidates` (or padded) into `out`, keyed by the left row's position
+/// and the output's position among that left row's outputs.
+fn emit_in_order<O: Fn(&[Value], &[Value]) -> std::cmp::Ordering>(
+    pairs: &Pairs<'_>,
+    left: &[Value],
+    at: u64,
+    candidates: &[&[Value]],
+    combined: &mut Vec<Value>,
+    out: &mut Sorter<O>,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    let mut nth = 0u64;
+    let _ = pairs.emit(
+        left,
+        candidates.iter().copied(),
+        combined,
+        ctx,
+        &mut |joined| {
+            out.push(
+                vec![Value::UInt64(at), Value::UInt64(nth)],
+                joined.to_vec(),
+                ctx,
+            )?;
+            nth += 1;
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    Ok(())
 }
 
 /// The keys of one row, encoded. `false` when a key is NULL or NaN, which matches nothing.

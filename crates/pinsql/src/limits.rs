@@ -36,6 +36,13 @@ pub struct Limits {
     /// Bytes of cached result chunks all threads together may keep. Zero disables the cache for
     /// results of this session.
     pub result_cache_process_bytes: usize,
+    /// Bytes of rows a sort or a hash join holds in memory before it writes them to temporary
+    /// files in the [spill directory](crate::set_spill_directory), counted as for
+    /// `max_result_bytes`. `usize::MAX`, or no spill directory, keeps them in memory, up to
+    /// `max_result_bytes`. Top-k sorts (`ORDER BY ... LIMIT`) hold O(limit) rows and never spill.
+    pub spill_threshold_bytes: usize,
+    /// Most bytes one statement writes to temporary files.
+    pub max_spill_bytes: u64,
 }
 
 impl Limits {
@@ -49,6 +56,8 @@ impl Limits {
         max_result_bytes: 256 << 20,
         result_cache_thread_bytes: 512 << 10,
         result_cache_process_bytes: 16 << 20,
+        spill_threshold_bytes: 128 << 20,
+        max_spill_bytes: 16 << 30,
     };
 }
 

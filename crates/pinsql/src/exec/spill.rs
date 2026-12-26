@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright © 2026 Hive Foundry LLC
+
+//! Temporary files for sorts and hash joins that outgrow their memory budget (Phase 14I). See
+//! `docs/SQL_EXECUTION.md` (spilling).
+//!
+//! **Where.** One directory for the whole process, like SQLite's `temp_store_directory`: by
+//! default `pinsql-spill` in the system temporary directory, set with
+//! [`set_spill_directory`]. The first statement of a process that spills makes its own
+//! subdirectory there, holding a lock file it keeps locked for the life of the process, and
+//! removes every other subdirectory whose lock it can take: those belong to processes that
+//! ended without cleaning up, a crash or a kill included.
+//!
+//! **When.** A [`SpillFile`] is deleted when it is dropped, so a statement that succeeds, fails
+//! or is cancelled leaves nothing behind. Files hold rows in a private encoding and are never
+//! read by another statement or after a restart: they are not part of the database format.
+//!
+//! **How much.** Each statement may write at most
+//! [`Limits::max_spill_bytes`](crate::Limits::max_spill_bytes) to temporary files.
+
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pincore::relational::Value;
+
+use crate::exec::context::ExecContext;
+use crate::exec::run;
+use crate::{Error, ErrorKind, Result};
+
+/// Runs merged in one pass; more are merged in several.
+const FAN_IN: usize = 64;
+
+/// Buffer size of each temporary file's reader and writer.
+const BUFFER: usize = 64 << 10;
+
+/// The configured directory: `None` until [`set_spill_directory`] is called (the default), then
+/// what it was given. The process's own subdirectory, once made.
+struct State {
+    configured: Option<Option<PathBuf>>,
+    root: Option<Arc<Root>>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    configured: None,
+    root: None,
+});
+
+static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the directory where statements write temporary files when a sort or hash join outgrows
+/// [`Limits::spill_threshold_bytes`](crate::Limits::spill_threshold_bytes), for the whole
+/// process. `None` turns spilling off: such operators then stay in memory, up to
+/// [`Limits::max_result_bytes`](crate::Limits::max_result_bytes). The default is `pinsql-spill`
+/// in [`std::env::temp_dir`]. Statements already running keep the directory they started with.
+pub fn set_spill_directory(directory: Option<PathBuf>) {
+    let mut state = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.configured = Some(directory);
+    state.root = None;
+}
+
+/// The directory [`set_spill_directory`] set, or the default.
+pub fn spill_directory() -> Option<PathBuf> {
+    let state = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    configured(&state)
+}
+
+fn configured(state: &State) -> Option<PathBuf> {
+    match &state.configured {
+        Some(directory) => directory.clone(),
+        None => Some(std::env::temp_dir().join("pinsql-spill")),
+    }
+}
+
+/// This process's subdirectory of the spill directory, and the lock that marks it live.
+struct Root {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+const LOCK: &str = "lock";
+
+/// This process's subdirectory, made on first use; `None` when spilling is off.
+fn root() -> Result<Option<Arc<Root>>> {
+    let mut state = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(root) = &state.root {
+        return Ok(Some(Arc::clone(root)));
+    }
+    let Some(base) = configured(&state) else {
+        return Ok(None);
+    };
+    fs::create_dir_all(&base).map_err(io_error)?;
+    remove_stale(&base);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let path = base.join(format!("p{}-{nanos}", std::process::id()));
+    fs::create_dir(&path).map_err(io_error)?;
+    let lock = File::create(path.join(LOCK)).map_err(io_error)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(Error::new(
+                ErrorKind::Engine,
+                "temporary file directory is locked by another process",
+            ));
+        }
+        Err(TryLockError::Error(error)) => return Err(io_error(error)),
+    }
+    let root = Arc::new(Root { path, _lock: lock });
+    state.root = Some(Arc::clone(&root));
+    Ok(Some(root))
+}
+
+/// Removes the subdirectories of `base` whose lock file nobody holds: their process ended.
+/// A subdirectory without a lock file is one still being made, or not ours, and stays.
+pub(crate) fn remove_stale(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if !path.is_dir() || !name.to_string_lossy().starts_with('p') {
+            continue;
+        }
+        let Ok(lock) = OpenOptions::new().write(true).open(path.join(LOCK)) else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            drop(lock);
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn io_error(error: io::Error) -> Error {
+    Error::new(ErrorKind::Engine, format!("temporary file: {error}"))
+}
+
+fn spill_limit() -> Error {
+    Error::new(
+        ErrorKind::LimitExceeded,
+        "statement exceeds its temporary file limit",
+    )
+}
+
+/// Whether operators of this statement may write temporary files.
+pub(crate) fn enabled(ctx: &ExecContext<'_>) -> bool {
+    ctx.spill_at != usize::MAX && spill_directory().is_some()
+}
+
+/// One temporary file: written once, then read from the start. Deleted on drop.
+pub(crate) struct SpillFile {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    reader: Option<BufReader<File>>,
+    /// Keeps the directory alive while the file is in it.
+    _root: Arc<Root>,
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        self.writer = None;
+        self.reader = None;
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl SpillFile {
+    pub(crate) fn create() -> Result<Self> {
+        let root = root()?.ok_or_else(|| {
+            Error::new(
+                ErrorKind::LimitExceeded,
+                "statement exceeds its memory budget and temporary files are off",
+            )
+        })?;
+        let n = NEXT_FILE.fetch_add(1, AtomicOrdering::Relaxed);
+        let path = root.path.join(format!("{n}.run"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(io_error)?;
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::with_capacity(BUFFER, file)),
+            reader: None,
+            _root: root,
+        })
+    }
+
+    /// Appends one record: `keys`, `seq` and `row`. Counts the bytes against the statement.
+    pub(crate) fn write(
+        &mut self,
+        keys: &[Value],
+        seq: u64,
+        row: &[Value],
+        written: &Cell<u64>,
+        cap: u64,
+    ) -> Result<()> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| internal("write after read"))?;
+        let mut bytes = 0u64;
+        encode_values(writer, keys, &mut bytes).map_err(io_error)?;
+        writer.write_all(&seq.to_le_bytes()).map_err(io_error)?;
+        bytes += 8;
+        encode_values(writer, row, &mut bytes).map_err(io_error)?;
+        let total = written.get().saturating_add(bytes);
+        if total > cap {
+            return Err(spill_limit());
+        }
+        written.set(total);
+        Ok(())
+    }
+
+    /// Ends writing; later calls to [`SpillFile::read`] start at the first record.
+    pub(crate) fn rewind(&mut self) -> Result<()> {
+        let writer = self.writer.take().ok_or_else(|| internal("rewind twice"))?;
+        let mut file = writer.into_inner().map_err(|e| io_error(e.into_error()))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        self.reader = Some(BufReader::with_capacity(BUFFER, file));
+        Ok(())
+    }
+
+    /// Starts reading again from the first record.
+    pub(crate) fn rewind_reader(&mut self) -> Result<()> {
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| internal("rewind before write ends"))?;
+        reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        Ok(())
+    }
+
+    /// The next record, or `None` after the last.
+    pub(crate) fn read(&mut self) -> Result<Option<Record>> {
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| internal("read before rewind"))?;
+        let Some(keys) = decode_values(reader)? else {
+            return Ok(None);
+        };
+        let mut seq = [0u8; 8];
+        reader.read_exact(&mut seq).map_err(io_error)?;
+        let row = decode_values(reader)?.ok_or_else(|| internal("truncated record"))?;
+        Ok(Some(Record {
+            keys,
+            seq: u64::from_le_bytes(seq),
+            row,
+        }))
+    }
+}
+
+fn internal(what: &str) -> Error {
+    Error::new(ErrorKind::Engine, format!("temporary file: {what}"))
+}
+
+/// One spilled row: its sort keys, its position, its values.
+pub(crate) struct Record {
+    pub(crate) keys: Vec<Value>,
+    pub(crate) seq: u64,
+    pub(crate) row: Vec<Value>,
+}
+
+fn encode_values(out: &mut impl Write, values: &[Value], bytes: &mut u64) -> io::Result<()> {
+    let count = u32::try_from(values.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "row too wide"))?;
+    out.write_all(&count.to_le_bytes())?;
+    *bytes += 4;
+    for value in values {
+        let (tag, fixed): (u8, [u8; 8]) = match value {
+            Value::Null => (0, [0; 8]),
+            Value::Boolean(v) => (1, u64::from(*v).to_le_bytes()),
+            Value::Int8(v) => (2, i64::from(*v).to_le_bytes()),
+            Value::Int16(v) => (3, i64::from(*v).to_le_bytes()),
+            Value::Int32(v) => (4, i64::from(*v).to_le_bytes()),
+            Value::Int64(v) => (5, v.to_le_bytes()),
+            Value::UInt64(v) => (6, v.to_le_bytes()),
+            Value::Float32(v) => (7, u64::from(v.to_bits()).to_le_bytes()),
+            Value::Float64(v) => (8, v.to_bits().to_le_bytes()),
+            Value::Text(v) => (9, (v.len() as u64).to_le_bytes()),
+            Value::Blob(v) => (10, (v.len() as u64).to_le_bytes()),
+        };
+        out.write_all(&[tag])?;
+        *bytes += 1;
+        if tag != 0 {
+            out.write_all(&fixed)?;
+            *bytes += 8;
+        }
+        match value {
+            Value::Text(v) => {
+                out.write_all(v.as_bytes())?;
+                *bytes += v.len() as u64;
+            }
+            Value::Blob(v) => {
+                out.write_all(v)?;
+                *bytes += v.len() as u64;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The values of one record, or `None` at a clean end of file.
+fn decode_values(input: &mut impl Read) -> Result<Option<Vec<Value>>> {
+    let mut count = [0u8; 4];
+    match input.read_exact(&mut count) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    }
+    let count = u32::from_le_bytes(count) as usize;
+    let mut values = Vec::new();
+    values
+        .try_reserve(count)
+        .map_err(|_| internal("bad record"))?;
+    for _ in 0..count {
+        let mut tag = [0u8; 1];
+        input.read_exact(&mut tag).map_err(io_error)?;
+        if tag[0] == 0 {
+            values.push(Value::Null);
+            continue;
+        }
+        let mut fixed = [0u8; 8];
+        input.read_exact(&mut fixed).map_err(io_error)?;
+        let word = u64::from_le_bytes(fixed);
+        let signed = i64::from_le_bytes(fixed);
+        let narrow = |what| internal(what);
+        values.push(match tag[0] {
+            1 => Value::Boolean(word != 0),
+            2 => Value::Int8(i8::try_from(signed).map_err(|_| narrow("bad INT8"))?),
+            3 => Value::Int16(i16::try_from(signed).map_err(|_| narrow("bad INT16"))?),
+            4 => Value::Int32(i32::try_from(signed).map_err(|_| narrow("bad INT32"))?),
+            5 => Value::Int64(signed),
+            6 => Value::UInt64(word),
+            7 => Value::Float32(f32::from_bits(
+                u32::try_from(word).map_err(|_| narrow("bad REAL"))?,
+            )),
+            8 => Value::Float64(f64::from_bits(word)),
+            9 | 10 => {
+                let len = usize::try_from(word).map_err(|_| narrow("bad length"))?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(len)
+                    .map_err(|_| narrow("bad length"))?;
+                bytes.resize(len, 0);
+                input.read_exact(&mut bytes).map_err(io_error)?;
+                if tag[0] == 9 {
+                    Value::Text(String::from_utf8(bytes).map_err(|_| narrow("bad TEXT"))?)
+                } else {
+                    Value::Blob(bytes)
+                }
+            }
+            _ => return Err(internal("bad value tag")),
+        });
+    }
+    Ok(Some(values))
+}
+
+/// Rows held for sorting, in memory up to the statement's spill threshold and in sorted runs on
+/// disk beyond it. `order` compares two rows' keys; ties keep the order rows arrived in.
+pub(crate) struct Sorter<O> {
+    order: O,
+    rows: Vec<Record>,
+    held: usize,
+    runs: Vec<SpillFile>,
+    seq: u64,
+}
+
+impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
+    pub(crate) fn new(order: O) -> Self {
+        Self {
+            order,
+            rows: Vec::new(),
+            held: 0,
+            runs: Vec::new(),
+            seq: 0,
+        }
+    }
+
+    /// Holds one row with its keys, writing the held rows to a run first when they reach the
+    /// statement's spill threshold.
+    pub(crate) fn push(
+        &mut self,
+        keys: Vec<Value>,
+        row: Vec<Value>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let cost = run::row_cost(row.len(), row.iter().map(Value::as_ref))?
+            .checked_add(run::row_cost(keys.len(), keys.iter().map(Value::as_ref))?)
+            .ok_or_else(super::context::memory_limit)?;
+        if self.held.saturating_add(cost) > ctx.spill_at && !self.rows.is_empty() && enabled(ctx) {
+            self.spill(ctx)?;
+        }
+        ctx.meter.charge(cost)?;
+        self.held += cost;
+        self.rows
+            .try_reserve(1)
+            .map_err(|_| super::context::memory_limit())?;
+        self.rows.push(Record {
+            keys,
+            seq: self.seq,
+            row,
+        });
+        self.seq += 1;
+        Ok(())
+    }
+
+    fn sort_held(&mut self) {
+        let order = &self.order;
+        self.rows
+            .sort_by(|a, b| order(&a.keys, &b.keys).then(a.seq.cmp(&b.seq)));
+    }
+
+    /// Writes the held rows, sorted, to a new run and releases their memory.
+    fn spill(&mut self, ctx: &ExecContext<'_>) -> Result<()> {
+        self.sort_held();
+        let mut file = SpillFile::create()?;
+        for record in &self.rows {
+            ctx.cancel.tick()?;
+            file.write(
+                &record.keys,
+                record.seq,
+                &record.row,
+                &ctx.spilled,
+                ctx.spill_cap,
+            )?;
+        }
+        file.rewind()?;
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+        ctx.meter.release(self.held);
+        self.held = 0;
+        self.runs.push(file);
+        Ok(())
+    }
+
+    /// Passes every row to `emit` in order, until it stops.
+    pub(crate) fn finish(
+        mut self,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(&[Value]) -> Result<ControlFlow>,
+    ) -> Result<ControlFlow> {
+        self.sort_held();
+        if self.runs.is_empty() {
+            for record in &self.rows {
+                ctx.cancel.tick()?;
+                if emit(&record.row)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+        // Too many runs for one merge: merge groups into longer runs first.
+        while self.runs.len() > FAN_IN {
+            let group: Vec<SpillFile> = self.runs.drain(..FAN_IN).collect();
+            let mut merged = SpillFile::create()?;
+            let _ = merge(&self.order, group, Vec::new(), ctx, &mut |record| {
+                merged.write(
+                    &record.keys,
+                    record.seq,
+                    &record.row,
+                    &ctx.spilled,
+                    ctx.spill_cap,
+                )?;
+                Ok(ControlFlow::Continue(()))
+            })?;
+            merged.rewind()?;
+            self.runs.push(merged);
+        }
+        let runs = std::mem::take(&mut self.runs);
+        let rows = std::mem::take(&mut self.rows);
+        merge(&self.order, runs, rows, ctx, &mut |record| {
+            emit(&record.row)
+        })
+    }
+}
+
+type ControlFlow = std::ops::ControlFlow<()>;
+
+/// The current first record of one merge input.
+struct Head<'o, O> {
+    record: Record,
+    source: usize,
+    order: &'o O,
+}
+
+impl<O: Fn(&[Value], &[Value]) -> Ordering> Head<'_, O> {
+    fn compare(&self, other: &Self) -> Ordering {
+        (self.order)(&self.record.keys, &other.record.keys)
+            .then(self.record.seq.cmp(&other.record.seq))
+    }
+}
+
+impl<O: Fn(&[Value], &[Value]) -> Ordering> PartialEq for Head<'_, O> {
+    fn eq(&self, other: &Self) -> bool {
+        self.compare(other) == Ordering::Equal
+    }
+}
+
+impl<O: Fn(&[Value], &[Value]) -> Ordering> Eq for Head<'_, O> {}
+
+impl<O: Fn(&[Value], &[Value]) -> Ordering> PartialOrd for Head<'_, O> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<O: Fn(&[Value], &[Value]) -> Ordering> Ord for Head<'_, O> {
+    // Reversed: `BinaryHeap` is a max-heap and the merge takes the smallest first.
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.compare(self)
+    }
+}
+
+/// Merges sorted `runs` and the sorted in-memory `rows` into `emit`.
+fn merge<O: Fn(&[Value], &[Value]) -> Ordering>(
+    order: &O,
+    mut runs: Vec<SpillFile>,
+    rows: Vec<Record>,
+    ctx: &ExecContext<'_>,
+    emit: &mut dyn FnMut(Record) -> Result<ControlFlow>,
+) -> Result<ControlFlow> {
+    let memory = runs.len();
+    let mut rows = rows.into_iter();
+    let mut heap = BinaryHeap::with_capacity(runs.len() + 1);
+    for (source, run) in runs.iter_mut().enumerate() {
+        if let Some(record) = run.read()? {
+            heap.push(Head {
+                record,
+                source,
+                order,
+            });
+        }
+    }
+    if let Some(record) = rows.next() {
+        heap.push(Head {
+            record,
+            source: memory,
+            order,
+        });
+    }
+    while let Some(Head { record, source, .. }) = heap.pop() {
+        ctx.cancel.tick()?;
+        let next = if source == memory {
+            rows.next()
+        } else {
+            runs[source].read()?
+        };
+        if let Some(record) = next {
+            heap.push(Head {
+                record,
+                source,
+                order,
+            });
+        }
+        if emit(record)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// Rows spread over [`PARTITIONS`] temporary files by the hash of their join key, for a hash
+/// join whose build side outgrows memory. Each file keeps the order rows were written in.
+pub(crate) struct Partitions {
+    files: Vec<SpillFile>,
+    seed: u64,
+}
+
+/// Files one partitioning pass writes.
+pub(crate) const PARTITIONS: usize = 16;
+
+impl Partitions {
+    pub(crate) fn new(seed: u64) -> Result<Self> {
+        let mut files = Vec::with_capacity(PARTITIONS);
+        for _ in 0..PARTITIONS {
+            files.push(SpillFile::create()?);
+        }
+        Ok(Self { files, seed })
+    }
+
+    /// Writes `row` at position `seq` to the partition of `key`, an encoded join key.
+    pub(crate) fn write(
+        &mut self,
+        key: &[u8],
+        seq: u64,
+        row: &[Value],
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.seed.hash(&mut hasher);
+        key.hash(&mut hasher);
+        let part = (hasher.finish() % PARTITIONS as u64) as usize;
+        self.files[part].write(&[], seq, row, &ctx.spilled, ctx.spill_cap)
+    }
+
+    /// Ends writing and hands over the files, in partition order.
+    pub(crate) fn finish(mut self) -> Result<Vec<SpillFile>> {
+        for file in &mut self.files {
+            file.rewind()?;
+        }
+        Ok(self.files)
+    }
+}
+
+/// The order of keys made of `UInt64` positions, such as (left row, output row of that left row).
+pub(crate) fn position_order(a: &[Value], b: &[Value]) -> Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let order = match (x, y) {
+            (Value::UInt64(x), Value::UInt64(y)) => x.cmp(y),
+            _ => Ordering::Equal,
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
+    Ordering::Equal
+}

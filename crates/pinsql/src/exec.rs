@@ -31,6 +31,7 @@ mod point;
 mod profile;
 mod rows;
 mod run;
+mod spill;
 mod store;
 mod stream;
 #[cfg(test)]
@@ -44,6 +45,7 @@ use pincore::relational::{RelationalDatabase, RelationalWrite, Value, ValueRef};
 pub use chunk_cache::{MAX_THREAD_CHUNKS, result_cache_retained_bytes, trim_result_cache};
 pub use context::{CANCEL_CHECK_ROWS, CancelToken};
 pub use rows::{IntoIter as RowsIntoIter, Iter as RowsIter, Rows};
+pub use spill::{set_spill_directory, spill_directory};
 
 use crate::ast::{ExplainMode, Statement};
 use crate::binder::Catalog;

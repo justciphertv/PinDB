@@ -84,3 +84,34 @@ Measuring cost, `planbench --mode explain` (cloud VM, provisional,
 `benchmarks/raw/phase14h-explain/`): the measured run of a 32-row read is 0% to 4.6% slower than
 the same run unmeasured (an A/A run spreads under 1.5%). The whole `EXPLAIN ANALYZE` statement,
 with planning checks and the text it returns, takes 1.5x to 2x the plain statement's time.
+
+## Spilling to temporary files
+
+A full sort and a hash join hold their rows in memory up to `Limits::spill_threshold_bytes`
+(default 128 MiB, counted as for `max_result_bytes`), and past it write them to temporary files
+([ADR 0027](adr/0027-temporary-files-for-sorts-and-hash-joins.md)):
+
+* **Sort:** the held rows are sorted and written as one run, and their memory released; at the
+  end the runs and the rows still held are merged, 64 runs at a time (more runs are merged in
+  several passes). Ties keep input order, as in memory. A top-k sort (`ORDER BY ... LIMIT`)
+  holds O(limit) rows and never spills.
+* **Hash join:** the right rows read so far, and every later one, go to 16 partition files by
+  the hash of their key, each with its position. The left rows are partitioned the same way;
+  each pair of partitions is joined in memory, and a partition still too large is split again
+  with another hash, up to three levels. The joined rows pass through a sort on (left row,
+  output of that left row) so they come out in exactly the order of the in-memory join, which
+  `ORDER BY` elision through joins relies on.
+
+Where: one directory per process, by default `pinsql-spill` in the system temporary directory,
+set with `pinsql::set_spill_directory` (`None` turns spilling off). The first spill of a
+process makes its own subdirectory with a lock file it holds while it runs, and removes every
+other subdirectory whose lock it can take: what a process that crashed or was killed left
+behind. Each file is deleted when the operator drops it, so a statement leaves none, whether it
+succeeds, fails or is cancelled. `Limits::max_spill_bytes` (default 16 GiB) bounds what one
+statement writes; past it the statement fails with `LimitExceeded`. Hash aggregation,
+`DISTINCT` and nested-loop joins do not spill.
+
+Cost, `planbench --mode spill` (cloud VM, provisional, `benchmarks/raw/phase14i-spill/`): with a
+threshold of a tenth of the rows, a full sort of 200,000 rows (17.6 MB) took 0.67x the in-memory
+time (smaller runs sort faster than one large one), and a hash join returning 50,000 rows
+(6.5 MB) took 2.2x, most of it the sort that restores the order.

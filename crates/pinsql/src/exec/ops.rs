@@ -28,6 +28,7 @@ use crate::exec::context::ExecContext;
 use crate::exec::eval::{self, eval};
 use crate::exec::filter::Filter;
 use crate::exec::run;
+use crate::exec::spill::Sorter;
 use crate::exec::store::{ScanRow, Store};
 use crate::exec::{aggregate, join, order};
 use crate::plan::{AccessPath, PlanNode};
@@ -188,6 +189,20 @@ fn sort<S: Store + ?Sized>(
     let keep = keep.map(|keep| usize::try_from(keep).unwrap_or(usize::MAX));
     if keep == Some(0) {
         return Ok(ControlFlow::Continue(()));
+    }
+    if keep.is_none() {
+        // A full sort: in memory, or in sorted runs on disk past the spill threshold.
+        let mut sorter = Sorter::new(|a: &[Value], b: &[Value]| order::compare_keys(a, b, keys));
+        let _ = produce(store, input, ctx, &mut |row| {
+            ctx.cancel.tick()?;
+            let mut values = Vec::with_capacity(keys.len());
+            for key in keys {
+                values.push(eval(&key.expr, row, ctx.params)?);
+            }
+            sorter.push(values, row.to_vec(), ctx)?;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        return sorter.finish(ctx, sink);
     }
     let mut held = Held::new(keys, keep);
     match (keep, scan_of(input)) {

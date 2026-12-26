@@ -40,6 +40,8 @@ const LIMITS: Limits = Limits {
     max_result_bytes: 1 << 20,
     result_cache_thread_bytes: 0,
     result_cache_process_bytes: 0,
+    spill_threshold_bytes: usize::MAX,
+    max_spill_bytes: 0,
 };
 
 /// Statements executed per input. Longer scripts are cut off.

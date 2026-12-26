@@ -25,6 +25,8 @@ const LIMITS: Limits = Limits {
     max_result_bytes: 1 << 20,
     result_cache_thread_bytes: 0,
     result_cache_process_bytes: 0,
+    spill_threshold_bytes: usize::MAX,
+    max_spill_bytes: 0,
 };
 
 const CASES_PER_TARGET: usize = 2_000;

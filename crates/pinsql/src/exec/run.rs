@@ -46,7 +46,7 @@ pub(crate) fn select<S: Store + ?Sized>(
     let budget = limits.max_result_bytes;
     let mut rows = Rows::with_limits(columns.len(), limits);
     if !stream::fusable(root) {
-        let ctx = ExecContext::new(params, budget, cancel);
+        let ctx = ExecContext::new(params, limits, cancel);
         let _ = ops::produce(store, root, &ctx, &mut |row| {
             ctx.meter
                 .charge(row_cost(row.len(), row.iter().map(Value::as_ref))?)?;
@@ -123,7 +123,7 @@ fn measure<S: Store + ?Sized>(
     let mut produced = 0u64;
     let started = Instant::now();
     {
-        let ctx = ExecContext::profiled(params, budget, cancel, Some(&profile));
+        let ctx = ExecContext::profiled(params, limits, cancel, Some(&profile));
         let _ = ops::produce(store, root, &ctx, &mut |_| {
             produced += 1;
             Ok(ControlFlow::Continue(()))
@@ -188,7 +188,7 @@ pub(crate) fn discard<S: Store + ?Sized>(
             Ok(ControlFlow::Continue(()))
         });
     }
-    let ctx = ExecContext::new(params, budget, cancel);
+    let ctx = ExecContext::new(params, limits, cancel);
     let mut produced = 0u64;
     let _ = ops::produce(store, root, &ctx, &mut |_| {
         produced += 1;
@@ -242,7 +242,6 @@ pub(crate) fn write(
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let _scope = pincore::profile::scope(pincore::profile::Phase::SqlEval);
-    let budget = limits.max_result_bytes;
     match root {
         PlanNode::CreateTable(create) => {
             if !create.already_exists {
@@ -319,7 +318,7 @@ pub(crate) fn write(
             table,
             assignments,
         } => {
-            let ctx = ExecContext::new(params, budget, cancel);
+            let ctx = ExecContext::new(params, limits, cancel);
             let mut targets = ops::collect(tx, input, &ctx)?;
             in_key_order(input, table, &mut targets);
             Ok(QueryResult::Affected(dml::update(
@@ -331,7 +330,7 @@ pub(crate) fn write(
             )?))
         }
         PlanNode::Delete { input, table } => {
-            let ctx = ExecContext::new(params, budget, cancel);
+            let ctx = ExecContext::new(params, limits, cancel);
             let targets = ops::collect(tx, input, &ctx)?;
             Ok(QueryResult::Affected(dml::delete(tx, table, targets)?))
         }
