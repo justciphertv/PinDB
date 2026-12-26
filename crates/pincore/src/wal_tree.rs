@@ -3259,4 +3259,116 @@ mod tests {
             );
         }
     }
+
+    /// The size of the header of the record at the start of `bytes`.
+    fn record_header_size(bytes: &[u8]) -> usize {
+        if crate::wal_v2::is_v2(&bytes[..crate::wal::HEADER_SIZE]) {
+            crate::wal_v2::HEADER_SIZE
+        } else {
+            crate::wal::HEADER_SIZE
+        }
+    }
+
+    /// An end of the log that was never written, zeros where a file system allocated space for
+    /// an append that a power cut stopped, is cut off like a torn record. Every commit the
+    /// journal recorded is kept.
+    #[test]
+    fn a_log_that_ends_in_unwritten_space_opens() {
+        for (case, zeros) in [("short", 7_usize), ("one header", 72), ("pages", 3 * 4096)] {
+            let main = TempFile::new();
+            let log = temp_log();
+            let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+            tree.insert(1, b"a", b"first").unwrap();
+            tree.insert(2, b"b", b"second").unwrap();
+            drop(tree);
+            let length = fs::metadata(&log.path).unwrap().len();
+            let file = fs::OpenOptions::new().write(true).open(&log.path).unwrap();
+            file.set_len(length + zeros as u64).unwrap();
+            drop(file);
+            let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+            assert_eq!(
+                tree.get(b"b").unwrap().as_deref(),
+                Some(b"second".as_slice()),
+                "{case}"
+            );
+            let cut = tree.open_timings().unwrap().cut_tail.unwrap();
+            assert_eq!((cut.offset, cut.bytes), (length, zeros as u64), "{case}");
+            drop(tree);
+            assert_eq!(fs::metadata(&log.path).unwrap().len(), length, "{case}");
+            // A strict open still refuses rather than change the file.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&log.path)
+                .unwrap()
+                .set_len(length + zeros as u64)
+                .unwrap();
+            assert!(matches!(
+                WalTree::open_strict(&main.path, &log.path, 16, START),
+                Err(WalTreeError::Wal(WalFileError::IncompleteTail { .. }))
+            ));
+        }
+    }
+
+    /// A record whose header reached the log but whose body did not, after the last commit the
+    /// journal recorded, is cut off. The same record recorded as committed is refused, and so
+    /// is a body with any written byte.
+    #[test]
+    fn a_record_with_an_unwritten_body_after_the_last_commit_is_cut_off() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let journal = journal_path(&log.path);
+        let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(1, b"a", b"first").unwrap();
+        let recorded = fs::read(&journal).unwrap();
+        let committed = fs::metadata(&log.path).unwrap().len();
+        tree.insert(2, b"b", b"second").unwrap();
+        drop(tree);
+        let log_bytes = fs::read(&log.path).unwrap();
+        let mut bytes = log_bytes.clone();
+        let body = committed as usize + record_header_size(&bytes[committed as usize..]);
+        bytes[body..].fill(0);
+        fs::write(&log.path, &bytes).unwrap();
+
+        // The journal still names the first commit: the second was never acknowledged.
+        fs::write(&journal, &recorded).unwrap();
+        let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+        assert_eq!(
+            tree.get(b"a").unwrap().as_deref(),
+            Some(b"first".as_slice())
+        );
+        assert_eq!(tree.get(b"b").unwrap(), None);
+        assert_eq!(
+            tree.open_timings().unwrap().cut_tail.unwrap().offset,
+            committed
+        );
+        drop(tree);
+    }
+
+    #[test]
+    fn an_unwritten_body_is_refused_when_recorded_or_partly_written() {
+        for case in ["recorded", "partly written"] {
+            let main = TempFile::new();
+            let log = temp_log();
+            let journal = journal_path(&log.path);
+            let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+            tree.insert(1, b"a", b"first").unwrap();
+            let recorded = fs::read(&journal).unwrap();
+            let committed = fs::metadata(&log.path).unwrap().len() as usize;
+            tree.insert(2, b"b", b"second").unwrap();
+            drop(tree);
+            let mut bytes = fs::read(&log.path).unwrap();
+            let body = committed + record_header_size(&bytes[committed..]);
+            bytes[body..].fill(0);
+            if case == "partly written" {
+                fs::write(&journal, &recorded).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] = 1;
+            }
+            fs::write(&log.path, &bytes).unwrap();
+            assert!(
+                WalTree::open(&main.path, &log.path, 16, START).is_err(),
+                "{case}"
+            );
+        }
+    }
 }

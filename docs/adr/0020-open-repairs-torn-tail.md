@@ -40,3 +40,13 @@ by the OOM killer or a container stop timeout would not start again with a plain
 - A cut inside a record the journal marked as committed, or damage inside a complete record, is still refused.
 - `pinpower kill-cycles` accepts a repaired torn tail and reports `repaired_cycles`; any other strict-open failure
   still fails the run. See [PHYSICAL_DURABILITY_TESTING.md](../PHYSICAL_DURABILITY_TESTING.md).
+
+## Amendment, Dec 26, 2026: unwritten space
+
+A power cut can leave zeros where a file system had allocated space for an append that never reached the disk:
+zeros where the next record header would start, or a record header followed by a body of zeros. Open now treats
+both like a torn record when every byte from that point to the end of the file is zero, under the same rules: the
+commit the journal recorded must come before it, `open_strict` still refuses with `IncompleteTail`, and the cut is
+reported in `cut_tail`. A body with any written byte, or a record the journal marked as committed, is still
+refused. Before this, such an end was reported as corruption, for a new database until its first rotation and for
+any database with WAL space reuse off.

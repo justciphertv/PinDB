@@ -836,6 +836,9 @@ impl WalState {
             // A short record can be the result of an interrupted append.
             // Leave the bytes intact for a recovery policy with a trusted boundary.
             if read < header.len() {
+                if unwritten(&header[..read], source).map_err(WalFileError::from)? {
+                    return self.stop_at_tail(tail).map_err(E::from);
+                }
                 if matches!(tail, TailPolicy::Inspect)
                     || header[..read].starts_with(wal_delta::MAGIC)
                     || (read >= 5 && header[..4] == *wal_v2::MAGIC && header[4] == 2)
@@ -846,6 +849,12 @@ impl WalState {
                 {
                     decode_batch(&header[..read], self.identity).map_err(WalFileError::from)?;
                 }
+                return self.stop_at_tail(tail).map_err(E::from);
+            }
+            // Zeros to the end: space allocated for an append that never reached the file.
+            if header.iter().all(|&byte| byte == 0)
+                && unwritten(&header, source).map_err(WalFileError::from)?
+            {
                 return self.stop_at_tail(tail).map_err(E::from);
             }
             if &header[..4] == CHECKPOINT_MAGIC {
@@ -897,15 +906,32 @@ impl WalState {
                 if read != length {
                     return self.stop_at_tail(tail).map_err(E::from);
                 }
-                bytes = wal_v2::expand(&bytes, metadata, count, &mut self.v2_anchors)
-                    .map_err(WalFileError::from)?;
-                let BatchRead::Complete(batch) =
-                    decode_batch(&bytes, self.identity).map_err(WalFileError::from)?
-                else {
-                    return Err(WalFileError::Format(Error::Corruption(
-                        "WAL v2 expansion is incomplete",
-                    ))
-                    .into());
+                // A header whose body, and everything after it, was never written.
+                let body_unwritten =
+                    bytes.len() > full.len() && bytes[full.len()..].iter().all(|&byte| byte == 0);
+                match wal_v2::expand(&bytes, metadata, count, &mut self.v2_anchors) {
+                    Ok(expanded) => bytes = expanded,
+                    Err(error) => {
+                        if body_unwritten && unwritten(&[], source).map_err(WalFileError::from)? {
+                            return self.stop_at_tail(tail).map_err(E::from);
+                        }
+                        return Err(WalFileError::Format(error).into());
+                    }
+                }
+                let batch = match decode_batch(&bytes, self.identity) {
+                    Ok(BatchRead::Complete(batch)) => batch,
+                    Ok(BatchRead::Incomplete) => {
+                        return Err(WalFileError::Format(Error::Corruption(
+                            "WAL v2 expansion is incomplete",
+                        ))
+                        .into());
+                    }
+                    Err(error) => {
+                        if body_unwritten && unwritten(&[], source).map_err(WalFileError::from)? {
+                            return self.stop_at_tail(tail).map_err(E::from);
+                        }
+                        return Err(WalFileError::Format(error).into());
+                    }
                 };
                 self.record_commit(batch.commit_lsn(), position.commit_sequence);
                 visit(WalRecord::Batch { batch, end })?;
@@ -938,22 +964,35 @@ impl WalState {
             bytes[..header.len()].copy_from_slice(&header);
             let read = header.len()
                 + read_up_to(source, &mut bytes[header.len()..]).map_err(WalFileError::from)?;
+            // A header whose body, and everything after it, was never written.
+            let body_unwritten =
+                read > header.len() && bytes[header.len()..read].iter().all(|&byte| byte == 0);
             let decoded_bytes = if compact {
                 if read != length {
                     return self.stop_at_tail(tail).map_err(E::from);
                 }
-                bytes = self
-                    .anchors
-                    .expand(&bytes, metadata)
-                    .map_err(WalFileError::from)?;
+                match self.anchors.expand(&bytes, metadata) {
+                    Ok(expanded) => bytes = expanded,
+                    Err(error) => {
+                        if body_unwritten && unwritten(&[], source).map_err(WalFileError::from)? {
+                            return self.stop_at_tail(tail).map_err(E::from);
+                        }
+                        return Err(WalFileError::Format(error).into());
+                    }
+                }
                 bytes.as_slice()
             } else {
                 &bytes[..read]
             };
-            let BatchRead::Complete(batch) =
-                decode_batch(decoded_bytes, self.identity).map_err(WalFileError::from)?
-            else {
-                return self.stop_at_tail(tail).map_err(E::from);
+            let batch = match decode_batch(decoded_bytes, self.identity) {
+                Ok(BatchRead::Complete(batch)) => batch,
+                Ok(BatchRead::Incomplete) => return self.stop_at_tail(tail).map_err(E::from),
+                Err(error) => {
+                    if body_unwritten && unwritten(&[], source).map_err(WalFileError::from)? {
+                        return self.stop_at_tail(tail).map_err(E::from);
+                    }
+                    return Err(WalFileError::Format(error).into());
+                }
             };
             if !compact {
                 self.anchors.remember(batch.frames());
@@ -1225,6 +1264,25 @@ fn file_end(start: u64, length: usize) -> Result<u64, Error> {
 }
 
 /// Fills a bounded buffer or returns the number of bytes before EOF.
+/// Whether `seen` and every byte left in `source` are zero: space a file system allocated for
+/// an append that never reached the file, as a power cut can leave it. Reads `source` to its
+/// end.
+fn unwritten(seen: &[u8], source: &mut impl Read) -> io::Result<bool> {
+    if seen.iter().any(|&byte| byte != 0) {
+        return Ok(false);
+    }
+    let mut chunk = [0; 8192];
+    loop {
+        let read = read_up_to(source, &mut chunk)?;
+        if read == 0 {
+            return Ok(true);
+        }
+        if chunk[..read].iter().any(|&byte| byte != 0) {
+            return Ok(false);
+        }
+    }
+}
+
 fn read_up_to(source: &mut impl Read, bytes: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < bytes.len() {
