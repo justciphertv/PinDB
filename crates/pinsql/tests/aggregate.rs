@@ -720,3 +720,23 @@ fn group_by_prefers_an_input_column_over_an_alias_of_the_same_name() {
     );
     assert_eq!(by_alias, [vec![int(1), int(2)], vec![int(2), int(2)]]);
 }
+
+#[test]
+fn aggregates_that_differ_only_in_the_sign_of_zero_stay_apart() {
+    let scratch = Scratch::new("signed-zero");
+    let db = scratch.database();
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE z (id BIGINT PRIMARY KEY, v DOUBLE)");
+    run(&mut s, "INSERT INTO z VALUES (1, 1.0), (2, 2.0)");
+    // `v * -0.0` is -0.0 and `v * 0.0` is 0.0 for every row, so the two aggregates must not
+    // share one accumulator.
+    let row = rows(&mut s, "SELECT SUM(v), MAX(v * -0.0), MAX(v * 0.0) FROM z");
+    assert_eq!(row.len(), 1);
+    match (&row[0][1], &row[0][2]) {
+        (Value::Float64(negative), Value::Float64(positive)) => {
+            assert!(negative.is_sign_negative(), "{row:?}");
+            assert!(positive.is_sign_positive(), "{row:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}

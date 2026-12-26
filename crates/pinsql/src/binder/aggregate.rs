@@ -11,7 +11,7 @@
 //! becomes its aggregate's column, and any other column reference is an error, because it has no
 //! single value per group.
 
-use pincore::relational::DataType;
+use pincore::relational::{DataType, Value};
 
 use super::Binder;
 use super::expr::{Scope, is_integer, is_numeric, known_type, type_name, typed};
@@ -166,13 +166,23 @@ fn same_aggregate(a: &BoundAggregate, b: &BoundAggregate) -> bool {
         }
 }
 
+/// Whether two literals are the same value. Floats compare by bits, so `0.0` and `-0.0` stay
+/// apart (they give different results, such as `1.0 / x`) and NaN matches itself.
+fn same_literal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float32(x), Value::Float32(y)) => x.to_bits() == y.to_bits(),
+        (Value::Float64(x), Value::Float64(y)) => x.to_bits() == y.to_bits(),
+        _ => a == b,
+    }
+}
+
 /// Whether two bound expressions compute the same value: the same tree, spans aside.
 pub(crate) fn equivalent(a: &BoundExpr, b: &BoundExpr) -> bool {
     if a.ty != b.ty {
         return false;
     }
     match (&a.kind, &b.kind) {
-        (BoundExprKind::Literal(x), BoundExprKind::Literal(y)) => x == y,
+        (BoundExprKind::Literal(x), BoundExprKind::Literal(y)) => same_literal(x, y),
         (BoundExprKind::Parameter(x), BoundExprKind::Parameter(y)) => x == y,
         (BoundExprKind::Column(x), BoundExprKind::Column(y)) => x == y,
         (BoundExprKind::Aggregate(x), BoundExprKind::Aggregate(y))
