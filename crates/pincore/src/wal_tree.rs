@@ -403,18 +403,7 @@ impl WalTree {
         let wal_path = wal_path.as_ref();
         let boundary_path = journal_path(wal_path);
         let alternate_path = alternate_wal_path(wal_path);
-        if main_path.as_ref() == wal_path
-            || main_path.as_ref() == boundary_path
-            || main_path.as_ref() == alternate_path
-        {
-            return Err(FilePageError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "tree, WAL and journal paths must differ",
-            ))
-            .into());
-        }
-        // A record left by an earlier database at this path must not describe the new one.
-        clean_close::remove(main_path.as_ref()).map_err(FilePageError::Io)?;
+        check_distinct_paths(main_path.as_ref(), wal_path)?;
         let mut pager = FilePager::create(&main_path, capacity)?;
         pager.allocate(&binding)?;
         let tree = BTree::create(&mut pager)?;
@@ -423,6 +412,9 @@ impl WalTree {
             RecoveryJournal::create(boundary_path, start).map_err(WalTreeError::Journal)?;
         let wal = WalFile::create(wal_path, start)?;
         let standby = Some(WalFile::create_standby(alternate_path)?);
+        // A record left by an earlier database at this path must not describe the new one. It
+        // is removed only once the new files exist, so a create that fails removes nothing.
+        clean_close::remove(main_path.as_ref()).map_err(FilePageError::Io)?;
         Ok(Self {
             tree,
             read_cache: NodeCache::new(tree.root()),
@@ -553,6 +545,7 @@ impl WalTree {
     ) -> Result<Self, WalTreeError> {
         let mut timings = WalTreeOpenTimings::default();
         let main_path = main_path.as_ref().to_path_buf();
+        check_distinct_paths(&main_path, wal_path.as_ref())?;
         // Read before anything can change the files; a missing or invalid record is no record.
         let candidate = match verify {
             VerifyOnOpen::AfterUncleanShutdown => clean_close::read(&main_path),
@@ -1662,6 +1655,30 @@ fn record_phase<T>(elapsed: &mut Option<Duration>, run: impl FnOnce() -> T) -> T
     let result = run();
     *elapsed = Some(start.elapsed());
     result
+}
+
+/// Refuses a tree path and a WAL path whose files would overlap: the tree file, its
+/// clean-close record and that record's temporary file on one side, and the WAL, the
+/// journal and the alternate WAL on the other.
+fn check_distinct_paths(main_path: &Path, wal_path: &Path) -> Result<(), WalTreeError> {
+    let tree_side = [
+        main_path.to_path_buf(),
+        clean_close::path_for(main_path),
+        clean_close::temporary_path_for(main_path),
+    ];
+    let wal_side = [
+        wal_path.to_path_buf(),
+        journal_path(wal_path),
+        alternate_wal_path(wal_path),
+    ];
+    if tree_side.iter().any(|path| wal_side.contains(path)) {
+        return Err(FilePageError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tree, WAL and journal paths must differ",
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn alternate_wal_path(wal_path: &Path) -> PathBuf {
@@ -3370,5 +3387,46 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A WAL path that names the tree's clean-close record, or its temporary file, is refused,
+    /// by create and by open.
+    #[test]
+    fn a_wal_path_that_overlaps_the_clean_close_record_is_refused() {
+        let main = TempFile::new();
+        for wal in [
+            clean_close::path_for(&main.path),
+            clean_close::temporary_path_for(&main.path),
+        ] {
+            assert!(matches!(
+                WalTree::create(&main.path, &wal, 16, START),
+                Err(WalTreeError::Page(FilePageError::Io(_)))
+            ));
+            assert!(!main.path.exists());
+            assert!(!wal.exists());
+        }
+        // The same for an open: a clean shutdown would write the record over the log.
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        drop(tree);
+        let wal = clean_close::path_for(&main.path);
+        assert!(matches!(
+            WalTree::open(&main.path, &wal, 16, START),
+            Err(WalTreeError::Page(FilePageError::Io(_)))
+        ));
+    }
+
+    /// A create that fails leaves a file at the clean-close record's name alone.
+    #[test]
+    fn a_failed_create_removes_no_record() {
+        let main = TempFile::new();
+        let log = temp_log();
+        fs::write(&main.path, b"an existing file").unwrap();
+        let record = clean_close::path_for(&main.path);
+        fs::write(&record, b"unrelated").unwrap();
+        assert!(WalTree::create(&main.path, &log.path, 16, START).is_err());
+        assert_eq!(fs::read(&record).unwrap(), b"unrelated");
+        fs::remove_file(&record).unwrap();
     }
 }

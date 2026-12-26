@@ -76,6 +76,11 @@ pub(crate) fn path_for(tree: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The temporary file a write of the record next to `tree` goes through.
+pub(crate) fn temporary_path_for(tree: &Path) -> PathBuf {
+    temporary_path(&path_for(tree))
+}
+
 fn temporary_path(record: &Path) -> PathBuf {
     let mut name = record.as_os_str().to_owned();
     name.push(".tmp");
