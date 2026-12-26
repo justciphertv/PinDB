@@ -1,0 +1,17 @@
+round 1: sqlite-direct sqlite-service pindb-service pindb-defaults sqlite-naive
+sqlite-service r1 kill audit ok: acked=14183 stored=14186
+pindb-service r1 kill audit ok: acked=10630 stored=10635
+pindb-defaults r1 kill audit ok: acked=10265 stored=10269
+round 2: sqlite-direct sqlite-naive pindb-defaults pindb-service sqlite-service
+pindb-defaults r2 kill audit ok: acked=10022 stored=10025
+pindb-service r2 kill audit ok: acked=9206 stored=9208
+sqlite-service r2 kill audit ok: acked=15464 stored=15466
+round 3: sqlite-service pindb-service pindb-defaults sqlite-naive sqlite-direct
+sqlite-service r3 kill audit ok: acked=15359 stored=15363
+pindb-service r3 kill audit ok: acked=10353 stored=10357
+pindb-defaults r3 kill audit ok: acked=10713 stored=10717
+round 4: sqlite-service sqlite-direct sqlite-naive pindb-defaults pindb-service
+sqlite-service r4 kill audit ok: acked=17098 stored=17102
+pindb-defaults r4 kill audit ok: acked=9372 stored=9376
+pindb-service r4 kill audit ok: acked=9867 stored=9871
+done
