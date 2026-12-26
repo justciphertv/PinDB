@@ -2625,6 +2625,32 @@ fn split_point(records: &[&[u8]], interior: bool, hint: Split) -> Result<usize> 
         .ok_or(Error::PageFull)
 }
 
+/// The entries of a leaf page's payload, or `None` for an interior node.
+#[cfg(test)]
+pub(crate) fn leaf_entries_for_test(payload: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let node = Node::decode(payload).ok()?;
+    (node.level == 0).then(|| {
+        (0..node.area.len())
+            .map(|slot| {
+                let (key, value) = split_entry(node.area.record_in(slot));
+                (key.to_vec(), value.to_vec())
+            })
+            .collect()
+    })
+}
+
+/// A leaf payload with the sibling link of `payload` and `entries`, in the given order even
+/// if it is not key order: damage only a crafted file can hold.
+#[cfg(test)]
+pub(crate) fn crafted_leaf_for_test(payload: &[u8], entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let old = Node::decode(payload).unwrap();
+    let mut node = Node::new(0, old.link).unwrap();
+    for (key, value) in entries {
+        node.area.push(&leaf_record(key, value)).unwrap();
+    }
+    node.encode()
+}
+
 fn leaf_record(key: &[u8], value: &[u8]) -> Vec<u8> {
     let mut record = Vec::with_capacity(KEY_LENGTH_SIZE + key.len() + value.len());
     record.extend_from_slice(&key_length(key));

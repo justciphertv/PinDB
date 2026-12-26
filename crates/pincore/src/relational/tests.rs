@@ -1526,3 +1526,90 @@ fn every_row_layout_has_its_own_check_mark() {
     assert_ne!(first.mark(), second.mark());
     assert_eq!(first.clone().mark(), first.mark());
 }
+
+/// A leaf of a crafted file that holds another table's row among this table's rows makes a
+/// scan report damage on every visit, the first and the later ones.
+#[test]
+fn scans_refuse_a_foreign_row_in_a_leaf_of_their_table() {
+    use crate::format::{PAGE_SIZE, decode_slot, encode_page};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let (tree, wal, start) = catalog_files();
+    let db = catalog_database(&tree, &wal, start);
+    let rows: Vec<Vec<Value>> = (0..3_000)
+        .map(|id| vec![int(id), text(&format!("item-{id:05}"))])
+        .collect();
+    create_with_rows(&db, "items", items_definition(), &rows);
+    let (table, format, damaged) = {
+        let read = db.begin_read().unwrap();
+        let items = read.open_table("public", "items").unwrap();
+        let definition = items.definition();
+        let refs: Vec<ValueRef<'_>> = rows[0].iter().map(Value::as_ref).collect();
+        let mut bytes = definition.layout().encode(&refs).unwrap();
+        // Its TEXT offset now runs past the payload.
+        bytes.pop();
+        (definition.id().get(), definition.key_format(), bytes)
+    };
+    db.checkpoint().unwrap();
+    db.shutdown().unwrap();
+
+    // Replace the middle row of a leaf that holds only rows of `items` with a damaged row
+    // under another namespace's key.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&tree.path)
+        .unwrap();
+    let pages = file.metadata().unwrap().len() / PAGE_SIZE as u64;
+    let mut crafted = false;
+    for index in 0..pages {
+        let mut image = vec![0; PAGE_SIZE];
+        file.seek(SeekFrom::Start(index * PAGE_SIZE as u64))
+            .unwrap();
+        file.read_exact(&mut image).unwrap();
+        let id = pindb_types::PageId::new(index + 1).unwrap();
+        let Ok(slot) = decode_slot(&image, id) else {
+            continue;
+        };
+        let Some(payload) = slot.payload else {
+            continue;
+        };
+        let Some(mut entries) = crate::btree::leaf_entries_for_test(payload) else {
+            continue;
+        };
+        if entries.len() < 3
+            || !entries
+                .iter()
+                .all(|(key, _)| key::in_namespace(format, key::ROW_TAG, table, key))
+        {
+            continue;
+        }
+        let middle = entries.len() / 2;
+        let mut foreign = entries[middle].0.clone();
+        foreign[0] = key::ROW_TAG + 1;
+        entries[middle] = (foreign, damaged.clone());
+        let payload = crate::btree::crafted_leaf_for_test(payload, &entries);
+        let image = encode_page(id, slot.generation, &payload).unwrap();
+        file.seek(SeekFrom::Start(index * PAGE_SIZE as u64))
+            .unwrap();
+        file.write_all(&image).unwrap();
+        crafted = true;
+        break;
+    }
+    assert!(crafted);
+    file.sync_all().unwrap();
+    drop(file);
+
+    let db = RelationalDatabase::open(
+        &tree.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let read = db.begin_read().unwrap();
+    let items = read.open_table("public", "items").unwrap();
+    for _ in 0..3 {
+        assert!(matches!(visit_all(&items), Err(Error::Corrupt(_))));
+    }
+}

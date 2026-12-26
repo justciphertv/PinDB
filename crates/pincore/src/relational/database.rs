@@ -915,7 +915,8 @@ impl RowCursor<'_> {
                     || layout.decode(key, value).is_ok()
             },
             |key, value, checked| {
-                let row = if checked {
+                // Only rows of this table were checked; another table's rows never are.
+                let row = if checked && key::in_namespace(format, key::ROW_TAG, table, key) {
                     layout.decode_checked(key, value)
                 } else {
                     layout.decode(key, value)
