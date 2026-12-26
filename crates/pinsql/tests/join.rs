@@ -664,3 +664,32 @@ fn join_conditions_are_planned_as_a_list() {
     });
     assert_eq!(found, vec![vec![int(1)], vec![int(2)]]);
 }
+
+#[test]
+fn joined_rows_are_charged_to_the_budget() {
+    let scratch = Scratch::new("wide");
+    let db = scratch.database();
+    let mut setup = Session::new(&db);
+    let columns: Vec<String> = (1..32).map(|i| format!("c{i} BIGINT")).collect();
+    run(
+        &mut setup,
+        &format!(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, {})",
+            columns.join(", ")
+        ),
+    );
+    let values = vec!["0"; 31].join(", ");
+    run(&mut setup, &format!("INSERT INTO t VALUES (1, {values})"));
+    let limits = Limits {
+        max_result_bytes: 256 << 10,
+        ..Limits::DEFAULT
+    };
+    let mut s = Session::with_limits(&db, limits);
+    // A few joins of the 32-column row fit.
+    assert_eq!(rows(&mut s, &chain(4)), vec![vec![int(1)]]);
+    // Each join holds a row as wide as the tables before it: 64 tables hold over 1.5 MB.
+    assert_eq!(
+        s.execute(&chain(64), &[]).unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+}

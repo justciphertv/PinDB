@@ -235,7 +235,8 @@ remembers, and the TEXT or BLOB bytes of the value each `MIN` or `MAX` keeps (a 
 is released). `OrderedAggregate` holds one group and releases it once emitted. `SELECT DISTINCT`
 charges each distinct row it remembers.
 
-Joins charge the side they hold. A hash join charges every right row and its key encoding (plus
+Joins charge the side they hold, and each join charges the slots of the one combined row it
+builds, as wide as every table joined so far. A hash join charges every right row and its key encoding (plus
 64 bytes per entry) before it reads the first left row; a nested-loop join charges every right
 row. An index nested loop on a read snapshot holds nothing: each left row is probed as it
 arrives, through a second handle on the same snapshot. Inside `BEGIN` the transaction cannot be

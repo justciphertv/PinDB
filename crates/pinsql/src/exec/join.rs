@@ -15,7 +15,9 @@
 //!   nothing, as `=` does.
 //! * **Nested loop** reads the right rows once, charged to the budget, and tests every pair.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::ops::ControlFlow;
 
 use pincore::relational::{RowProbe, Value, ValueRef};
@@ -23,7 +25,7 @@ use pincore::relational::{RowProbe, Value, ValueRef};
 use crate::ast::JoinKind;
 use crate::binder::{BoundExpr, BoundTableRef};
 use crate::exec::aggregate::encode;
-use crate::exec::context::{ExecContext, memory_limit};
+use crate::exec::context::{ExecContext, MemoryMeter, memory_limit};
 use crate::exec::eval::{self, eval};
 use crate::exec::filter::Filter;
 use crate::exec::ops::{self, Sink, produce};
@@ -49,6 +51,8 @@ pub(crate) fn join<S: Store + ?Sized>(
         kind,
         condition,
         right_width,
+        meter: &ctx.meter,
+        held: Cell::new(0),
     };
     match strategy {
         JoinStrategy::IndexNestedLoop => {
@@ -180,9 +184,30 @@ struct Pairs<'p> {
     kind: JoinKind,
     condition: &'p [BoundExpr],
     right_width: usize,
+    meter: &'p MemoryMeter,
+    /// Bytes of the combined row's slots charged to the meter; released when the join ends.
+    held: Cell<usize>,
+}
+
+impl Drop for Pairs<'_> {
+    fn drop(&mut self) {
+        self.meter.release(self.held.get());
+    }
 }
 
 impl Pairs<'_> {
+    /// Charges the slots of the combined row buffer, `capacity` values, as it grows. Each join
+    /// holds one such row, as wide as all the tables joined so far.
+    fn hold(&self, capacity: usize) -> Result<()> {
+        let bytes = capacity.saturating_mul(size_of::<Value>());
+        let held = self.held.get();
+        if bytes > held {
+            self.meter.charge(bytes - held)?;
+            self.held.set(bytes);
+        }
+        Ok(())
+    }
+
     /// Emits `left` with each candidate that passes the condition, or padded with NULLs for a
     /// LEFT join when none does.
     fn emit<'r>(
@@ -205,6 +230,7 @@ impl Pairs<'_> {
                 continue;
             }
             matched = true;
+            self.hold(combined.capacity())?;
             if sink(combined)?.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
@@ -234,6 +260,7 @@ impl Pairs<'_> {
         combined.clear();
         combined.extend_from_slice(left);
         combined.extend(std::iter::repeat_n(Value::Null, self.right_width));
+        self.hold(combined.capacity())?;
         sink(combined)
     }
 }
@@ -358,6 +385,7 @@ impl Probe<'_> {
             return Ok(ControlFlow::Continue(()));
         }
         state.matched = true;
+        pairs.hold(combined.capacity())?;
         let flow = sink(combined)?;
         state.stopped = flow.is_break();
         Ok(flow)
