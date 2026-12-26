@@ -627,3 +627,40 @@ fn a_select_joins_at_most_64_tables() {
         );
     }
 }
+
+/// `ON` conditions as a balanced AND tree of `2^depth` comparisons.
+fn balanced_and(depth: u32) -> String {
+    if depth == 0 {
+        return "b.id = a.id".into();
+    }
+    let half = balanced_and(depth - 1);
+    format!("({half} AND {half})")
+}
+
+#[test]
+fn join_conditions_are_planned_as_a_list() {
+    let scratch = Scratch::new("conjuncts");
+    let db = scratch.database();
+    let mut s = Session::new(&db);
+    run(&mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    run(&mut s, "INSERT INTO t VALUES (1), (2)");
+    // 4,096 conditions, nested 12 deep.
+    let sql = format!(
+        "SELECT a.id FROM t a JOIN t b ON {} ORDER BY a.id",
+        balanced_and(12)
+    );
+    let found = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn_scoped(scope, || {
+                let mut s = Session::new(&db);
+                let found = rows(&mut s, &sql);
+                assert!(!explain(&mut s, &sql).is_empty());
+                found
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert_eq!(found, vec![vec![int(1)], vec![int(2)]]);
+}

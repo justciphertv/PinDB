@@ -28,7 +28,7 @@
 //! 3. **Nested loop** otherwise: the right rows are read once and every pair is tested.
 
 use super::access;
-use super::{JoinStrategy, PlanNode, scan_with_filter};
+use super::{JoinStrategy, PlanNode, scan_with_conjuncts};
 use crate::ast::{BinaryOp, JoinKind};
 use crate::binder::{BoundExpr, BoundExprKind, BoundJoin, BoundTableRef, SqlType};
 use pincore::relational::DataType;
@@ -122,7 +122,7 @@ pub(super) fn plan_from(
     }
 
     let mut scans = scans.into_iter();
-    let mut node = scan_with_filter(first, and_all(scans.next().unwrap_or_default()));
+    let mut node = scan_with_conjuncts(first, scans.next().unwrap_or_default());
     for ((join, table_conjuncts), (condition, slot)) in joins
         .into_iter()
         .zip(scans)
@@ -159,7 +159,7 @@ fn join_node(
         .collect();
     let mut candidates = local.clone();
     candidates.extend(probes);
-    let (path, rest) = access::choose(&table, and_all(candidates));
+    let (path, rest) = access::choose(&table, candidates);
     if reads_outer_path(&path) {
         let mut right_filter = Vec::new();
         let mut kept = Vec::new();
@@ -191,7 +191,7 @@ fn join_node(
         };
     }
 
-    let right = scan_with_filter(table, and_all(local));
+    let right = scan_with_conjuncts(table, local);
     // 2. Hash join on the equalities between the two sides.
     let mut left_keys = Vec::new();
     let mut right_keys = Vec::new();
@@ -281,24 +281,6 @@ fn is_integer(data_type: DataType) -> bool {
         data_type,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt64
     )
-}
-
-/// Rebuilds an AND of conjuncts, left to right. `None` for no conjuncts.
-fn and_all(conjuncts: Vec<BoundExpr>) -> Option<BoundExpr> {
-    conjuncts.into_iter().reduce(|left, right| {
-        let span = left.span.to(right.span);
-        let nullable = left.nullable || right.nullable;
-        BoundExpr {
-            kind: BoundExprKind::Binary {
-                op: BinaryOp::And,
-                left: Box::new(left),
-                right: Box::new(right),
-            },
-            ty: SqlType::Known(DataType::Boolean),
-            nullable,
-            span,
-        }
-    })
 }
 
 /// Whether an access path's key expressions read the outer row.

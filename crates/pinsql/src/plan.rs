@@ -483,7 +483,17 @@ fn mark_covering<'e>(node: &mut PlanNode, used: impl Iterator<Item = &'e BoundEx
 
 /// The row source for a table with an optional WHERE clause.
 fn scan_with_filter(table: BoundTableRef, filter: Option<BoundExpr>) -> PlanNode {
-    let (access, residual) = access::choose(&table, filter);
+    let mut conjuncts = Vec::new();
+    if let Some(filter) = filter {
+        access::split_conjuncts(filter, &mut conjuncts);
+    }
+    scan_with_conjuncts(table, conjuncts)
+}
+
+/// [`scan_with_filter`] for a filter already split into conjuncts. A list, not a rebuilt AND
+/// tree, so its length is not limited by the expression depth.
+fn scan_with_conjuncts(table: BoundTableRef, conjuncts: Vec<BoundExpr>) -> PlanNode {
+    let (access, residual) = access::choose(&table, conjuncts);
     let scan = PlanNode::Scan {
         table,
         access: Box::new(access),

@@ -188,16 +188,12 @@ struct Rank {
     older: std::cmp::Reverse<u64>,
 }
 
-/// Chooses the access path for a table and its optional WHERE clause. Returns the path and the
-/// residual predicates that must still be applied to the rows it produces.
+/// Chooses the access path for a table and the conjuncts of its filter. Returns the path and
+/// the residual predicates that must still be applied to the rows it produces.
 pub(super) fn choose(
     table: &BoundTableRef,
-    filter: Option<BoundExpr>,
+    conjuncts: Vec<BoundExpr>,
 ) -> (AccessPath, Vec<BoundExpr>) {
-    let mut conjuncts = Vec::new();
-    if let Some(filter) = filter {
-        split_conjuncts(filter, &mut conjuncts);
-    }
     let found: Vec<Option<Comparison>> = conjuncts
         .iter()
         .map(|conjunct| comparison(conjunct, table))
