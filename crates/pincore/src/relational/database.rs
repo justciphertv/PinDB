@@ -334,6 +334,8 @@ impl RelationalDatabase {
     fn complete_index(&self, table: TableId, id: IndexId) -> Result<()> {
         const ATTEMPTS: usize = 64;
         let batch = (self.config.max_write_keys / 2).clamp(1, 1024);
+        // Half the write set, as for the key count, leaves room for the step's other keys.
+        let max_bytes = (self.config.max_write_bytes / 2).max(1);
         let mut after: Option<Vec<u8>> = None;
         loop {
             let mut attempt = 0;
@@ -348,7 +350,7 @@ impl RelationalDatabase {
                     return Ok(());
                 }
                 let step = tx
-                    .backfill(&descriptor, &index, after.clone(), batch)
+                    .backfill(&descriptor, &index, after.clone(), batch, max_bytes)
                     .and_then(|(_, next)| Ok((next, tx.commit()?)));
                 match step {
                     Ok((next, _)) => break next,

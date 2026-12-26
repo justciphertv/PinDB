@@ -48,7 +48,8 @@ autocommit):
 
 1. Publish the index as `Building`. Writers now maintain it.
 2. Repeatedly fill the entries of at most `min(max_write_keys / 2, 1024)` rows in primary-key
-   order. Each step registers the row range it read as a checked range and checks the
+   order, ending a step early (after at least one row) once its entries reach
+   `max_write_bytes / 2` bytes. Each step registers the row range it read as a checked range and checks the
    descriptor, so a concurrent change to those rows makes the step conflict; the step is
    retried up to 64 times. Entries already maintained by writers are kept.
 3. Mark the index `Ready`.

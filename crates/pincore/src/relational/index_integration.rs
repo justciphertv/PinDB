@@ -1016,7 +1016,9 @@ fn unique_build_keeps_an_entry_another_row_holds() {
     let mut tx = db.begin_write().unwrap();
     let descriptor = catalog::table_by_id(tx.storage(), db.descriptor_cache(), table_id).unwrap();
     let index = descriptor.index_by_id(id).unwrap().clone();
-    let (_, next) = tx.backfill(&descriptor, &index, None, 1).unwrap();
+    let (_, next) = tx
+        .backfill(&descriptor, &index, None, 1, usize::MAX)
+        .unwrap();
     assert!(next.is_some());
     tx.commit().unwrap();
 
@@ -1032,7 +1034,10 @@ fn unique_build_keeps_an_entry_another_row_holds() {
     let mut after = next;
     while let Some(key) = after {
         let mut tx = db.begin_write().unwrap();
-        after = tx.backfill(&descriptor, &index, Some(key), 1).unwrap().1;
+        after = tx
+            .backfill(&descriptor, &index, Some(key), 1, usize::MAX)
+            .unwrap()
+            .1;
         tx.commit().unwrap();
     }
     let mut tx = db.begin_write().unwrap();
@@ -1091,4 +1096,58 @@ fn failed_create_index_in_a_transaction_is_not_kept() {
     tx.commit().unwrap();
     assert_eq!(verify(&db).entries, 3);
     db.shutdown().unwrap();
+}
+
+#[test]
+fn bounded_build_steps_stay_within_the_byte_limit() {
+    // Each unique entry is a 600-byte key and a 600-byte primary-key value, so 1,024 rows of
+    // entries do not fit in the default 1 MiB write set.
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    let mut tx = db.begin_write().unwrap();
+    let wide = TableDefinition::new(
+        vec![
+            Column::new("id", DataType::Text),
+            Column::new("code", DataType::Text),
+        ],
+        vec![0],
+    )
+    .unwrap();
+    tx.create_table("public", "wide", wide).unwrap();
+    tx.commit().unwrap();
+    let rows = 1200;
+    let text = |prefix: char, n: usize| format!("{prefix}{n:05}{}", "x".repeat(594));
+    for chunk in (0..rows).collect::<Vec<_>>().chunks(200) {
+        let mut tx = db.begin_write().unwrap();
+        let mut table = tx.open_table("public", "wide").unwrap();
+        for &n in chunk {
+            let values = [Value::Text(text('k', n)), Value::Text(text('c', n))];
+            table.insert(&refs(&values)).unwrap();
+        }
+        drop(table);
+        tx.commit().unwrap();
+    }
+    db.create_index(
+        "public",
+        "wide",
+        "wide_code",
+        IndexDefinition::new(vec![1]).unique(),
+    )
+    .unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "wide").unwrap();
+    let index = table.definition().index("wide_code").unwrap();
+    assert_eq!(index.state(), IndexState::Ready);
+    let report = table.verify_indexes().unwrap();
+    assert!(report.is_consistent(), "{report:?}");
+    let id = index.id();
+    let mut cursor = table
+        .scan_index(id, &[], Bound::Unbounded, Bound::Unbounded)
+        .unwrap()
+        .unwrap();
+    let mut seen = 0;
+    while cursor.next_row(|_, _| Ok(())).unwrap().is_some() {
+        seen += 1;
+    }
+    assert_eq!(seen, rows);
 }

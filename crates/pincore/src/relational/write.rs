@@ -607,7 +607,7 @@ impl RelationalWrite<'_> {
             let limit = tx.config.max_write_keys;
             let mut after = None;
             loop {
-                let (_, next) = tx.backfill(&table, &index, after, limit)?;
+                let (_, next) = tx.backfill(&table, &index, after, limit, usize::MAX)?;
                 match next {
                     Some(key) => after = Some(key),
                     None => break,
@@ -674,6 +674,7 @@ impl RelationalWrite<'_> {
         index: &Index,
         after: Option<Vec<u8>>,
         limit: usize,
+        max_bytes: usize,
     ) -> Result<(usize, Option<Vec<u8>>)> {
         let lower = after.map_or_else(|| Bound::Included(table.row_prefix()), Bound::Excluded);
         let fence = table.row_fence();
@@ -682,6 +683,8 @@ impl RelationalWrite<'_> {
             .range(key::as_slice(&lower), Bound::Excluded(&fence), limit)?;
         let definition = table.layout.definition();
         let mut writes = Writes::new();
+        // The step ends early, after at least one row, once its entries reach `max_bytes`.
+        let (mut staged, mut taken) = (0_usize, 0_usize);
         for (row_key, bytes) in &rows {
             let row = table.layout.decode(row_key, bytes)?;
             let (key, value) = index::entry(
@@ -690,6 +693,12 @@ impl RelationalWrite<'_> {
                 |c| row.get(c),
                 &row_key[table.row_prefix_len()..],
             )?;
+            let size = key.len() + value.len();
+            if taken > 0 && staged.saturating_add(size) > max_bytes {
+                break;
+            }
+            staged = staged.saturating_add(size);
+            taken += 1;
             if !value.is_empty() {
                 let existing = match writes.get(&key) {
                     Some(staged) => staged.clone(),
@@ -703,8 +712,8 @@ impl RelationalWrite<'_> {
             }
             writes.insert(key, Some(value));
         }
-        let next = (rows.len() == limit)
-            .then(|| rows.last().map(|(key, _)| key.clone()))
+        let next = (taken < rows.len() || rows.len() == limit)
+            .then(|| rows[..taken].last().map(|(key, _)| key.clone()))
             .flatten();
         let start = match &lower {
             Bound::Included(key) => key.clone(),
@@ -715,7 +724,7 @@ impl RelationalWrite<'_> {
         self.tx_mut().check_range(start, end)?;
         self.tx_mut()
             .apply(writes, Some(object_key(TABLE_TAG, table.id.0)))?;
-        Ok((rows.len(), next))
+        Ok((taken, next))
     }
 
     /// Publishes a fully built index for queries.
