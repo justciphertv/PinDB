@@ -1,6 +1,7 @@
 # ADR 0017. Durable commit architecture (single-flush log with a lagged anchor, background checkpointing)
 
-**Status: Proposed. Experimental. Not implemented in the engine.** Nothing here changes the default
+**Status: Proposed. Experimental.** Decision 2 is built as an opt-in level without a new log format in
+[ADR 0028](0028-one-flush-commit-with-lagged-journal.md); the rest is not implemented in the engine. Nothing here changes the default
 two-flush commit, removes a persistence barrier, weakens a guarantee, or adopts a persistent format. Every
 step needs the owner's approval and physical power-loss qualification before it can be enabled by default
 (AGENTS.md). Physical power-loss testing is **not done**.

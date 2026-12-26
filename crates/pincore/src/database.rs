@@ -33,8 +33,8 @@ use crate::{
     wal::MAX_BATCH_PAGES,
     wal_file::{CutTail, WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
-        MAX_GROUP_COMMITS, VerifyOnOpen, WalCommitPhaseTimings, WalMutation, WalTree, WalTreeError,
-        WalWriteBatch,
+        AnchorLag, MAX_GROUP_COMMITS, VerifyOnOpen, WalCommitPhaseTimings, WalMutation, WalTree,
+        WalTreeError, WalWriteBatch,
     },
     wal_v2::WalFormat,
 };
@@ -95,6 +95,16 @@ pub struct TransactionConfig {
     /// pages and to [`Database::verify`] (ADR 0026). Turn it on to have reads refuse such damage
     /// as soon as they load it, for example for files from an untrusted source.
     pub check_pages_on_read: bool,
+    /// Opt-in one-flush commit (ADR 0028). `None`, the default, keeps the two-flush commit:
+    /// the WAL sync, then a recovery-journal sync naming the new commit, both before the commit
+    /// is acknowledged. With `Some(lag)` a commit is acknowledged after the WAL sync alone, and
+    /// the journal records the newest commit every `lag.commits` commit groups, `lag.delay`
+    /// after the first unrecorded one, and at every checkpoint, rotation and shutdown.
+    /// Acknowledged commits survive a crash either way, and no file format changes, so builds
+    /// that predate the option open these files. What it gives up: if the storage device drops
+    /// flushed WAL writes, the loss of the last unrecorded commit groups goes unnoticed, the
+    /// same detection window SQLite's WAL mode has. Physical power-loss testing is not done.
+    pub one_flush_commit: Option<AnchorLag>,
 }
 
 /// Automatic checkpoint and WAL rotation thresholds.
@@ -166,6 +176,9 @@ pub struct CheckpointStats {
     /// Shutdowns whose checkpoint succeeded but whose clean-close record could not be written.
     /// The next open then runs the full checks; nothing else is affected.
     pub clean_close_failures: u64,
+    /// Journal records the one-flush commit wrote after [`AnchorLag::delay`] passed with no
+    /// command waiting, off every commit's acknowledgment path.
+    pub delayed_anchors: u64,
 }
 
 impl Default for TransactionConfig {
@@ -183,6 +196,7 @@ impl Default for TransactionConfig {
             verify_on_open: VerifyOnOpen::AfterUncleanShutdown,
             reader_cache_pages: 32,
             check_pages_on_read: false,
+            one_flush_commit: None,
         }
     }
 }
@@ -205,6 +219,8 @@ pub enum DatabaseError {
     InvalidCommitWindow,
     /// A [`CheckpointPolicy`] threshold was zero.
     InvalidCheckpointPolicy,
+    /// A [`TransactionConfig::one_flush_commit`] lag of zero commit groups.
+    InvalidAnchorLag,
     Closed,
     InUse,
     /// Reopen is required. The operation may already be durable.
@@ -223,6 +239,7 @@ impl fmt::Display for DatabaseError {
             Self::ReservedKey => f.write_str("key is reserved for the relational catalog or rows"),
             Self::QueueFull => f.write_str("transaction queue is full"),
             Self::InvalidCheckpointPolicy => f.write_str("checkpoint thresholds must be nonzero"),
+            Self::InvalidAnchorLag => f.write_str("one-flush commit lag must be nonzero"),
             Self::InvalidCommitWindow => {
                 f.write_str("commit coalescing window exceeds 250 microseconds")
             }
@@ -521,6 +538,7 @@ impl Database {
     ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
         tree.set_wal_format(config.wal_format)?;
+        tree.set_anchor_lag(config.one_flush_commit)?;
         tree.set_wal_space_reuse(config.reuse_wal_space.then(|| {
             // The threshold is checked after a group, so a log can exceed it by one group.
             let threshold = config.checkpoint.wal_bytes.unwrap_or(DEFAULT_WAL_BYTES);
@@ -795,6 +813,9 @@ fn validate_config(config: TransactionConfig) -> Result<(), DatabaseError> {
     }
     if config.checkpoint.wal_bytes == Some(0) || config.checkpoint.commits == Some(0) {
         return Err(DatabaseError::InvalidCheckpointPolicy);
+    }
+    if config.one_flush_commit.is_some_and(|lag| lag.commits == 0) {
+        return Err(DatabaseError::InvalidAnchorLag);
     }
     if config.wal_format.validate().is_err() {
         return Err(DatabaseError::TransactionLimit);
@@ -2126,6 +2147,7 @@ struct CheckpointCounters {
     automatic_micros: AtomicU64,
     max_micros: AtomicU64,
     clean_close_failures: AtomicU64,
+    delayed_anchors: AtomicU64,
 }
 
 impl CheckpointCounters {
@@ -2149,6 +2171,7 @@ impl CheckpointCounters {
             automatic_micros: self.automatic_micros.load(Ordering::Relaxed),
             max_micros: self.max_micros.load(Ordering::Relaxed),
             clean_close_failures: self.clean_close_failures.load(Ordering::Relaxed),
+            delayed_anchors: self.delayed_anchors.load(Ordering::Relaxed),
         }
     }
 }
@@ -2250,7 +2273,26 @@ fn coordinate(
     let mut tracker = CheckpointTracker::new(policy, &tree);
     tracker.publish(&tree, counters);
     loop {
-        match barrier.take().or_else(|| next_command(&pending)) {
+        let command = match barrier.take() {
+            Some(command) => Some(command),
+            None => match next_command(&pending, tree.anchor_due()) {
+                Next::Command(command) => Some(command),
+                Next::Closed => None,
+                Next::AnchorDue => {
+                    // The commits are acknowledged and their WAL bytes synced; only the journal
+                    // record naming them waited. A failure closes the database like a failed
+                    // checkpoint.
+                    if !read.failed.load(Ordering::Acquire) {
+                        match maintenance(read, || tree.anchor()) {
+                            Ok(()) => counters.delayed_anchors.fetch_add(1, Ordering::Relaxed),
+                            Err(_) => counters.failures.fetch_add(1, Ordering::Relaxed),
+                        };
+                    }
+                    continue;
+                }
+            },
+        };
+        match command {
             Some(Command::Write(first)) => {
                 let mut group = Vec::with_capacity(MAX_GROUP_COMMITS);
                 let drain_start = samples.as_ref().map(|_| Instant::now());
@@ -2375,7 +2417,14 @@ fn coordinate(
                 };
                 let _ = reply.send(result);
             }
-            None => return,
+            None => {
+                // The handles are gone. Record the last commits so the next open finds the
+                // journal current; they are in the synced WAL either way.
+                if !read.failed.load(Ordering::Acquire) {
+                    let _ = tree.anchor();
+                }
+                return;
+            }
         }
     }
 }
@@ -2398,14 +2447,30 @@ fn record_manual<T>(
     }
 }
 
-fn next_command(pending: &Receiver<Command>) -> Option<Command> {
+enum Next {
+    Command(Command),
+    Closed,
+    /// No command arrived before the waiting journal record was due.
+    AnchorDue,
+}
+
+fn next_command(pending: &Receiver<Command>, anchor_due: Option<Instant>) -> Next {
     // Parking outside the channel keeps its receiver-waiter lock off the
     // destruction path. Unpark supplies a token even before the worker parks.
     loop {
         match pending.try_recv() {
-            Ok(command) => return Some(command),
-            Err(TryRecvError::Disconnected) => return None,
-            Err(TryRecvError::Empty) => thread::park(),
+            Ok(command) => return Next::Command(command),
+            Err(TryRecvError::Disconnected) => return Next::Closed,
+            Err(TryRecvError::Empty) => match anchor_due {
+                None => thread::park(),
+                Some(due) => {
+                    let now = Instant::now();
+                    if now >= due {
+                        return Next::AnchorDue;
+                    }
+                    thread::park_timeout(due - now);
+                }
+            },
         }
     }
 }

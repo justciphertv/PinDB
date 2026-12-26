@@ -3425,3 +3425,89 @@ fn an_oversized_reader_cache_is_refused_by_create_and_open() {
         Err(DatabaseError::TransactionLimit)
     ));
 }
+
+fn one_flush(commits: u32, delay: std::time::Duration) -> TransactionConfig {
+    TransactionConfig {
+        checkpoint: CheckpointPolicy::MANUAL,
+        one_flush_commit: Some(AnchorLag { commits, delay }),
+        ..TransactionConfig::default()
+    }
+}
+
+#[test]
+fn zero_one_flush_lag_is_rejected() {
+    let (main, wal, start) = files();
+    assert!(matches!(
+        Database::create(
+            &main.path,
+            &wal.path,
+            64,
+            start,
+            one_flush(0, std::time::Duration::ZERO)
+        ),
+        Err(DatabaseError::InvalidAnchorLag)
+    ));
+}
+
+#[test]
+fn one_flush_commit_records_the_boundary_after_its_delay() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        64,
+        start,
+        one_flush(1000, std::time::Duration::from_millis(2)),
+    )
+    .unwrap();
+    for key in 0..3_u8 {
+        let mut writer = db.begin_write().unwrap();
+        writer.put(&[b'k', key], b"value").unwrap();
+        writer.commit().unwrap();
+    }
+    // The worker records the boundary once no command arrives for the delay.
+    let stats = settled(&db, |stats| stats.delayed_anchors >= 1);
+    assert!(stats.delayed_anchors >= 1, "{stats:?}");
+    assert_eq!(stats.failures, 0);
+    crash(db);
+    let tree = WalTree::open(&main.path, &wal.path, 64, start).unwrap();
+    for key in 0..3_u8 {
+        assert_eq!(
+            tree.get(&[b'k', key]).unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+    }
+}
+
+#[test]
+fn one_flush_commits_survive_a_stop_without_shutdown() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        64,
+        start,
+        one_flush(1000, std::time::Duration::from_secs(3600)),
+    )
+    .unwrap();
+    let mut sequences = Vec::new();
+    for key in 0..5_u8 {
+        let mut writer = db.begin_write().unwrap();
+        writer.put(&[b'k', key], &[key; 100]).unwrap();
+        sequences.push(writer.commit().unwrap().commit_sequence.unwrap());
+    }
+    crash(db);
+    let db = Database::open(
+        &main.path,
+        &wal.path,
+        64,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let read = db.begin_read().unwrap();
+    assert_eq!(read.commit_sequence(), *sequences.last().unwrap());
+    for key in 0..5_u8 {
+        assert_eq!(read.get(&[b'k', key]).unwrap().unwrap(), vec![key; 100]);
+    }
+}

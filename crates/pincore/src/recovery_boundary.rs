@@ -41,6 +41,34 @@ pub struct RecoveryJournal {
     store: FilePageStore,
     start: WalStart,
     active: Record,
+    /// `Some` for the opt-in one-flush commit: boundaries are recorded durably only every so
+    /// many commit groups or after a delay (ADR 0028).
+    lag: Option<AnchorLag>,
+    /// The newest boundary whose WAL bytes are synced but which no slot records yet.
+    pending: Option<RecoveryBoundary>,
+    /// Boundaries accepted since the last durable record, and when the first of them was.
+    unanchored: u32,
+    unanchored_since: Option<Instant>,
+}
+
+/// How far the durable recovery boundary may trail the acknowledged commits in the opt-in
+/// one-flush commit. Each commit group's WAL bytes are synced before it is acknowledged; only
+/// the journal record naming the newest group is deferred. A device that drops flushed WAL
+/// bytes can lose up to this many trailing acknowledged groups without recovery noticing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnchorLag {
+    /// Commit groups after which the boundary is recorded with the group that reaches it.
+    pub commits: u32,
+    /// How long the commit worker lets an unrecorded boundary wait before recording it.
+    pub delay: Duration,
+}
+
+impl AnchorLag {
+    /// 16 commit groups or 5 ms, the values ADR 0017 proposed.
+    pub const DEFAULT: Self = Self {
+        commits: 16,
+        delay: Duration::from_millis(5),
+    };
 }
 
 /// The selected generation starts from the tree extent synced at rotation.
@@ -83,15 +111,15 @@ impl RecoveryJournal {
         // Reserve both fixed slots on disk before acknowledging initialization.
         store.write_image(PageId::new(3).unwrap(), &[0; PAGE_SIZE])?;
         store.sync()?;
-        Ok(Self {
+        Ok(Self::with_record(
             store,
             start,
-            active: Record {
+            Record {
                 generation,
                 active: ActiveGeneration::original(start),
                 boundary: None,
             },
-        })
+        ))
     }
 
     pub fn open(path: impl AsRef<Path>, start: WalStart) -> Result<Self, FilePageError> {
@@ -106,17 +134,74 @@ impl RecoveryJournal {
         let left = read_record(&store, start, PageId::new(2).unwrap(), &binding)?;
         let right = read_record(&store, start, PageId::new(3).unwrap(), &binding)?;
         let active = choose_record(left, right)?;
-        Ok(Self {
+        Ok(Self::with_record(store, start, active))
+    }
+
+    fn with_record(store: FilePageStore, start: WalStart, active: Record) -> Self {
+        Self {
             store,
             start,
             active,
-        })
+            lag: None,
+            pending: None,
+            unanchored: 0,
+            unanchored_since: None,
+        }
     }
 
-    /// Returns the newest valid boundary found or recorded by this handle.
+    /// Returns the newest valid boundary found or recorded by this handle, including one
+    /// accepted under [`AnchorLag`] that no slot records yet.
     pub fn current(&self) -> Result<Option<RecoveryBoundary>, FilePageError> {
         self.store.ensure_open()?;
+        Ok(self.pending.or(self.active.boundary))
+    }
+
+    /// The newest boundary a journal slot records durably.
+    pub fn recorded(&self) -> Result<Option<RecoveryBoundary>, FilePageError> {
+        self.store.ensure_open()?;
         Ok(self.active.boundary)
+    }
+
+    /// Selects how far later boundaries may trail their commits. `None`, the default,
+    /// records every boundary before its commit is acknowledged. Turning the lag off, or
+    /// changing it, first records any boundary still waiting.
+    pub(crate) fn set_lag(&mut self, lag: Option<AnchorLag>) -> Result<(), FilePageError> {
+        if lag.is_some_and(|lag| lag.commits == 0) {
+            return Err(Error::LimitExceeded.into());
+        }
+        if lag != self.lag {
+            self.anchor()?;
+            self.lag = lag;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lag(&self) -> Option<AnchorLag> {
+        self.lag
+    }
+
+    /// When the waiting boundary should be recorded, if one is waiting.
+    pub(crate) fn anchor_due(&self) -> Option<Instant> {
+        let lag = self.lag?;
+        self.pending?;
+        self.unanchored_since.map(|since| since + lag.delay)
+    }
+
+    /// Accepted boundaries that no slot records yet.
+    pub(crate) fn unanchored(&self) -> u32 {
+        self.unanchored
+    }
+
+    /// Records the waiting boundary, if any, and syncs it. A failure requires reopening.
+    pub(crate) fn anchor(&mut self) -> Result<(), FilePageError> {
+        self.anchor_inner(None)
+    }
+
+    fn anchor_inner(&mut self, timing: Option<&mut Option<Duration>>) -> Result<(), FilePageError> {
+        let Some(boundary) = self.pending else {
+            return Ok(());
+        };
+        self.publish(self.active.active, Some(boundary), timing)
     }
 
     pub(crate) fn committed_revision(&self) -> Result<(WalStart, u64), FilePageError> {
@@ -158,6 +243,17 @@ impl RecoveryJournal {
         if previous.is_some_and(|previous| !follows(boundary, previous)) {
             return Err(Error::Corruption("recovery boundary regressed").into());
         }
+        if let Some(lag) = self.lag {
+            // The WAL bytes up to this boundary are synced, so a recovery finds the group
+            // after the recorded boundary and accepts it (the ambiguous-commit rule).
+            self.pending = Some(boundary);
+            self.unanchored += 1;
+            self.unanchored_since.get_or_insert_with(Instant::now);
+            if self.unanchored < lag.commits {
+                return Ok(());
+            }
+            return self.anchor_inner(timing);
+        }
         self.publish(self.active.active, Some(boundary), timing)
     }
 
@@ -168,6 +264,17 @@ impl RecoveryJournal {
 
     pub(crate) fn sync_selected(&mut self) -> Result<(), FilePageError> {
         self.store.sync()
+    }
+
+    /// Test-only: makes every later journal operation fail as after a failed sync.
+    #[cfg(test)]
+    pub(crate) fn poison(&mut self) {
+        self.store.require_reopen();
+    }
+
+    /// Whether a boundary is waiting to be recorded.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// The selected record's generation and the CRC32C of its whole slot image, which a
@@ -182,6 +289,8 @@ impl RecoveryJournal {
     pub(crate) fn activate(&mut self, active: ActiveGeneration) -> Result<(), FilePageError> {
         self.store.ensure_open()?;
         validate_generation(self.start, active)?;
+        // A successor follows the recorded last commit, so record it first.
+        self.anchor()?;
         if !is_successor(self.active, active) {
             return Err(Error::Corruption("invalid recovery journal generation switch").into());
         }
@@ -220,6 +329,9 @@ impl RecoveryJournal {
             return Err(error);
         }
         self.active = record;
+        self.pending = None;
+        self.unanchored = 0;
+        self.unanchored_since = None;
         Ok(())
     }
 }

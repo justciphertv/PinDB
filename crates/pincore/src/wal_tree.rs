@@ -18,6 +18,8 @@ use std::{
 
 use pindb_types::{Error, PageGeneration, PageId};
 
+pub use crate::recovery_boundary::AnchorLag;
+
 use crate::{
     btree::{
         BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, NodeCache, Range, ReadCacheStats,
@@ -946,6 +948,56 @@ impl WalTree {
         self.wal.format()
     }
 
+    /// Selects the opt-in one-flush commit (ADR 0028). With `Some(lag)` a commit is
+    /// acknowledged once its WAL bytes are synced, and the recovery journal records the newest
+    /// boundary only every `lag.commits` commit groups, when [`Self::anchor`] runs, and at every
+    /// checkpoint and rotation. `None`, the default, keeps the two-flush commit. No file format
+    /// changes: recovery already accepts complete WAL batches after the recorded boundary, so
+    /// every build that reads these files recovers them the same way. What the lag gives up is
+    /// detection: if the device drops flushed WAL bytes of the last unrecorded groups, recovery
+    /// opens at the recorded boundary or a later complete batch without reporting the loss.
+    /// A lag of zero commit groups is refused with `LimitExceeded`.
+    pub fn set_anchor_lag(&mut self, lag: Option<AnchorLag>) -> Result<(), WalTreeError> {
+        self.pager.ensure_open()?;
+        if lag.is_some_and(|lag| lag.commits == 0) {
+            return Err(FilePageError::Storage(Error::LimitExceeded).into());
+        }
+        let result = self.journal.set_lag(lag);
+        self.journal_result(result)
+    }
+
+    pub fn anchor_lag(&self) -> Option<AnchorLag> {
+        self.journal.lag()
+    }
+
+    /// When a boundary accepted under [`Self::set_anchor_lag`] should be recorded, if one waits.
+    pub fn anchor_due(&self) -> Option<Instant> {
+        self.journal.anchor_due()
+    }
+
+    /// Commit groups acknowledged since the journal last recorded a boundary.
+    pub fn unanchored_commits(&self) -> u32 {
+        self.journal.unanchored()
+    }
+
+    /// Records and syncs the newest acknowledged boundary if the journal trails it. A failure
+    /// requires reopening; the acknowledged commits stay in the synced WAL.
+    pub fn anchor(&mut self) -> Result<(), WalTreeError> {
+        if !self.journal.has_pending() {
+            return Ok(());
+        }
+        self.pager.ensure_open()?;
+        let result = self.journal.anchor();
+        self.journal_result(result)
+    }
+
+    fn journal_result(&mut self, result: Result<(), FilePageError>) -> Result<(), WalTreeError> {
+        result.map_err(|error| {
+            self.pager.require_reopen();
+            WalTreeError::Journal(error)
+        })
+    }
+
     /// Enables experimental, anchored delta records for eligible future commits.
     /// The setting lasts for this handle. Older engines reject compact records.
     pub fn enable_wal_deltas(&mut self) -> Result<(), WalTreeError> {
@@ -1011,6 +1063,8 @@ impl WalTree {
         if self.take_fault(CheckpointFault::TreeSync) {
             return Err(FilePageError::Io(storage_full()).into());
         }
+        // A checkpoint, and the rotation after it, start from a recorded boundary.
+        self.anchor()?;
         // Main-file sync comes first. A complete checkpoint found after an
         // uncertain WAL sync can still describe pages already on disk.
         self.pager.sync()?;
@@ -1728,6 +1782,9 @@ impl ReplayExtent {
 
 #[cfg(test)]
 mod crash_matrix;
+
+#[cfg(test)]
+mod one_flush;
 
 #[cfg(test)]
 mod tests {

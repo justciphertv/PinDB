@@ -1,7 +1,9 @@
 # Single-flush commit: self-contained WAL transaction (experimental spec)
 
 **Status: experimental research specification. Not implemented in the engine, not enabled by
-default, not an approved format.** The only code is the isolated prototype
+default, not an approved format.** The engine's opt-in one-flush commit
+([ADR 0028](../adr/0028-one-flush-commit-with-lagged-journal.md)) gives this level's guarantee with the
+existing WAL and recovery journal instead of this format; the probe of §4 is not part of it. The only code is the isolated prototype
 `crates/pinprofile/src/commitproto/` (`format.rs` codec and recovery, `sim.rs` fault simulator,
 `bench.rs`), which the engine never calls. Per [AGENTS.md](../../AGENTS.md) a persistent format needs
 this specification, version identification, compatibility and migration rules, recovery and corruption
