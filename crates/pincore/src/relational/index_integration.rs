@@ -989,3 +989,60 @@ fn writer_starting_during_an_index_publication_sees_the_index() {
     assert_eq!(report.entries, 2);
     db.shutdown().unwrap();
 }
+
+/// Changing a row that a unique index build has not reached does not remove the entry that
+/// another row holds for the old value.
+#[test]
+fn unique_build_keeps_an_entry_another_row_holds() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, Some("same"), "s", 0)).unwrap();
+    insert(&db, &row(2, Some("same"), "s", 0)).unwrap();
+
+    // Register the index and fill the entry of row 1 only, as a bounded build does.
+    let mut tx = db.begin_write().unwrap();
+    let (table_id, id) = tx
+        .register_index(
+            "public",
+            "accounts",
+            "by_email",
+            IndexDefinition::new(vec![1]).unique(),
+            false,
+            IndexState::Building,
+        )
+        .unwrap();
+    tx.commit().unwrap();
+    let mut tx = db.begin_write().unwrap();
+    let descriptor = catalog::table_by_id(tx.storage(), db.descriptor_cache(), table_id).unwrap();
+    let index = descriptor.index_by_id(id).unwrap().clone();
+    let (_, next) = tx.backfill(&descriptor, &index, None, 1).unwrap();
+    assert!(next.is_some());
+    tx.commit().unwrap();
+
+    // Row 2 has no entry yet. Its old value's entry belongs to row 1.
+    let mut tx = db.begin_write().unwrap();
+    tx.open_table("public", "accounts")
+        .unwrap()
+        .update(&[ValueRef::Int64(2)], &refs(&row(2, Some("other"), "s", 0)))
+        .unwrap();
+    tx.commit().unwrap();
+
+    // The build goes on from where it stopped, as a bounded build does.
+    let mut after = next;
+    while let Some(key) = after {
+        let mut tx = db.begin_write().unwrap();
+        after = tx.backfill(&descriptor, &index, Some(key), 1).unwrap().1;
+        tx.commit().unwrap();
+    }
+    let mut tx = db.begin_write().unwrap();
+    tx.finish_index(table_id, id).unwrap();
+    tx.commit().unwrap();
+    let report = verify(&db);
+    assert_eq!((report.rows, report.entries), (2, 2));
+    assert!(matches!(
+        insert(&db, &row(3, Some("same"), "s", 0)),
+        Err(Error::UniqueViolation(_))
+    ));
+    db.shutdown().unwrap();
+}

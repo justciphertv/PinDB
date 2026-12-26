@@ -946,6 +946,15 @@ impl WriteTable<'_> {
         Ok((key.0, bytes))
     }
 
+    /// Whether the unique entry at `key`, staged or stored, exists and names a row other than
+    /// the one `value` names.
+    fn held_by_other(&self, key: &[u8], value: &[u8], writes: &Writes) -> Result<bool> {
+        match writes.get(key) {
+            Some(staged) => Ok(staged.as_deref().is_some_and(|staged| staged != value)),
+            None => Ok(self.tx.with_value(key, |stored| stored != value)? == Some(true)),
+        }
+    }
+
     fn has(&self, key: &[u8]) -> Result<bool> {
         let _scope = profile::scope(Phase::DupCheck);
         Ok(self.tx.with_value(key, |_| ())?.is_some())
@@ -1165,8 +1174,17 @@ impl WriteTable<'_> {
             if before == after {
                 continue;
             }
-            if let Some((key, _)) = before {
-                writes.insert(key, None);
+            if let Some((key, value)) = before {
+                // While a unique index is being built, a row it has not reached yet has no
+                // entry, and the entry for its old value can belong to another row. Deleting
+                // a missing entry is kept: that write makes a concurrent build step that adds
+                // it conflict.
+                let other = !value.is_empty()
+                    && index.state != IndexState::Ready
+                    && self.held_by_other(&key, &value, writes)?;
+                if !other {
+                    writes.insert(key, None);
+                }
             }
             if let Some((key, value)) = after {
                 if !value.is_empty() {
