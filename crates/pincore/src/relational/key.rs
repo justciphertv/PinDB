@@ -295,6 +295,15 @@ fn encode_prefix<'a>(
     definition: &TableDefinition,
     values: impl IntoIterator<Item = Result<ValueRef<'a>>>,
 ) -> Result<(Vec<u8>, usize)> {
+    encode_prefix_limited(id, definition, values, true)
+}
+
+fn encode_prefix_limited<'a>(
+    id: TableId,
+    definition: &TableDefinition,
+    values: impl IntoIterator<Item = Result<ValueRef<'a>>>,
+    limited: bool,
+) -> Result<(Vec<u8>, usize)> {
     let format = definition.key_format();
     let mut key = prefix(format, id);
     let mut values = values.into_iter();
@@ -305,7 +314,7 @@ fn encode_prefix<'a>(
         };
         let value = value?;
         definition.columns()[position].validate_value(value)?;
-        encode_value(format, &mut key, value)?;
+        encode_value_limited(format, &mut key, value, true, limited)?;
         count += 1;
     }
     if values.next().is_some() {
@@ -320,21 +329,25 @@ fn encode_prefix<'a>(
 /// Text and blobs escape each 0x00 byte as 0x00 0xFF and end with 0x00 0x00, so a shorter
 /// value sorts before every extension of it. Format 2 encodes 16-, 32- and 64-bit integers
 /// as order-preserving varints. Fails with `KeyTooLarge` past the key limit.
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn encode_value(
     format: KeyFormat,
     key: &mut Vec<u8>,
     value: ValueRef<'_>,
 ) -> Result<()> {
-    encode_value_with(format, key, value, true)
+    encode_value_limited(format, key, value, true, true)
 }
 
-/// As `encode_value`; `terminated: false` omits the 0x00 0x00 end of a text or blob, which
-/// only the last component of a format-2 unique entry may do.
-pub(crate) fn encode_value_with(
+/// Appends one value as `encode_value` does. `terminated: false` omits the 0x00 0x00 end of
+/// a text or blob, which only the last component of a format-2 unique entry may do.
+/// `limited: false` drops the key limit, for a search bound, which no stored key can equal
+/// once it is longer than the limit (see [`clamp_lower`]).
+pub(crate) fn encode_value_limited(
     format: KeyFormat,
     key: &mut Vec<u8>,
     value: ValueRef<'_>,
     terminated: bool,
+    limited: bool,
 ) -> Result<()> {
     match (format, value) {
         (_, ValueRef::Boolean(n)) => key.push(u8::from(n)),
@@ -351,18 +364,18 @@ pub(crate) fn encode_value_with(
         (KeyFormat::V2, ValueRef::Int32(n)) => put_svar(key, n.into()),
         (KeyFormat::V2, ValueRef::Int64(n)) => put_svar(key, n),
         (KeyFormat::V2, ValueRef::UInt64(n)) => put_uvar(key, n),
-        (_, ValueRef::Text(s)) => variable(key, s.as_bytes(), terminated)?,
-        (_, ValueRef::Blob(bytes)) => variable(key, bytes, terminated)?,
+        (_, ValueRef::Text(s)) => variable(key, s.as_bytes(), terminated, limited)?,
+        (_, ValueRef::Blob(bytes)) => variable(key, bytes, terminated, limited)?,
         _ => return Err(Error::TypeMismatch),
     }
-    if key.len() > MAX_KEY_SIZE {
+    if limited && key.len() > MAX_KEY_SIZE {
         return Err(Error::KeyTooLarge);
     }
     Ok(())
 }
 
-fn variable(key: &mut Vec<u8>, bytes: &[u8], terminated: bool) -> Result<()> {
-    if bytes.len() > MAX_KEY_SIZE - key.len() {
+fn variable(key: &mut Vec<u8>, bytes: &[u8], terminated: bool, limited: bool) -> Result<()> {
+    if limited && bytes.len() > MAX_KEY_SIZE.saturating_sub(key.len()) {
         return Err(Error::KeyTooLarge);
     }
     for &byte in bytes {
@@ -387,8 +400,33 @@ fn encode_bound(
     definition: &TableDefinition,
     values: &[ValueRef<'_>],
 ) -> Result<(Vec<u8>, bool)> {
-    let (key, count) = encode_prefix(id, definition, values.iter().copied().map(Ok))?;
+    let (key, count) =
+        encode_prefix_limited(id, definition, values.iter().copied().map(Ok), false)?;
     Ok((key, count == definition.primary_key().len()))
+}
+
+/// A lower search bound that no stored key can equal, as one within the key limit. Stored keys
+/// are at most `MAX_KEY_SIZE` bytes, so a key is above a longer bound exactly when it is above
+/// that bound's first `MAX_KEY_SIZE` bytes, and below it exactly when it is at most those.
+pub(crate) fn clamp_lower(bound: Bound<Vec<u8>>) -> Bound<Vec<u8>> {
+    match bound {
+        Bound::Included(mut key) | Bound::Excluded(mut key) if key.len() > MAX_KEY_SIZE => {
+            key.truncate(MAX_KEY_SIZE);
+            Bound::Excluded(key)
+        }
+        bound => bound,
+    }
+}
+
+/// The upper counterpart of [`clamp_lower`].
+pub(crate) fn clamp_upper(bound: Bound<Vec<u8>>) -> Bound<Vec<u8>> {
+    match bound {
+        Bound::Included(mut key) | Bound::Excluded(mut key) if key.len() > MAX_KEY_SIZE => {
+            key.truncate(MAX_KEY_SIZE);
+            Bound::Included(key)
+        }
+        bound => bound,
+    }
 }
 
 /// The shortest byte string sorting after every key that starts with `bytes`.
@@ -449,7 +487,7 @@ pub(crate) fn bounds(
         }
         _ => Bound::Excluded(fence(format, id)),
     };
-    Ok((lower, upper))
+    Ok((clamp_lower(lower), clamp_upper(upper)))
 }
 
 pub(crate) fn as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {

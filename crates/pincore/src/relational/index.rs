@@ -178,11 +178,12 @@ pub(crate) fn unique_key(
             return Ok(None);
         }
         table.columns()[position].validate_value(value)?;
-        component(
+        component_limited(
             format,
             framing(index, table, ordinal, false),
             &mut key,
             value,
+            false,
         )?;
     }
     Ok((key.len() <= MAX_KEY_SIZE).then_some(key))
@@ -227,6 +228,17 @@ fn component(
     key: &mut Vec<u8>,
     value: ValueRef<'_>,
 ) -> Result<bool> {
+    component_limited(format, framing, key, value, true)
+}
+
+/// As `component`, without the key limit for a search key when `limited` is false.
+fn component_limited(
+    format: KeyFormat,
+    framing: Framing,
+    key: &mut Vec<u8>,
+    value: ValueRef<'_>,
+    limited: bool,
+) -> Result<bool> {
     if matches!(value, ValueRef::Null) {
         if !framing.tagged {
             return Err(Error::NullRequired);
@@ -237,7 +249,7 @@ fn component(
     if framing.tagged {
         key.push(PRESENT);
     }
-    key::encode_value_with(format, key, value, framing.terminated)?;
+    key::encode_value_limited(format, key, value, framing.terminated, limited)?;
     Ok(false)
 }
 
@@ -658,12 +670,17 @@ pub(crate) fn bounds(
         if !check(position, value)? {
             return Ok(None);
         }
-        component(
+        component_limited(
             format,
             framing(index, table, ordinal, false),
             &mut base,
             value,
+            false,
         )?;
+    }
+    // No stored entry is longer than the key limit, so none starts with a longer prefix.
+    if base.len() > MAX_KEY_SIZE {
+        return Ok(None);
     }
     // The smallest key after every key that starts with `bytes`. An unterminated last
     // component is not self-delimiting, so its "every extension" is instead every longer
@@ -698,7 +715,7 @@ pub(crate) fn bounds(
             return Ok(None);
         }
         let mut key = base.clone();
-        component(format, next_framing, &mut key, value)?;
+        component_limited(format, next_framing, &mut key, value, false)?;
         Ok(Some(key))
     };
     let lower = match lower {
@@ -729,7 +746,7 @@ pub(crate) fn bounds(
             None => return Ok(None),
         },
     };
-    Ok(Some((lower, upper)))
+    Ok(Some((key::clamp_lower(lower), key::clamp_upper(upper))))
 }
 
 /// Fuzzing hooks for format-2 index entries: decode, validate framing, recover the primary

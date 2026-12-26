@@ -1291,15 +1291,20 @@ fn prefix_bounds_reject_invalid_tuples() {
         Err(Error::TypeMismatch)
     ));
 
+    // A bound longer than any stored key is a search, not a key: no row starts with it, and a
+    // range up to it is still a range.
     let long = "x".repeat(1100);
-    assert!(matches!(
-        triples.scan_prefix(&[ValueRef::Text(&long)]),
-        Err(Error::KeyTooLarge)
-    ));
-    assert!(matches!(
-        scan_error(&triples, &[ValueRef::Text("a")], &[ValueRef::Text(&long)]),
-        Error::KeyTooLarge
-    ));
+    let mut cursor = triples.scan_prefix(&[ValueRef::Text(&long)]).unwrap();
+    assert!(cursor.next_row().unwrap().is_none());
+    drop(cursor);
+    assert!(
+        triples
+            .scan(
+                Bound::Included(&[ValueRef::Text("a")]),
+                Bound::Included(&[ValueRef::Text(&long)])
+            )
+            .is_ok()
+    );
     // A text prefix that fits leaves room for the rest of the key.
     let fits = "x".repeat(900);
     assert!(triples.scan_prefix(&[ValueRef::Text(&fits)]).is_ok());

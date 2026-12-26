@@ -1238,7 +1238,11 @@ impl WriteTable<'_> {
         key: &[ValueRef<'_>],
         use_row: impl FnOnce(RowRef<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
-        let primary = self.key(key)?;
+        let primary = match self.key(key) {
+            // No stored key is longer than the key limit, so no row has this one.
+            Err(Error::KeyTooLarge) => return Ok(None),
+            primary => primary?,
+        };
         self.tx
             .with_value(primary.as_bytes(), |value| {
                 use_row(self.table.layout.decode(primary.as_bytes(), value)?)

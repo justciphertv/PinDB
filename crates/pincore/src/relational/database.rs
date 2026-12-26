@@ -587,7 +587,11 @@ impl RowProbe<'_, '_> {
             single = key::single_i64(table.table.key_format(), table.table.id, *number);
             &single
         } else {
-            prepared = table.prepare_key(values)?;
+            prepared = match table.prepare_key(values) {
+                // No stored key is longer than the key limit, so no row has this one.
+                Err(Error::KeyTooLarge) => return Ok(None),
+                key => key?,
+            };
             prepared.as_bytes()
         };
         table
@@ -638,7 +642,11 @@ impl ReadTable<'_> {
                 use_row,
             );
         }
-        self.with_key(&self.prepare_key(values)?, use_row)
+        match self.prepare_key(values) {
+            // No stored key is longer than the key limit, so no row has this one.
+            Err(Error::KeyTooLarge) => Ok(None),
+            key => self.with_key(&key?, use_row),
+        }
     }
 
     /// Lends a row for the callback while its immutable storage is pinned.

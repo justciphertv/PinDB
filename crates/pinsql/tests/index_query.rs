@@ -1084,3 +1084,101 @@ fn wide_covering_scan_preserves_nulls_and_primary_key_order() {
     assert!(plan.contains(" covering"), "{plan}");
     assert_eq!(sorted(run(&mut s, sql)), expected);
 }
+
+/// Text longer than any stored key, compared with an indexed or primary-key column: equality
+/// matches nothing and a range gives the rows the comparison selects, as does a join on such a
+/// key.
+#[test]
+fn long_text_bounds_on_keys_select_the_right_rows() {
+    let scratch = Scratch::new("long-text");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    s.execute("CREATE TABLE a (k TEXT PRIMARY KEY)", &[])
+        .unwrap();
+    s.execute(
+        "CREATE TABLE b (id BIGINT PRIMARY KEY, v TEXT NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    s.execute("CREATE INDEX b_v ON b (v)", &[]).unwrap();
+    // Keys up to near the key limit that share their start with the long text, and some that
+    // sort around it.
+    let mut values: Vec<String> = [0, 1, 500, 900, 990, 1000]
+        .iter()
+        .map(|&n| "x".repeat(n))
+        .collect();
+    values.extend([
+        "x".repeat(900) + "y",
+        "y".into(),
+        "w".into(),
+        "x".repeat(950) + "a",
+    ]);
+    for (id, value) in values.iter().enumerate() {
+        let text = Value::Text(value.clone());
+        s.execute("INSERT INTO a VALUES ($1)", std::slice::from_ref(&text))
+            .unwrap();
+        s.execute(
+            "INSERT INTO b VALUES ($1, $2)",
+            &[Value::Int64(id as i64), text],
+        )
+        .unwrap();
+    }
+    let long = "x".repeat(1500);
+    let count = |s: &mut Session<'_>, sql: &str| -> usize {
+        match s
+            .execute(sql, &[Value::Text(long.clone())])
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        {
+            QueryResult::Select { rows, .. } => rows.into_vecs().len(),
+            other => panic!("{other:?}"),
+        }
+    };
+    type Holds = fn(&str, &str) -> bool;
+    let ops: [(&str, Holds); 5] = [
+        ("=", |a, b| a == b),
+        ("<", |a, b| a < b),
+        ("<=", |a, b| a <= b),
+        (">", |a, b| a > b),
+        (">=", |a, b| a >= b),
+    ];
+    // On a read snapshot, then inside a transaction.
+    for (round, (op, holds)) in ops.iter().chain(ops.iter()).enumerate() {
+        if round == ops.len() {
+            s.execute("BEGIN", &[]).unwrap();
+        }
+        let expected = values.iter().filter(|value| holds(value, &long)).count();
+        assert_eq!(
+            count(&mut s, &format!("SELECT k FROM a WHERE k {op} $1")),
+            expected,
+            "k {op}"
+        );
+        assert_eq!(
+            count(&mut s, &format!("SELECT id FROM b WHERE v {op} $1")),
+            expected,
+            "v {op}"
+        );
+    }
+    s.execute("COMMIT", &[]).unwrap();
+    // A join on such a key finds no partner.
+    s.execute(
+        "CREATE TABLE j (id BIGINT PRIMARY KEY, jk TEXT NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    s.execute("INSERT INTO j VALUES (1, $1)", &[Value::Text(long.clone())])
+        .unwrap();
+    assert_eq!(
+        count(
+            &mut s,
+            "SELECT j.id FROM j JOIN a ON a.k = j.jk WHERE j.jk = $1"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &mut s,
+            "SELECT j.id FROM j JOIN b ON b.v = j.jk WHERE j.jk = $1"
+        ),
+        0
+    );
+}
