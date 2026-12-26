@@ -38,6 +38,7 @@ with an `Unsupported` or `Syntax` error, so none of the later columns apply.
 | `DROP INDEX [IF EXISTS] [s.]i` | Yes | Yes | Yes | No | No |
 | `EXPLAIN` of `SELECT`/`INSERT`/`UPDATE`/`DELETE` | Yes | Yes | Yes | No | No |
 | `EXPLAIN` of other statements, `EXPLAIN ANALYZE`, `EXPLAIN QUERY PLAN` | Yes | No | No | No | Yes |
+| `ANALYZE [[s.]t]` (statistics kept in memory; see STATISTICS.md) | Yes | Yes | Yes | Yes | No |
 | `INSERT INTO t [(cols)] VALUES (...), ...` | Yes | Yes | Yes | No | No |
 | `SELECT [DISTINCT \| ALL] list FROM t [WHERE e] [GROUP BY ...] [HAVING e] [ORDER BY ...] [LIMIT e [OFFSET e]]` | Yes | Yes | Yes | No | No |
 | `FROM t [[AS] a] [[INNER] JOIN u [[AS] b] ON e \| LEFT [OUTER] JOIN u [[AS] b] ON e \| CROSS JOIN u [[AS] b]] ...` | Yes | Yes | Yes | No | No |
@@ -200,6 +201,12 @@ PinSQL is not SQLite-compatible. These are deliberate:
   in and never executed. Parameter values may be omitted. The format is PinDB's own, not
   SQLite's `EXPLAIN` bytecode or `EXPLAIN QUERY PLAN` output. `EXPLAIN` is a contextual word,
   still usable as a name.
+- **`ANALYZE` statistics live in memory.** `ANALYZE t` (or `ANALYZE` for every table) reads one
+  snapshot of the table and keeps row counts, NULL counts, distinct-value estimates and
+  histograms in the database handle for the planner. Unlike SQLite's `sqlite_stat1`, nothing is
+  written to the file: statistics are gone when the handle is dropped, and `ANALYZE` is refused
+  inside `BEGIN`. Statistics only change which plan runs, never the result. See
+  [STATISTICS.md](STATISTICS.md).
 - **Constraints are checked per row, immediately.** CHECK, UNIQUE and FOREIGN KEY are enforced
   by the engine as each row is written, for SQL, prepared statements and the typed API alike.
   A failed row fails the statement; inside `BEGIN` only that statement is undone. Nothing is

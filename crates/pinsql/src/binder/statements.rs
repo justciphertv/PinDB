@@ -70,6 +70,10 @@ impl Binder<'_> {
             Statement::Explain { statement, .. } => {
                 BoundStatementKind::Explain(Box::new(self.statement(statement)?))
             }
+            Statement::Analyze { table, .. } => BoundStatementKind::Analyze(match table {
+                Some(table) => Some(self.resolve_table(table)?),
+                None => None,
+            }),
         })
     }
 

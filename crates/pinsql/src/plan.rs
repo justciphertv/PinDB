@@ -133,6 +133,11 @@ pub enum PlanNode {
         table: BoundTableRef,
     },
     Transaction(TransactionControl),
+    /// `ANALYZE`: gathers statistics for `table`, or for every table when `None`. Runs outside
+    /// any transaction and writes nothing to the database.
+    Analyze {
+        table: Option<BoundTableRef>,
+    },
 }
 
 /// How a [`PlanNode::Join`] finds the right rows for a left row.
@@ -312,6 +317,7 @@ fn plan_kind(kind: BoundStatementKind) -> PlanNode {
             PlanNode::Transaction(TransactionControl::Release { name })
         }
         BoundStatementKind::Explain(inner) => PlanNode::Explain(Box::new(plan_kind(*inner))),
+        BoundStatementKind::Analyze(table) => PlanNode::Analyze { table },
     }
 }
 

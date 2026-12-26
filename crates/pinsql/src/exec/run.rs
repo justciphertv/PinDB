@@ -220,6 +220,7 @@ pub(crate) fn write(
         | PlanNode::Join { .. }
         | PlanNode::Aggregate { .. }
         | PlanNode::Transaction(_)
+        | PlanNode::Analyze { .. }
         | PlanNode::Explain(_) => Err(Error::new(
             ErrorKind::Semantic,
             "internal error: plan root is not a statement",

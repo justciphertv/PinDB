@@ -5,13 +5,17 @@
 // `Error` is dropped on every call that succeeds, and some variants own heap data.
 #![allow(clippy::unnecessary_lazy_evaluations)]
 
-use std::{ops::Bound, path::Path, sync::Arc};
+use std::{
+    ops::{Bound, ControlFlow},
+    path::Path,
+    sync::Arc,
+};
 
 use super::catalog::{self, DescriptorCache, META, NAME_TAG, PUBLIC, SCHEMA_TAG, StorageFormat};
 use super::index::{self, Component, Components, Index, IndexDefinition, IndexId, IndexState};
 use super::{
-    Error, KeyFormat, PrimaryKey, Result, RowFormat, RowRef, SchemaId, Table, TableId, Value,
-    ValueRef, key,
+    Error, KeyFormat, PrimaryKey, Result, RowFormat, RowRef, SchemaId, Table, TableId,
+    TableStatistics, Value, ValueRef, key, statistics,
 };
 use crate::btree::LeafSet;
 use crate::database::{
@@ -235,6 +239,29 @@ impl RelationalDatabase {
             identity: self.identity,
             cache: Arc::clone(&self.cache),
         })
+    }
+
+    /// Gathers statistics for `schema.name` from a fresh read snapshot and keeps them for the
+    /// planner, replacing earlier ones. They are held by this handle and its clones only, in
+    /// memory: nothing is written to the database. See [`ReadTable::analyze`].
+    pub fn analyze(
+        &self,
+        schema: &str,
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Arc<TableStatistics>> {
+        let read = self.begin_read()?;
+        let table = read.open_table(schema, name)?;
+        let stats = Arc::new(table.analyze(cancelled)?);
+        self.cache
+            .statistics
+            .put(table.definition(), Arc::clone(&stats));
+        Ok(stats)
+    }
+
+    /// Drops every statistic gathered for `table`, so plans no longer use it.
+    pub fn forget_statistics(&self, table: TableId) {
+        self.cache.statistics.remove(table.0);
     }
 
     pub fn begin_write(&self) -> Result<super::RelationalWrite<'static>> {
@@ -478,6 +505,12 @@ impl RelationalRead {
 
     pub fn commit_sequence(&self) -> u64 {
         self.transaction.commit_sequence()
+    }
+
+    /// The statistics `ANALYZE` gathered for `table`, if any and if they still describe its
+    /// columns. They may be older than this snapshot: they guide plans, never results.
+    pub fn statistics(&self, table: &Table) -> Option<Arc<TableStatistics>> {
+        self.cache.statistics.get(table)
     }
 
     pub fn schema(&self, name: &str) -> Result<SchemaId> {
@@ -775,6 +808,29 @@ impl ReadTable<'_> {
             }
         }
         Ok(report)
+    }
+
+    /// Reads every row of this snapshot once and returns the table's statistics (see
+    /// [`TableStatistics`]). Memory stays bounded whatever the table size. `cancelled` is
+    /// polled once per leaf; when it returns true the pass stops with `Error::Cancelled`.
+    pub fn analyze(&self, cancelled: &dyn Fn() -> bool) -> Result<TableStatistics> {
+        let mut collector = statistics::Collector::new(&self.table);
+        let mut rows = self.scan(Bound::Unbounded, Bound::Unbounded)?;
+        let mut seen = 0_u32;
+        let fault = rows.visit_rows(|row| {
+            seen = seen.wrapping_add(1);
+            if seen % 1024 == 0 && cancelled() {
+                return ControlFlow::Break(Error::Cancelled);
+            }
+            match collector.add(&row) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => ControlFlow::Break(error),
+            }
+        })?;
+        if let Some(error) = fault {
+            return Err(error);
+        }
+        Ok(collector.finish(self.transaction.commit_sequence()))
     }
 
     /// Scans every row whose leading primary-key columns equal `values`.

@@ -6,8 +6,8 @@
 use std::{cell::RefCell, ptr, sync::Arc};
 
 use pincore::relational::{
-    Column, DataType, IndexDefinition, Table, TableConstraints, TableDefinition, TableId, Value,
-    ValueRef,
+    Column, DataType, IndexDefinition, Table, TableConstraints, TableDefinition, TableId,
+    TableStatistics, Value, ValueRef,
 };
 
 use crate::Span;
@@ -289,6 +289,9 @@ pub struct BoundTableRef {
     pub primary_key: Arc<[usize]>,
     /// Ready secondary indexes, in descriptor order.
     pub indexes: Arc<[BoundIndex]>,
+    /// What `ANALYZE` last gathered for this table, if it still describes its columns. The
+    /// planner uses it to estimate costs; without it, plans follow the fixed rules.
+    pub statistics: Option<Arc<TableStatistics>>,
 }
 
 impl BoundTableRef {
@@ -307,6 +310,7 @@ impl BoundTableRef {
             columns,
             primary_key,
             indexes: Arc::from(Vec::new()),
+            statistics: None,
         }
     }
 
@@ -479,6 +483,8 @@ pub enum BoundStatementKind {
     },
     /// `EXPLAIN` of a bound DML statement.
     Explain(Box<BoundStatementKind>),
+    /// `ANALYZE`: one resolved table, or every table when `None`.
+    Analyze(Option<BoundTableRef>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

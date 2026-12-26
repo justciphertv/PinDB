@@ -159,6 +159,20 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `ANALYZE [ [schema '.'] table ]`. The cursor is on `ANALYZE`, a contextual word.
+    fn analyze(&mut self) -> Result<Statement> {
+        let start = self.advance();
+        let table = if self.at_end() || self.peek_kind() == Some(TokenKind::Semicolon) {
+            None
+        } else {
+            Some(self.table_name()?)
+        };
+        Ok(Statement::Analyze {
+            table,
+            span: self.span_from(start),
+        })
+    }
+
     fn statement(&mut self) -> Result<Statement> {
         let token = self.peek().ok_or_else(|| self.unexpected("a statement"))?;
         if self.is_word(token, "with") {
@@ -166,6 +180,9 @@ impl<'a> Parser<'a> {
         }
         if self.is_word(token, "explain") {
             return self.explain();
+        }
+        if self.is_word(token, "analyze") {
+            return self.analyze();
         }
         let TokenKind::Keyword(keyword) = token.kind else {
             return Err(self.found_error(token, "a statement"));

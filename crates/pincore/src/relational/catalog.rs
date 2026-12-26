@@ -311,6 +311,8 @@ pub(crate) struct DescriptorCache {
     format: StorageFormat,
     entries: RwLock<HashMap<u64, Vec<Entry>>>,
     names: RwLock<NameHints>,
+    /// `ANALYZE` results, in memory only; see `statistics.rs`.
+    pub(crate) statistics: super::statistics::StatisticsStore,
 }
 
 struct Entry {

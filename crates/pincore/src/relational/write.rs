@@ -417,6 +417,12 @@ impl RelationalWrite<'_> {
         catalog::table_cached(self.tx(), &self.cache, schema, name)
     }
 
+    /// The statistics `ANALYZE` gathered for `table`, if they still describe its columns. As
+    /// for [`super::RelationalRead::statistics`], they guide plans, never results.
+    pub fn statistics(&self, table: &Table) -> Option<Arc<super::TableStatistics>> {
+        self.cache.statistics.get(table)
+    }
+
     pub fn open_table(&mut self, schema: &str, name: &str) -> Result<WriteTable<'_>> {
         let version = self.tx().catalog_version();
         let table = match self.resolved.get(version, schema, name) {

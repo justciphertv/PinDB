@@ -314,6 +314,10 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &PlanNode, depth: usize) -> fmt:
             TransactionControl::Savepoint { name } => writeln!(f, "{pad}Savepoint {name}"),
             TransactionControl::Release { name } => writeln!(f, "{pad}Release {name}"),
         },
+        PlanNode::Analyze { table: Some(table) } => {
+            writeln!(f, "{pad}Analyze {}.{}", table.schema, table.name)
+        }
+        PlanNode::Analyze { table: None } => writeln!(f, "{pad}Analyze"),
     }
 }
 

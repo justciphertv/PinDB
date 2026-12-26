@@ -5,6 +5,7 @@
 //! in-memory implementation for tests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use pincore::relational::{Column, RelationalRead, RelationalWrite, TableDefinition};
 
@@ -63,10 +64,11 @@ impl Catalog for RelationalRead {
 
     fn table(&mut self, schema: &str, name: &str) -> Result<Option<BoundTableRef>> {
         match RelationalRead::open_table(self, schema, name) {
-            Ok(table) => Ok(Some(BoundTableRef::from_descriptor(
-                schema,
-                table.descriptor(),
-            ))),
+            Ok(table) => {
+                let mut bound = BoundTableRef::from_descriptor(schema, table.descriptor());
+                bound.statistics = self.statistics(table.definition());
+                Ok(Some(bound))
+            }
             Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -110,10 +112,12 @@ impl Catalog for RelationalWrite<'_> {
 
     fn table(&mut self, schema: &str, name: &str) -> Result<Option<BoundTableRef>> {
         match RelationalWrite::open_table(self, schema, name) {
-            Ok(table) => Ok(Some(BoundTableRef::from_descriptor(
-                schema,
-                table.descriptor(),
-            ))),
+            Ok(table) => {
+                let descriptor = Arc::clone(table.descriptor());
+                let mut bound = BoundTableRef::from_descriptor(schema, &descriptor);
+                bound.statistics = RelationalWrite::statistics(self, &descriptor);
+                Ok(Some(bound))
+            }
             Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error.into()),
         }

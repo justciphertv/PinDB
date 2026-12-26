@@ -187,6 +187,9 @@ impl<'db> Session<'db> {
         if matches!(stmt.plan().root, PlanNode::Explain(_)) {
             return self.explain(stmt, params);
         }
+        if matches!(stmt.plan().root, PlanNode::Analyze { .. }) {
+            return self.analyze(stmt, params);
+        }
         let select = is_select(&stmt.plan().root);
         let limits = self.limits;
         let cancel = self.cancel.as_ref();
@@ -237,6 +240,61 @@ impl<'db> Session<'db> {
         )?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Runs `ANALYZE`: gathers statistics for the named table, or for every table, each from a
+    /// fresh read snapshot, and keeps them in the database handle for later plans. Nothing is
+    /// written to the database, so it is refused inside `BEGIN`, where it would look
+    /// transactional. Statistics change which plan runs, never the rows a statement returns.
+    fn analyze(&mut self, stmt: &mut PreparedStatement, params: &[Value]) -> Result<QueryResult> {
+        if self.explicit.is_some() {
+            return Err(Error::new(
+                ErrorKind::Transaction,
+                "ANALYZE cannot run inside a transaction",
+            ));
+        }
+        {
+            let mut read = self.db.begin_read()?;
+            stmt.validated_plan(&mut read)?;
+        }
+        stmt.check_parameters(params)?;
+        let PlanNode::Analyze { table } = &stmt.plan().root else {
+            return Err(Error::new(
+                ErrorKind::Semantic,
+                "internal error: not an ANALYZE",
+            ));
+        };
+        let tables = match table {
+            Some(table) => vec![(table.schema.to_string(), table.name.to_string())],
+            None => {
+                let read = self.db.begin_read()?;
+                let mut schemas = Vec::new();
+                read.visit_schemas(|name, _| {
+                    schemas.push(name.to_owned());
+                    Ok(())
+                })?;
+                let mut tables = Vec::new();
+                for schema in schemas {
+                    read.visit_tables(&schema, |name, _| {
+                        tables.push((schema.clone(), name.to_owned()));
+                        Ok(())
+                    })?;
+                }
+                tables
+            }
+        };
+        let cancel = self.cancel.clone();
+        let cancelled = move || cancel.as_ref().is_some_and(CancelToken::is_cancelled);
+        for (schema, name) in tables {
+            match self.db.analyze(&schema, &name, &cancelled) {
+                // Dropped since the list was read: nothing to gather.
+                Err(pincore::relational::Error::NotFound) => {}
+                result => {
+                    result?;
+                }
+            }
+        }
+        Ok(QueryResult::Ddl)
     }
 
     /// Runs an `EXPLAIN`: replans the inner statement against the snapshot it would run in (the

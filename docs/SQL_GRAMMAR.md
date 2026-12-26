@@ -35,6 +35,10 @@ script        = statement { ';' statement } [';']
 statement     = create_table | drop_table | create_index | drop_index
               | insert | select | update | delete
               | begin | commit | rollback | savepoint | release
+              | analyze | explain
+
+analyze       = ANALYZE [table_name]      (ANALYZE is a contextual word)
+explain       = EXPLAIN ( select | insert | update | delete )
 
 create_table  = CREATE TABLE [IF NOT EXISTS] table_name
                 '(' table_element { ',' table_element } ')'

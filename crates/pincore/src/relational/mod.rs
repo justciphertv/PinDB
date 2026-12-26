@@ -16,6 +16,7 @@ mod key;
 pub mod migrate;
 mod row;
 pub(crate) mod row3;
+mod statistics;
 mod types;
 mod write;
 pub(crate) use catalog::{META, is_catalog_key, is_reserved_key};
@@ -34,6 +35,10 @@ pub use index::{
 };
 pub use key::{KeyFormat, PrimaryKey, TableId};
 pub use row::{RowFormat, RowLayout, RowRef};
+pub use statistics::{
+    Bucket, COMMON_VALUES, ColumnStatistics, HISTOGRAM_BUCKETS, KeyStatistics, SAMPLE_BYTES,
+    SAMPLE_SIZE, TableStatistics,
+};
 pub use types::{Column, DataType, TableDefinition, Value, ValueRef};
 pub use write::{IndexPage, RelationalWrite, WriteTable};
 
@@ -59,6 +64,8 @@ pub enum Error {
     UnsupportedFormat(u16),
     IdExhausted,
     LimitExceeded,
+    /// The caller asked a long operation, such as `ReadTable::analyze`, to stop.
+    Cancelled,
     /// A unique index already holds the indexed values. Carries the index name.
     UniqueViolation(String),
     /// A row makes a CHECK constraint FALSE. Carries the constraint name.
@@ -123,6 +130,7 @@ impl fmt::Display for Error {
                 Self::IdExhausted => "catalog object identifiers exhausted",
                 Self::LimitExceeded => "relational operation exceeds its configured limit",
                 Self::DivisionByZero => "division by zero in a CHECK constraint",
+                Self::Cancelled => "operation cancelled",
                 _ => unreachable!(),
             }),
         }

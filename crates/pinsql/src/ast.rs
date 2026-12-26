@@ -58,6 +58,11 @@ pub enum Statement {
         name: Ident,
         span: Span,
     },
+    /// `ANALYZE [table]`: gathers planner statistics for one table, or for every table.
+    Analyze {
+        table: Option<TableName>,
+        span: Span,
+    },
     /// `EXPLAIN` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`.
     Explain {
         statement: Box<Statement>,
@@ -81,6 +86,7 @@ impl Statement {
             | Self::Rollback { span, .. }
             | Self::Savepoint { span, .. }
             | Self::Release { span, .. }
+            | Self::Analyze { span, .. }
             | Self::Explain { span, .. } => *span,
         }
     }

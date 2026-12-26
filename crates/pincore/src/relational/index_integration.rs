@@ -1249,3 +1249,94 @@ fn verification_finds_a_row_stored_under_another_key() {
     assert_eq!(report.misplaced, 1, "{report:?}");
     assert!(!report.is_consistent());
 }
+
+#[test]
+fn analyze_counts_rows_nulls_and_distinct_prefixes() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    db.create_index(
+        "public",
+        "accounts",
+        "by_status",
+        IndexDefinition::new(vec![2, 3]),
+    )
+    .unwrap();
+    for batch in 0..10_i64 {
+        let mut tx = db.begin_write().unwrap();
+        let mut table = tx.open_table("public", "accounts").unwrap();
+        for id in batch * 300..(batch + 1) * 300 {
+            let email = (id % 3 != 0).then(|| format!("user{id}@example.com"));
+            let status = ["new", "open", "closed"][(id % 3) as usize];
+            table
+                .insert(&refs(&row(id, email.as_deref(), status, id % 10)))
+                .unwrap();
+        }
+        drop(table);
+        tx.commit().unwrap();
+    }
+    // Nothing until ANALYZE runs.
+    {
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("public", "accounts").unwrap();
+        assert!(read.statistics(table.definition()).is_none());
+    }
+    let stats = db.analyze("public", "accounts", &|| false).unwrap();
+    assert_eq!(stats.rows(), 3_000);
+    let email = stats.column(1).unwrap();
+    assert_eq!(email.nulls(), 1_000);
+    assert!(
+        (1_900..=2_100).contains(&email.distinct()),
+        "{}",
+        email.distinct()
+    );
+    let status = stats.column(2).unwrap();
+    assert_eq!(status.distinct(), 3);
+    let open = status.equal_rows(ValueRef::Text("open"));
+    assert!((900.0..=1_100.0).contains(&open), "{open}");
+    assert_eq!(stats.primary_key().distinct(1), Some(3_000));
+    let index = stats.index(index_id(&db, "by_status")).unwrap();
+    assert_eq!(index.distinct(1), Some(3));
+    // status and balance: id % 3 and id % 10 give 30 pairs.
+    assert_eq!(index.distinct(2), Some(30));
+    assert_eq!(index.rows(2), Some(3_000));
+
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "accounts").unwrap();
+    assert_eq!(
+        read.statistics(table.definition()).as_deref(),
+        Some(&*stats)
+    );
+    // A cancelled pass stops with an error and keeps the earlier statistics.
+    drop(table);
+    drop(read);
+    assert!(matches!(
+        db.analyze("public", "accounts", &|| true),
+        Err(Error::Cancelled)
+    ));
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "accounts").unwrap();
+    assert!(read.statistics(table.definition()).is_some());
+    db.forget_statistics(table.definition().id());
+    assert!(read.statistics(table.definition()).is_none());
+}
+
+#[test]
+fn statistics_stop_applying_when_the_columns_change() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, None, "new", 5)).unwrap();
+    db.analyze("public", "accounts", &|| false).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.add_column(
+        "public",
+        "accounts",
+        Column::new("note", DataType::Text).nullable(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "accounts").unwrap();
+    assert!(read.statistics(table.definition()).is_none());
+}

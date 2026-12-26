@@ -100,6 +100,7 @@ impl From<pincore::relational::Error> for Error {
     fn from(error: pincore::relational::Error) -> Self {
         let kind = match error {
             pincore::relational::Error::DivisionByZero => ErrorKind::DivisionByZero,
+            pincore::relational::Error::Cancelled => ErrorKind::Cancelled,
             _ => ErrorKind::Engine,
         };
         Self {
