@@ -38,7 +38,10 @@ From one MVCC snapshot of the source, in this order:
    Column definitions, defaults and nullability are copied exactly; a column added with
    `add_column` is filled with its default in rows written before it existed.
 3. Rows of each table, in primary-key order, in destination transactions of at most
-   `batch_rows` rows. Constraint indexes are maintained as rows are inserted.
+   `batch_rows` rows, ended early once the rows and their entries could pass half of
+   `max_write_bytes`. Constraint indexes are maintained as rows are inserted. A row whose key,
+   row or entries do not fit the destination's formats fails the copy with
+   `Error::MigrationRow`, which names the table and the row's primary key.
 4. Secondary indexes that are not constraint indexes, with the bounded index build, after the
    table's rows are in place. Index ids are new; names, columns and uniqueness are preserved.
 

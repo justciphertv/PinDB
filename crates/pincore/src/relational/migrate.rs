@@ -265,6 +265,8 @@ fn copy_rows(
     } else {
         (options.config.max_write_keys / per_row).clamp(1, 1024)
     };
+    // A batch also ends before its rows and entries could pass half the write-byte limit.
+    let max_bytes = options.config.max_write_bytes / 2;
     let self_fks: Vec<Vec<usize>> = table
         .foreign_keys()
         .iter()
@@ -277,6 +279,7 @@ fn copy_rows(
         let mut cursor = source.scan(Included(&[]), Included(&[]))?;
         let mut tx = dest.begin_write()?;
         let (mut pending, mut inserted, mut skipped) = (0, 0u64, 0u64);
+        let mut pending_bytes = 0_usize;
         while let Some(row) = cursor.next_row()? {
             let values = row.to_owned()?;
             let refs: Vec<ValueRef<'_>> = values.iter().map(Value::as_ref).collect();
@@ -304,15 +307,36 @@ fn copy_rows(
                 skipped += 1;
                 continue;
             }
-            target.insert(&refs)?;
+            let size = written_bytes(&values, per_row / 2);
+            if pending > 0 && pending_bytes.saturating_add(size) > max_bytes {
+                drop(target);
+                tx.commit()?;
+                report.batches += 1;
+                tx = dest.begin_write()?;
+                target = tx.open_table(&plan.schema, name)?;
+                pending = 0;
+                pending_bytes = 0;
+            }
+            target.insert(&refs).map_err(|error| match error {
+                Error::KeyTooLarge | Error::RowTooLarge | Error::LimitExceeded => {
+                    Error::MigrationRow {
+                        table: format!("{}.{name}", plan.schema),
+                        key: primary.iter().map(|&c| values[c].clone()).collect(),
+                        error: Box::new(error),
+                    }
+                }
+                other => other,
+            })?;
             drop(target);
             inserted += 1;
             pending += 1;
+            pending_bytes = pending_bytes.saturating_add(size);
             if pending >= batch {
                 tx.commit()?;
                 report.batches += 1;
                 tx = dest.begin_write()?;
                 pending = 0;
+                pending_bytes = 0;
             }
         }
         if pending > 0 {
@@ -330,6 +354,20 @@ fn copy_rows(
         pass += 1;
         report.extra_passes += 1;
     }
+}
+
+/// An upper bound on the bytes one row adds to a write set: its key and value, and each of its
+/// `writes` entries (the row and one per index) holding at most every column again.
+fn written_bytes(values: &[Value], writes: usize) -> usize {
+    let row: usize = values
+        .iter()
+        .map(|value| match value {
+            Value::Text(text) => 2 * text.len() + 2,
+            Value::Blob(bytes) => 2 * bytes.len() + 2,
+            _ => 10,
+        })
+        .sum();
+    row.saturating_mul(2).saturating_mul(writes)
 }
 
 /// The rows of `plan`'s table in `snapshot` that `dest` does not have yet.

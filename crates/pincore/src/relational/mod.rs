@@ -70,6 +70,13 @@ pub enum Error {
     DivisionByZero,
     /// A key-format migration could not start, or its copy differs from the source.
     Migration(&'static str),
+    /// A key-format migration could not copy one row, such as a row whose key or entries no
+    /// longer fit the limits in the new format. Names the table and the row's primary key.
+    MigrationRow {
+        table: String,
+        key: Vec<Value>,
+        error: Box<Error>,
+    },
 }
 
 impl From<DatabaseError> for Error {
@@ -96,6 +103,10 @@ impl fmt::Display for Error {
                 write!(f, "unsupported relational format {version}")
             }
             Self::Migration(reason) => write!(f, "key-format migration failed: {reason}"),
+            Self::MigrationRow { table, key, error } => write!(
+                f,
+                "key-format migration failed: row {key:?} of {table} cannot be copied: {error}"
+            ),
             other => f.write_str(match other {
                 Self::TypeMismatch => "value has the wrong type",
                 Self::NullRequired => "column requires a non-null value",
@@ -122,6 +133,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Storage(error) => Some(error),
+            Self::MigrationRow { error, .. } => Some(error.as_ref()),
             _ => None,
         }
     }

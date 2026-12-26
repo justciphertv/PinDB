@@ -649,3 +649,100 @@ fn a_nan_column_default_migrates() {
     .unwrap();
     verify_copy(&source, &open(&dest, 77)).unwrap();
 }
+
+#[test]
+fn rows_near_the_size_limits_migrate() {
+    // Keys and rows close to the storage limits: a batch sized by row count alone would not
+    // fit the destination's write limit.
+    let source_files = files();
+    let source = create(&source_files, KeyFormat::V1);
+    let mut tx = source.begin_write().unwrap();
+    tx.create_table(
+        "public",
+        "wide",
+        TableDefinition::new(
+            vec![
+                Column::new("id", DataType::Text),
+                Column::new("body", DataType::Text),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let rows = 600;
+    for chunk in (0..rows).collect::<Vec<_>>().chunks(100) {
+        let mut tx = source.begin_write().unwrap();
+        let mut table = tx.open_table("public", "wide").unwrap();
+        for &n in chunk {
+            let id = format!("{n:05}{}", "k".repeat(990));
+            let body = format!("{n:05}{}", "b".repeat(1000));
+            table
+                .insert(&[ValueRef::Text(&id), ValueRef::Text(&body)])
+                .unwrap();
+        }
+        drop(table);
+        tx.commit().unwrap();
+    }
+    let dest = destination();
+    copy_database(
+        &source,
+        &dest.tree.path,
+        &dest.wal.path,
+        options(KeyFormat::V2),
+    )
+    .unwrap();
+    verify_copy(&source, &open(&dest, 77)).unwrap();
+}
+
+#[test]
+fn a_row_that_does_not_fit_the_new_format_is_named() {
+    // In format 2 a small BIGINT key part takes one byte; in format 1 it takes 8, so a key
+    // that just fits format 2 can be too long for format 1.
+    let mut named = false;
+    for len in 990..1024 {
+        let source_files = files();
+        let source = create(&source_files, KeyFormat::V2);
+        let mut tx = source.begin_write().unwrap();
+        tx.create_table(
+            "public",
+            "pairs",
+            TableDefinition::new(
+                vec![
+                    Column::new("name", DataType::Text),
+                    Column::new("n", DataType::Int64),
+                ],
+                vec![0, 1],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let name = "p".repeat(len);
+        let inserted = tx
+            .open_table("public", "pairs")
+            .unwrap()
+            .insert(&[ValueRef::Text(&name), ValueRef::Int64(0)]);
+        if inserted.is_err() {
+            continue;
+        }
+        tx.commit().unwrap();
+        let dest = destination();
+        match copy_database(
+            &source,
+            &dest.tree.path,
+            &dest.wal.path,
+            options(KeyFormat::V1),
+        ) {
+            Ok(_) => {}
+            Err(Error::MigrationRow { table, key, error }) => {
+                assert_eq!(table, "public.pairs");
+                assert_eq!(key[1], Value::Int64(0));
+                assert!(matches!(*error, Error::KeyTooLarge), "{error:?}");
+                named = true;
+            }
+            Err(other) => panic!("length {len}: {other:?}"),
+        }
+    }
+    assert!(named, "no length fits format 2 but not format 1");
+}
