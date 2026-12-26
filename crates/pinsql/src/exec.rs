@@ -97,11 +97,20 @@ impl<'db> Session<'db> {
     }
 
     /// Watches `token` while statements run: once it is cancelled, the running statement and
-    /// every later one fail with [`ErrorKind::Cancelled`] until the token is reset. `None`
-    /// stops watching. A cancelled write statement leaves no effects; a cancelled statement
-    /// inside `BEGIN` leaves the transaction open, as any failed statement does.
+    /// every later one except `COMMIT` and `ROLLBACK` fail with [`ErrorKind::Cancelled`] until the
+    /// token is reset. `None` stops watching. A cancelled write statement leaves no effects; a
+    /// cancelled statement inside `BEGIN` leaves the transaction open, as any failed statement
+    /// does, and `COMMIT` or `ROLLBACK` can still end it.
     pub fn set_cancel_token(&mut self, token: Option<CancelToken>) {
         self.cancel = token;
+    }
+
+    /// Fails with [`ErrorKind::Cancelled`] when the watched token is cancelled.
+    fn refuse_if_cancelled(&self) -> Result<()> {
+        match &self.cancel {
+            Some(token) if token.is_cancelled() => Err(context::cancelled()),
+            _ => Ok(()),
+        }
     }
 
     /// The token this session watches, if any.
@@ -130,6 +139,7 @@ impl<'db> Session<'db> {
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         let parsed = parse(sql, &self.limits)?;
         if self.explicit.is_none() && matches!(parsed.statement, Statement::Select(_)) {
+            self.refuse_if_cancelled()?;
             let mut read = self.db.begin_read()?;
             let statement = prepare_parsed(parsed, &mut read)?;
             if let Some(result) = point::select(&read, &statement, params, &self.limits)? {
@@ -161,6 +171,14 @@ impl<'db> Session<'db> {
         stmt: &mut PreparedStatement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        // COMMIT and ROLLBACK still run, so a cancelled session can end its transaction; every
+        // other statement is refused before it starts.
+        if !matches!(
+            stmt.plan().root,
+            PlanNode::Transaction(TransactionControl::Commit | TransactionControl::Rollback)
+        ) {
+            self.refuse_if_cancelled()?;
+        }
         if let PlanNode::Transaction(control) = &stmt.plan().root {
             let control = control.clone();
             stmt.check_parameters(params)?;
@@ -265,6 +283,7 @@ impl<'db> Session<'db> {
         mut visit: impl FnMut(&[ResultColumn], &[Value]) -> ControlFlow<()>,
     ) -> Result<u64> {
         require_select(statement)?;
+        self.refuse_if_cancelled()?;
         let (limits, cancel) = (self.limits, self.cancel.as_ref());
         if let Some(tx) = self.explicit.as_mut() {
             return stream::visit_owned(
@@ -318,6 +337,7 @@ impl<'db> Session<'db> {
         mut visit: impl FnMut(&[ResultColumn], &[ValueRef<'_>]) -> ControlFlow<()>,
     ) -> Result<u64> {
         require_select(statement)?;
+        self.refuse_if_cancelled()?;
         let (limits, cancel) = (self.limits, self.cancel.as_ref());
         if let Some(tx) = self.explicit.as_mut() {
             return stream::visit(

@@ -251,6 +251,60 @@ fn a_cancelled_token_stops_reads_and_writes_until_reset() {
     assert!(session.cancel_token().is_none());
 }
 
+#[test]
+fn a_cancelled_token_stops_every_statement_but_commit_and_rollback() {
+    let scratch = Scratch::new("cancel-every");
+    let db = scratch.database();
+    let mut session = Session::new(&db);
+    fixture(&mut session);
+    let mut point = session.prepare("SELECT name FROM t WHERE id = 5").unwrap();
+    let token = CancelToken::new();
+    session.set_cancel_token(Some(token.clone()));
+    token.cancel();
+    for sql in [
+        "INSERT INTO t VALUES (1000, 1, 'x', 1.0)",
+        "CREATE INDEX t_both ON t (grp, name)",
+        "SELECT name FROM t WHERE id = 5",
+        "BEGIN",
+    ] {
+        let error = session.execute(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled, "{sql}");
+    }
+    let error = session.execute_prepared(&mut point, &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    let error = session
+        .visit_prepared(&mut point, &[], 4096, |_, _| ControlFlow::Continue(()))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    token.reset();
+    let found = rows_with(&mut session, "SELECT id FROM t WHERE id = 1000", &[]).unwrap();
+    assert!(found.is_empty(), "the cancelled INSERT wrote nothing");
+    let read = db.begin_read().unwrap();
+    let indexes = read
+        .open_table("public", "t")
+        .unwrap()
+        .definition()
+        .indexes()
+        .len();
+    assert_eq!(indexes, 2, "the cancelled CREATE INDEX made nothing");
+    drop(read);
+
+    // Inside BEGIN, a cancelled session can still end its transaction either way.
+    for end in ["COMMIT", "ROLLBACK"] {
+        exec(&mut session, "BEGIN");
+        exec(&mut session, "UPDATE t SET grp = 7 WHERE id = 1");
+        token.cancel();
+        let error = session.execute("SELECT id FROM t", &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert!(matches!(
+            session.execute(end, &[]).unwrap(),
+            QueryResult::Transaction
+        ));
+        assert!(!session.in_transaction());
+        token.reset();
+    }
+}
+
 /// Visits `statement`, cancelling `token` from another thread at the 3,000th row.
 fn cancel_after(
     session: &mut Session<'_>,

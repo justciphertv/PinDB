@@ -62,7 +62,8 @@ them there and fails with `LimitExceeded` once the budget is spent. It never ret
 
 `Session::set_cancel_token` makes a session watch a `CancelToken`. Calling `cancel` on any clone
 of the token, from any thread, stops the running statement with `ErrorKind::Cancelled`, and every
-later statement until `reset`. Scans look at the token every `CANCEL_CHECK_ROWS` (1,024) rows,
+later statement until `reset`, except `COMMIT` and `ROLLBACK`. A statement is refused before it
+starts, so inserts, DDL and primary-key lookups that never reach a scan are cancelled too. Scans look at the token every `CANCEL_CHECK_ROWS` (1,024) rows,
 so a full scan stops within the time it takes to read that many rows: 0.26 ms at worst on the
 cloud VM for a 1M-row table (`examples/cancelbench.rs`). A cancelled write statement leaves no
 effects, and inside `BEGIN` the transaction stays open, as after any failed statement. A row
