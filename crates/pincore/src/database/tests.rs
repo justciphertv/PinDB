@@ -3398,3 +3398,30 @@ fn a_misordered_page_is_refused_by_writes_verify_and_full_read_checks() {
     let read = db.begin_read().unwrap();
     assert!(read.get(&first_key).is_err());
 }
+
+#[test]
+fn an_oversized_reader_cache_is_refused_by_create_and_open() {
+    let (main, wal, start) = files();
+    let huge = TransactionConfig {
+        reader_cache_pages: usize::MAX,
+        ..TransactionConfig::default()
+    };
+    assert!(matches!(
+        Database::create(&main.path, &wal.path, 128, start, huge),
+        Err(DatabaseError::TransactionLimit)
+    ));
+    let largest = TransactionConfig {
+        reader_cache_pages: MAX_READER_CACHE_PAGES,
+        ..TransactionConfig::default()
+    };
+    let db = Database::create(&main.path, &wal.path, 128, start, largest).unwrap();
+    let mut edit = db.begin_write().unwrap();
+    edit.put(b"k", b"v").unwrap();
+    edit.commit().unwrap();
+    assert_eq!(db.begin_read().unwrap().get(b"k").unwrap().unwrap(), b"v");
+    db.shutdown().unwrap();
+    assert!(matches!(
+        Database::open(&main.path, &wal.path, 128, start, huge),
+        Err(DatabaseError::TransactionLimit)
+    ));
+}

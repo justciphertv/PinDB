@@ -53,6 +53,8 @@ const PAGE_CHARGE: usize = PAGE_SIZE + 192;
 const KEY_CHARGE: usize = 192;
 const GC_BUDGET: usize = 64;
 const MAX_RESOURCE_SLOTS: usize = 65_536;
+/// The largest [`TransactionConfig::reader_cache_pages`]: 512 MiB of 8 KiB pages per thread.
+pub const MAX_READER_CACHE_PAGES: usize = 65_536;
 const DEFAULT_WAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Independent limits for buffer residency, retained history, and writes.
@@ -84,7 +86,8 @@ pub struct TransactionConfig {
     /// shared buffer pool (rounded down to a power of two; 0 turns it off). A hit there touches
     /// no memory other reader threads write, which is what lets reads scale with threads.
     /// Copies are dropped at the next commit. Costs up to about this many 8 KiB pages for each
-    /// thread that reads, for up to four databases per thread.
+    /// thread that reads, for up to four databases per thread. At most
+    /// [`MAX_READER_CACHE_PAGES`]; create and open refuse a larger value with `TransactionLimit`.
     pub reader_cache_pages: usize,
     /// Whether reads run every page check when they load a page. Off by default: a read checks
     /// the page's checksum, header, record bounds and record format, which keeps it inside the
@@ -786,6 +789,7 @@ fn validate_config(config: TransactionConfig) -> Result<(), DatabaseError> {
         || !(1..=MAX_RESOURCE_SLOTS).contains(&config.max_write_keys)
         || config.max_write_bytes == 0
         || config.max_history_bytes < PAGE_CHARGE
+        || config.reader_cache_pages > MAX_READER_CACHE_PAGES
     {
         return Err(DatabaseError::TransactionLimit);
     }
