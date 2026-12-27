@@ -1,0 +1,14 @@
+diff --git a/crates/pincore/src/btree.rs b/crates/pincore/src/btree.rs
+index e5776d9..5d6562f 100644
+--- a/crates/pincore/src/btree.rs
++++ b/crates/pincore/src/btree.rs
+@@ -596,7 +596,8 @@ impl BTree {
+                 .extend(visited.into_values().filter(|&page| page != self.root));
+             edits.writes.push((self.root, Node::new(0, None)?));
+         } else {
+-            if !plan_merge(store, &mut path, key, page, &leaf, &mut edits)? {
++            let underfull = leaf.area.free_space() * 2 > NODE_CAPACITY;
++            if !underfull || !plan_merge(store, &mut path, key, page, &leaf, &mut edits)? {
+                 edits.writes.push((page, leaf));
+             }
+             if let Some((_, root)) = edits.writes.iter_mut().find(|(page, _)| *page == self.root) {
