@@ -23,6 +23,8 @@ pub struct SlottedPage {
     /// page has `start` 0.
     buf: Vec<u8>,
     start: usize,
+    /// Sum of the record lengths, kept up to date so free-space questions need no directory walk.
+    live: usize,
 }
 
 impl PartialEq for SlottedPage {
@@ -146,8 +148,8 @@ fn outside_zero(bytes: &[u8], heap_start: usize, word: usize, outside: u64) -> b
 }
 
 /// The checks of [`SlottedPage::decode`] on an encoded area, or with `layout` false those of
-/// [`SlottedPage::decode_bounds`].
-fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<()> {
+/// [`SlottedPage::decode_bounds`]. Returns the sum of the record lengths.
+fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<usize> {
     if !(HEADER_SIZE..=MAX_AREA_SIZE).contains(&bytes.len()) {
         return Err(Error::Corruption("invalid slotted area size"));
     }
@@ -174,11 +176,13 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<()> {
     // without gaps (most pages written in key order). `packed_from` is where such a run has
     // reached, and stays valid only while every record continues it.
     let mut packed_from = Some(bytes.len());
+    let mut total = 0;
     for &entry in directory {
         let (offset, length) = slot(&entry);
         if offset < heap_start || offset + length > bytes.len() {
             return Err(Error::Corruption("record out of bounds"));
         }
+        total += length;
         if length > 0 {
             packed_from = packed_from
                 .filter(|&from| offset + length == from)
@@ -186,12 +190,12 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<()> {
         }
     }
     if !layout {
-        return Ok(());
+        return Ok(total);
     }
     if packed_from == Some(heap_start) {
         // The records tile the heap exactly: no overlap and no gap to check.
         return if all_zero(&bytes[directory_end..heap_start]) {
-            Ok(())
+            Ok(total)
         } else {
             Err(Error::Corruption("nonzero slotted free space"))
         };
@@ -228,7 +232,8 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<()> {
             &ends,
             live,
             repeated,
-        );
+        )
+        .map(|()| total);
     }
     if !sorted {
         extents.sort_unstable();
@@ -253,7 +258,7 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<()> {
     if !(zero && all_zero(&bytes[covered_to..])) {
         return Err(Error::Corruption("nonzero slotted free space"));
     }
-    Ok(())
+    Ok(total)
 }
 
 impl SlottedPage {
@@ -265,6 +270,7 @@ impl SlottedPage {
         let mut page = Self {
             buf: vec![0; area_size],
             start: 0,
+            live: 0,
         };
         page.set_heap_start(area_size);
         Ok(page)
@@ -292,10 +298,11 @@ impl SlottedPage {
 
     /// The checks of [`Self::decode`], or with `layout` false those of [`Self::decode_bounds`].
     fn decode_checked(bytes: &[u8], marked_area: usize, layout: bool) -> Result<Self> {
-        check_area(bytes, marked_area, layout)?;
+        let live = check_area(bytes, marked_area, layout)?;
         Ok(Self {
             buf: bytes.to_vec(),
             start: 0,
+            live,
         })
     }
 
@@ -305,8 +312,12 @@ impl SlottedPage {
         let area = image
             .get(start..)
             .ok_or(Error::Corruption("invalid slotted area size"))?;
-        check_area(area, MARKED_AREA, layout)?;
-        Ok(Self { buf: image, start })
+        let live = check_area(area, MARKED_AREA, layout)?;
+        Ok(Self {
+            buf: image,
+            start,
+            live,
+        })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -421,6 +432,7 @@ impl SlottedPage {
             .copy_within(position..end, position + SLOT_SIZE);
         self.set_slot_count(count + 1);
         self.set_slot(slot, offset, len);
+        self.live += len;
         Ok(&mut self.area_mut()[offset..offset + len])
     }
 
@@ -438,6 +450,7 @@ impl SlottedPage {
             self.area_mut()[offset..offset + record.len()].copy_from_slice(record);
             self.area_mut()[offset + record.len()..offset + length].fill(0);
             self.set_slot(slot, offset, record.len());
+            self.live = self.live - length + record.len();
             return Ok(());
         }
         if record.len() > self.free_space() + length {
@@ -450,6 +463,7 @@ impl SlottedPage {
         }
         let offset = self.allocate(record);
         self.set_slot(slot, offset, record.len());
+        self.live = self.live - length + record.len();
         Ok(())
     }
 
@@ -466,6 +480,7 @@ impl SlottedPage {
             .copy_within(position + SLOT_SIZE..end, position);
         self.area_mut()[end - SLOT_SIZE..end].fill(0);
         self.set_slot_count(count - 1);
+        self.live -= length;
         Ok(())
     }
 
@@ -499,7 +514,14 @@ impl SlottedPage {
         }
     }
 
+    #[inline]
     fn live_bytes(&self) -> usize {
+        debug_assert_eq!(self.live, self.counted_live_bytes());
+        self.live
+    }
+
+    /// The sum of the record lengths, from the directory.
+    fn counted_live_bytes(&self) -> usize {
         // Whole slots from the directory slice: one bounds check, not two per slot.
         let (directory, _) =
             self.area()[HEADER_SIZE..self.directory_end()].as_chunks::<SLOT_SIZE>();

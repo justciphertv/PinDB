@@ -303,6 +303,9 @@ fn longest_zero_run(image: &PageImage) -> (usize, usize) {
     (best, best_length)
 }
 
+/// Words compared at once while [`encode_delta`] looks for the next difference.
+const SKIP_WORDS: usize = 8;
+
 /// Appends `checksum, checksum, count, runs` turning `base` into `target`, and returns
 /// whether that body is smaller than `limit` bytes. On `false` the caller truncates.
 fn encode_delta(out: &mut Vec<u8>, base: &PageImage, target: &PageImage, limit: usize) -> bool {
@@ -320,6 +323,15 @@ fn encode_delta(out: &mut Vec<u8>, base: &PageImage, target: &PageImage, limit: 
         out.extend_from_slice(&target[start..end]);
     };
     while word < base_words.len() {
+        // Most of a changed page is unchanged: skip equal 64-byte blocks in one comparison
+        // before looking at single words. The runs found are the same either way.
+        if word % SKIP_WORDS == 0
+            && let Some(block) = base_words.get(word..word + SKIP_WORDS)
+            && block == &target_words[word..word + SKIP_WORDS]
+        {
+            word += SKIP_WORDS;
+            continue;
+        }
         if base_words[word] == target_words[word] {
             word += 1;
             continue;
