@@ -1,4 +1,4 @@
-# ADR 0031. Shutdown hands freed memory back to the system
+# ADR 0031. Freed memory goes back to the system at shutdown and while writing
 
 **Status: Accepted.** The owner chose it on Dec 27, 2026 ("Free memory on close"), knowing that it adds one
 `unsafe` call. Measurements: [release-memory-on-shutdown](../../benchmarks/raw/release-memory-on-shutdown/README.md).
@@ -36,3 +36,17 @@ with glibc only.
 - Memory freed while a database stays open is not affected. A process that loads on one thread and then
   works from others keeps the loader's freed memory, as it did with the worker before ADR 0029.
 - About 12 MiB of the regression is left at 16 threads, from writer threads committing in their own heaps.
+
+## Addendum: release while databases run (Dec 27, 2026)
+
+The owner chose to also release during work ("Release while working"). With one glibc heap for the whole
+process (`MALLOC_ARENA_MAX=1`, a test only) the gate's cells peak at 42 MiB against 66-70: the rest is
+freed memory that writer threads leave in their own heaps, held by the pages they put in the shared cache.
+Checkpointing sooner did not change it.
+
+A commit on the calling thread now ends with `release_free_memory_periodically`, which calls `malloc_trim`
+when no call in the process has run for a second: one clock read and one atomic load otherwise, and about
+1 ms for the one commit that runs it. Commits on the worker do not call it, since they would hold the
+coordinator. The gate's highest cell fell from 67.8 to 58.2 MiB (three rounds each), and from 81.1 to 59.1
+MiB with 2,000 updates per thread; reads and writes were level with fsync off (five and six rounds;
+[release-memory-while-working](../../benchmarks/raw/release-memory-while-working/README.md)).

@@ -464,6 +464,8 @@ impl Shared {
             self.read.nudged.store(true, Ordering::Release);
             self.unpark();
         }
+        // This thread's heap now holds what the commit freed (ADR 0031).
+        crate::release_memory::release_free_memory_periodically();
         None
     }
 
