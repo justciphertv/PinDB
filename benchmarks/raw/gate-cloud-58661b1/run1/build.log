@@ -1,0 +1,5 @@
+   Compiling libc v0.2.192
+   Compiling getrandom v0.4.3
+   Compiling pincore v0.1.0 (/home/claude/gate-wt/crates/pincore)
+   Compiling pinsql v0.1.0 (/home/claude/gate-wt/crates/pinsql)
+    Finished `latency` profile [optimized] target(s) in 47.39s
