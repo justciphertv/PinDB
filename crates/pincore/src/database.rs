@@ -4,7 +4,7 @@
 //! Transactional access to one WAL tree, with volatile page before-images.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque, btree_map},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     ops::Bound,
     path::Path,
@@ -41,8 +41,10 @@ use crate::{
 
 mod pins;
 mod reader_cache;
+mod write_set;
 use pins::{Pin, Pins};
 use reader_cache::{ReaderCache, Version};
+use write_set::WriteSet;
 
 thread_local! {
     static READER_CACHE: std::cell::RefCell<ReaderCache<ReadState>> =
@@ -712,7 +714,7 @@ impl Database {
         Ok(WriteTransaction {
             read,
             id,
-            writes: BTreeMap::new(),
+            writes: WriteSet::new(),
             checked: BTreeSet::new(),
             checked_only: 0,
             ranges: Vec::new(),
@@ -1483,7 +1485,7 @@ pub(crate) type Writes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 pub struct WriteTransaction {
     read: ReadTransaction,
     id: u64,
-    writes: Writes,
+    writes: WriteSet,
     checked: BTreeSet<Vec<u8>>,
     /// Keys in `checked` that are not also in `writes`. Maintained by every overlay change
     /// so the distinct-key limit costs O(1) per mutation instead of a scan of `checked`.
@@ -1763,14 +1765,13 @@ impl WriteTransaction {
         let key_len = key.len();
         let checked = self.checked.contains(&key);
         self.note_catalog_change(&key);
-        let entry = self.writes.entry(key);
-        let old = match &entry {
-            btree_map::Entry::Occupied(entry) => key_len + entry.get().as_ref().map_or(0, Vec::len),
-            btree_map::Entry::Vacant(_) if checked => key_len,
-            btree_map::Entry::Vacant(_) if count >= config.max_write_keys => {
+        let old = match self.writes.get(&key) {
+            Some(prior) => key_len + prior.as_ref().map_or(0, Vec::len),
+            None if checked => key_len,
+            None if count >= config.max_write_keys => {
                 return Err(DatabaseError::WriteLimit);
             }
-            btree_map::Entry::Vacant(_) => 0,
+            None => 0,
         };
         let bytes = (self.bytes - old)
             .checked_add(key_len + value.len())
@@ -1779,18 +1780,12 @@ impl WriteTransaction {
             return Err(DatabaseError::WriteLimit);
         }
         if self.savepoints > 0 {
-            self.undo_keys.extend_from_slice(entry.key());
+            self.undo_keys.extend_from_slice(&key);
         }
-        let prior = match entry {
-            btree_map::Entry::Occupied(mut entry) => Some(entry.insert(Some(value))),
-            btree_map::Entry::Vacant(entry) => {
-                entry.insert(Some(value));
-                if checked {
-                    self.checked_only -= 1;
-                }
-                None
-            }
-        };
+        let prior = self.writes.insert(key, Some(value));
+        if prior.is_none() && checked {
+            self.checked_only -= 1;
+        }
         if self.savepoints > 0 {
             self.undo.push(Undo {
                 key_len,
@@ -1969,7 +1964,7 @@ impl WriteTransaction {
             return Ok(result);
         }
         let mut snapshot = self.read.scan(lower, upper)?;
-        let mut changes = self.writes.range::<[u8], _>((lower, upper)).peekable();
+        let mut changes = self.writes.range(lower, upper).peekable();
         let mut row = snapshot.next_entry()?;
         while result.len() < limit {
             match (row, changes.peek()) {
@@ -2157,7 +2152,7 @@ impl Drop for WriteSavepoint<'_> {
 struct WriteRequest {
     snapshot: SnapshotPager,
     id: u64,
-    writes: Writes,
+    writes: WriteSet,
     checked: BTreeSet<Vec<u8>>,
     ranges: Vec<CheckedRange>,
     reply: SyncSender<CommitReply>,
@@ -2170,7 +2165,7 @@ struct WriteRequest {
 type CommitReply = (Result<CommitReceipt, DatabaseError>, Option<Spent>);
 
 struct Spent {
-    _writes: Writes,
+    _writes: WriteSet,
     _checked: BTreeSet<Vec<u8>>,
 }
 

@@ -1326,7 +1326,7 @@ fn raw_writes_cannot_forge_a_row_key() {
 }
 
 /// The whole private overlay, for comparing against the pre-undo-log copy semantics.
-type OverlayState = (Writes, BTreeSet<Vec<u8>>, Vec<CheckedRange>, usize);
+type OverlayState = (WriteSet, BTreeSet<Vec<u8>>, Vec<CheckedRange>, usize);
 
 fn overlay_state(tx: &WriteTransaction) -> OverlayState {
     (
