@@ -1,5 +1,7 @@
 # ADR 0004. Budget committed-node residency and decouple read offsets
 
+**Status note (Dec 27, 2026):** the default placement is now four-way; see [ADR 0030](0030-four-way-page-cache-by-default.md). The rest of this record stands.
+
 The fixed root and sharded cache from [ADR 0003](0003-committed-read-cache.md) evolve into a configured pool. Direct mapping remains the default. The experimental four-way policy gives bounded preference to internal nodes and allows workload comparisons without changing the storage format.
 
 Per-set load guards serialize cold loads without keeping a shard’s resident lock during I/O. A full page reference keys residency and publication invalidates by ID under exclusive tree access. A pinned node cannot be evicted. If the set has no available victim, the read uses a transient decoded node. Budgets account for capacity and omit caller-owned snapshots, transient buffers, and filesystem caching.

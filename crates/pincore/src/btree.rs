@@ -1083,10 +1083,11 @@ const CACHE_PAGE_CHARGE: usize =
 /// Placement policy for nonroot nodes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BufferPoolPolicy {
-    #[default]
+    /// One candidate slot per page, picked by page ID.
     Direct,
-    /// Experimental four-way placement. Evicts the least recently used unpinned leaf of a
-    /// set, or an internal node when no leaf can go.
+    /// Four-way placement, the default (ADR 0030). Evicts the least recently used unpinned
+    /// leaf of a set, or an internal node when no leaf can go.
+    #[default]
     Associative,
 }
 
@@ -1102,7 +1103,7 @@ impl Default for BufferPoolConfig {
         Self {
             memory_budget_bytes: size_of::<NodeCache>()
                 + (READ_CACHE_SLOTS + 1) * CACHE_PAGE_CHARGE,
-            policy: BufferPoolPolicy::Direct,
+            policy: BufferPoolPolicy::default(),
         }
     }
 }
@@ -1175,13 +1176,15 @@ impl NodeCache {
     }
 
     pub(crate) fn with_config(root_page: PageRef, config: BufferPoolConfig) -> Result<Self> {
-        let ways = match config.policy {
-            BufferPoolPolicy::Direct => 1,
-            BufferPoolPolicy::Associative => 4,
-        };
         let available = config.memory_budget_bytes.saturating_sub(size_of::<Self>());
-        let sets_per_shard =
-            (available / CACHE_PAGE_CHARGE).saturating_sub(1) / (READ_CACHE_SHARDS * ways);
+        let pages = (available / CACHE_PAGE_CHARGE).saturating_sub(1);
+        // A budget too small for one four-way set in every shard keeps one slot per set, so
+        // the smallest budget that worked before four-way became the default still works.
+        let ways = match config.policy {
+            BufferPoolPolicy::Associative if pages >= READ_CACHE_SHARDS * 4 => 4,
+            BufferPoolPolicy::Direct | BufferPoolPolicy::Associative => 1,
+        };
+        let sets_per_shard = pages / (READ_CACHE_SHARDS * ways);
         if sets_per_shard == 0 {
             return Err(Error::LimitExceeded);
         }
@@ -3303,6 +3306,35 @@ mod tests {
             cache.details().accounted_capacity_bytes
                 <= size_of::<NodeCache>() + 17 * CACHE_PAGE_CHARGE
         );
+    }
+
+    #[test]
+    fn four_way_is_the_default_and_a_small_budget_keeps_one_slot_per_set() {
+        assert_eq!(BufferPoolPolicy::default(), BufferPoolPolicy::Associative);
+        assert_eq!(
+            BufferPoolConfig::default().policy,
+            BufferPoolPolicy::Associative
+        );
+        let mut pager = MemoryPager::new(4).unwrap();
+        let root = BTree::create(&mut pager).unwrap().root();
+        let pool = |pages: usize| {
+            NodeCache::with_config(
+                root,
+                BufferPoolConfig {
+                    memory_budget_bytes: size_of::<NodeCache>() + (pages + 1) * CACHE_PAGE_CHARGE,
+                    policy: BufferPoolPolicy::Associative,
+                },
+            )
+            .unwrap()
+        };
+        // Too small for one four-way set per shard: the 17-page budget that direct placement
+        // accepts still opens, with one slot per set.
+        let small = pool(17);
+        assert_eq!(small.ways, 1);
+        assert_eq!(small.details().capacity_pages, 17);
+        let large = pool(64);
+        assert_eq!(large.ways, 4);
+        assert_eq!(large.details().capacity_pages, 65);
     }
 
     #[test]

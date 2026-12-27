@@ -1,6 +1,6 @@
 # PinCore buffer pool
 
-The committed read path keeps decoded immutable nodes. The root has dedicated storage. Nonroot nodes share 16 shards, each with a short resident lock and an independent loading mutex for each set. The default retains 512 nonroot slots with direct indexing. Applications can change the budget through `WalTree::configure_buffer_pool` while holding exclusive access.
+The committed read path keeps decoded immutable nodes. The root has dedicated storage. Nonroot nodes share 16 shards, each with a short resident lock and an independent loading mutex for each set. The default retains 512 nonroot slots in four-way sets (ADR 0030). Applications can change the budget through `WalTree::configure_buffer_pool` while holding exclusive access.
 
 Placement uses the page ID. Hits compare the complete generation-bearing page reference. A miss acquires its set’s loading guard, checks residency again, and performs I/O and validation outside the resident lock. Other hits in the shard can proceed during I/O. Two misses in the same set serialize, and readers of a page already loaded by their peer reuse it. The load guard releases on error or unwinding.
 
@@ -10,12 +10,12 @@ The configured budget covers estimated capacity for decoded buffers, cache entri
 
 | Policy | Role |
 | --- | --- |
-| Direct indexing | Default. One candidate per set. Preserves the smallest lookup and admission path. |
-| Four-way LRU with internal-node preference | Experimental. Evicts the least recently used unpinned leaf of a set, or an internal node when no leaf can go. The root remains dedicated and internal-node residency stays bounded. |
+| Direct indexing | One candidate per set, the default until ADR 0030. Preserves the smallest lookup and admission path, and is used for budgets under 65 pages. |
+| Four-way LRU with internal-node preference | Default. Evicts the least recently used unpinned leaf of a set, or an internal node when no leaf can go. The root remains dedicated and internal-node residency stays bounded. |
 
 At 4 MiB with four readers and a 100,000-row fixture, direct indexing led four-way placement in the mixed, hot/cold, and sequential workloads. The larger-budget runs tested the experimental four-way policy separately. [Capacity sweep and policy measurements](LARGE_DATABASE_PERFORMANCE.md)
 
-Four-way placement originally evicted in admission order. Tracking recency kept its gains when the data overflows the pool and cut its loss on a working set slightly larger than the pool from 21% to 4%. That remaining loss is why direct indexing stays the default. [Cache, WAL and staging measurements](../benchmarks/raw/windows-cache-ways/README.md)
+Four-way placement originally evicted in admission order. Tracking recency kept its gains when the data overflows the pool and cut its loss on a working set slightly larger than the pool from 21% to 4%. That remaining loss is why direct indexing stayed the default until 1M-row covering index reads were measured against SQLite: four-way made them 24-34% faster, and the default changed (ADR 0030). [Cache, WAL and staging measurements](../benchmarks/raw/windows-cache-ways/README.md)
 
 Validating a loaded page got cheaper for records packed in slot order, which made small-cache lookups and short ranges 3–7% faster on Windows (provisional). SQLite is still faster on most reads once the data overflows the pool. One run in that study hit an unexplained page checksum failure, which is open. [Page decode and placement against SQLite](../benchmarks/raw/page-decode/README.md)
 
