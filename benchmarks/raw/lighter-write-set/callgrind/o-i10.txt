@@ -1,0 +1,2 @@
+==29892== Command: /home/claude/target-base2/latency/examples/idxbench --rows 10000 --ops 1 --trials 1 --update-ops 1 --insert-batches 10 --cache-mib 16 --key-format 2 --row-format 3 --wal 2 --commit-flushes 1
+==29892== Collected : 709169818
