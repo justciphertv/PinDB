@@ -27,5 +27,10 @@ staging-profile = []
 getrandom = { version = "0.4.3", features = ["std"] }
 pindb-types = { path = "../pindb-types" }
 
+# glibc keeps freed memory that the next allocations pin; `malloc_trim` hands it back when a
+# database shuts down. See docs/adr/0031-release-freed-memory-on-shutdown.md.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [lints.rust]
 unsafe_code = "deny"

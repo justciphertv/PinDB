@@ -798,8 +798,19 @@ impl Database {
     /// (or only checkpoints, without an alternate WAL), so the next open replays nothing. A
     /// failed final checkpoint is returned after the worker has been joined; every commit
     /// acknowledged before shutdown stays durable in the WAL either way.
+    ///
+    /// Once the files are released, the memory the database freed is handed back to the
+    /// operating system where the allocator would keep it (glibc; ADR 0031).
     pub fn shutdown(self) -> Result<(), DatabaseError> {
-        let mut shared = Arc::try_unwrap(self.shared).map_err(|_| DatabaseError::InUse)?;
+        let Self { shared } = self;
+        let shared = Arc::try_unwrap(shared).map_err(|_| DatabaseError::InUse)?;
+        let result = Self::shut_down(shared);
+        crate::release_memory::release_free_memory();
+        result
+    }
+
+    /// Joins the writer and drops `shared`, so everything it owned is freed on return.
+    fn shut_down(mut shared: Shared) -> Result<(), DatabaseError> {
         let idle = shared
             .idle
             .get_mut()
