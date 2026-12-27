@@ -21,8 +21,8 @@ use pindb_types::{Error, PageGeneration, PageId};
 
 use crate::{
     btree::{
-        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, LeafRange, LeafSet,
-        MAX_KEY_SIZE, MAX_VALUE_SIZE, Node, NodeCache, ReadNode,
+        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, EntryRef, LeafSet, MAX_KEY_SIZE,
+        MAX_VALUE_SIZE, Node, NodeCache, ReadNode,
     },
     file_pager::{FilePager, PreparedStage},
     file_pages::{FilePageError, SnapshotFile},
@@ -725,7 +725,7 @@ impl Database {
             undo_keys: Vec::new(),
             savepoints: 0,
             catalog_version: 0,
-            near: None,
+            near: LeafSet::default(),
         })
     }
 
@@ -1517,8 +1517,9 @@ pub struct WriteTransaction {
     /// included. The snapshot never changes, so catalog reads made at one version stay valid
     /// until the next bump.
     catalog_version: u64,
-    /// The snapshot leaf that the last `contains_near` searched.
-    near: Option<LeafRange>,
+    /// The snapshot leaves that `contains_near` searched: one per key range checked in a row
+    /// (a primary key and each unique index).
+    near: LeafSet,
 }
 
 /// One recorded overlay change. Its key is the last `key_len` bytes of `undo_keys` once every
@@ -1950,7 +1951,8 @@ impl WriteTransaction {
         Ok(pager
             .read
             .btree
-            .contains_near(pager, SnapshotPager::resolve, &mut self.near, key)?)
+            .with_value_near(pager, SnapshotPager::resolve, &mut self.near, key, |_| ())?
+            .is_some())
     }
 
     /// Merges the private overlay with snapshot rows, returning at most limit.

@@ -2512,7 +2512,7 @@ fn nearby_existence_checks_match_full_lookups() {
                 _ => (at + 1).min(420),
             };
             let key = miss_key(at);
-            let before = tx.near.as_ref().is_some_and(|near| near.covers(&key));
+            let before = tx.near.covers(&key);
             let staged = tx.writes.contains_key(key.as_slice());
             let expected = tx.get(&key).unwrap().is_some();
             assert_eq!(tx.contains_near(&key).unwrap(), expected, "key {at}");

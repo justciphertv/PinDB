@@ -213,25 +213,6 @@ impl BTree {
         Ok(node)
     }
 
-    /// Whether `key` is stored, searching the leaf in `near` when it covers the key and
-    /// leaving the leaf that was searched there. Every call with one `near` must read the same
-    /// immutable version of the tree.
-    pub(crate) fn contains_near<P: TreePager>(
-        self,
-        pager: &P,
-        resolve: NodeResolver<P>,
-        near: &mut Option<LeafRange>,
-        key: &[u8],
-    ) -> PagerResult<P, bool> {
-        if let Some(range) = near.as_ref().filter(|range| range.covers(key)) {
-            return Ok(range.leaf.search(key).is_ok());
-        }
-        let range = self.leaf_range(pager, resolve, key)?;
-        let found = range.leaf.search(key).is_ok();
-        *near = Some(range);
-        Ok(found)
-    }
-
     /// The stored value for `key`, searching only a leaf in `near` when one covers the key, and
     /// otherwise descending and adding the leaf to `near`. Every call with one `near` must read
     /// the same immutable version of the tree.
@@ -1538,11 +1519,6 @@ pub(crate) struct LeafRange {
 }
 
 impl LeafRange {
-    /// Whether a descent for `key` ends at this leaf: `lower <= key < upper`.
-    pub(crate) fn covers(&self, key: &[u8]) -> bool {
-        self.below(key) && self.starts_at_or_before(key)
-    }
-
     /// Whether `key` is below the upper separator (there is none at the right edge).
     fn below(&self, key: &[u8]) -> bool {
         self.upper
@@ -1576,6 +1552,12 @@ pub(crate) struct LeafSet {
 const LEAF_SET_CAPACITY: usize = 64;
 
 impl LeafSet {
+    /// Whether a visited leaf covers `key`.
+    #[cfg(test)]
+    pub(crate) fn covers(&self, key: &[u8]) -> bool {
+        self.find(key).is_some()
+    }
+
     /// The visited leaf a descent for `key` ends at, if any.
     fn find(&self, key: &[u8]) -> Option<&LeafRange> {
         let after = self

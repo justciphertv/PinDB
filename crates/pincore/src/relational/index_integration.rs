@@ -318,6 +318,70 @@ fn unique_indexes_reject_duplicates_but_allow_nulls_and_same_row_rewrites() {
 }
 
 #[test]
+fn unique_checks_reusing_searched_leaves_still_see_every_duplicate() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    let mut tx = db.begin_write().unwrap();
+    tx.create_index(
+        "public",
+        "accounts",
+        "by_email",
+        IndexDefinition::new(vec![1]).unique(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    // Long padded emails spread the index and the rows over many more leaves than a
+    // transaction keeps searched leaves for.
+    let email = |n: i64| format!("{n:06}-{}@x", "p".repeat(200));
+    for batch in 0..6 {
+        let mut tx = db.begin_write().unwrap();
+        let mut table = tx.open_table("public", "accounts").unwrap();
+        for id in batch * 500..(batch + 1) * 500 {
+            table
+                .insert(&refs(&row(id * 2, Some(&email(id * 2)), "a", 0)))
+                .unwrap();
+        }
+        drop(table);
+        tx.commit().unwrap();
+    }
+
+    let mut tx = db.begin_write().unwrap();
+    let mut table = tx.open_table("public", "accounts").unwrap();
+    for round in 0..3 {
+        for id in (0..3_000).step_by(7) {
+            let fresh = id * 2 + 1;
+            if round == 0 {
+                // Between two committed values: no violation.
+                table
+                    .insert(&refs(&row(10_000 + fresh, Some(&email(fresh)), "b", 0)))
+                    .unwrap();
+            }
+            // A committed value, a value this transaction inserted, both near the leaves the
+            // previous checks searched and far from them.
+            for taken in [id * 2, fresh, (id * 2 + 3_001) % 6_000 / 2 * 2] {
+                assert!(
+                    matches!(
+                        table.insert(&refs(&row(50_000 + taken, Some(&email(taken)), "c", 0))),
+                        Err(Error::UniqueViolation(name)) if name == "by_email"
+                    ),
+                    "round {round}, value {taken}"
+                );
+            }
+        }
+    }
+    // A committed value deleted in this transaction can be taken again.
+    table.delete(&[ValueRef::Int64(14)]).unwrap();
+    table
+        .insert(&refs(&row(99_999, Some(&email(14)), "d", 0)))
+        .unwrap();
+    drop(table);
+    tx.commit().unwrap();
+    verify(&db);
+    db.shutdown().unwrap();
+}
+
+#[test]
 fn rollback_and_savepoints_discard_index_changes() {
     let files = files();
     let db = create(&files, TransactionConfig::default());

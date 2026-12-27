@@ -1225,7 +1225,7 @@ impl WriteTable<'_> {
     /// The entries a new row adds: one per index, then the row itself. Each index and the table
     /// have their own key namespace, so the keys are distinct.
     fn new_entries(
-        &self,
+        &mut self,
         key: Vec<u8>,
         value: Vec<u8>,
         row: &[ValueRef<'_>],
@@ -1243,8 +1243,9 @@ impl WriteTable<'_> {
                 },
                 &key[self.table.row_prefix_len()..],
             )?;
-            // Only an entry of a unique index has a value.
-            if !primary.is_empty() && self.has(&entry)? {
+            // Only an entry of a unique index has a value. Consecutive rows often have nearby
+            // values, so the check reuses the leaves earlier checks searched.
+            if !primary.is_empty() && self.tx.contains_near(&entry)? {
                 return Err(Error::UniqueViolation(index.name.clone()));
             }
             entries.push((entry, primary));
