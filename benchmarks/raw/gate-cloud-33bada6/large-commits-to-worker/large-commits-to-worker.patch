@@ -1,0 +1,28 @@
+diff --git a/crates/pincore/src/database.rs b/crates/pincore/src/database.rs
+index 9ffab39..f370951 100644
+--- a/crates/pincore/src/database.rs
++++ b/crates/pincore/src/database.rs
+@@ -434,7 +434,12 @@ impl Shared {
+     /// to be queued. The worker keeps checkpoints and the delayed journal record: this thread
+     /// wakes it when one is now due.
+     fn commit_here(&self, request: WriteRequest) -> Option<WriteRequest> {
+-        if self.commands.is_none()
++        // A large commit stages many pages and a large WAL record. Staged here, the calling
++        // thread's allocator keeps that memory after it is freed (on Linux, about 30 MiB after
++        // loading 100k indexed rows in 800-row commits); the worker's gives it back. A large
++        // commit also gains little from skipping the hand-off.
++        if request.writes.len() > CALLER_COMMIT_MAX_WRITES
++            || self.commands.is_none()
+             || self.read.queued.load(Ordering::Acquire) != 0
+             || self.start_worker().is_err()
+         {
+@@ -2149,6 +2154,9 @@ impl Drop for WriteSavepoint<'_> {
+     }
+ }
+ 
++/// Writes above which a commit always goes to the commit worker; see [`Shared::commit_here`].
++const CALLER_COMMIT_MAX_WRITES: usize = 1024;
++
+ struct WriteRequest {
+     snapshot: SnapshotPager,
+     id: u64,
