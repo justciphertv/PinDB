@@ -22,6 +22,28 @@ use pindb_types::{Error, PageGeneration, PageId};
 use crate::format::{PAGE_SIZE, PageImage, decode_page, encode_page};
 
 const FILE_PAGE_SIZE: u64 = PAGE_SIZE as u64;
+
+/// Page buffers kept on each thread for reuse by [`SnapshotFile::read_image_vec`].
+const SPARE_PAGES_KEPT: usize = 4;
+
+thread_local! {
+    static SPARE_PAGES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps a page-sized buffer that nothing references any more for this thread's next page
+/// read. Buffers of any other size are dropped.
+pub(crate) fn recycle_page_buffer(buffer: Vec<u8>) {
+    if buffer.len() != PAGE_SIZE || buffer.capacity() != PAGE_SIZE {
+        return;
+    }
+    // A thread that is exiting has no pool left; the buffer is then just dropped.
+    let _ = SPARE_PAGES.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.len() < SPARE_PAGES_KEPT {
+            spare.push(buffer);
+        }
+    });
+}
 /// Consecutive pages joined into one tree-file write. On Windows the copy is much cheaper than
 /// the requests it saves. Linux showed no end-to-end gain, so it keeps one request per page.
 /// Measurements: `benchmarks/raw/page-run-writes`.
@@ -94,7 +116,10 @@ impl SnapshotFile {
 
     /// [`Self::read_image`] into a buffer on the heap, which a decoded node can then keep.
     pub(crate) fn read_image_vec(&self, id: PageId) -> Result<Vec<u8>, FilePageError> {
-        let mut image = vec![0; PAGE_SIZE];
+        // The read overwrites every byte, so a recycled buffer needs no clearing.
+        let mut image = SPARE_PAGES
+            .with(|spare| spare.borrow_mut().pop())
+            .unwrap_or_else(|| vec![0; PAGE_SIZE]);
         let buffer = <&mut PageImage>::try_from(image.as_mut_slice())
             .map_err(|_| Error::Corruption("wrong page size"))?;
         self.read_image_into(id, buffer)?;
@@ -834,6 +859,35 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
+    fn a_recycled_buffer_is_overwritten_by_the_next_read() {
+        let temp = TempFile::new();
+        let mut store = FilePageStore::create(&temp.path).unwrap();
+        store.write(id(1), GEN, b"first page").unwrap();
+        let snapshot = store.snapshot_file().unwrap();
+        // Wrong sizes are refused; a page-sized buffer full of junk is kept and reused.
+        recycle_page_buffer(vec![0xaa; PAGE_SIZE - 1]);
+        recycle_page_buffer(vec![0xaa; PAGE_SIZE]);
+        assert_eq!(SPARE_PAGES.with(|spare| spare.borrow().len()), 1);
+        let image = snapshot.read_image_vec(id(1)).unwrap();
+        assert_eq!(SPARE_PAGES.with(|spare| spare.borrow().len()), 0);
+        assert_eq!(
+            image.as_slice(),
+            snapshot.read_image(id(1)).unwrap().as_slice()
+        );
+        assert_eq!(
+            decode_page(&image, id(1), GEN).unwrap().payload,
+            b"first page"
+        );
+        for _ in 0..SPARE_PAGES_KEPT + 2 {
+            recycle_page_buffer(vec![0; PAGE_SIZE]);
+        }
+        assert_eq!(
+            SPARE_PAGES.with(|spare| spare.borrow().len()),
+            SPARE_PAGES_KEPT
         );
     }
 

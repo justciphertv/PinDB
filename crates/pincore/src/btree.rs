@@ -1377,6 +1377,8 @@ impl NodeCache {
         } else {
             state.stats.reads.resident_pages += 1;
         }
+        drop(state);
+        recycle_evicted(old);
         node
     }
 
@@ -1477,7 +1479,20 @@ impl NodeCache {
         } else {
             state.stats.reads.resident_pages += 1;
         }
+        drop(state);
+        recycle_evicted(old);
         Ok(ReadNode::Shared(node))
+    }
+}
+
+/// Hands the page buffer of an evicted node that nobody else holds to the next page read on
+/// this thread, which then reads into it without allocating and zeroing a new one.
+fn recycle_evicted(old: Option<CacheEntry>) {
+    if let Some(entry) = old
+        && let Ok(node) = Arc::try_unwrap(entry.node)
+        && let Some(image) = node.into_image()
+    {
+        crate::file_pages::recycle_page_buffer(image);
     }
 }
 
@@ -1765,6 +1780,12 @@ impl Node {
         }
         let area = SlottedPage::from_image(image, payload_start + NODE_HEADER_SIZE, layout)?;
         Self::with_area(header, area, layout)
+    }
+
+    /// The page image a node loaded by [`Self::from_image`] still keeps, for reuse as a read
+    /// buffer; `None` for a node built in memory.
+    pub(crate) fn into_image(self) -> Option<Vec<u8>> {
+        self.area.into_image()
     }
 
     /// The checked node header of a payload: level, root entry count and link.

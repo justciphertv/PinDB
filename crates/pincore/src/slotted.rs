@@ -324,6 +324,12 @@ impl SlottedPage {
         self.area()
     }
 
+    /// The whole image a page taken by [`Self::from_image`] was read into; `None` for an area
+    /// built in memory, whose buffer holds the area alone.
+    pub(crate) fn into_image(self) -> Option<Vec<u8>> {
+        (self.start != 0).then_some(self.buf)
+    }
+
     #[inline]
     fn area(&self) -> &[u8] {
         &self.buf[self.start..]
