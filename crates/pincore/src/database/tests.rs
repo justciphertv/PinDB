@@ -2709,6 +2709,78 @@ mod clean_close_open {
     }
 
     #[test]
+    fn the_fast_open_hands_its_checked_root_to_the_shared_pool() {
+        let (main, wal, start) = files();
+        let db = create(&main, &wal, start);
+        churn(&db, 11, 15);
+        db.shutdown().unwrap();
+        let expected = {
+            let full = open(&main, &wal, start, VerifyOnOpen::Always);
+            contents(&full)
+        };
+
+        // The clean open decoded the root once; the pool starts with it, and reads agree with a
+        // full open.
+        let mut tree = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+        assert!(fast(&tree));
+        assert!(tree.shared_read_parts().unwrap().root.is_some());
+        drop(tree);
+        // Opening reads the catalog key; with the root already resident, that costs one miss
+        // fewer than after a full open, which reads the root again.
+        let misses = |db: &Database| db.stats().unwrap().buffer_pool.reads.misses;
+        let full = Database::from_tree(
+            open(&main, &wal, start, VerifyOnOpen::Always),
+            TransactionConfig::default(),
+        )
+        .unwrap();
+        let unseeded = misses(&full);
+        full.shutdown().unwrap();
+        let db = reopen(&main, &wal, start);
+        assert_eq!(misses(&db) + 1, unseeded);
+        let read = db.begin_read().unwrap();
+        assert!(!expected.is_empty());
+        for (key, value) in &expected {
+            assert_eq!(read.get(key).unwrap().as_ref(), Some(value));
+        }
+        drop(read);
+        db.shutdown().unwrap();
+
+        // A tree changed before it is shared keeps the pool from using the root it opened with.
+        let mut tree = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+        assert!(fast(&tree));
+        for index in 0..400 {
+            tree.insert(u64::from(index) + 1, &key(index), &[7; 120])
+                .unwrap();
+        }
+        tree.checkpoint().unwrap();
+        assert!(tree.shared_read_parts().unwrap().root.is_none());
+        drop(tree);
+        // That tree was dropped without a clean shutdown; close cleanly once more.
+        reopen(&main, &wal, start).shutdown().unwrap();
+
+        // A database built from a changed tree reads the change, not the root the open
+        // decoded. Enough new keys split pages, so the root itself changes.
+        let mut tree = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
+        assert!(fast(&tree));
+        let added = 10_000..13_000;
+        for index in added.clone() {
+            tree.insert(u64::from(index), &key(index), &[9; 120])
+                .unwrap();
+        }
+        let db = Database::from_tree(tree, TransactionConfig::default()).unwrap();
+        let read = db.begin_read().unwrap();
+        for index in added {
+            assert_eq!(
+                read.get(&key(index)).unwrap(),
+                Some(vec![9; 120]),
+                "key {index}"
+            );
+        }
+        drop(read);
+        db.shutdown().unwrap();
+    }
+
+    #[test]
     fn a_database_that_is_only_read_starts_no_thread_and_still_closes_cleanly() {
         let (main, wal, start) = files();
         let db = create(&main, &wal, start);

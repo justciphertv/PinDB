@@ -49,6 +49,9 @@ pub struct RecoveryJournal {
     /// Boundaries accepted since the last durable record, and when the first of them was.
     unanchored: u32,
     unanchored_since: Option<Instant>,
+    /// CRC32C of the selected slot's image as [`Self::open`] read it, until a record is
+    /// written. The file stays locked, so only this handle can change it.
+    opened_fingerprint: Option<u32>,
 }
 
 /// How far the durable recovery boundary may trail the acknowledged commits in the opt-in
@@ -131,10 +134,16 @@ impl RecoveryJournal {
         if store.read(PageId::new(1).unwrap(), PageGeneration::INITIAL)? != binding {
             return Err(Error::Corruption("recovery journal binding mismatch").into());
         }
-        let left = read_record(&store, start, PageId::new(2).unwrap(), &binding)?;
-        let right = read_record(&store, start, PageId::new(3).unwrap(), &binding)?;
+        let slots = [PageId::new(2).unwrap(), PageId::new(3).unwrap()];
+        let images = [store.read_image(slots[0])?, store.read_image(slots[1])?];
+        let left = decode_record(&images[0], start, slots[0], &binding)?;
+        let right = decode_record(&images[1], start, slots[1], &binding)?;
         let active = choose_record(left, right)?;
-        Ok(Self::with_record(store, start, active))
+        let selected = usize::from(slot_for(active.generation) == slots[1]);
+        let fingerprint = crate::format::crc32c(&images[selected]);
+        let mut journal = Self::with_record(store, start, active);
+        journal.opened_fingerprint = Some(fingerprint);
+        Ok(journal)
     }
 
     fn with_record(store: FilePageStore, start: WalStart, active: Record) -> Self {
@@ -146,6 +155,7 @@ impl RecoveryJournal {
             pending: None,
             unanchored: 0,
             unanchored_since: None,
+            opened_fingerprint: None,
         }
     }
 
@@ -281,8 +291,13 @@ impl RecoveryJournal {
     /// clean-close record is bound to.
     pub(crate) fn selected_fingerprint(&self) -> Result<(u64, u32), FilePageError> {
         self.store.ensure_open()?;
-        let image = self.store.read_image(slot_for(self.active.generation))?;
-        Ok((self.active.generation.get(), crate::format::crc32c(&image)))
+        let crc = match self.opened_fingerprint {
+            Some(crc) => crc,
+            None => {
+                crate::format::crc32c(&self.store.read_image(slot_for(self.active.generation))?)
+            }
+        };
+        Ok((self.active.generation.get(), crc))
     }
 
     /// The caller has synced the checkpointed tree and the successor header.
@@ -315,6 +330,7 @@ impl RecoveryJournal {
         };
         let image = encode_generation_record(self.start, record)?;
         let id = slot_for(generation);
+        self.opened_fingerprint = None;
         let result = if self.store.uses_direct_writes() {
             // This fixed slot already exists. Direct write-through requests
             // persistence at completion, without a second file flush.
@@ -412,14 +428,13 @@ fn encode_generation_record(start: WalStart, record: Record) -> Result<PageImage
     )
 }
 
-fn read_record(
-    store: &FilePageStore,
+fn decode_record(
+    image: &PageImage,
     start: WalStart,
     id: PageId,
     expected: &[u8; FILE_HEADER_SIZE],
 ) -> Result<Option<Record>, FilePageError> {
-    let image = store.read_image(id)?;
-    let Ok(slot) = decode_slot(&image, id) else {
+    let Ok(slot) = decode_slot(image, id) else {
         // A blank slot or a torn write leaves no candidate at this location.
         return Ok(None);
     };
@@ -596,7 +611,8 @@ mod tests {
 
         let buffered = FilePageStore::open(&temp.path).unwrap();
         let binding = encode_generation_header(START, JOURNAL_MAGIC).unwrap();
-        let record = read_record(&buffered, START, PageId::new(3).unwrap(), &binding)
+        let slot = PageId::new(3).unwrap();
+        let record = decode_record(&buffered.read_image(slot).unwrap(), START, slot, &binding)
             .unwrap()
             .unwrap();
         assert_eq!(record.boundary, Some(boundary));

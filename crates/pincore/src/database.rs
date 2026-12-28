@@ -33,8 +33,8 @@ use crate::{
     wal::MAX_BATCH_PAGES,
     wal_file::{CutTail, WalCheckpoint, WalFileError, WalStart},
     wal_tree::{
-        AnchorLag, MAX_GROUP_COMMITS, VerifyOnOpen, WalCommitPhaseTimings, WalMutation, WalTree,
-        WalTreeError, WalWriteBatch,
+        AnchorLag, MAX_GROUP_COMMITS, SharedReadParts, VerifyOnOpen, WalCommitPhaseTimings,
+        WalMutation, WalTree, WalTreeError, WalWriteBatch,
     },
     wal_v2::WalFormat,
 };
@@ -598,9 +598,19 @@ impl Database {
             return Err(DatabaseError::InvalidCommitWindow);
         }
         let cut_tail = tree.open_timings().and_then(|report| report.cut_tail);
-        let (btree, file, sequence, pages) = tree.shared_read_parts()?;
+        let SharedReadParts {
+            tree: btree,
+            file,
+            sequence,
+            pages,
+            root,
+        } = tree.shared_read_parts()?;
         let cache = NodeCache::with_config(btree.root(), config.buffer_pool)
             .map_err(FilePageError::from)?;
+        if let Some(root) = root {
+            // The open read and checked the root; the first reads use that node.
+            cache.admit_loaded(btree.root(), root, true);
+        }
         let read = Arc::new(ReadState {
             btree,
             file,

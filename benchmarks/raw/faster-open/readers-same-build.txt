@@ -1,0 +1,16 @@
+cb-base 1216917.0
+pindb-concbench 1212956.3
+cb-base 1214924.0
+pindb-concbench 1190066.0
+cb-base 1199648.8
+pindb-concbench 1196013.0
+cb-base 1217283.2
+pindb-concbench 1179214.8
+cb-base 1220575.9
+pindb-concbench 1189736.3
+cb-base 1203735.8
+pindb-concbench 1191283.5
+cb-base 1196670.1
+pindb-concbench 1181274.9
+cb-base 1209390.5
+pindb-concbench 1195595.2

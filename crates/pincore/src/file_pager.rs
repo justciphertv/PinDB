@@ -20,8 +20,8 @@ use crate::{
     btree::Node,
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     format::{
-        PAGE_SIZE, PageImage, decode_slot, encode_free_slot, encode_page, trusted_slot_state,
-        write_page_with,
+        HEADER_SIZE as PAGE_HEADER_SIZE, PAGE_SIZE, PageImage, decode_slot, encode_free_slot,
+        encode_page, trusted_slot_state, write_page_with,
     },
     pager::{PageRef, TreePager},
     profile::{self, Counter, Phase},
@@ -45,6 +45,11 @@ struct SlotAllocator {
 }
 
 impl FilePager {
+    /// Counts completed page writes; unchanged between two calls means no page was written.
+    pub(crate) fn write_checkpoint(&self) -> u64 {
+        self.store.write_checkpoint()
+    }
+
     pub fn create(path: impl AsRef<Path>, max_pages: usize) -> Result<Self, FilePageError> {
         let free_slots = reserve_free_list(max_pages, 0)?;
         let store = FilePageStore::create(path)?;
@@ -773,6 +778,18 @@ fn reserve_free_list(max_pages: usize, physical_slots: u64) -> Result<Vec<PageRe
         .try_reserve_exact(max_pages)
         .map_err(|_| Error::LimitExceeded)?;
     Ok(free_slots)
+}
+
+/// The node a live page image holds, with every check [`Node::decode`] runs, keeping the image
+/// as the node's buffer. For an image read once and needed both as bytes and as a node.
+pub(crate) fn live_node(image: &PageImage, page: PageRef) -> Result<Node, FilePageError> {
+    let payload_len = live_payload(image, page)?.len();
+    Ok(Node::from_image(
+        image.to_vec(),
+        PAGE_HEADER_SIZE,
+        payload_len,
+        true,
+    )?)
 }
 
 fn live_payload(image: &PageImage, page: PageRef) -> Result<&[u8], Error> {

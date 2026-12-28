@@ -690,6 +690,11 @@ impl BTree {
         Self::check_root_node(pager, &read_node(pager, self.root)?)
     }
 
+    /// [`Self::check_root`] for a root node the caller has already read and decoded.
+    pub(crate) fn check_loaded_root<P: TreePager>(pager: &P, root: &Node) -> PagerResult<P, ()> {
+        Self::check_root_node(pager, root)
+    }
+
     fn check_root_node<P: TreePager>(pager: &P, root: &Node) -> PagerResult<P, ()> {
         // Every interior node has at least two children. Bound recursion by
         // the minimum possible number of leaves for the claimed height.

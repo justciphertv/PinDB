@@ -50,31 +50,35 @@ type CacheSlot = Option<(PageRef, Arc<Node>)>;
 
 /// Direct-mapped by page identifier. Interior nodes may replace leaves, but a leaf never
 /// replaces an interior node, so the upper levels stay resident.
+///
+/// The slots are allocated when the first node is admitted, so opening a database that only
+/// reads never builds them.
 pub(crate) struct StagingCache {
     slots: Mutex<Vec<CacheSlot>>,
+    pages: usize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
 
 impl StagingCache {
     pub(crate) fn new(pages: usize) -> Self {
-        let mut slots = Vec::new();
-        slots.resize_with(pages.max(1), || None);
         Self {
-            slots: Mutex::new(slots),
+            slots: Mutex::new(Vec::new()),
+            pages: pages.max(1),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
     }
 
-    fn slot(len: usize, id: PageId) -> usize {
-        (id.get() % len as u64) as usize
+    fn slot(&self, id: PageId) -> usize {
+        (id.get() % self.pages as u64) as usize
     }
 
     fn get(&self, page: PageRef) -> Option<Arc<Node>> {
         let slots = self.slots.lock().ok()?;
-        let found = slots[Self::slot(slots.len(), page.id())]
-            .as_ref()
+        let found = slots
+            .get(self.slot(page.id()))
+            .and_then(Option::as_ref)
             .filter(|(cached, _)| *cached == page)
             .map(|(_, node)| Arc::clone(node));
         drop(slots);
@@ -91,7 +95,10 @@ impl StagingCache {
         let Ok(mut slots) = self.slots.lock() else {
             return;
         };
-        let index = Self::slot(slots.len(), page.id());
+        if slots.is_empty() {
+            slots.resize_with(self.pages, || None);
+        }
+        let index = self.slot(page.id());
         let keep = slots[index].as_ref().is_some_and(|(cached, resident)| {
             cached.id() != page.id() && !resident.is_leaf() && node.is_leaf()
         });
@@ -105,9 +112,11 @@ impl StagingCache {
         let Ok(mut slots) = self.slots.lock() else {
             return;
         };
-        let len = slots.len();
+        if slots.is_empty() {
+            return;
+        }
         for id in ids {
-            let slot = &mut slots[Self::slot(len, id)];
+            let slot = &mut slots[self.slot(id)];
             if slot.as_ref().is_some_and(|(page, _)| page.id() == id) {
                 *slot = None;
             }

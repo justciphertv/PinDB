@@ -13,6 +13,7 @@ use std::{
     io,
     ops::Bound,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -22,11 +23,11 @@ pub use crate::recovery_boundary::AnchorLag;
 
 use crate::{
     btree::{
-        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, NodeCache, Range, ReadCacheStats,
-        TreeStats,
+        BTree, BufferPoolConfig, BufferPoolStats, Cursor, Entry, Node, NodeCache, Range,
+        ReadCacheStats, TreeStats,
     },
     clean_close::{self, CleanClose},
-    file_pager::{FilePager, PreparedStage, StagedPager},
+    file_pager::{FilePager, PreparedStage, StagedPager, live_node},
     file_pages::{FilePageError, FilePageStore, MAX_FILE_PAGES},
     pager::{PageRef, TreePager},
     profile::{self, Phase},
@@ -174,11 +175,26 @@ pub(crate) enum GroupWriteError {
     Commit(WalTreeError),
 }
 
+/// What a shared database takes from a tree to serve snapshot reads.
+pub(crate) struct SharedReadParts {
+    pub(crate) tree: BTree,
+    pub(crate) file: crate::file_pages::SnapshotFile,
+    pub(crate) sequence: u64,
+    pub(crate) pages: usize,
+    /// The committed root node, if the open already decoded it and nothing has changed since.
+    pub(crate) root: Option<Node>,
+}
+
 /// Owns one tree, its WAL files and an independent recovery journal.
 /// Reopen validates the bound files before applying any logged changes.
 pub struct WalTree {
     tree: BTree,
-    read_cache: NodeCache,
+    /// Built on the first read through this tree, so a tree handed to a shared database, which
+    /// reads through its own pool, never allocates one.
+    read_cache: OnceLock<NodeCache>,
+    /// The root node a clean open decoded, with the page-write count at that moment; handed to
+    /// a shared database's pool if no page has been written since.
+    opened_root: Option<(u64, Node)>,
     pager: FilePager,
     wal: WalFile,
     journal: RecoveryJournal,
@@ -419,7 +435,8 @@ impl WalTree {
         clean_close::remove(main_path.as_ref()).map_err(FilePageError::Io)?;
         Ok(Self {
             tree,
-            read_cache: NodeCache::new(tree.root()),
+            read_cache: OnceLock::new(),
+            opened_root: None,
             pager,
             wal,
             journal,
@@ -676,6 +693,7 @@ impl WalTree {
 
         // Every check here compares the record with what was just read; any difference means
         // the files changed after the clean shutdown, so the full checks run.
+        let mut root_image = None;
         let clean = match candidate {
             Some(record)
                 if batches_after_checkpoint == 0
@@ -692,7 +710,7 @@ impl WalTree {
                     )
                     && record.root_crc
                         == crate::format::crc32c(
-                            &store.read_image(PageId::new(ROOT_ID).unwrap())?,
+                            root_image.insert(store.read_image(PageId::new(ROOT_ID).unwrap())?),
                         ) =>
             {
                 Some(record)
@@ -726,11 +744,23 @@ impl WalTree {
                 PageId::new(ROOT_ID).unwrap(),
                 PageGeneration::INITIAL,
             ));
-            tree.check_root(&pager)?;
+            // The root image was just read for its checksum; decode that copy rather than
+            // reading the page again, and keep the node for the first reads.
+            let root = match &root_image {
+                Some(image) => {
+                    let root = live_node(image, tree.root())?;
+                    BTree::check_loaded_root(&pager, &root)?;
+                    Some(root)
+                }
+                None => {
+                    tree.check_root(&pager)?;
+                    None
+                }
+            };
             lap(&mut timings.tree_validate);
-            return Ok(Self::opened(
-                tree, pager, wal, journal, standby, timings, main_path,
-            ));
+            let mut opened = Self::opened(tree, pager, wal, journal, standby, timings, main_path);
+            opened.opened_root = root.map(|root| (opened.pager.write_checkpoint(), root));
+            return Ok(opened);
         }
 
         lap(&mut timings.recovery_sync);
@@ -777,7 +807,8 @@ impl WalTree {
     ) -> Self {
         Self {
             tree,
-            read_cache: NodeCache::new(tree.root()),
+            read_cache: OnceLock::new(),
+            opened_root: None,
             pager,
             wal,
             journal,
@@ -876,7 +907,7 @@ impl WalTree {
         self.pager.ensure_open()?;
         Ok(self
             .tree
-            .with_value_from(&self.pager, Some(&self.read_cache), key, read)?)
+            .with_value_from(&self.pager, Some(self.read_cache()), key, read)?)
     }
 
     /// Opens a lending cursor over the current committed revision.
@@ -895,7 +926,7 @@ impl WalTree {
         self.pager.ensure_open()?;
         Ok(self
             .tree
-            .scan_from(&self.pager, Some(&self.read_cache), lower, upper)?)
+            .scan_from(&self.pager, Some(self.read_cache()), lower, upper)?)
     }
 
     pub fn range(
@@ -913,8 +944,9 @@ impl WalTree {
     /// Replaces the read pool under exclusive access. The tree and WAL are untouched.
     pub fn configure_buffer_pool(&mut self, config: BufferPoolConfig) -> Result<(), WalTreeError> {
         self.pager.ensure_open()?;
-        self.read_cache =
-            NodeCache::with_config(self.tree.root(), config).map_err(FilePageError::from)?;
+        self.read_cache = OnceLock::from(
+            NodeCache::with_config(self.tree.root(), config).map_err(FilePageError::from)?,
+        );
         Ok(())
     }
 
@@ -924,7 +956,12 @@ impl WalTree {
     }
 
     pub fn buffer_pool_stats(&self) -> BufferPoolStats {
-        self.read_cache.details()
+        self.read_cache().details()
+    }
+
+    fn read_cache(&self) -> &NodeCache {
+        self.read_cache
+            .get_or_init(|| NodeCache::new(self.tree.root()))
     }
 
     /// Selects the WAL record format for later commits; see [`WalFormat`]. Recovery reads
@@ -1414,18 +1451,26 @@ impl WalTree {
         Ok((group, prepared))
     }
 
-    pub(crate) fn shared_read_parts(
-        &mut self,
-    ) -> Result<(BTree, crate::file_pages::SnapshotFile, u64, usize), WalTreeError> {
+    pub(crate) fn shared_read_parts(&mut self) -> Result<SharedReadParts, WalTreeError> {
         // The coordinator uses the staged pager for writes. Release any
         // nodes populated before ownership transferred to the shared manager.
-        self.read_cache = NodeCache::new(self.tree.root());
-        Ok((
-            self.tree,
-            self.pager.snapshot_file()?,
-            self.committed_revision()?.commit_sequence,
-            self.pager.allocated_pages(),
-        ))
+        self.read_cache = OnceLock::new();
+        // A failed write may have changed a page without being counted; it also leaves the
+        // pager needing a reopen, so the root is kept only while the pager is still sound.
+        let writes = self.pager.write_checkpoint();
+        let sound = self.pager.ensure_open().is_ok();
+        let root = self
+            .opened_root
+            .take()
+            .filter(|(at, _)| sound && *at == writes)
+            .map(|(_, root)| root);
+        Ok(SharedReadParts {
+            tree: self.tree,
+            file: self.pager.snapshot_file()?,
+            sequence: self.committed_revision()?.commit_sequence,
+            pages: self.pager.allocated_pages(),
+            root,
+        })
     }
 
     pub(crate) fn shared_page_slots(&self) -> u64 {
@@ -1646,8 +1691,9 @@ impl WalTree {
             self.pager.require_reopen();
             return Err(WalTreeError::BoundaryUpdateFailed { commit, source });
         }
-        self.read_cache
-            .invalidate(prepared.frames().map(|frame| frame.id));
+        if let Some(cache) = self.read_cache.get_mut() {
+            cache.invalidate(prepared.frames().map(|frame| frame.id));
+        }
         if let Err(source) = publish(&mut self.pager, prepared) {
             self.pager.require_reopen();
             return Err(WalTreeError::RecoveryRequired { commit, source });
