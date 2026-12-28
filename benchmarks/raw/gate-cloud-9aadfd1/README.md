@@ -23,7 +23,7 @@ reopen, `9aadfd1`). PinDB advantage, run 1 and run 2 (`58661b1` in brackets):
   durable updates 0.56-0.75x. This is the machine, not the code: idxbench at 100k, three rounds alternating
   the `58661b1` and `9aadfd1` gate binaries on this VM, gave plain inserts 2007-2169 and 1995-2060 ns per row,
   indexed 5608-6370 and 5524-6254, updates 401-457 and 397-431 us (SQLite 1476-1541, 4040-4391, 212-264).
-- **Reads:** 100k all passing; 1M prefix 0.89/0.90x, composite 0.81/0.85x, unique 0.86/0.87x, range32
-  0.90/0.93x, pk 1.00/1.03x, range1024 1.21/1.22x. Concurrent readers and mixed reads pass.
+- **Reads:** 100k all passing; 1M prefix 0.90/0.89x, composite 0.85/0.81x, unique 0.87/0.86x, range32
+  0.93/0.90x, pk 1.00/1.03x, range1024 1.22/1.21x. Concurrent readers and mixed reads pass.
 - **Memory:** peak 0.58/0.60x (0.57/0.59x), 57-59 MiB against 34.4.
 - **Unchanged:** file size 0.86x, WAL bytes per commit (passing).
