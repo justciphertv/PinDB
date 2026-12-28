@@ -1,0 +1,12 @@
+r1 fo/pindb-concbench startup_open=80.1 startup_first_read=40.0 startup_to_first_row=120.7 
+r1 claude/cb-spare startup_open=74.8 startup_first_read=36.0 startup_to_first_row=111.4 
+r2 fo/pindb-concbench startup_open=85.9 startup_first_read=39.7 startup_to_first_row=126.4 
+r2 claude/cb-spare startup_open=79.3 startup_first_read=38.1 startup_to_first_row=119.0 
+r3 fo/pindb-concbench startup_open=84.2 startup_first_read=38.7 startup_to_first_row=123.5 
+r3 claude/cb-spare startup_open=77.2 startup_first_read=36.1 startup_to_first_row=114.1 
+r4 fo/pindb-concbench startup_open=84.8 startup_first_read=41.5 startup_to_first_row=126.9 
+r4 claude/cb-spare startup_open=81.2 startup_first_read=40.4 startup_to_first_row=123.0 
+r5 fo/pindb-concbench startup_open=89.2 startup_first_read=46.2 startup_to_first_row=136.8 
+r5 claude/cb-spare startup_open=83.0 startup_first_read=39.9 startup_to_first_row=124.0 
+r6 fo/pindb-concbench startup_open=92.0 startup_first_read=42.8 startup_to_first_row=137.2 
+r6 claude/cb-spare startup_open=78.3 startup_first_read=37.9 startup_to_first_row=117.1 

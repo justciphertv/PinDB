@@ -30,6 +30,29 @@ thread_local! {
     static SPARE_PAGES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether this thread's spare buffers are full, so a later buffer would just be dropped.
+pub(crate) fn spare_page_buffers_full() -> bool {
+    SPARE_PAGES
+        .try_with(|spare| spare.borrow().len() >= SPARE_PAGES_KEPT)
+        .unwrap_or(true)
+}
+
+/// How many spare buffers this thread holds.
+#[cfg(test)]
+pub(crate) fn spare_page_count() -> usize {
+    SPARE_PAGES.with(|spare| spare.borrow().len())
+}
+
+/// A page-sized buffer for a read that overwrites all of it: a spare one of this thread's, or
+/// a new one.
+pub(crate) fn page_buffer() -> Vec<u8> {
+    SPARE_PAGES
+        .try_with(|spare| spare.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| vec![0; PAGE_SIZE])
+}
+
 /// Keeps a page-sized buffer that nothing references any more for this thread's next page
 /// read. Buffers of any other size are dropped.
 pub(crate) fn recycle_page_buffer(buffer: Vec<u8>) {
@@ -117,9 +140,7 @@ impl SnapshotFile {
     /// [`Self::read_image`] into a buffer on the heap, which a decoded node can then keep.
     pub(crate) fn read_image_vec(&self, id: PageId) -> Result<Vec<u8>, FilePageError> {
         // The read overwrites every byte, so a recycled buffer needs no clearing.
-        let mut image = SPARE_PAGES
-            .with(|spare| spare.borrow_mut().pop())
-            .unwrap_or_else(|| vec![0; PAGE_SIZE]);
+        let mut image = page_buffer();
         let buffer = <&mut PageImage>::try_from(image.as_mut_slice())
             .map_err(|_| Error::Corruption("wrong page size"))?;
         self.read_image_into(id, buffer)?;

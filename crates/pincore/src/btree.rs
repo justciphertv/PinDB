@@ -1473,6 +1473,29 @@ impl NodeCache {
 
 /// Hands the page buffer of an evicted node that nobody else holds to the next page read on
 /// this thread, which then reads into it without allocating and zeroing a new one.
+impl Drop for NodeCache {
+    /// Hands a few unshared nodes' page buffers to this thread's spares, so a database opened
+    /// again on this thread reads its first pages into memory it already holds instead of
+    /// fresh memory (which, after the release at shutdown, the system must map in again).
+    fn drop(&mut self) {
+        for shard in &mut self.shards {
+            if crate::file_pages::spare_page_buffers_full() {
+                return;
+            }
+            let state = shard
+                .resident
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for slot in &mut state.slots {
+                if crate::file_pages::spare_page_buffers_full() {
+                    return;
+                }
+                recycle_evicted(slot.take());
+            }
+        }
+    }
+}
+
 fn recycle_evicted(old: Option<CacheEntry>) {
     if let Some(entry) = old
         && let Ok(node) = Arc::try_unwrap(entry.node)

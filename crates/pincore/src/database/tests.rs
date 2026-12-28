@@ -2781,6 +2781,49 @@ mod clean_close_open {
     }
 
     #[test]
+    fn a_closed_database_leaves_page_buffers_for_the_next_open_on_its_thread() {
+        let (main, wal, start) = files();
+        let db = create(&main, &wal, start);
+        // Enough rows for interior nodes below the root, which the shared pool keeps.
+        for batch in 0..20 {
+            let mut edit = db.begin_write().unwrap();
+            for index in batch * 200..(batch + 1) * 200 {
+                edit.put(&key(index), &[3; 900]).unwrap();
+            }
+            edit.commit().unwrap();
+        }
+        db.shutdown().unwrap();
+        // Run on a fresh thread, so earlier tests' spares on this one don't count.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let db = reopen(&main, &wal, start);
+                    let read = db.begin_read().unwrap();
+                    for index in 0..4000 {
+                        read.get(&key(index)).unwrap();
+                    }
+                    drop(read);
+                    let before = crate::file_pages::spare_page_count();
+                    db.shutdown().unwrap();
+                    let kept = crate::file_pages::spare_page_count();
+                    assert!(
+                        kept > before,
+                        "shutdown kept no page buffers: {before} then {kept}"
+                    );
+                    // The next open's first loads take them instead of new memory.
+                    let db = reopen(&main, &wal, start);
+                    let read = db.begin_read().unwrap();
+                    assert!(read.get(&key(3999)).unwrap().is_some());
+                    drop(read);
+                    assert!(crate::file_pages::spare_page_count() < kept);
+                    db.shutdown().unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+    }
+
+    #[test]
     fn a_database_that_is_only_read_starts_no_thread_and_still_closes_cleanly() {
         let (main, wal, start) = files();
         let db = create(&main, &wal, start);

@@ -1,0 +1,42 @@
+r1 /home/claude/fo/bin/pindb-concbench
+readers/1 515414/s p50=1.4us rss=12608
+writers/1 1360/s p50=705.9us rss=20500
+readers/4 1172308/s p50=2.5us rss=24004
+writers/4 2304/s p50=1596.6us rss=42572
+mixed_reads/4 475129/s p50=2.1us rss=46816
+mixed_writes/4 2087/s p50=824.4us rss=46816
+r1 /home/claude/fq/bin/pindb-concbench
+readers/1 497741/s p50=1.4us rss=12636
+writers/1 1373/s p50=692.3us rss=20536
+readers/4 1214259/s p50=2.6us rss=24032
+writers/4 1597/s p50=1789.0us rss=42220
+mixed_reads/4 625334/s p50=2.2us rss=43524
+mixed_writes/4 2010/s p50=825.2us rss=43524
+r2 /home/claude/fo/bin/pindb-concbench
+readers/1 500412/s p50=1.5us rss=12704
+writers/1 1637/s p50=609.5us rss=20596
+readers/4 1441716/s p50=2.1us rss=24096
+writers/4 2930/s p50=1308.0us rss=42236
+mixed_reads/4 605966/s p50=2.1us rss=43504
+mixed_writes/4 2442/s p50=706.8us rss=43504
+r2 /home/claude/fq/bin/pindb-concbench
+readers/1 523810/s p50=1.4us rss=12568
+writers/1 1610/s p50=618.0us rss=20524
+readers/4 1789018/s p50=1.9us rss=24024
+writers/4 2857/s p50=1389.6us rss=42164
+mixed_reads/4 630038/s p50=1.8us rss=44048
+mixed_writes/4 2352/s p50=816.3us rss=44048
+r3 /home/claude/fo/bin/pindb-concbench
+readers/1 520412/s p50=1.4us rss=12576
+writers/1 1305/s p50=689.4us rss=20536
+readers/4 1307010/s p50=2.5us rss=24032
+writers/4 1607/s p50=1893.5us rss=42384
+mixed_reads/4 458677/s p50=2.3us rss=45416
+mixed_writes/4 2028/s p50=936.3us rss=45416
+r3 /home/claude/fq/bin/pindb-concbench
+readers/1 539710/s p50=1.3us rss=12608
+writers/1 1512/s p50=629.2us rss=20504
+readers/4 1453469/s p50=2.3us rss=24008
+writers/4 2807/s p50=1359.1us rss=42240
+mixed_reads/4 732517/s p50=1.7us rss=43848
+mixed_writes/4 2449/s p50=753.0us rss=43848

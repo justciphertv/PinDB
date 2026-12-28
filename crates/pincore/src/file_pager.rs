@@ -784,8 +784,10 @@ fn reserve_free_list(max_pages: usize, physical_slots: u64) -> Result<Vec<PageRe
 /// as the node's buffer. For an image read once and needed both as bytes and as a node.
 pub(crate) fn live_node(image: &PageImage, page: PageRef) -> Result<Node, FilePageError> {
     let payload_len = live_payload(image, page)?.len();
+    let mut buffer = crate::file_pages::page_buffer();
+    buffer.copy_from_slice(image);
     Ok(Node::from_image(
-        image.to_vec(),
+        buffer,
         PAGE_HEADER_SIZE,
         payload_len,
         true,
