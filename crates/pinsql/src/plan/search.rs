@@ -280,8 +280,11 @@ pub(super) fn reorder(select: &BoundSelect, order: &[usize]) -> BoundSelect {
             for column in &mut reordered.projection {
                 column.expr = remap(&column.expr);
             }
-            for key in &mut reordered.order_by {
-                key.expr = remap(&key.expr);
+            // Under DISTINCT the keys read the projected row, whose columns do not move.
+            if !reordered.distinct {
+                for key in &mut reordered.order_by {
+                    key.expr = remap(&key.expr);
+                }
             }
         }
     }

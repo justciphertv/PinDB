@@ -119,15 +119,17 @@ pub(super) fn plan_from(
         access::split_conjuncts(filter, &mut where_conjuncts);
     }
     let derived = transitive(&where_conjuncts, &joins, &slots);
-    // Copies in each table's own column space, to recognize them in residual filters later.
-    let derived_local: Vec<BoundExpr> = derived
+    // Copies in each table's own column space, with the table each was made for, to recognize
+    // them in that table's residual filter later. Two tables' columns can share a position, so
+    // a copy for one table can look exactly like an original condition on another.
+    let derived_local: Vec<(usize, BoundExpr)> = derived
         .iter()
         .filter_map(|copy| {
             let read = tables_read(copy, &slots);
             let [table] = read.as_slice() else {
                 return None;
             };
-            Some(shift(copy.clone(), slots[*table].offset))
+            Some((*table, shift(copy.clone(), slots[*table].offset)))
         })
         .collect();
     for conjunct in where_conjuncts.into_iter().chain(derived) {
@@ -191,7 +193,7 @@ pub(super) fn plan_from(
         };
     }
     if !derived_local.is_empty() {
-        drop_unused_copies(&mut node, &derived_local);
+        drop_unused_copies(&mut node, slots.len() - 1, &derived_local);
     }
     if !residual.is_empty() {
         node = PlanNode::Filter {
@@ -206,15 +208,24 @@ pub(super) fn plan_from(
 /// a key and kept as a residual filter: the table they were copied from already enforced the
 /// original before the join reached this one, so testing the copy again on every row only costs.
 /// The first table keeps its copies, which filter rows before any join work.
-fn drop_unused_copies(node: &mut PlanNode, copies: &[BoundExpr]) {
+///
+/// `table` is the index of the table `node`'s right side reads: the joins are left-deep, so the
+/// outermost join reads the last table. Only copies made for that table are removed from it.
+fn drop_unused_copies(node: &mut PlanNode, table: usize, copies: &[(usize, BoundExpr)]) {
     let PlanNode::Join { left, right, .. } = node else {
         return;
     };
-    drop_unused_copies(left, copies);
+    if table > 1 {
+        drop_unused_copies(left, table - 1, copies);
+    }
     if let PlanNode::Filter { input, predicates } = right.as_mut()
         && matches!(**input, PlanNode::Scan { .. })
     {
-        predicates.retain(|predicate| !copies.contains(predicate));
+        predicates.retain(|predicate| {
+            !copies
+                .iter()
+                .any(|(made_for, copy)| *made_for == table && copy == predicate)
+        });
         if predicates.is_empty() {
             let scan = std::mem::replace(
                 input.as_mut(),

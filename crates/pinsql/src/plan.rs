@@ -541,8 +541,11 @@ fn plan_select(select: BoundSelect, choice: Choice) -> PlanNode {
             if !distinct && !sorted {
                 sorted = if joined {
                     // Joins keep the left row order, so keys over the first table alone are
-                    // served by that table's path, as for a single table (no rewrite).
-                    order::provide(order::leftmost(&mut node), &order_by, false)
+                    // served by that table's path, as for a single table (no rewrite). A key on
+                    // a later table is not, even when the first table reads one row.
+                    let first = order::leftmost(&mut node);
+                    order::first_table_only(first, &order_by)
+                        && order::provide(first, &order_by, false)
                 } else {
                     order::provide(&mut node, &order_by, limit.is_some() && rewrite)
                 };

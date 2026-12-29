@@ -55,6 +55,22 @@ pub(super) fn provide(node: &mut PlanNode, keys: &[BoundOrder], limited: bool) -
     false
 }
 
+/// Whether every key is a bare column of the table `node` (a scan, or a filter over one) reads.
+/// In a join that table's columns come first, so this tells keys on it from keys on later
+/// tables, whose order no path of the first table provides.
+pub(super) fn first_table_only(node: &PlanNode, keys: &[BoundOrder]) -> bool {
+    let scan = match node {
+        PlanNode::Filter { input, .. } => input.as_ref(),
+        scan => scan,
+    };
+    let PlanNode::Scan { table, .. } = scan else {
+        return false;
+    };
+    keys.iter().all(|key| {
+        matches!(key.expr.kind, BoundExprKind::Column(column) if column < table.columns.len())
+    })
+}
+
 /// The first table's scan (or the filter directly over it) at the bottom of the left spine of a
 /// join tree: the node whose order a left-deep join tree keeps. `node` itself when it is not a
 /// join.
