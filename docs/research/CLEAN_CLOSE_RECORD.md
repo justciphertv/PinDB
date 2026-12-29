@@ -86,6 +86,12 @@ draft removed it there; that is not needed, because an older record cannot match
 (4.5), and leaving it avoids an extra file operation on paths that are already failing.
 `WalTree::create` removes a record at its path, so a new database never meets one left by an earlier one.
 
+A file at `<tree>.clean` or `<tree>.clean.tmp` that is not a record is never removed or replaced: one longer
+than a record, or one that neither begins with the record's magic nor holds only zeros, belongs to something
+else, such as another database whose tree file is named `<tree>.clean`. The write then fails and the next open
+takes the full path. Create and open also refuse a WAL whose name, once `..` and symbolic links are resolved
+(and case is ignored on Windows and macOS), is one of the tree's clean-close names.
+
 ### 4.4 Using it
 
 The open takes the fast path only when all of these hold, and otherwise runs the full path unchanged:

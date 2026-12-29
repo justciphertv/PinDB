@@ -236,11 +236,48 @@ impl Fields<'_> {
     }
 }
 
+/// Whether the file at `path` may be deleted or written over as a clean-close file: it is
+/// missing, or no longer than a record and either begins with the record's magic (or a start
+/// of it) or holds only zeros, as an interrupted write of a record can leave it. Any other file
+/// at that name belongs to something else, such as a database whose own name ends in `.clean`,
+/// and is left alone.
+fn ours(path: &Path) -> io::Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() > MAX_BYTES as u64 {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64).read_to_end(&mut bytes)?;
+    let head = &bytes[..bytes.len().min(MAGIC.len())];
+    Ok(head == &MAGIC[..head.len()] || bytes.iter().all(|&byte| byte == 0))
+}
+
+fn not_ours(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "{} is not a clean-close record and is left in place",
+            path.display()
+        ),
+    )
+}
+
 /// Writes the record durably: a temporary file, synced, renamed over the record, and the
 /// directory synced where the platform allows it. On error the temporary file is removed.
+/// A file at either name that is not a clean-close record is never deleted or replaced: the
+/// write fails instead, which costs only the next open's fast path.
 pub(crate) fn write(tree: &Path, record: &CleanClose) -> io::Result<()> {
     let target = path_for(tree);
     let temporary = temporary_path(&target);
+    for path in [&temporary, &target] {
+        if !ours(path)? {
+            return Err(not_ours(path));
+        }
+    }
     let result = (|| {
         // A new file, never one already at that name: a leftover is removed first, and a
         // name that reappears fails the write.
@@ -295,10 +332,14 @@ pub(crate) fn read(tree: &Path) -> Option<CleanClose> {
 }
 
 /// Removes the record and any temporary file left by an interrupted write. Missing files are
-/// fine; other errors are returned.
+/// fine, and so is a file at either name that is not a clean-close record: it is left in
+/// place, since it is no record that could describe this database. Other errors are returned.
 pub(crate) fn remove(tree: &Path) -> io::Result<()> {
     let target = path_for(tree);
     for path in [temporary_path(&target), target] {
+        if !ours(&path)? {
+            continue;
+        }
         match fs::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -388,8 +429,10 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A file left at the temporary name is replaced by a new one, never written through:
-    /// a copy, a hard link or a symbolic link to another file all leave that file unchanged.
+    /// A file at the temporary name that is not a record is neither written through nor
+    /// deleted: a copy, a hard link or a symbolic link to another file all leave that file
+    /// unchanged, and the write fails instead. A leftover of an interrupted write, a start of
+    /// a record or zeros, is replaced by a new file.
     #[test]
     fn a_file_at_the_temporary_name_is_not_written_through() {
         const OTHER: &[u8] = b"a file that is not part of the database";
@@ -416,10 +459,23 @@ mod tests {
                     std::os::unix::fs::symlink(&other, &temporary).unwrap();
                 }
             }
-            write(&tree, &sample()).unwrap();
+            assert!(write(&tree, &sample()).is_err(), "{case}");
             assert_eq!(fs::read(&other).unwrap(), OTHER, "{case}");
-            assert_eq!(read(&tree), Some(sample()), "{case}");
+            assert_eq!(read(&tree), None, "{case}");
+            assert!(fs::symlink_metadata(&temporary).is_ok(), "{case}");
+            remove(&tree).unwrap();
+            assert!(fs::symlink_metadata(&temporary).is_ok(), "{case}");
             fs::remove_dir_all(&dir).unwrap();
         }
+        let dir = std::env::temp_dir().join(format!("pindb-clean-tmp-{}-left", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let tree = dir.join("tree");
+        let temporary = temporary_path(&path_for(&tree));
+        for leftover in [&sample().encode()[..7], &[0; 40][..], &b"PN"[..]] {
+            fs::write(&temporary, leftover).unwrap();
+            write(&tree, &sample()).unwrap();
+            assert_eq!(read(&tree), Some(sample()));
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

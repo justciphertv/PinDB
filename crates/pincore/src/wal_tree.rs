@@ -1791,6 +1791,10 @@ fn check_distinct_paths(main_path: &Path, wal_path: &Path) -> Result<(), WalTree
         journal_path(wal_path),
         alternate_wal_path(wal_path),
     ];
+    // Compared as the file system resolves them: `sub/../db.clean` names `db.clean`, and on
+    // Windows and macOS, whose usual file systems ignore case, so does `DB.CLEAN`.
+    let tree_side = tree_side.map(|path| resolved(&path));
+    let wal_side = wal_side.map(|path| resolved(&path));
     if tree_side.iter().any(|path| wal_side.contains(path)) {
         return Err(FilePageError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1799,6 +1803,28 @@ fn check_distinct_paths(main_path: &Path, wal_path: &Path) -> Result<(), WalTree
         .into());
     }
     Ok(())
+}
+
+/// `path` with its directory resolved (symbolic links and `..` followed) and, where the usual
+/// file system ignores case, folded to lower case. A directory that cannot be resolved is kept
+/// as written; opening the file then fails anyway.
+fn resolved(path: &Path) -> PathBuf {
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        match path.file_name() {
+            Some(name) => directory.join(name),
+            None => path.to_path_buf(),
+        }
+    });
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(full.to_string_lossy().to_lowercase())
+    } else {
+        full
+    }
 }
 
 fn alternate_wal_path(wal_path: &Path) -> PathBuf {
@@ -3552,6 +3578,69 @@ mod tests {
             WalTree::open(&main.path, &wal, 16, START),
             Err(WalTreeError::Page(FilePageError::Io(_)))
         ));
+    }
+
+    /// A WAL path spelled another way, through `..`, still names the clean-close record.
+    #[test]
+    fn a_wal_path_that_names_the_record_another_way_is_refused() {
+        let main = TempFile::new();
+        let directory = main.path.parent().unwrap();
+        let name = clean_close::path_for(&main.path);
+        let name = name.file_name().unwrap();
+        fs::create_dir(directory.join("sub")).unwrap();
+        let wal = directory.join("sub").join("..").join(name);
+        assert!(matches!(
+            WalTree::create(&main.path, &wal, 16, START),
+            Err(WalTreeError::Page(FilePageError::Io(_)))
+        ));
+        assert!(!main.path.exists());
+        fs::remove_dir(directory.join("sub")).unwrap();
+    }
+
+    /// A database whose tree file is `app.clean` sits where the clean-close record of a
+    /// database `app` would. Creating `app` does not delete it, and closing `app` cleanly does
+    /// not write the record over it: `app` only loses its fast open.
+    #[test]
+    fn the_record_never_replaces_a_database_named_like_it() {
+        let scratch = TempFile::new();
+        let directory = scratch.path.parent().unwrap().to_path_buf();
+        let app = directory.join("app");
+        let neighbour = clean_close::path_for(&app);
+        let (app_wal, neighbour_wal) = (directory.join("app.wal"), directory.join("n.wal"));
+        let mut other = WalTree::create(&neighbour, &neighbour_wal, 16, START).unwrap();
+        other.insert(1, b"kept", b"neighbour").unwrap();
+        other.checkpoint().unwrap();
+        drop(other);
+        let image = fs::read(&neighbour).unwrap();
+
+        let mut tree = WalTree::create(&app, &app_wal, 16, START).unwrap();
+        assert_eq!(fs::read(&neighbour).unwrap(), image, "create removed it");
+        tree.insert(1, b"app", b"value").unwrap();
+        tree.checkpoint().unwrap();
+        assert!(tree.write_clean_close().is_err());
+        drop(tree);
+        assert_eq!(
+            fs::read(&neighbour).unwrap(),
+            image,
+            "the record replaced it"
+        );
+
+        let tree = WalTree::open(&app, &app_wal, 16, START).unwrap();
+        assert_eq!(
+            tree.get(b"app").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+        drop(tree);
+        let other = WalTree::open(&neighbour, &neighbour_wal, 16, START).unwrap();
+        assert_eq!(
+            other.get(b"kept").unwrap().as_deref(),
+            Some(b"neighbour".as_slice())
+        );
+        drop(other);
+        // Only this test's files are in its directory.
+        for entry in fs::read_dir(&directory).unwrap().flatten() {
+            fs::remove_file(entry.path()).unwrap();
+        }
     }
 
     /// A create that fails leaves a file at the clean-close record's name alone.
