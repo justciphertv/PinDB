@@ -105,7 +105,9 @@ pub struct TransactionConfig {
     /// Acknowledged commits survive a crash either way, and no file format changes, so builds
     /// that predate the option open these files. What it gives up: if the storage device drops
     /// flushed WAL writes, the loss of the last unrecorded commit groups goes unnoticed, the
-    /// same detection window SQLite's WAL mode has. Physical power-loss testing is not done.
+    /// same detection window SQLite's WAL mode has, and since their pages may already be in the
+    /// tree file, the database can then open with those groups partly applied (ADR 0028,
+    /// correction). Physical power-loss testing is not done.
     pub one_flush_commit: Option<AnchorLag>,
 }
 

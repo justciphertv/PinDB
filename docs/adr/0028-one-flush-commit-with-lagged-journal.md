@@ -53,6 +53,16 @@ way: the later acknowledged groups of the window are dropped without an error. O
 unchanged. This is the detection SQLite's WAL mode has, bounded. ADR 0017's spec adds a probe for valid records
 after a damaged one, which would turn the second case into an error; it is not built here.
 
+**Correction (Dec 29, 2026, finding 43 of an external review).** "Opens at the newest complete batch" is not
+what such a device gets. A group's pages are written to the tree file once its WAL bytes are synced, before the
+journal names it, so the tree can already hold pages of the groups the device dropped. Recovery replays the WAL
+that is left over those pages, and the database opens, without an error, in a state that never existed, with
+the dropped groups partly applied. A device that keeps what it flushed is not affected, and neither is the
+default two-flush commit, which names each group in the journal before its pages reach the tree. The fix is to
+write a group's pages to the tree only after the journal names it; it is not built yet. Since ADR 0032 a final
+record that fails to decode after the recorded boundary, with nothing after it, is cut as a torn append; on such
+a device it can be an acknowledged group, with the same result.
+
 ## Evidence
 
 - Tests (`wal_tree/one_flush.rs`, `database/tests.rs`): the boundary is recorded every `lag` groups and at
@@ -67,6 +77,7 @@ after a damaged one, which would turn the second case into an error; it is not b
 
 ## Not done
 
-Physical power-loss qualification, the probe for valid records after a damaged one, decoder fuzzing beyond
+Writing a group's pages to the tree only after the journal names it (see the correction above). Physical
+power-loss qualification, the probe for valid records after a damaged one, decoder fuzzing beyond
 the existing WAL targets, and real-hardware numbers. Making this the default needs all of them and the owner's
 approval.
