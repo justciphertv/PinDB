@@ -103,7 +103,10 @@ The open takes the fast path only when all of these hold, and otherwise runs the
    after its last checkpoint; there is no torn WAL tail and no partial tree tail.
 5. The tree file's slot count equals `tree_page_count`, and the root image's CRC32C equals `root_crc`.
 6. Free entries are strictly ascending, inside the file, not the binding or root page, each reusable, and
-   `live_pages + free_count <= tree_page_count`.
+   `live_pages + free_count == tree_page_count`. Until Dec 29, 2026 this was `<=`, which let a live count
+   that was too low through: the open then refused the healthy database at the root's height check, or
+   scans reported damage (finding 44 of an external review). A file with a slot whose generations are used
+   up, neither live nor reusable, now takes the full path.
 
 On the fast path the open builds the allocator from the record, reads and checks the root (its checksum and
 generation, its height against the live page count, and that a root leaf has no sibling), and sets

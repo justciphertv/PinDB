@@ -3426,6 +3426,51 @@ mod tests {
         }
     }
 
+    /// A power cut during a rotation can leave the standby log's header as zeros, in place or
+    /// after a prefix of it. The database opens and the next rotation writes the header again.
+    #[test]
+    fn a_standby_log_whose_header_is_zeros_opens() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        tree.checkpoint().unwrap();
+        tree.rotate_wal().unwrap().unwrap();
+        tree.insert(2, b"key", b"newer").unwrap();
+        drop(tree);
+        let alternate = alternate_wal_path(&log.path);
+        let cases = [("zeros", 0, 4096), ("prefix", 9, 64), ("short", 0, 10)];
+        for (round, (case, keep, zeros)) in cases.into_iter().enumerate() {
+            // Each rotation swaps the two: after the first, the first log is the standby. The
+            // active one's header has the same start.
+            let (standby, active) = if round % 2 == 0 {
+                (&log.path, &alternate)
+            } else {
+                (&alternate, &log.path)
+            };
+            let mut bytes = fs::read(active).unwrap()[..keep].to_vec();
+            bytes.resize(keep + zeros, 0);
+            fs::write(standby, &bytes).unwrap();
+            let mut tree = WalTree::open(&main.path, &log.path, 16, START)
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(
+                tree.get(b"key").unwrap().as_deref(),
+                Some(b"newer".as_slice()),
+                "{case}"
+            );
+            tree.insert(3, b"other", case.as_bytes()).unwrap();
+            assert!(tree.rotate_wal().unwrap().is_some(), "{case}");
+            tree.insert(4, b"key", b"newer").unwrap();
+            drop(tree);
+            let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+            assert_eq!(
+                tree.get(b"key").unwrap().as_deref(),
+                Some(b"newer".as_slice()),
+                "{case} after the next rotation"
+            );
+        }
+    }
+
     /// The size of the header of the record at the start of `bytes`.
     fn record_header_size(bytes: &[u8]) -> usize {
         if crate::wal_v2::is_v2(&bytes[..crate::wal::HEADER_SIZE]) {
@@ -3522,8 +3567,11 @@ mod tests {
         drop(tree);
     }
 
+    /// A record whose body was not written is refused if the journal recorded it. If it did
+    /// not, the record is the final append, never acknowledged, and is cut off however its
+    /// bytes reached the device: here only its last byte did (finding 42 of the second review).
     #[test]
-    fn an_unwritten_body_is_refused_when_recorded_or_partly_written() {
+    fn an_unwritten_body_is_refused_when_recorded_and_cut_when_partly_written() {
         for case in ["recorded", "partly written"] {
             let main = TempFile::new();
             let log = temp_log();
@@ -3545,10 +3593,127 @@ mod tests {
                 bytes[last] = 1;
             }
             fs::write(&log.path, &bytes).unwrap();
+            if case == "recorded" {
+                assert!(WalTree::open(&main.path, &log.path, 16, START).is_err());
+                continue;
+            }
+            assert!(matches!(
+                WalTree::open_strict(&main.path, &log.path, 16, START),
+                Err(WalTreeError::Wal(WalFileError::IncompleteTail { .. }))
+            ));
+            let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+            assert_eq!(
+                tree.get(b"a").unwrap().as_deref(),
+                Some(b"first".as_slice())
+            );
+            assert_eq!(tree.get(b"b").unwrap(), None);
+            let cut = tree.open_timings().unwrap().cut_tail.unwrap();
+            assert!(cut.torn_record);
+            assert_eq!(cut.offset as usize, committed);
+        }
+    }
+
+    /// Any damage to the final record after the last recorded commit is a torn append, also
+    /// with bytes after it, as a growing file can be left when later sectors of an append
+    /// reach the device before earlier ones. Damage to a recorded commit is still refused.
+    #[test]
+    fn a_damaged_final_record_after_the_recorded_commit_is_cut() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let journal = journal_path(&log.path);
+        let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(1, b"a", b"first").unwrap();
+        drop(tree);
+        let recorded = fs::read(&journal).unwrap();
+        let committed = fs::metadata(&log.path).unwrap().len() as usize;
+        let mut tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(2, b"b", &[7; 800]).unwrap();
+        drop(tree);
+        let good = fs::read(&log.path).unwrap();
+        for (case, at) in [
+            ("header", committed + 9),
+            ("body", committed + 300),
+            ("trailer", good.len() - 2),
+        ] {
+            let mut bytes = good.clone();
+            bytes[at] ^= 0x5a;
+            fs::write(&log.path, &bytes).unwrap();
+            fs::write(&journal, &recorded).unwrap();
+            let tree = WalTree::open(&main.path, &log.path, 16, START)
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(tree.get(b"b").unwrap(), None, "{case}");
+            assert_eq!(
+                tree.open_timings().unwrap().cut_tail.unwrap().offset as usize,
+                committed,
+                "{case}"
+            );
+            drop(tree);
+            // The cut log takes new commits.
+            let mut tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+            tree.insert(3, b"c", b"third").unwrap();
+            drop(tree);
+            let tree = WalTree::open_strict(&main.path, &log.path, 16, START).unwrap();
+            assert_eq!(
+                tree.get(b"c").unwrap().as_deref(),
+                Some(b"third".as_slice())
+            );
+            drop(tree);
+            // Damage to the recorded commit itself is refused.
+            let mut bytes = fs::read(&log.path).unwrap();
+            bytes[committed - 20] ^= 0x5a;
+            fs::write(&log.path, &bytes).unwrap();
             assert!(
                 WalTree::open(&main.path, &log.path, 16, START).is_err(),
                 "{case}"
             );
+            fs::write(&log.path, &good).unwrap();
+        }
+        // A damaged record with another one after it is no torn append: refused, even past the
+        // recorded commit.
+        fs::write(&journal, &recorded).unwrap();
+        let mut tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(4, b"d", b"fourth").unwrap();
+        drop(tree);
+        let mut bytes = fs::read(&log.path).unwrap();
+        assert!(bytes.len() > good.len());
+        bytes[committed + 300] ^= 0x5a;
+        fs::write(&log.path, &bytes).unwrap();
+        fs::write(&journal, &recorded).unwrap();
+        assert!(WalTree::open(&main.path, &log.path, 16, START).is_err());
+    }
+
+    /// A clean-close record whose live count is off by one, too low or too high, no longer
+    /// accounts for every slot: the open takes the full path and finds the tree as it is.
+    #[test]
+    fn a_clean_close_record_with_a_wrong_live_count_takes_the_full_open() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let mut tree = WalTree::create(&main.path, &log.path, 64, START).unwrap();
+        for key in 0..200_u32 {
+            tree.insert(1, &key.to_be_bytes(), &[7; 200]).unwrap();
+        }
+        for key in (0..200_u32).step_by(3) {
+            tree.delete(1, &key.to_be_bytes()).unwrap();
+        }
+        tree.checkpoint().unwrap();
+        tree.write_clean_close().unwrap();
+        drop(tree);
+        let tree = WalTree::open(&main.path, &log.path, 64, START).unwrap();
+        assert!(tree.open_timings().unwrap().fast_path);
+        tree.verify().unwrap();
+        drop(tree);
+        let record = clean_close::read(&main.path).unwrap();
+        for live in [record.live_pages - 1, record.live_pages + 1] {
+            let mut tampered = record.clone();
+            tampered.live_pages = live;
+            clean_close::write(&main.path, &tampered).unwrap();
+            let tree = WalTree::open(&main.path, &log.path, 64, START).unwrap();
+            assert!(!tree.open_timings().unwrap().fast_path, "live {live}");
+            assert_eq!(
+                tree.get(&1_u32.to_be_bytes()).unwrap().as_deref(),
+                Some(&[7; 200][..])
+            );
+            tree.verify().unwrap();
         }
     }
 

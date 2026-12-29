@@ -3031,10 +3031,11 @@ mod clean_close_open {
         assert!(db.verify().is_err());
     }
 
-    /// A record whose live page count is lower than the file's makes freeing pages fail with
-    /// an error, never wrap the count.
+    /// A record whose live page count is lower than the file's no longer accounts for every
+    /// slot, so the open takes the full path and counts the slots itself. Once that low count
+    /// was trusted and freeing pages ran it out.
     #[test]
-    fn a_live_count_that_runs_out_is_reported() {
+    fn a_live_count_lower_than_the_file_takes_the_full_open() {
         let (main, wal, start) = files();
         let db = create(&main, &wal, start);
         let mut edit = db.begin_write().unwrap();
@@ -3051,26 +3052,17 @@ mod clean_close_open {
         std::fs::write(&path, record.encode()).unwrap();
 
         let tree = open(&main, &wal, start, VerifyOnOpen::AfterUncleanShutdown);
-        assert!(fast(&tree));
+        assert!(!fast(&tree));
         let db = Database::from_tree(tree, TransactionConfig::default()).unwrap();
-        let mut failure = None;
         for chunk in 0..20 {
             let mut edit = db.begin_write().unwrap();
             for index in chunk * 100..(chunk + 1) * 100 {
                 edit.delete(&key(index)).unwrap();
             }
-            let result = edit
-                .commit()
-                .map(|_| ())
-                .and_then(|()| db.checkpoint().map(|_| ()));
-            if let Err(error) = result {
-                failure = Some(error);
-                break;
-            }
+            edit.commit().unwrap();
+            db.checkpoint().unwrap();
         }
-        // A corruption error, not an outcome lost to a failed commit thread.
-        let failure = format!("{failure:?}");
-        assert!(failure.contains("live page count"), "{failure}");
+        db.verify().unwrap();
     }
 }
 

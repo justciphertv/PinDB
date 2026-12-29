@@ -166,7 +166,8 @@ pub struct CutTail {
     /// behind. An append cut inside its header looks the same.
     ///
     /// Zeros a writer wrote ahead of the log (ADR 0032) are not cut and not reported; an
-    /// append torn inside them is reported like one torn at the end of the file.
+    /// append torn inside them is reported like one torn at the end of the file, and so is a
+    /// final record damaged in any way after the commit the recovery journal recorded.
     pub torn_record: bool,
 }
 
@@ -317,7 +318,8 @@ impl WalFile {
         mut visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut found = boundary.is_none();
-        let state = WalState::scan(&mut file, expected, salt, tail, |record| {
+        let trusted = boundary.filter(|_| salt.is_none());
+        let state = WalState::scan_trusting(&mut file, expected, salt, trusted, tail, |record| {
             found |= record.commit_boundary() == boundary;
             visit(record)
         })?;
@@ -351,7 +353,9 @@ impl WalFile {
 
     /// Checks the standby log before a rotation can write over it: it is empty or starts as a
     /// log header of `database_id` does. A shorter file must be a prefix of one, as a cut or an
-    /// interrupted rewrite leaves it.
+    /// interrupted rewrite leaves it. Zeros in place of the rest of the checked bytes are such a
+    /// prefix too: a power cut during a rotation can leave the file's new header unwritten in
+    /// space the file system already gave it, and the next rotation writes it again anyway.
     pub(crate) fn check_standby(file: &File, database_id: &[u8; 16]) -> Result<(), WalFileError> {
         const CHECKED: usize = 24;
         let mut start = Vec::with_capacity(CHECKED);
@@ -366,6 +370,11 @@ impl WalFile {
                 .iter()
                 .any(|known| known.to_le_bytes() == version)
         };
+        let written = start
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |last| last + 1);
+        let start = &start[..written];
         let matches = start.iter().enumerate().all(|(at, &byte)| match at {
             4 | 5 => true,
             _ => byte == expected[at],
@@ -686,6 +695,10 @@ pub(crate) struct WalState {
     incomplete_tail: bool,
     /// Those bytes begin a record of this log.
     torn_record: bool,
+    /// The last commit the recovery journal recorded, in an unsalted generation: a record after
+    /// it that does not decode is the final, unacknowledged append, torn in any way, and ends
+    /// the log as a torn tail (ADR 0032).
+    trusted: Option<RecoveryBoundary>,
     /// Present when the generation may overwrite an older log.
     salt: Option<Salt>,
     /// How far ahead of the log appends write zeros, if they do (see [`WalFile::write_ahead`]).
@@ -709,6 +722,7 @@ impl WalState {
             needs_reopen: false,
             incomplete_tail: false,
             torn_record: false,
+            trusted: None,
             ahead: None,
             allocated: 0,
             salt,
@@ -719,10 +733,23 @@ impl WalState {
         }
     }
 
+    #[cfg(test)]
     fn scan<E: From<WalFileError>>(
         source: &mut impl Read,
         expected: WalStart,
         salt: Option<Salt>,
+        tail: TailPolicy,
+        visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        Self::scan_trusting(source, expected, salt, None, tail, visit)
+    }
+
+    /// [`Self::scan`], knowing the last commit the recovery journal recorded (see `trusted`).
+    fn scan_trusting<E: From<WalFileError>>(
+        source: &mut impl Read,
+        expected: WalStart,
+        salt: Option<Salt>,
+        trusted: Option<RecoveryBoundary>,
         tail: TailPolicy,
         visit: impl FnMut(WalRecord<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
@@ -737,7 +764,9 @@ impl WalState {
             );
         }
 
-        Self::new(expected, salt).scan_records(source, tail, visit)
+        let mut state = Self::new(expected, salt);
+        state.trusted = trusted;
+        state.scan_records(source, tail, visit)
     }
 
     fn scan_records<E: From<WalFileError>>(
@@ -861,15 +890,19 @@ impl WalState {
                 if unwritten(&header[..read], source).map_err(WalFileError::from)? {
                     return Ok(self);
                 }
-                if matches!(tail, TailPolicy::Inspect)
+                let checked = if matches!(tail, TailPolicy::Inspect)
                     || header[..read].starts_with(wal_delta::MAGIC)
                     || (read >= 5 && header[..4] == *wal_v2::MAGIC && header[4] == 2)
                 {
                     self.validate_short_header(&header[..read])
-                        .map_err(WalFileError::from)?;
                 } else if !CHECKPOINT_MAGIC.starts_with(&header[..read.min(CHECKPOINT_MAGIC.len())])
                 {
-                    decode_batch(&header[..read], self.identity).map_err(WalFileError::from)?;
+                    decode_batch(&header[..read], self.identity).map(drop)
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = checked {
+                    return self.damaged(error, tail, true).map_err(E::from);
                 }
                 return self.stop_at_tail(tail).map_err(E::from);
             }
@@ -938,25 +971,26 @@ impl WalState {
                 match wal_v2::expand(&bytes, metadata, count, &mut self.v2_anchors) {
                     Ok(expanded) => bytes = expanded,
                     Err(error) => {
-                        if body_unwritten && unwritten(&[], source).map_err(WalFileError::from)? {
+                        let last = unwritten(&[], source).map_err(WalFileError::from)?;
+                        if body_unwritten && last {
                             return self.stop_at_tail(tail).map_err(E::from);
                         }
-                        return Err(WalFileError::Format(error).into());
+                        return self.damaged(error, tail, last).map_err(E::from);
                     }
                 }
                 let batch = match decode_batch(&bytes, self.identity) {
                     Ok(BatchRead::Complete(batch)) => batch,
                     Ok(BatchRead::Incomplete) => {
-                        return Err(WalFileError::Format(Error::Corruption(
-                            "WAL v2 expansion is incomplete",
-                        ))
-                        .into());
+                        let error = Error::Corruption("WAL v2 expansion is incomplete");
+                        let last = unwritten(&[], source).map_err(WalFileError::from)?;
+                        return self.damaged(error, tail, last).map_err(E::from);
                     }
                     Err(error) => {
-                        if body_unwritten && unwritten(&[], source).map_err(WalFileError::from)? {
+                        let last = unwritten(&[], source).map_err(WalFileError::from)?;
+                        if body_unwritten && last {
                             return self.stop_at_tail(tail).map_err(E::from);
                         }
-                        return Err(WalFileError::Format(error).into());
+                        return self.damaged(error, tail, last).map_err(E::from);
                     }
                 };
                 self.record_commit(batch.commit_lsn(), position.commit_sequence);
@@ -1000,10 +1034,11 @@ impl WalState {
                 match self.anchors.expand(&bytes, metadata) {
                     Ok(expanded) => bytes = expanded,
                     Err(error) => {
-                        if body_unwritten && unwritten(&[], source).map_err(WalFileError::from)? {
+                        let last = unwritten(&[], source).map_err(WalFileError::from)?;
+                        if body_unwritten && last {
                             return self.stop_at_tail(tail).map_err(E::from);
                         }
-                        return Err(WalFileError::Format(error).into());
+                        return self.damaged(error, tail, last).map_err(E::from);
                     }
                 }
                 bytes.as_slice()
@@ -1014,10 +1049,11 @@ impl WalState {
                 Ok(BatchRead::Complete(batch)) => batch,
                 Ok(BatchRead::Incomplete) => return self.stop_at_tail(tail).map_err(E::from),
                 Err(error) => {
-                    if body_unwritten && unwritten(&[], source).map_err(WalFileError::from)? {
+                    let last = unwritten(&[], source).map_err(WalFileError::from)?;
+                    if body_unwritten && last {
                         return self.stop_at_tail(tail).map_err(E::from);
                     }
-                    return Err(WalFileError::Format(error).into());
+                    return self.damaged(error, tail, last).map_err(E::from);
                 }
             };
             if !compact {
@@ -1045,11 +1081,30 @@ impl WalState {
             .rposition(|&byte| byte != 0)
             .map_or(0, |last| last + 1);
         if written == header.len() || !unwritten(&[], source).map_err(WalFileError::from)? {
-            return Err(WalFileError::Format(error).into());
+            return self.damaged(error, tail, true).map_err(E::from);
         }
-        self.validate_short_header(&header[..written])
-            .map_err(WalFileError::from)?;
+        if let Err(error) = self.validate_short_header(&header[..written]) {
+            return self.damaged(error, tail, true).map_err(E::from);
+        }
         self.stop_at_tail(tail).map_err(E::from)
+    }
+
+    /// A record that is damaged rather than cut short. After the last commit the recovery
+    /// journal recorded, and with only zeros after it (`last`), it is the final append, never
+    /// acknowledged on a device that keeps what it flushed, and may have reached the device in
+    /// any order, so it ends the log as a torn tail. A damaged header gives no length, so its
+    /// record is taken as the last one. Before that commit, or followed by more bytes, it is
+    /// `error`: then the log lost a commit it had made durable.
+    fn damaged(self, error: Error, tail: TailPolicy, last: bool) -> Result<Self, WalFileError> {
+        let past = match (self.trusted, self.last_commit) {
+            (Some(trusted), Some((_, sequence))) => sequence >= trusted.commit_sequence,
+            _ => false,
+        };
+        if past && last {
+            self.stop_at_tail(tail)
+        } else {
+            Err(WalFileError::Format(error))
+        }
     }
 
     fn stop_at_tail(mut self, policy: TailPolicy) -> Result<Self, WalFileError> {

@@ -56,3 +56,16 @@ reads nothing past the log. After a crash they stay and later appends write over
   a record the journal names.
 - An append whose later bytes reached the disk before its earlier ones still reads as damage, as it did
   in a growing file. Physical power loss is not tested.
+
+## Addendum: any damage to the final record after the recorded commit (Dec 29, 2026)
+
+Finding 42 of an external review: a database could still refuse to open when part of its last, unacknowledged
+record reached the disk in another shape than a prefix, for example a later sector before an earlier one. A fourth
+rule now covers it, in an unsalted generation:
+
+4. A record that fails to decode after the last commit the recovery journal recorded, with nothing but zeros
+   after it, or whose header fails to decode, is the final append and is judged as a torn tail like rule 2. A
+   damaged record before that commit, or one with more bytes after it, is still refused.
+
+With the two-flush commit nothing after the recorded commit was acknowledged. With the one-flush commit
+(ADR 0028) it can be, on a device that loses flushed data; ADR 0028's correction describes that case.

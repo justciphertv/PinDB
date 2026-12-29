@@ -202,8 +202,14 @@ impl CleanClose {
     }
 
     /// The free list names distinct reusable slots inside the file, in ascending order, and
-    /// together with the live count accounts for no more slots than the file has. The binding
-    /// and root pages are always live.
+    /// together with the live count accounts for every slot the file has. The binding and root
+    /// pages are always live. A live count that is too low, which would fail the root's height
+    /// check or let scans report damage, so takes the full open instead (finding 44 of the
+    /// second review). So does a file with a slot whose generations are used up, which is
+    /// neither live nor reusable.
+    ///
+    /// A free entry that names a live slot is not caught here: allocation rereads each reused
+    /// slot and refuses one that is not free.
     pub(crate) fn allocator_fits(&self, slots: u64) -> bool {
         let reserved = 2;
         let mut previous = reserved;
@@ -218,7 +224,7 @@ impl CleanClose {
             && self
                 .live_pages
                 .checked_add(self.free.len() as u64)
-                .is_some_and(|total| total <= slots)
+                .is_some_and(|total| total == slots)
     }
 }
 
