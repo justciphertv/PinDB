@@ -49,6 +49,17 @@ const LEGACY_BINDING_MAGIC: &[u8; 4] = b"PNWJ";
 
 /// Maximum number of transaction batches accepted in one commit group.
 pub const MAX_GROUP_COMMITS: usize = 16;
+/// How far ahead of the log the active WAL file is extended with zeros
+/// ([`WalFile::write_ahead`], ADR 0032). Only on Linux, where a flush of a growing file costs
+/// about three times one written in place. An earlier probe gained nothing on Windows, and
+/// macOS is unmeasured. This crate's own unit tests turn it on where they test it
+/// (`WalTree::set_write_ahead`), because the older ones cut and compare log files by their
+/// length.
+const WAL_WRITE_AHEAD: u64 = if cfg!(test) || !cfg!(target_os = "linux") {
+    0
+} else {
+    4 << 20
+};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -428,7 +439,8 @@ impl WalTree {
         pager.sync()?;
         let journal =
             RecoveryJournal::create(boundary_path, start).map_err(WalTreeError::Journal)?;
-        let wal = WalFile::create(wal_path, start)?;
+        let mut wal = WalFile::create(wal_path, start)?;
+        wal.write_ahead(WAL_WRITE_AHEAD);
         let standby = Some(WalFile::create_standby(alternate_path)?);
         // A record left by an earlier database at this path must not describe the new one. It
         // is removed only once the new files exist, so a create that fails removes nothing.
@@ -805,6 +817,8 @@ impl WalTree {
         timings: WalTreeOpenTimings,
         main_path: PathBuf,
     ) -> Self {
+        let mut wal = wal;
+        wal.write_ahead(WAL_WRITE_AHEAD);
         Self {
             tree,
             read_cache: OnceLock::new(),
@@ -970,6 +984,12 @@ impl WalTree {
         self.pager.ensure_open()?;
         self.wal.set_format(format)?;
         Ok(())
+    }
+
+    /// Sets how far ahead of the log appends extend the WAL file with zeros; 0 turns it off.
+    #[cfg(test)]
+    pub(crate) fn set_write_ahead(&mut self, step: u64) {
+        self.wal.write_ahead(step);
     }
 
     /// Lets later rotations write the new log over the retired one instead of truncating it,
@@ -3389,9 +3409,9 @@ mod tests {
         }
     }
 
-    /// An end of the log that was never written, zeros where a file system allocated space for
-    /// an append that a power cut stopped, is cut off like a torn record. Every commit the
-    /// journal recorded is kept.
+    /// Zeros from a record boundary to the end of the file, written ahead of the log or left
+    /// where a file system allocated space for an append that a power cut stopped, hold no
+    /// record. Both opens end the log there, cut nothing, and later appends write over them.
     #[test]
     fn a_log_that_ends_in_unwritten_space_opens() {
         for (case, zeros) in [("short", 7_usize), ("one header", 72), ("pages", 3 * 4096)] {
@@ -3405,27 +3425,36 @@ mod tests {
             let file = fs::OpenOptions::new().write(true).open(&log.path).unwrap();
             file.set_len(length + zeros as u64).unwrap();
             drop(file);
-            let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+            // Zeros hold no record: the log ends where they start, and nothing is cut.
+            let mut tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
             assert_eq!(
                 tree.get(b"b").unwrap().as_deref(),
                 Some(b"second".as_slice()),
                 "{case}"
             );
-            let cut = tree.open_timings().unwrap().cut_tail.unwrap();
-            assert_eq!((cut.offset, cut.bytes), (length, zeros as u64), "{case}");
+            assert!(tree.open_timings().unwrap().cut_tail.is_none(), "{case}");
+            assert_eq!(
+                fs::metadata(&log.path).unwrap().len(),
+                length + zeros as u64,
+                "{case}"
+            );
+            // The next commit writes over them, and both opens read it.
+            tree.insert(3, b"c", b"third").unwrap();
             drop(tree);
-            assert_eq!(fs::metadata(&log.path).unwrap().len(), length, "{case}");
-            // A strict open still refuses rather than change the file.
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&log.path)
-                .unwrap()
-                .set_len(length + zeros as u64)
+            for strict in [false, true] {
+                let tree = if strict {
+                    WalTree::open_strict(&main.path, &log.path, 16, START)
+                } else {
+                    WalTree::open(&main.path, &log.path, 16, START)
+                }
                 .unwrap();
-            assert!(matches!(
-                WalTree::open_strict(&main.path, &log.path, 16, START),
-                Err(WalTreeError::Wal(WalFileError::IncompleteTail { .. }))
-            ));
+                assert_eq!(
+                    tree.get(b"c").unwrap().as_deref(),
+                    Some(b"third".as_slice()),
+                    "{case} strict {strict}"
+                );
+                assert!(tree.open_timings().unwrap().cut_tail.is_none());
+            }
         }
     }
 

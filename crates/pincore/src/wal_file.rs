@@ -164,6 +164,9 @@ pub struct CutTail {
     /// False only when WAL space reuse is on and the bytes carry no valid record header. They
     /// are then normally what an older log left there, which any unclean shutdown leaves
     /// behind. An append cut inside its header looks the same.
+    ///
+    /// Zeros a writer wrote ahead of the log (ADR 0032) are not cut and not reported; an
+    /// append torn inside them is reported like one torn at the end of the file.
     pub torn_record: bool,
 }
 
@@ -407,10 +410,20 @@ impl WalFile {
     /// The journal has durably selected the successor. Both locks stay held.
     pub(crate) fn switch_to(&mut self, standby: &mut File, start: WalStart, salt: Option<Salt>) {
         std::mem::swap(&mut self.file, standby);
-        let (compact, format) = (self.state.compact, self.state.format);
+        let (compact, format, ahead) = (self.state.compact, self.state.format, self.state.ahead);
         self.state = WalState::new(start, salt);
         self.state.compact = compact;
         self.state.format = format;
+        self.state.ahead = ahead;
+    }
+
+    /// Makes each append that would grow the file first extend it with zeros to `step` bytes
+    /// past the end of the record, so the following appends write over space the file already
+    /// holds. On Linux a flush of a file that grew costs about three times one written in place
+    /// (`benchmarks/raw/wal-write-ahead`). Zeros from a record boundary to the end of the file
+    /// hold no record: every scan treats them as the end of the log, and nothing is cut.
+    pub(crate) fn write_ahead(&mut self, step: u64) {
+        self.state.ahead = (step > 0).then_some(step);
     }
 
     /// Clears the retired log, or keeps up to `reuse` bytes for a salted generation to
@@ -483,13 +496,15 @@ impl WalFile {
         self.state.end
     }
 
-    /// Cuts bytes an older log left behind a salted generation and syncs, so the next open
-    /// finds the file ending exactly at the last record. Only for a clean shutdown: every
-    /// record of this generation was appended under this lock and lies before `end`.
+    /// Cuts bytes an older log left behind a salted generation, and zeros written ahead of
+    /// any generation, and syncs, so the next open finds the file ending exactly at the last
+    /// record and reads nothing past it. Only for a clean shutdown: every record of this
+    /// generation was appended under this lock and lies before `end`.
     pub(crate) fn trim_old_bytes(&mut self) -> Result<(), WalFileError> {
-        if self.state.salt.is_none() || self.file.metadata()?.len() <= self.state.end {
+        if self.file.metadata()?.len() <= self.state.end {
             return Ok(());
         }
+        self.state.allocated = self.state.end;
         let result = self
             .file
             .set_len(self.state.end)
@@ -673,6 +688,10 @@ pub(crate) struct WalState {
     torn_record: bool,
     /// Present when the generation may overwrite an older log.
     salt: Option<Salt>,
+    /// How far ahead of the log appends write zeros, if they do (see [`WalFile::write_ahead`]).
+    ahead: Option<u64>,
+    /// How long the file is known to be, so an append that stays inside it writes no zeros.
+    allocated: u64,
     compact: bool,
     anchors: Anchors,
     format: WalFormat,
@@ -690,6 +709,8 @@ impl WalState {
             needs_reopen: false,
             incomplete_tail: false,
             torn_record: false,
+            ahead: None,
+            allocated: 0,
             salt,
             compact: false,
             anchors: Anchors::default(),
@@ -836,8 +857,9 @@ impl WalState {
             // A short record can be the result of an interrupted append.
             // Leave the bytes intact for a recovery policy with a trusted boundary.
             if read < header.len() {
+                // Fewer zeros than a header: the same, nearer the end of the file.
                 if unwritten(&header[..read], source).map_err(WalFileError::from)? {
-                    return self.stop_at_tail(tail).map_err(E::from);
+                    return Ok(self);
                 }
                 if matches!(tail, TailPolicy::Inspect)
                     || header[..read].starts_with(wal_delta::MAGIC)
@@ -851,15 +873,20 @@ impl WalState {
                 }
                 return self.stop_at_tail(tail).map_err(E::from);
             }
-            // Zeros to the end: space allocated for an append that never reached the file.
+            // Zeros from here to the end of the file: space written ahead of the log, or allocated
+            // by an append none of whose bytes reached the file. Either way they hold no record,
+            // and an append that never wrote a byte was never acknowledged, so the log ends
+            // here and the zeros need no cutting.
             if header.iter().all(|&byte| byte == 0)
                 && unwritten(&header, source).map_err(WalFileError::from)?
             {
-                return self.stop_at_tail(tail).map_err(E::from);
+                return Ok(self);
             }
             if &header[..4] == CHECKPOINT_MAGIC {
-                let checkpoint = decode_checkpoint(&header, self.identity, self.last_commit)
-                    .map_err(WalFileError::from)?;
+                let checkpoint = match decode_checkpoint(&header, self.identity, self.last_commit) {
+                    Ok(checkpoint) => checkpoint,
+                    Err(error) => return self.torn_header(&header, source, tail, error),
+                };
                 self.end = file_end(self.end, header.len()).map_err(WalFileError::from)?;
                 self.checkpoint = Some((checkpoint, self.end));
                 self.anchors.reset();
@@ -885,15 +912,15 @@ impl WalState {
                     .map_err(WalFileError::from)?;
                     return self.stop_at_tail(tail).map_err(E::from);
                 }
-                let (metadata, count, length) =
-                    wal_v2::decode_header(&full, self.identity).map_err(WalFileError::from)?;
+                let (metadata, count, length) = match wal_v2::decode_header(&full, self.identity) {
+                    Ok(decoded) => decoded,
+                    Err(error) => return self.torn_header(&full, source, tail, error),
+                };
                 if metadata.first_lsn != position.first_lsn
                     || metadata.commit_sequence != position.commit_sequence
                 {
-                    return Err(WalFileError::Format(Error::Corruption(
-                        "WAL batch position is out of order",
-                    ))
-                    .into());
+                    let error = Error::Corruption("WAL batch position is out of order");
+                    return self.torn_header(&full, source, tail, error);
                 }
                 let end = file_end(self.end, length).map_err(WalFileError::from)?;
                 bytes
@@ -906,9 +933,8 @@ impl WalState {
                 if read != length {
                     return self.stop_at_tail(tail).map_err(E::from);
                 }
-                // A header whose body, and everything after it, was never written.
-                let body_unwritten =
-                    bytes.len() > full.len() && bytes[full.len()..].iter().all(|&byte| byte == 0);
+                // A record whose last bytes, and everything after it, were never written.
+                let body_unwritten = bytes.len() > full.len() && bytes.last() == Some(&0);
                 match wal_v2::expand(&bytes, metadata, count, &mut self.v2_anchors) {
                     Ok(expanded) => bytes = expanded,
                     Err(error) => {
@@ -939,21 +965,22 @@ impl WalState {
                 continue;
             }
             let compact = &header[..4] == wal_delta::MAGIC;
-            let (metadata, length) = if compact {
+            let decoded = if compact {
                 wal_delta::header(&header, self.identity)
             } else {
                 decode_batch_header(&header, self.identity)
-            }
-            .map_err(WalFileError::from)?;
+            };
+            let (metadata, length) = match decoded {
+                Ok(decoded) => decoded,
+                Err(error) => return self.torn_header(&header, source, tail, error),
+            };
             let position = WalPosition {
                 first_lsn: metadata.first_lsn,
                 commit_sequence: metadata.commit_sequence,
             };
             if self.next != Some(position) {
-                return Err(WalFileError::Format(Error::Corruption(
-                    "WAL batch position is out of order",
-                ))
-                .into());
+                let error = Error::Corruption("WAL batch position is out of order");
+                return self.torn_header(&header, source, tail, error);
             }
 
             let end = file_end(self.end, length).map_err(WalFileError::from)?;
@@ -964,9 +991,8 @@ impl WalState {
             bytes[..header.len()].copy_from_slice(&header);
             let read = header.len()
                 + read_up_to(source, &mut bytes[header.len()..]).map_err(WalFileError::from)?;
-            // A header whose body, and everything after it, was never written.
-            let body_unwritten =
-                read > header.len() && bytes[header.len()..read].iter().all(|&byte| byte == 0);
+            // A record whose last bytes, and everything after it, were never written.
+            let body_unwritten = read > header.len() && bytes[read - 1] == 0;
             let decoded_bytes = if compact {
                 if read != length {
                     return self.stop_at_tail(tail).map_err(E::from);
@@ -1001,6 +1027,29 @@ impl WalState {
             visit(WalRecord::Batch { batch, end })?;
             self.end = end;
         }
+    }
+
+    /// A record header that does not decode, at the end of the log: if its last bytes and
+    /// everything after it are zeros, an append was torn after writing only the rest, inside
+    /// space written ahead or allocated for it. The written part is judged as the short header
+    /// it would have been in a file that ended there. Anything else is `error`.
+    fn torn_header<E: From<WalFileError>>(
+        self,
+        header: &[u8],
+        source: &mut impl Read,
+        tail: TailPolicy,
+        error: Error,
+    ) -> Result<Self, E> {
+        let written = header
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |last| last + 1);
+        if written == header.len() || !unwritten(&[], source).map_err(WalFileError::from)? {
+            return Err(WalFileError::Format(error).into());
+        }
+        self.validate_short_header(&header[..written])
+            .map_err(WalFileError::from)?;
+        self.stop_at_tail(tail).map_err(E::from)
     }
 
     fn stop_at_tail(mut self, policy: TailPolicy) -> Result<Self, WalFileError> {
@@ -1145,6 +1194,35 @@ impl WalState {
         Ok(Some(checkpoint))
     }
 
+    /// Writes zeros from the end of the file to `step` bytes past `end`. The zeros are flushed
+    /// with the record that follows. If they cannot be written the log stops writing ahead and
+    /// the append goes on as it would without it.
+    fn extend_ahead<T: Write + Seek>(&mut self, file: &mut T, end: u64, step: u64) {
+        let extended = (|| {
+            let length = file.seek(SeekFrom::End(0))?;
+            if end <= length {
+                return Ok(length);
+            }
+            // Written from a static buffer: a heap buffer this large would be served by its
+            // own mapping, and freeing it would make glibc keep later large allocations in the
+            // heap, which then stays resident (`shutdown_memory` test).
+            static ZEROS: [u8; 128 * 1024] = [0; 128 * 1024];
+            let target = end.checked_add(step).ok_or(io::ErrorKind::InvalidInput)?;
+            file.seek(SeekFrom::Start(length))?;
+            let mut left = target - length;
+            while left > 0 {
+                let count = usize::try_from(left).map_or(ZEROS.len(), |left| left.min(ZEROS.len()));
+                file.write_all(&ZEROS[..count])?;
+                left -= count as u64;
+            }
+            Ok::<u64, io::Error>(target)
+        })();
+        match extended {
+            Ok(length) => self.allocated = length,
+            Err(_) => self.ahead = None,
+        }
+    }
+
     fn seal(&self, record: &mut [u8]) {
         if let Some(salt) = &self.salt {
             salt.seal(record);
@@ -1164,6 +1242,11 @@ impl WalState {
         ambiguous: impl FnOnce(io::Error) -> WalFileError,
     ) -> Result<(), WalFileError> {
         let end = file_end(self.end, bytes.len())?;
+        if let Some(step) = self.ahead
+            && end > self.allocated
+        {
+            self.extend_ahead(file, end, step);
+        }
         file.seek(SeekFrom::Start(self.end))?;
         if let Err(error) = file.write_all(bytes).and_then(|()| sync(file)) {
             self.needs_reopen = true;
@@ -1463,6 +1546,217 @@ mod tests {
             WalState::scan(&mut file.bytes, START, None, TailPolicy::Reject, |_| Ok::<_, WalFileError>(())),
             Err(WalFileError::IncompleteTail { offset }) if offset == FILE_HEADER_SIZE as u64
         ));
+    }
+
+    /// Builds a log the way a writer that writes ahead leaves it: `appends` batches and a
+    /// checkpoint, then the next record, all over a file already extended with zeros.
+    fn written_ahead(format: WalFormat, compact: bool) -> (Vec<u8>, usize, Vec<u8>) {
+        let temp = TempFile::new();
+        let (id, image) = image();
+        let pages = [PageFrame { id, image: &image }];
+        let mut wal = WalFile::create(&temp.path, START).unwrap();
+        wal.set_format(format).unwrap();
+        if compact {
+            wal.enable_deltas();
+        }
+        wal.write_ahead(64 * 1024);
+        wal.append(1, &pages).unwrap();
+        wal.checkpoint(1).unwrap();
+        wal.append(2, &pages).unwrap();
+        let end = wal.end() as usize;
+        let before = fs::read(&temp.path).unwrap();
+        wal.append(3, &pages).unwrap();
+        let after = fs::read(&temp.path).unwrap();
+        assert!(
+            after.len() > wal.end() as usize,
+            "the file runs past the log"
+        );
+        assert_eq!(before.len(), after.len(), "the record went into zeros");
+        (before, end, after)
+    }
+
+    fn scan_bytes(bytes: &[u8], tail: TailPolicy) -> Result<WalState, WalFileError> {
+        WalState::scan(&mut Cursor::new(bytes), START, None, tail, |_| {
+            Ok::<_, WalFileError>(())
+        })
+    }
+
+    /// Zeros from a record boundary to the end of the file hold no record: both scans end the
+    /// log there and nothing counts as torn. An append that wrote any prefix of its record
+    /// over them, header or body, is a torn append the strict scan refuses and the inspecting
+    /// scan reports, at the record's start.
+    #[test]
+    fn an_append_torn_inside_zeros_written_ahead_is_an_incomplete_tail() {
+        let formats = [
+            (WalFormat::V1, false),
+            (WalFormat::V1, true),
+            (WalFormat::V2_DEFAULT, false),
+        ];
+        for (format, compact) in formats {
+            let (before, end, after) = written_ahead(format, compact);
+            let record = after[end..]
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map(|last| last + 1)
+                .unwrap();
+            for written in 0..=record {
+                let case = format!("{format:?} compact {compact} written {written}");
+                let mut bytes = before.clone();
+                bytes[end..end + written].copy_from_slice(&after[end..end + written]);
+                let torn = written > 0 && written < record;
+                match scan_bytes(&bytes, TailPolicy::Reject) {
+                    Ok(state) => {
+                        assert!(!torn, "{case}");
+                        let expected = if written == 0 { end } else { end + record };
+                        assert_eq!(state.end as usize, expected, "{case}");
+                    }
+                    Err(WalFileError::IncompleteTail { offset }) => {
+                        assert!(torn, "{case}");
+                        assert_eq!(offset as usize, end, "{case}");
+                    }
+                    Err(error) => panic!("{case}: {error}"),
+                }
+                let state = scan_bytes(&bytes, TailPolicy::Inspect).unwrap();
+                assert_eq!(state.torn_record, torn, "{case}");
+                assert_eq!(state.incomplete_tail, torn, "{case}");
+                if torn {
+                    assert_eq!(state.end as usize, end, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A checkpoint record torn inside zeros is judged the same way.
+    #[test]
+    fn a_checkpoint_torn_inside_zeros_written_ahead_is_an_incomplete_tail() {
+        let temp = TempFile::new();
+        let (id, image) = image();
+        let pages = [PageFrame { id, image: &image }];
+        let mut wal = WalFile::create(&temp.path, START).unwrap();
+        wal.write_ahead(64 * 1024);
+        wal.append(1, &pages).unwrap();
+        let end = wal.end() as usize;
+        let before = fs::read(&temp.path).unwrap();
+        wal.checkpoint(1).unwrap();
+        let after = fs::read(&temp.path).unwrap();
+        for written in 1..BATCH_HEADER_SIZE {
+            let mut bytes = before.clone();
+            bytes[end..end + written].copy_from_slice(&after[end..end + written]);
+            let torn = bytes[end..end + BATCH_HEADER_SIZE] != after[end..end + BATCH_HEADER_SIZE];
+            match scan_bytes(&bytes, TailPolicy::Reject) {
+                Err(WalFileError::IncompleteTail { offset }) => {
+                    assert!(torn, "written {written}");
+                    assert_eq!(offset as usize, end);
+                }
+                Ok(state) => {
+                    // The checkpoint's last bytes were zeros: it was all written.
+                    assert!(!torn, "written {written}");
+                    assert!(state.checkpoint.is_some());
+                }
+                Err(error) => panic!("written {written}: {error}"),
+            }
+        }
+    }
+
+    /// Zeros after a record do not excuse damage inside it: a record whose own last byte was
+    /// written but which fails its checksum is still corruption, as it is at the end of a file.
+    #[test]
+    fn a_damaged_record_before_zeros_written_ahead_is_still_refused() {
+        let (_, end, after) = written_ahead(WalFormat::V1, false);
+        let record = after[end..]
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map(|last| last + 1)
+            .unwrap();
+        let mut bytes = after.clone();
+        bytes[end + record / 2] ^= 0x40;
+        for tail in [TailPolicy::Reject, TailPolicy::Inspect] {
+            assert!(matches!(
+                scan_bytes(&bytes, tail),
+                Err(WalFileError::Format(Error::Corruption(_)))
+            ));
+        }
+        // Damage in an earlier record is refused however the file ends.
+        let mut bytes = after;
+        bytes[FILE_HEADER_SIZE + 5] ^= 0x40;
+        assert!(scan_bytes(&bytes, TailPolicy::Inspect).is_err());
+    }
+
+    /// A log written ahead reopens without cutting its zeros, and the next appends write over
+    /// them. A clean shutdown cuts them, so the next open reads nothing past the log.
+    #[test]
+    fn appends_write_over_zeros_written_ahead_and_a_clean_trim_cuts_them() {
+        let temp = TempFile::new();
+        let (id, image) = image();
+        let pages = [PageFrame { id, image: &image }];
+        let mut wal = WalFile::create(&temp.path, START).unwrap();
+        wal.write_ahead(64 * 1024);
+        let mut lengths = Vec::new();
+        for transaction in 1..=40 {
+            wal.append(transaction, &pages).unwrap();
+            lengths.push(fs::metadata(&temp.path).unwrap().len());
+            assert!(*lengths.last().unwrap() >= wal.end());
+        }
+        lengths.dedup();
+        assert!(lengths.len() < 10, "the file grew {} times", lengths.len());
+        let next = wal.next_position();
+        drop(wal);
+        let length = fs::metadata(&temp.path).unwrap().len();
+        let mut wal = WalFile::open(&temp.path, START).unwrap();
+        assert_eq!(wal.next_position(), next);
+        assert_eq!(fs::metadata(&temp.path).unwrap().len(), length);
+        wal.write_ahead(64 * 1024);
+        wal.append(41, &pages).unwrap();
+        wal.trim_old_bytes().unwrap();
+        assert_eq!(fs::metadata(&temp.path).unwrap().len(), wal.end());
+        let next = wal.next_position();
+        drop(wal);
+        assert_eq!(
+            WalFile::open(&temp.path, START).unwrap().next_position(),
+            next
+        );
+    }
+
+    /// If the zeros cannot be written, the log stops writing ahead and the append goes on
+    /// exactly as it would without it.
+    #[test]
+    fn a_failed_zero_fill_turns_writing_ahead_off() {
+        struct NoLargeWrites(Cursor<Vec<u8>>);
+
+        impl Seek for NoLargeWrites {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.0.seek(position)
+            }
+        }
+
+        impl Write for NoLargeWrites {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.len() > 64 * 1024 {
+                    return Err(io::Error::other("injected: no space for zeros"));
+                }
+                self.0.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (id, image) = image();
+        let pages = [PageFrame { id, image: &image }];
+        let mut file = NoLargeWrites(Cursor::new(encode_file_header(START).unwrap().to_vec()));
+        let mut state = WalState::new(START, None);
+        state.ahead = Some(1 << 20);
+        state.append(&mut file, 1, &pages, |_| Ok(())).unwrap();
+        assert_eq!(state.ahead, None);
+        state.append(&mut file, 2, &pages, |_| Ok(())).unwrap();
+        assert_eq!(file.0.get_ref().len() as u64, state.end);
+        file.0.set_position(0);
+        let scanned = WalState::scan(&mut file.0, START, None, TailPolicy::Reject, |_| {
+            Ok::<_, WalFileError>(())
+        })
+        .unwrap();
+        assert_eq!(scanned.end, state.end);
     }
 
     #[test]

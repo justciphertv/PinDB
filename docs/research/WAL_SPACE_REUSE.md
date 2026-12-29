@@ -124,6 +124,10 @@ Zeroing 1 MiB ahead as the log grows needs no salt, because no old bytes are eve
 the first commit. It still needs the truncation and end-of-log rules. The probe gave 0.51 on Linux, but every
 log byte is written twice, p99 rose from 762 to 1,273 µs, and Windows gained nothing. Reuse is preferred.
 
+Reuse only starts after the first rotation, though, and the first generation still grows. Since Dec 28, 2026
+the active file is also written ahead with zeros on Linux, 4 MiB at a time, for that first pass and for any
+growth past the retired log ([ADR 0032](../adr/0032-wal-written-ahead-with-zeros.md)).
+
 ## Qualification
 
 Items 1 to 4 and 7 are covered, item 7 at both 8 and 64 MiB checkpoints. Item 4 models an interrupted

@@ -225,10 +225,13 @@ fn after_a_kill_only_a_torn_final_record_is_repaired() {
     let wal_path = workload::wal_path(&dir);
     let mut tree = WalTree::create(&tree_path, &wal_path, MAX_PAGES, workload::start()).unwrap();
     tree.insert(1, b"key", b"value").unwrap();
+    // The log may end before the file does, in zeros written ahead of it (ADR 0032).
+    let end = usize::try_from(tree.wal_bytes()).unwrap();
     drop(tree);
     let original = fs::read(&wal_path).unwrap();
-    let mut torn = original.clone();
+    let mut torn = original[..end].to_vec();
     torn.extend_from_slice(b"PNW");
+    torn.resize(torn.len().max(original.len()), 0);
     fs::write(&wal_path, &torn).unwrap();
 
     let mut killed = Report::default();
@@ -237,7 +240,7 @@ fn after_a_kill_only_a_torn_final_record_is_repaired() {
 
     // Damage inside a complete record is not a torn tail and still fails, changing nothing.
     let mut damaged = original.clone();
-    let middle = damaged.len() - 100;
+    let middle = end - 100;
     damaged[middle] ^= 0xff;
     fs::write(&wal_path, &damaged).unwrap();
     let mut corrupt = Report::default();
@@ -253,7 +256,7 @@ fn after_a_kill_only_a_torn_final_record_is_repaired() {
             .iter()
             .any(|line| line == "storage.open=tail-repaired")
     );
-    assert_eq!(after_kill, original);
+    assert_eq!(after_kill, original[..end]);
     assert!(!corrupt_ok);
     assert_eq!(corrupt.failures.len(), 1);
     assert_eq!(after_corrupt, damaged);

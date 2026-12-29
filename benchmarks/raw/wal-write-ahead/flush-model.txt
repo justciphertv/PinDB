@@ -1,0 +1,8 @@
+wal append, tree overwrite: wal fsync 178 us, journal fsync 57 us
+wal overwrite, tree overwrite: wal fsync 55 us, journal fsync 60 us
+wal append, tree append: wal fsync 118 us, journal fsync 54 us
+wal overwrite, tree append: wal fsync 51 us, journal fsync 44 us
+wal append, tree overwrite: wal fsync 117 us, journal fsync 47 us
+wal overwrite, tree overwrite: wal fsync 37 us, journal fsync 30 us
+wal append, tree append: wal fsync 108 us, journal fsync 38 us
+wal overwrite, tree append: wal fsync 73 us, journal fsync 48 us

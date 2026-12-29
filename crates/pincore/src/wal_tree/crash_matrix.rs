@@ -28,6 +28,7 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 mod reuse;
 mod v2;
+mod write_ahead;
 
 struct Files {
     tree: TempFile,
