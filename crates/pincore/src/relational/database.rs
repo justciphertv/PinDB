@@ -322,7 +322,22 @@ impl RelationalDatabase {
         name: &str,
         definition: IndexDefinition,
     ) -> Result<IndexId> {
-        self.create_index_with(schema, table, name, definition, false)
+        self.create_index_with(schema, table, name, definition, false, None)
+    }
+
+    /// [`create_index`](Self::create_index) for a definition worked out against the table with
+    /// id `table_id` ([`TableId::get`]): if the name now belongs to another table, one that
+    /// replaced it since, nothing is created and the call fails with `Conflict`, so the caller
+    /// can look the table up again. Column numbers mean nothing across such a replacement.
+    pub fn create_index_on(
+        &self,
+        schema: &str,
+        table: &str,
+        table_id: u64,
+        name: &str,
+        definition: IndexDefinition,
+    ) -> Result<IndexId> {
+        self.create_index_with(schema, table, name, definition, false, Some(table_id))
     }
 
     pub(crate) fn create_index_with(
@@ -332,8 +347,16 @@ impl RelationalDatabase {
         name: &str,
         definition: IndexDefinition,
         constraint: bool,
+        expected: Option<u64>,
     ) -> Result<IndexId> {
         let mut tx = self.begin_write()?;
+        // Checked in the transaction that registers the index: a replacement committed after
+        // its snapshot rewrites the descriptor it writes, so one of the two commits conflicts.
+        if let Some(expected) = expected
+            && tx.table(schema, table)?.id.get() != expected
+        {
+            return Err(Error::Storage(DatabaseError::Conflict));
+        }
         let (table_id, id) = tx.register_index(
             schema,
             table,
@@ -552,6 +575,27 @@ impl RelationalRead {
                 .name
                 .clone(),
         ))
+    }
+
+    /// The table of the index `name` in `schema` and whether the index is finished: an index whose
+    /// build was interrupted, or is still running in another session, exists but is not
+    /// `Ready`. `None` if there is no such index.
+    pub fn index_status(&self, schema: &str, name: &str) -> Result<Option<(String, IndexState)>> {
+        let schema = self.schema(schema)?;
+        let key = catalog::name_key(catalog::object_key(catalog::INDEX_NAME_TAG, schema.0), name)?;
+        let Some(location) = self
+            .transaction
+            .with_value(&key, catalog::decode_index_name_value)?
+        else {
+            return Ok(None);
+        };
+        let (table, index) = location?;
+        let descriptor = catalog::table_by_id(&self.transaction, &self.cache, table)?;
+        let state = descriptor
+            .index_by_id(index)
+            .map(|index| index.state)
+            .ok_or(Error::Corrupt("index name names no index of its table"))?;
+        Ok(Some((descriptor.name.clone(), state)))
     }
 
     /// Visits schemas in name order without accumulating an unbounded list.

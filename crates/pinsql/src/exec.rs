@@ -40,7 +40,7 @@ mod tests;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use pincore::relational::{RelationalDatabase, RelationalWrite, Value, ValueRef};
+use pincore::relational::{IndexState, RelationalDatabase, RelationalWrite, Value, ValueRef};
 
 pub use chunk_cache::{MAX_THREAD_CHUNKS, result_cache_retained_bytes, trim_result_cache};
 pub use context::{CANCEL_CHECK_ROWS, CancelToken};
@@ -482,26 +482,47 @@ impl<'db> Session<'db> {
                 format!("index `{}` already exists", create.name),
             )
         };
-        if read.index_table(&table.schema, &create.name)?.is_some() {
-            return if create.if_not_exists {
-                Ok(QueryResult::Ddl)
-            } else {
-                Err(exists())
-            };
+        // IF NOT EXISTS succeeds only on a finished index. One whose build was interrupted, or is
+        // still running in another session, holds the name but enforces and serves nothing.
+        let existing = |read: &pincore::relational::RelationalRead| -> Result<QueryResult> {
+            match read.index_status(&table.schema, &create.name)? {
+                Some((_, IndexState::Ready)) if create.if_not_exists => Ok(QueryResult::Ddl),
+                Some(_) if create.if_not_exists => Err(Error::new(
+                    ErrorKind::Semantic,
+                    format!(
+                        "index `{}` exists but its build has not finished: it was interrupted \
+                         or is still running; drop the index and create it again",
+                        create.name
+                    ),
+                )),
+                Some(_) => Err(exists()),
+                // The other session's build failed and gave the name back.
+                None => Err(Error::new(
+                    ErrorKind::Transaction,
+                    format!(
+                        "another session's CREATE INDEX of `{}` did not finish; try again",
+                        create.name
+                    ),
+                )),
+            }
+        };
+        if read.index_status(&table.schema, &create.name)?.is_some() {
+            return existing(&read);
         }
         drop(read);
-        match self.db.create_index(
+        // The definition's column numbers are those of the table the plan was made for. If
+        // another session replaced the table since, the build conflicts instead of indexing
+        // whatever column now has that number; a retry plans against the new table.
+        match self.db.create_index_on(
             &table.schema,
             &table.name,
+            table.stamp.table_id().get(),
             &create.name,
             create.definition.clone(),
         ) {
             Ok(_) => Ok(QueryResult::Ddl),
             // Another session created the name since the check above.
-            Err(pincore::relational::Error::AlreadyExists) if create.if_not_exists => {
-                Ok(QueryResult::Ddl)
-            }
-            Err(pincore::relational::Error::AlreadyExists) => Err(exists()),
+            Err(pincore::relational::Error::AlreadyExists) => existing(&self.db.begin_read()?),
             Err(error) => Err(error.into()),
         }
     }

@@ -282,3 +282,65 @@ fn create_index_outside_begin_builds_a_large_table_in_steps() {
     assert!(report.is_consistent(), "{report:?}");
     assert_eq!((report.rows, report.entries), (5000, 5000));
 }
+
+/// `CREATE INDEX IF NOT EXISTS` succeeds only on a finished index. While another session's
+/// build is still filling an index, as after a build a crash interrupted, the name exists but
+/// the index enforces and serves nothing, so the statement says so instead.
+#[test]
+fn if_not_exists_refuses_an_unfinished_index() {
+    let scratch = Scratch::new("unfinished");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)",
+    );
+    for batch in 0..60 {
+        let values: Vec<String> = (0..500)
+            .map(|i| {
+                let id = batch * 500 + i;
+                format!("({id}, {id})")
+            })
+            .collect();
+        run(
+            &mut s,
+            &format!("INSERT INTO t VALUES {}", values.join(", ")),
+        );
+    }
+    let status = || {
+        db.begin_read()
+            .unwrap()
+            .index_status("public", "by_v")
+            .unwrap()
+            .map(|(_, state)| state)
+    };
+    let mut refused = 0;
+    for attempt in 0..3 {
+        std::thread::scope(|scope| {
+            let builder = scope.spawn(|| {
+                let mut s = Session::new(&db);
+                run(&mut s, "CREATE UNIQUE INDEX by_v ON t (v)");
+            });
+            while status() != Some(IndexState::Building) && !builder.is_finished() {
+                std::thread::yield_now();
+            }
+            let mut s = Session::new(&db);
+            match s.execute("CREATE UNIQUE INDEX IF NOT EXISTS by_v ON t (v)", &[]) {
+                Ok(_) => assert_eq!(status(), Some(IndexState::Ready), "attempt {attempt}"),
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("has not finished"),
+                        "attempt {attempt}: {error}"
+                    );
+                    refused += 1;
+                }
+            }
+            builder.join().unwrap();
+        });
+        assert_eq!(status(), Some(IndexState::Ready));
+        // Finished, the same statement is a no-op.
+        run(&mut s, "CREATE UNIQUE INDEX IF NOT EXISTS by_v ON t (v)");
+        run(&mut s, "DROP INDEX by_v");
+    }
+    assert!(refused > 0, "no attempt saw the build unfinished");
+}

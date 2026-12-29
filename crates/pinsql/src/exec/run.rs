@@ -12,7 +12,7 @@ use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 use std::time::Instant;
 
-use pincore::relational::{RelationalWrite, Value, ValueRef};
+use pincore::relational::{IndexState, RelationalWrite, Value, ValueRef};
 
 use crate::binder::{BoundExpr, BoundTableRef};
 use crate::exec::context::{CancelToken, ExecContext};
@@ -275,8 +275,19 @@ pub(crate) fn write(
         }
         PlanNode::CreateIndex(create) => {
             let table = &create.table;
-            match tx.index_table(&table.schema, &create.name)? {
-                Some(_) if create.if_not_exists => {}
+            match tx.index_status(&table.schema, &create.name)? {
+                Some((_, IndexState::Ready)) if create.if_not_exists => {}
+                // Interrupted, or still being filled by another session's build.
+                Some(_) if create.if_not_exists => {
+                    return Err(Error::new(
+                        ErrorKind::Semantic,
+                        format!(
+                            "index `{}` exists but its build has not finished: it was \
+                             interrupted or is still running; drop the index and create it again",
+                            create.name
+                        ),
+                    ));
+                }
                 Some(_) => {
                     return Err(Error::new(
                         ErrorKind::Semantic,

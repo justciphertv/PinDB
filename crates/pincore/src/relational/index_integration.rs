@@ -1116,6 +1116,153 @@ fn unique_build_keeps_an_entry_another_row_holds() {
     db.shutdown().unwrap();
 }
 
+/// The reverse of the case above: a row the build has not reached leaves the entry for its old
+/// value to the row that holds it, then that row lets the entry go and a build step, which still
+/// sees the old value, gives the entry to the first row. Committing the change after that must
+/// conflict: otherwise the finished index names the row for a value it no longer has.
+#[test]
+fn unique_build_entry_left_to_another_row_is_read_by_the_change() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, Some("same"), "s", 0)).unwrap();
+    insert(&db, &row(2, Some("same"), "s", 0)).unwrap();
+
+    let mut tx = db.begin_write().unwrap();
+    let (table_id, id) = tx
+        .register_index(
+            "public",
+            "accounts",
+            "by_email",
+            IndexDefinition::new(vec![1]).unique(),
+            false,
+            IndexState::Building,
+        )
+        .unwrap();
+    tx.commit().unwrap();
+    let mut tx = db.begin_write().unwrap();
+    let descriptor = catalog::table_by_id(tx.storage(), db.descriptor_cache(), table_id).unwrap();
+    let index = descriptor.index_by_id(id).unwrap().clone();
+    let (_, next) = tx
+        .backfill(&descriptor, &index, None, 1, usize::MAX)
+        .unwrap();
+    tx.commit().unwrap();
+    // The unfinished index has its name, and both kinds of transaction say it is not ready.
+    let building = Some(("accounts".to_owned(), IndexState::Building));
+    let read = db.begin_read().unwrap();
+    assert_eq!(read.index_status("public", "by_email").unwrap(), building);
+    drop(read);
+    let tx = db.begin_write().unwrap();
+    assert_eq!(tx.index_status("public", "by_email").unwrap(), building);
+    assert_eq!(tx.index_status("public", "missing").unwrap(), None);
+    drop(tx);
+
+    // Row 2 moves away from "same", whose entry is row 1's: nothing is written for it.
+    let mut change = db.begin_write().unwrap();
+    change
+        .open_table("public", "accounts")
+        .unwrap()
+        .update(&[ValueRef::Int64(2)], &refs(&row(2, Some("other"), "s", 0)))
+        .unwrap();
+    // Meanwhile row 1 goes, and the build reaches row 2, which it still sees as "same".
+    let mut tx = db.begin_write().unwrap();
+    assert!(
+        tx.open_table("public", "accounts")
+            .unwrap()
+            .delete(&[ValueRef::Int64(1)])
+            .unwrap()
+    );
+    tx.commit().unwrap();
+    let mut after = next;
+    while let Some(key) = after {
+        let mut tx = db.begin_write().unwrap();
+        after = tx
+            .backfill(&descriptor, &index, Some(key), 1, usize::MAX)
+            .unwrap()
+            .1;
+        tx.commit().unwrap();
+    }
+    assert!(
+        matches!(
+            change.commit(),
+            Err(Error::Storage(DatabaseError::Conflict))
+        ),
+        "the change read the entry the build then gave to row 2"
+    );
+
+    // Retried on the current state, the change moves the entry with the row.
+    let mut tx = db.begin_write().unwrap();
+    tx.open_table("public", "accounts")
+        .unwrap()
+        .update(&[ValueRef::Int64(2)], &refs(&row(2, Some("other"), "s", 0)))
+        .unwrap();
+    tx.commit().unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.finish_index(table_id, id).unwrap();
+    tx.commit().unwrap();
+    let report = verify(&db);
+    assert_eq!((report.rows, report.entries), (1, 1));
+    assert_eq!(
+        db.begin_read()
+            .unwrap()
+            .index_status("public", "by_email")
+            .unwrap(),
+        Some(("accounts".to_owned(), IndexState::Ready))
+    );
+    insert(&db, &row(3, Some("same"), "s", 0)).unwrap();
+    db.shutdown().unwrap();
+}
+
+/// An index worked out against one table is not built on another that replaced it under the
+/// same name: the column numbers would point at different columns.
+#[test]
+fn create_index_on_refuses_a_table_replaced_since() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, Some("a@x"), "s", 0)).unwrap();
+    let id = |db: &RelationalDatabase| {
+        let read = db.begin_read().unwrap();
+        read.open_table("public", "accounts")
+            .unwrap()
+            .descriptor()
+            .id()
+            .get()
+    };
+    let planned = id(&db);
+
+    let mut tx = db.begin_write().unwrap();
+    tx.drop_table("public", "accounts").unwrap();
+    tx.create_table("public", "accounts", accounts()).unwrap();
+    tx.commit().unwrap();
+
+    assert!(matches!(
+        db.create_index_on(
+            "public",
+            "accounts",
+            planned,
+            "by_email",
+            IndexDefinition::new(vec![1])
+        ),
+        Err(Error::Storage(DatabaseError::Conflict))
+    ));
+    let read = db.begin_read().unwrap();
+    assert_eq!(read.index_status("public", "by_email").unwrap(), None);
+    drop(read);
+    let current = id(&db);
+    assert_ne!(current, planned);
+    db.create_index_on(
+        "public",
+        "accounts",
+        current,
+        "by_email",
+        IndexDefinition::new(vec![1]),
+    )
+    .unwrap();
+    assert_eq!(verify(&db).entries, 0);
+    db.shutdown().unwrap();
+}
+
 /// A failed index build inside a caller's transaction leaves nothing behind, even if the
 /// caller commits.
 #[test]

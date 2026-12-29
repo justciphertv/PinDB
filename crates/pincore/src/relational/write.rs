@@ -413,7 +413,7 @@ impl RelationalWrite<'_> {
         Ok(())
     }
 
-    fn table(&self, schema: &str, name: &str) -> Result<Arc<Table>> {
+    pub(crate) fn table(&self, schema: &str, name: &str) -> Result<Arc<Table>> {
         catalog::table_cached(self.tx(), &self.cache, schema, name)
     }
 
@@ -592,6 +592,22 @@ impl RelationalWrite<'_> {
             Err(Error::NotFound) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The table of the index `name` in `schema` and its state, as
+    /// [`RelationalRead::index_status`](super::RelationalRead::index_status) reports them.
+    pub fn index_status(&self, schema: &str, name: &str) -> Result<Option<(String, IndexState)>> {
+        let (table, index) = match self.index_location(schema, name) {
+            Ok(location) => location,
+            Err(Error::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let descriptor = self.table_by_id(table)?;
+        let state = descriptor
+            .index_by_id(index)
+            .map(|index| index.state)
+            .ok_or(Error::Corrupt("index name names no index of its table"))?;
+        Ok(Some((descriptor.name.clone(), state)))
     }
 
     /// Creates an index and fills it from every visible row in this transaction.
@@ -1152,7 +1168,7 @@ impl WriteTable<'_> {
     /// bytes) to `new` (its key and values), checking unique indexes against `writes` and the
     /// transaction. Unchanged entries are not rewritten.
     fn stage_indexes(
-        &self,
+        &mut self,
         writes: &mut Writes,
         old: Option<(&[u8], &[u8])>,
         new: Option<(&[u8], &[ValueRef<'_>])>,
@@ -1198,11 +1214,15 @@ impl WriteTable<'_> {
                 // While a unique index is being built, a row it has not reached yet has no
                 // entry, and the entry for its old value can belong to another row. Deleting
                 // a missing entry is kept: that write makes a concurrent build step that adds
-                // it conflict.
+                // it conflict. An entry left to the other row is read instead: if that row
+                // lets it go and a build step gives it to this row's old value before this
+                // commit, the commit conflicts rather than leave the entry naming this row.
                 let other = !value.is_empty()
                     && index.state != IndexState::Ready
                     && self.held_by_other(&key, &value, writes)?;
-                if !other {
+                if other {
+                    self.tx.check_key(key)?;
+                } else {
                     writes.insert(key, None);
                 }
             }
