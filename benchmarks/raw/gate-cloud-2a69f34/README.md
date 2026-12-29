@@ -1,7 +1,7 @@
 # Release-gate run after writing the log ahead (provisional, cloud VM)
 
-`benchmarks/gate/run.sh <dir> 4` once at `2a69f34` from a clean tree, Dec 29, 2026 about 8:40 PM US Central
-(Dec 28). Scoreboard: [run1](run1/scoreboard.md). Provisional (system SQLite 3.45.1, a virtual disk, 8 and 16
+`benchmarks/gate/run.sh <dir> 4` once at `2a69f34` from a clean tree, Dec 28, 2026 about 8:40 PM US Central
+Scoreboard: [run1](run1/scoreboard.md). Provisional (system SQLite 3.45.1, a virtual disk, 8 and 16
 threads oversubscribe 4 CPUs); no status in docs/COMPETITIVE_PERFORMANCE_REQUIREMENTS.md changes.
 
 **A different machine again.** `env.txt` shows a 2.10 GHz Xeon; the `9aadfd1` runs
