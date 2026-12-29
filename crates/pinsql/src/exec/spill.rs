@@ -7,9 +7,12 @@
 //! **Where.** One directory for the whole process, like SQLite's `temp_store_directory`: by
 //! default `pinsql-spill` in the system temporary directory, set with
 //! [`set_spill_directory`]. The first statement of a process that spills makes its own
-//! subdirectory there, holding a lock file it keeps locked for the life of the process, and
-//! removes every other subdirectory whose lock it can take: those belong to processes that
-//! ended without cleaning up, a crash or a kill included.
+//! subdirectory there (`pinsql-<pid>-<time>`, readable only by the user where the platform has
+//! modes), holding a lock file it keeps locked for the life of the process. It cleans up after
+//! processes that ended without doing so, a crash or a kill included: in each other
+//! subdirectory named that way whose lock it can take, it deletes the lock and run files, and
+//! then the directory if nothing else is in it. It never deletes recursively, so a directory of
+//! another program in the same place keeps its contents.
 //!
 //! **When.** A [`SpillFile`] is deleted when it is dropped, so a statement that succeeds, fails
 //! or is cancelled leaves nothing behind. Files hold rows in a private encoding and are never
@@ -90,11 +93,63 @@ struct Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        remove_own(&self.path);
     }
 }
 
 const LOCK: &str = "lock";
+/// The start of the name of each process's subdirectory. Builds before Dec 29, 2026 named them
+/// `p<pid>-<time>`, which [`remove_stale`] also recognizes.
+const PREFIX: &str = "pinsql-";
+
+/// Whether `name` is `<prefix><digits>-<digits>`.
+fn digits_dash_digits(name: &str, prefix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((pid, time)) = rest.split_once('-') else {
+        return false;
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    digits(pid) && digits(time)
+}
+
+/// Whether a directory named `name` could be one this module made.
+fn ours(name: &str) -> bool {
+    digits_dash_digits(name, PREFIX) || digits_dash_digits(name, "p")
+}
+
+/// Whether `name` is a temporary file this module writes: `<digits>.run`.
+fn run_file(name: &str) -> bool {
+    name.strip_suffix(".run")
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Deletes the lock and run files of a process subdirectory, then the directory if that left it
+/// empty. Nothing else is touched, and nothing is deleted recursively: a directory holding any
+/// other entry is not one of ours, and stays.
+fn remove_own(path: &Path) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let plain_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if !plain_file || !(name == LOCK || run_file(&name)) {
+            return;
+        }
+        files.push(entry.path());
+    }
+    for file in files {
+        let _ = fs::remove_file(file);
+    }
+    let _ = fs::remove_dir(path);
+}
 
 /// This process's subdirectory, made on first use; `None` when spilling is off.
 fn root() -> Result<Option<Arc<Root>>> {
@@ -112,9 +167,13 @@ fn root() -> Result<Option<Arc<Root>>> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
-    let path = base.join(format!("p{}-{nanos}", std::process::id()));
-    fs::create_dir(&path).map_err(io_error)?;
-    let lock = File::create(path.join(LOCK)).map_err(io_error)?;
+    let path = base.join(format!("{PREFIX}{}-{nanos}", std::process::id()));
+    private_dir().create(&path).map_err(io_error)?;
+    let lock = private_file()
+        .write(true)
+        .create_new(true)
+        .open(path.join(LOCK))
+        .map_err(io_error)?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -130,26 +189,46 @@ fn root() -> Result<Option<Arc<Root>>> {
     Ok(Some(root))
 }
 
-/// Removes the subdirectories of `base` whose lock file nobody holds: their process ended.
-/// A subdirectory without a lock file is one still being made, or not ours, and stays.
+/// Removes what this module left in the subdirectories of `base` whose lock file nobody holds:
+/// their process ended. Only a directory named as this module names them is looked at, and in
+/// it only the lock and run files are deleted (see [`remove_own`]), so a directory of another
+/// program's that happens to sit in `base` keeps all of its contents. A subdirectory without a
+/// lock file is one still being made, or not ours, and stays.
 pub(crate) fn remove_stale(base: &Path) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
         let name = entry.file_name();
-        if !path.is_dir() || !name.to_string_lossy().starts_with('p') {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !ours(&name.to_string_lossy()) {
             continue;
         }
+        let path = entry.path();
         let Ok(lock) = OpenOptions::new().write(true).open(path.join(LOCK)) else {
             continue;
         };
         if lock.try_lock().is_ok() {
             drop(lock);
-            let _ = fs::remove_dir_all(&path);
+            remove_own(&path);
         }
     }
+}
+
+/// A builder for a directory only this user can enter, where the platform has such modes: the
+/// files hold rows of the user's tables.
+fn private_dir() -> fs::DirBuilder {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+}
+
+/// Options for a file only this user can read, where the platform has such modes.
+fn private_file() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
 }
 
 fn io_error(error: io::Error) -> Error {
@@ -195,7 +274,7 @@ impl SpillFile {
         })?;
         let n = NEXT_FILE.fetch_add(1, AtomicOrdering::Relaxed);
         let path = root.path.join(format!("{n}.run"));
-        let file = OpenOptions::new()
+        let file = private_file()
             .read(true)
             .write(true)
             .create_new(true)

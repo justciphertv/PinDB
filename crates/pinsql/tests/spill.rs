@@ -390,6 +390,61 @@ fn files_left_by_a_process_that_died_are_removed() {
     drop(held);
 }
 
+/// The spill directory may be one the application also uses. Cleaning up after dead processes
+/// deletes only the lock and run files of directories named as PinSQL names them, never a
+/// directory with anything else in it, and nothing recursively.
+#[test]
+fn a_spill_does_not_delete_directories_of_other_programs() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scratch = Scratch::new("others");
+    // Another program's folders, one with an unlocked file named `lock`, one named like ours.
+    let profiles = scratch.spill().join("profiles");
+    fs::create_dir_all(profiles.join("ann")).unwrap();
+    File::create(profiles.join("lock")).unwrap();
+    fs::write(profiles.join("ann").join("photo.jpg"), b"jpeg").unwrap();
+    let lookalike = scratch.spill().join("p4000002-1");
+    fs::create_dir_all(&lookalike).unwrap();
+    File::create(lookalike.join("lock")).unwrap();
+    fs::write(lookalike.join("7.run"), b"run").unwrap();
+    fs::write(lookalike.join("notes.txt"), b"keep me").unwrap();
+    // A dead process of ours, named as this build names them.
+    let dead = scratch.spill().join("pinsql-4000003-1");
+    fs::create_dir_all(&dead).unwrap();
+    File::create(dead.join("lock")).unwrap();
+    fs::write(dead.join("12.run"), b"left over").unwrap();
+
+    let db = scratch.database();
+    fixture(&db);
+    let mut session = Session::with_limits(&db, limits());
+    stream(&mut session, "SELECT k, pad FROM big ORDER BY pad").unwrap();
+    assert!(!dead.exists(), "the dead process's files are still there");
+    assert_eq!(
+        fs::read(profiles.join("ann").join("photo.jpg")).unwrap(),
+        b"jpeg"
+    );
+    assert!(profiles.join("lock").exists());
+    assert_eq!(fs::read(lookalike.join("notes.txt")).unwrap(), b"keep me");
+    assert!(
+        lookalike.join("7.run").exists(),
+        "a directory holding other files is left whole"
+    );
+    // This process's own directory is private to the user.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let own: Vec<_> = fs::read_dir(scratch.spill())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("pinsql-"))
+            .collect();
+        assert_eq!(own.len(), 1, "{own:?}");
+        let mode = own[0].metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    }
+}
+
 #[test]
 fn spilling_can_be_turned_off() {
     let _turn = SERIAL
