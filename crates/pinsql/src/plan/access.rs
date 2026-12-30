@@ -164,6 +164,41 @@ pub(super) fn split_conjuncts(expr: BoundExpr, out: &mut Vec<BoundExpr>) {
     }
 }
 
+/// Joins conjuncts with AND, left to right, as a balanced tree: `n` conjuncts add about
+/// `log2(n)` levels, where a left-deep chain would add `n` and could overflow the stack of
+/// every recursive walk over the tree. The parser bounds the height of what it builds, and a
+/// balanced tree a user wrote stays within a few levels of that. Evaluation order is kept.
+/// `None` for no conjuncts.
+pub(super) fn and_all(conjuncts: Vec<BoundExpr>) -> Option<BoundExpr> {
+    let mut level = conjuncts;
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut items = level.into_iter();
+        while let Some(left) = items.next() {
+            next.push(match items.next() {
+                Some(right) => and(left, right),
+                None => left,
+            });
+        }
+        level = next;
+    }
+    level.pop()
+}
+
+fn and(left: BoundExpr, right: BoundExpr) -> BoundExpr {
+    let span = left.span;
+    BoundExpr {
+        nullable: left.nullable || right.nullable,
+        kind: BoundExprKind::Binary {
+            op: BinaryOp::And,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        ty: crate::binder::SqlType::Known(pincore::relational::DataType::Boolean),
+        span,
+    }
+}
+
 /// The index of the first unused comparison on `column` whose operator is in `ops`.
 fn find(found: &[Option<Comparison>], used: &[bool], column: usize, ops: &[Cmp]) -> Option<usize> {
     found.iter().enumerate().find_map(|(index, candidate)| {

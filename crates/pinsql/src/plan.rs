@@ -737,18 +737,12 @@ fn push_having(
             None => kept.push(conjunct),
         }
     }
-    let and = |left: BoundExpr, right: BoundExpr| BoundExpr {
-        nullable: left.nullable || right.nullable,
-        span: left.span,
-        ty: left.ty,
-        kind: crate::binder::BoundExprKind::Binary {
-            op: crate::ast::BinaryOp::And,
-            left: Box::new(left),
-            right: Box::new(right),
-        },
-    };
-    let filter = filter.into_iter().chain(pushed).reduce(and);
-    (filter, kept.into_iter().reduce(and))
+    let mut filters: Vec<BoundExpr> = Vec::new();
+    if let Some(filter) = filter {
+        access::split_conjuncts(filter, &mut filters);
+    }
+    filters.extend(pushed);
+    (access::and_all(filters), access::and_all(kept))
 }
 
 /// `group column op value` in the aggregation's output space, rewritten over the input row,

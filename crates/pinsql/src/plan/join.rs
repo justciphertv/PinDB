@@ -33,6 +33,7 @@ use super::{JoinStrategy, PlanNode, scan_with_conjuncts};
 use crate::ast::{BinaryOp, JoinKind};
 use crate::binder::{BoundExpr, BoundExprKind, BoundJoin, BoundTableRef, SqlType};
 use pincore::relational::DataType;
+use std::collections::{HashMap, HashSet};
 
 /// Where a table sits in the combined row.
 struct Slot {
@@ -399,8 +400,21 @@ fn transitive(
             .position(|slot| (slot.offset..slot.offset + slot.width).contains(&position))
     };
     let usable = |position: usize| table_of(position).is_some_and(|table| !slots[table].padded);
-    // Classes of equal columns, as pairs; small, so a fixed-point over pairs is enough.
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    // Classes of equal columns, joined with a union-find over the column positions, so a
+    // class is worked out once per statement, not once per comparison.
+    let mut parent: HashMap<usize, usize> = HashMap::new();
+    fn root(parent: &mut HashMap<usize, usize>, mut at: usize) -> usize {
+        while let Some(&up) = parent.get(&at) {
+            if up == at {
+                break;
+            }
+            let grand = parent.get(&up).copied().unwrap_or(up);
+            parent.insert(at, grand);
+            at = up;
+        }
+        at
+    }
+    let mut linked = false;
     for conjunct in &conjuncts {
         if let BoundExprKind::Binary {
             op: BinaryOp::Eq,
@@ -413,59 +427,77 @@ fn transitive(
             && usable(*a)
             && usable(*b)
         {
-            pairs.push((*a, *b));
+            parent.entry(*a).or_insert(*a);
+            parent.entry(*b).or_insert(*b);
+            let (ra, rb) = (root(&mut parent, *a), root(&mut parent, *b));
+            if ra != rb {
+                parent.insert(ra.max(rb), ra.min(rb));
+            }
+            linked = true;
         }
     }
-    if pairs.is_empty() {
+    if !linked {
         return Vec::new();
     }
-    let class_of = |start: usize| {
-        let mut class = vec![start];
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for &(a, b) in &pairs {
-                for (x, y) in [(a, b), (b, a)] {
-                    if class.contains(&x) && !class.contains(&y) {
-                        class.push(y);
-                        grew = true;
-                    }
-                }
-            }
-        }
-        class
+    let mut members: Vec<usize> = parent.keys().copied().collect();
+    members.sort_unstable();
+    let mut classes: HashMap<usize, Vec<usize>> = HashMap::new();
+    for member in members {
+        let class = root(&mut parent, member);
+        classes.entry(class).or_default().push(member);
+    }
+    let constant = |e: &BoundExpr| {
+        matches!(
+            e.kind,
+            BoundExprKind::Literal(_) | BoundExprKind::Parameter(_)
+        ) && !matches!(
+            e.kind,
+            BoundExprKind::Literal(pincore::relational::Value::Null)
+        )
     };
-    let mut derived: Vec<BoundExpr> = Vec::new();
-    for conjunct in &conjuncts {
-        let BoundExprKind::Binary { op, left, right } = &conjunct.kind else {
-            continue;
+    // A comparison of a column with a constant, as `(op, column, column on the left,
+    // constant)`, the key that finds a repeated comparison in a hash set.
+    let key = |expr: &BoundExpr| -> Option<(String, usize, bool)> {
+        let BoundExprKind::Binary { op, left, right } = &expr.kind else {
+            return None;
         };
         if !matches!(
             op,
             BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
         ) {
+            return None;
+        }
+        match (&left.kind, &right.kind) {
+            (BoundExprKind::Column(c), value) if constant(right) => {
+                Some((format!("{op:?} {value:?}"), *c, true))
+            }
+            (value, BoundExprKind::Column(c)) if constant(left) => {
+                Some((format!("{op:?} {value:?}"), *c, false))
+            }
+            _ => None,
+        }
+    };
+    let mut seen: HashSet<(String, usize, bool)> =
+        conjuncts.iter().filter_map(|c| key(c)).collect();
+    let mut derived: Vec<BoundExpr> = Vec::new();
+    'conjuncts: for conjunct in &conjuncts {
+        let Some((shape, column, column_left)) = key(conjunct) else {
+            continue;
+        };
+        let BoundExprKind::Binary { op, left, right } = &conjunct.kind else {
+            continue;
+        };
+        if !usable(column) || !parent.contains_key(&column) {
             continue;
         }
-        let constant = |e: &BoundExpr| {
-            matches!(
-                e.kind,
-                BoundExprKind::Literal(_) | BoundExprKind::Parameter(_)
-            ) && !matches!(
-                e.kind,
-                BoundExprKind::Literal(pincore::relational::Value::Null)
-            )
-        };
-        let (column, column_expr, column_left) = match (&left.kind, &right.kind) {
-            (BoundExprKind::Column(c), _) if constant(right) => (*c, left, true),
-            (_, BoundExprKind::Column(c)) if constant(left) => (*c, right, false),
-            _ => continue,
-        };
-        if !usable(column) {
-            continue;
-        }
-        for other in class_of(column) {
-            if other == column {
+        let column_expr = if column_left { left } else { right };
+        let class = &classes[&root(&mut parent, column)];
+        for &other in class {
+            if other == column || !seen.insert((shape.clone(), other, column_left)) {
                 continue;
+            }
+            if derived.len() == MAX_DERIVED {
+                break 'conjuncts;
             }
             let replaced = BoundExpr {
                 kind: BoundExprKind::Column(other),
@@ -476,21 +508,23 @@ fn transitive(
             } else {
                 ((**left).clone(), replaced)
             };
-            let copy = BoundExpr {
+            derived.push(BoundExpr {
                 kind: BoundExprKind::Binary {
                     op: *op,
                     left: Box::new(l),
                     right: Box::new(r),
                 },
                 ..(*conjunct).clone()
-            };
-            if !conjuncts.contains(&&copy) && !derived.contains(&copy) {
-                derived.push(copy);
-            }
+            });
         }
     }
     derived
 }
+
+/// The most comparisons [`transitive`] adds to one statement. They only narrow scans, so
+/// stopping early costs speed, never rows; without a cap a statement of a few kilobytes could
+/// add hundreds of thousands.
+const MAX_DERIVED: usize = 1_024;
 
 /// The tables a conjunct reads, by index, in ascending order.
 fn tables_read(expr: &BoundExpr, slots: &[Slot]) -> Vec<usize> {

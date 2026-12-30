@@ -24,9 +24,8 @@
 use super::access::{self, Choice};
 use super::cost::{self, Estimate};
 use super::{PlanNode, plan_select};
-use crate::ast::{BinaryOp, JoinKind};
-use crate::binder::{BoundExpr, BoundExprKind, BoundJoin, BoundSelect, SqlType};
-use pincore::relational::DataType;
+use crate::ast::JoinKind;
+use crate::binder::{BoundExpr, BoundExprKind, BoundJoin, BoundSelect};
 
 /// Joins of up to this many tables are searched in every order.
 pub(crate) const EXHAUSTIVE_TABLES: usize = 5;
@@ -114,9 +113,13 @@ pub(super) fn alternatives(select: BoundSelect) -> Vec<Alternative> {
         push(&mut out, label, plan_select(select, Choice::Cost));
         return out;
     }
+    let links = Links::of(&select);
     if tables <= EXHAUSTIVE_TABLES {
         let mut order: Vec<usize> = (0..tables).collect();
         permutations(&mut order, 0, &mut |order| {
+            if !links.admits(order) {
+                return;
+            }
             let label = order_label(&select, order);
             push(
                 &mut out,
@@ -132,7 +135,11 @@ pub(super) fn alternatives(select: BoundSelect) -> Vec<Alternative> {
     let mut left: Vec<usize> = (0..tables).collect();
     while !left.is_empty() {
         let mut best: Option<(usize, f64)> = None;
+        let any_linked = left.iter().any(|&table| links.joins(&order, table));
         for (index, &table) in left.iter().enumerate() {
+            if any_linked && !links.joins(&order, table) {
+                continue;
+            }
             let mut trial = order.clone();
             trial.push(table);
             let total = cost::estimate(&plan_select(prefix(&select, &trial), Choice::Cost)).total;
@@ -150,6 +157,69 @@ pub(super) fn alternatives(select: BoundSelect) -> Vec<Alternative> {
         plan_select(reorder(&select, &order), Choice::Cost),
     );
     out
+}
+
+/// The tables each condition of an inner join reads, by FROM index (0 the first table).
+///
+/// An order may add a table that no condition links to the tables before it only once no table
+/// left is linked to them: the estimate of a join with no condition is the product of its
+/// sides, and statistics taken while tables were nearly empty make that product look tiny. A
+/// three-table join analyzed at one row a table and then filled to 15,000 paired the two
+/// unlinked tables first and read 225 million rows. A cross join the statement asks for still
+/// runs once every linked table is in.
+struct Links(Vec<Vec<usize>>);
+
+impl Links {
+    fn of(select: &BoundSelect) -> Self {
+        let mut starts = vec![0];
+        let mut offset = select.table.columns.len();
+        for join in &select.joins {
+            starts.push(offset);
+            offset += join.table.columns.len();
+        }
+        let mut conjuncts = Vec::new();
+        for expr in select
+            .filter
+            .iter()
+            .chain(select.joins.iter().filter_map(|join| join.on.as_ref()))
+        {
+            access::split_conjuncts(expr.clone(), &mut conjuncts);
+        }
+        let links = conjuncts
+            .iter()
+            .filter_map(|conjunct| {
+                let mut read = Vec::new();
+                conjunct.visit_columns(&mut |position| {
+                    let table = starts.partition_point(|&start| start <= position) - 1;
+                    if !read.contains(&table) {
+                        read.push(table);
+                    }
+                });
+                (read.len() > 1).then_some(read)
+            })
+            .collect();
+        Self(links)
+    }
+
+    /// Whether a condition reads `table` and the tables of `before`, and no other.
+    fn joins(&self, before: &[usize], table: usize) -> bool {
+        self.0.iter().any(|link| {
+            link.contains(&table)
+                && link.iter().any(|read| before.contains(read))
+                && link
+                    .iter()
+                    .all(|read| *read == table || before.contains(read))
+        })
+    }
+
+    /// Whether `order` adds an unlinked table only when no linked one is left.
+    fn admits(&self, order: &[usize]) -> bool {
+        (1..order.len()).all(|at| {
+            let before = &order[..at];
+            self.joins(before, order[at])
+                || !order[at..].iter().any(|&table| self.joins(before, table))
+        })
+    }
 }
 
 fn push(out: &mut Vec<Alternative>, label: String, root: PlanNode) {
@@ -252,7 +322,7 @@ pub(super) fn reorder(select: &BoundSelect, order: &[usize]) -> BoundSelect {
             .filter_map(|join| join.on.as_ref())
             .map(remap),
     );
-    let filter = conjuncts.into_iter().reduce(and);
+    let filter = access::and_all(conjuncts);
 
     let mut reordered = select.clone();
     reordered.table = tables[order[0]].clone();
@@ -315,7 +385,7 @@ fn prefix(select: &BoundSelect, order: &[usize]) -> BoundSelect {
         table: full.table,
         joins: full.joins.into_iter().take(order.len() - 1).collect(),
         projection: Vec::new(),
-        filter: kept.into_iter().reduce(and),
+        filter: access::and_all(kept),
         aggregation: None,
         having: None,
         distinct: false,
@@ -330,20 +400,6 @@ fn order_with_rest(select: &BoundSelect, order: &[usize]) -> Vec<usize> {
     let mut all = order.to_vec();
     all.extend((0..=select.joins.len()).filter(|index| !order.contains(index)));
     all
-}
-
-fn and(left: BoundExpr, right: BoundExpr) -> BoundExpr {
-    let span = left.span;
-    BoundExpr {
-        nullable: left.nullable || right.nullable,
-        kind: BoundExprKind::Binary {
-            op: BinaryOp::And,
-            left: Box::new(left),
-            right: Box::new(right),
-        },
-        ty: SqlType::Known(DataType::Boolean),
-        span,
-    }
 }
 
 fn renumber(expr: BoundExpr, map: &impl Fn(usize) -> usize) -> BoundExpr {

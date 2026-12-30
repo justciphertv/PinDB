@@ -748,8 +748,19 @@ impl Binder<'_> {
         // Aggregates are not allowed in WHERE or GROUP BY.
         let filter = self.filter(select.filter.as_ref(), scope)?;
         let mut group_by = Vec::with_capacity(select.group_by.len());
+        // A select-list item named again by number or alias adds nothing to the grouping, and
+        // binding each repeat would copy the item once more: `GROUP BY 1, 1, ...` grew with
+        // the square of the statement's length.
+        let mut referenced: Vec<*const Expr> = Vec::new();
         for expr in &select.group_by {
-            let target = group_reference(expr, &select.items, scope)?.unwrap_or(expr);
+            let found = group_reference(expr, &select.items, scope)?;
+            if let Some(target) = found {
+                if referenced.contains(&std::ptr::from_ref(target)) {
+                    continue;
+                }
+                referenced.push(std::ptr::from_ref(target));
+            }
+            let target = found.unwrap_or(expr);
             let pre = self.expr(target, scope)?;
             group_by.push(self.default_pre(pre)?);
         }
@@ -901,8 +912,13 @@ impl Binder<'_> {
             }
         };
         let mut order_by = Vec::with_capacity(select.order_by.len());
+        // A select-list item named again sorts nothing more: rows that tie on its first key tie
+        // on every repeat. Each repeat would copy the item, so `ORDER BY 1, 1, ...` grew with
+        // the square of the statement's length.
+        let mut sorted = vec![false; projection.len()];
         for item in &select.order_by {
             let expr = match output_reference(&item.expr, &aliases, projection.len())? {
+                Some(index) if std::mem::replace(&mut sorted[index], true) => continue,
                 Some(index) => {
                     let mut expr = projection[index].expr.clone();
                     expr.span = item.expr.span;
