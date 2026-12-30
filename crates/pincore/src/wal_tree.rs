@@ -625,13 +625,14 @@ impl WalTree {
             // A rotation writes over the standby, so neither log may be another file.
             let primary = WalFile::lock_existing_owned(wal_path)?;
             let alternate = WalFile::lock_existing_owned(alternate_wal_path(wal_path))?;
-            let (active_file, standby) =
+            let (active_file, standby, standby_path) =
                 if (active.start.identity.epoch - expected.identity.epoch).is_multiple_of(2) {
-                    (primary, alternate)
+                    (primary, alternate, alternate_wal_path(wal_path))
                 } else {
-                    (alternate, primary)
+                    (alternate, primary, wal_path.to_path_buf())
                 };
             WalFile::check_standby(&standby, &expected.identity.database_id)?;
+            let standby = WalFile::renew_if_empty(standby, &standby_path)?;
             (active_file, Some(standby))
         } else {
             (WalFile::lock_existing(wal_path)?, None)
@@ -3399,6 +3400,50 @@ mod tests {
             }
             assert_eq!(fs::read(&victim).unwrap(), VICTIM, "{case}");
         }
+    }
+
+    /// An empty standby log is replaced by a new file when the database opens, so it is never
+    /// a link to a file outside the database. Where the platform reports other names, a link
+    /// is refused before that.
+    #[test]
+    fn an_empty_standby_log_is_made_again_on_open() {
+        let main = TempFile::new();
+        let mut log = temp_log();
+        let alternate = alternate_wal_path(&log.path);
+        let victim = log.path.with_file_name("victim");
+        log.track_extra(victim.clone());
+        let mut tree = WalTree::create(&main.path, &log.path, 16, START).unwrap();
+        tree.insert(1, b"key", b"value").unwrap();
+        drop(tree);
+        // A plain empty standby log: the open makes it again.
+        fs::write(&alternate, b"").unwrap();
+        let marker = fs::OpenOptions::new().read(true).open(&alternate).unwrap();
+        let mut tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let now = fs::metadata(&alternate).unwrap();
+            let before = marker.metadata().unwrap();
+            assert_ne!((now.dev(), now.ino()), (before.dev(), before.ino()));
+        }
+        drop(marker);
+        tree.insert(2, b"key", b"newer").unwrap();
+        tree.checkpoint().unwrap();
+        assert!(tree.rotate_wal().unwrap().is_some());
+        drop(tree);
+        // A hard link to an empty file outside the database: the file stays empty.
+        let tree = WalTree::open(&main.path, &log.path, 16, START).unwrap();
+        drop(tree);
+        fs::write(&victim, b"").unwrap();
+        fs::remove_file(&log.path).unwrap();
+        fs::hard_link(&victim, &log.path).unwrap();
+        if let Ok(mut tree) = WalTree::open(&main.path, &log.path, 16, START) {
+            tree.insert(3, b"key", b"third").unwrap();
+            tree.checkpoint().unwrap();
+            assert!(tree.rotate_wal().unwrap().is_some());
+            tree.insert(4, b"key", b"fourth").unwrap();
+        }
+        assert_eq!(fs::read(&victim).unwrap(), b"");
     }
 
     /// A standby log that a rotation cut short, or a fresh one, still opens.

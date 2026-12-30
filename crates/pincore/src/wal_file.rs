@@ -387,6 +387,20 @@ impl WalFile {
         Ok(())
     }
 
+    /// Replaces an empty standby log with a new file of the same name. A file that already holds
+    /// a log header is the database's own, but an empty one says nothing, and on a platform
+    /// that does not report a file's other names it could be a hard link to another empty
+    /// file, which the next rotation would fill with log data. The name is removed and created
+    /// again, so the database writes only to a file it made.
+    pub(crate) fn renew_if_empty(file: File, path: &Path) -> Result<File, WalFileError> {
+        if file.metadata()?.len() != 0 {
+            return Ok(file);
+        }
+        drop(file);
+        fs::remove_file(path)?;
+        Self::create_standby(path)
+    }
+
     /// Reserves the alternate WAL name and lock for the lifetime of the tree.
     pub(crate) fn create_standby(path: impl AsRef<Path>) -> Result<File, WalFileError> {
         let file = File::options()
