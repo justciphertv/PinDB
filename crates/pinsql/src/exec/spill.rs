@@ -252,6 +252,10 @@ pub(crate) struct SpillFile {
     path: PathBuf,
     writer: Option<BufWriter<File>>,
     reader: Option<BufReader<File>>,
+    /// The size of its reader's and writer's buffer.
+    buffer: usize,
+    /// Bytes written.
+    bytes: u64,
     /// Keeps the directory alive while the file is in it.
     _root: Arc<Root>,
 }
@@ -266,6 +270,11 @@ impl Drop for SpillFile {
 
 impl SpillFile {
     pub(crate) fn create() -> Result<Self> {
+        Self::with_buffer(BUFFER)
+    }
+
+    /// [`SpillFile::create`] with `buffer`-byte buffers.
+    fn with_buffer(buffer: usize) -> Result<Self> {
         let root = root()?.ok_or_else(|| {
             Error::new(
                 ErrorKind::LimitExceeded,
@@ -282,8 +291,10 @@ impl SpillFile {
             .map_err(io_error)?;
         Ok(Self {
             path,
-            writer: Some(BufWriter::with_capacity(BUFFER, file)),
+            writer: Some(BufWriter::with_capacity(buffer, file)),
             reader: None,
+            buffer,
+            bytes: 0,
             _root: root,
         })
     }
@@ -311,6 +322,7 @@ impl SpillFile {
             return Err(spill_limit());
         }
         written.set(total);
+        self.bytes += bytes;
         Ok(())
     }
 
@@ -319,7 +331,7 @@ impl SpillFile {
         let writer = self.writer.take().ok_or_else(|| internal("rewind twice"))?;
         let mut file = writer.into_inner().map_err(|e| io_error(e.into_error()))?;
         file.seek(SeekFrom::Start(0)).map_err(io_error)?;
-        self.reader = Some(BufReader::with_capacity(BUFFER, file));
+        self.reader = Some(BufReader::with_capacity(self.buffer, file));
         Ok(())
     }
 
@@ -492,7 +504,12 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
         let cost = run::row_cost(row.len(), row.iter().map(Value::as_ref))?
             .checked_add(run::row_cost(keys.len(), keys.iter().map(Value::as_ref))?)
             .ok_or_else(super::context::memory_limit)?;
-        if self.held.saturating_add(cost) > ctx.spill_at && !self.rows.is_empty() && enabled(ctx) {
+        // The runs' buffers count toward the threshold, up to half of it: the sort with its
+        // runs holds no more than the threshold other operators plan around, unless the
+        // threshold is so small that [`MIN_RUNS`] buffers take more than half of it.
+        let buffers = (self.runs.len() * run_buffer(ctx)).min(ctx.spill_at / 2);
+        let over = self.held.saturating_add(buffers).saturating_add(cost) > ctx.spill_at;
+        if over && !self.rows.is_empty() && enabled(ctx) {
             self.spill(ctx)?;
         }
         ctx.meter.charge(cost)?;
@@ -515,10 +532,18 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
             .sort_by(|a, b| order(&a.keys, &b.keys).then(a.seq.cmp(&b.seq)));
     }
 
-    /// Writes the held rows, sorted, to a new run and releases their memory.
+    /// Writes the held rows, sorted, to a new run and releases their memory. Each run keeps a
+    /// reader of [`run_buffer`] bytes and an open file until the sort ends, so its buffer is
+    /// charged to the statement and counts toward the threshold, and runs are merged before
+    /// there would be more than [`FAN_IN`] of them or their buffers would take more than half
+    /// the threshold: thousands of runs once held far more memory than the limit.
     fn spill(&mut self, ctx: &ExecContext<'_>) -> Result<()> {
+        if !self.runs.is_empty() && too_many_runs(self.runs.len() + 1, ctx) {
+            self.compact(ctx)?;
+        }
         self.sort_held();
-        let mut file = SpillFile::create()?;
+        let buffer = run_buffer(ctx);
+        let mut file = SpillFile::with_buffer(buffer)?;
         for record in &self.rows {
             ctx.cancel.tick()?;
             file.write(
@@ -534,8 +559,46 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
         self.rows.shrink_to_fit();
         ctx.meter.release(self.held);
         self.held = 0;
+        ctx.meter.charge(buffer)?;
         self.runs.push(file);
         Ok(())
+    }
+
+    /// Merges runs into one, freeing the buffers of all but one: the newest runs, back to the
+    /// first that is more than twice the size of those after it, so a long sort merges each row
+    /// a few times rather than once per merge. If that would leave too many runs, all of them.
+    fn compact(&mut self, ctx: &ExecContext<'_>) -> Result<()> {
+        let mut start = self.runs.len().saturating_sub(2);
+        let mut newer: u64 = self.runs[start..].iter().map(|run| run.bytes).sum();
+        while start > 0 && self.runs[start - 1].bytes <= newer.saturating_mul(2) {
+            start -= 1;
+            newer += self.runs[start].bytes;
+        }
+        if too_many_runs(start + 2, ctx) {
+            start = 0;
+        }
+        let group: Vec<SpillFile> = self.runs.drain(start..).collect();
+        let freed: usize = group.iter().map(|run| run.buffer).sum();
+        let merged_bytes: u64 = group.iter().map(|run| run.bytes).sum();
+        let buffer = run_buffer(ctx);
+        let mut merged = SpillFile::with_buffer(buffer)?;
+        let _ = merge(&self.order, group, Vec::new(), ctx, &mut |record| {
+            merged.write(
+                &record.keys,
+                record.seq,
+                &record.row,
+                &ctx.spilled,
+                ctx.spill_cap,
+            )?;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        merged.rewind()?;
+        self.runs.push(merged);
+        // The merged files are deleted: the disk holds the same bytes as before the merge.
+        ctx.spilled
+            .set(ctx.spilled.get().saturating_sub(merged_bytes));
+        ctx.meter.release(freed);
+        ctx.meter.charge(buffer)
     }
 
     /// Passes every row to `emit` in order, until it stops.
@@ -580,6 +643,20 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
 }
 
 type ControlFlow = std::ops::ControlFlow<()>;
+
+/// The buffer of a sort's run: a sixteenth of the spill threshold, between 4 KiB and [`BUFFER`].
+fn run_buffer(ctx: &ExecContext<'_>) -> usize {
+    (ctx.spill_at / 16).clamp(4 << 10, BUFFER)
+}
+
+/// Runs a sort may always keep, however small its threshold, so merges stay few.
+const MIN_RUNS: usize = 8;
+
+/// Whether `runs` sorted runs, with their buffers, are more than a sort may keep: more than
+/// [`FAN_IN`], or buffers over half the threshold, but always [`MIN_RUNS`].
+fn too_many_runs(runs: usize, ctx: &ExecContext<'_>) -> bool {
+    runs > FAN_IN || (runs > MIN_RUNS && runs.saturating_mul(run_buffer(ctx)) > ctx.spill_at / 2)
+}
 
 /// The current first record of one merge input.
 struct Head<'o, O> {

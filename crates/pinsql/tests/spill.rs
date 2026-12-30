@@ -461,3 +461,122 @@ fn spilling_can_be_turned_off() {
     assert!(spill_files(&scratch.spill()).is_empty());
     pinsql::set_spill_directory(Some(scratch.spill()));
 }
+
+/// Files this process has open.
+#[cfg(target_os = "linux")]
+fn open_files() -> usize {
+    fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_runs_of_a_sort_on_disk_are_held_to_the_limit() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scratch = Scratch::new("runs");
+    let db = scratch.database();
+    fixture(&db);
+    let sql = "SELECT k, id, pad FROM big ORDER BY k DESC, pad";
+    let mut session = Session::with_limits(
+        &db,
+        Limits {
+            max_result_bytes: 2 << 20,
+            spill_threshold_bytes: 16 << 10,
+            ..Limits::DEFAULT
+        },
+    );
+    // About 6 MB of rows in runs of 16 KiB: each run kept a 64 KiB buffer and an open file
+    // until the sort ended, hundreds of them.
+    let before = open_files();
+    let mut most = 0;
+    let mut rows = Vec::new();
+    let mut statement = session.prepare(sql).unwrap();
+    session
+        .visit_prepared(&mut statement, &[], 1 << 20, |_, row| {
+            if rows.len() % 1_000 == 0 {
+                most = most.max(open_files());
+            }
+            rows.push(row.to_vec());
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 24_000);
+    let mut roomy = Session::new(&db);
+    assert_eq!(rows, stream(&mut roomy, sql).unwrap().0);
+    let held = most.saturating_sub(before);
+    assert!(held <= 16, "{held} files open");
+    assert!(spill_files(&scratch.spill()).is_empty());
+}
+
+/// The process's peak resident memory in bytes (`VmHWM`), after Linux reset it to the
+/// current size if `reset`.
+#[cfg(target_os = "linux")]
+fn peak_resident(reset: bool) -> usize {
+    if reset {
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+    }
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap();
+    let kib: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    kib << 10
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_partition_split_again_releases_its_rows() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scratch = Scratch::new("resplit");
+    let db = scratch.database();
+    let mut setup = Session::new(&db);
+    setup
+        .execute(
+            "CREATE TABLE one (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, t TEXT NOT NULL)",
+            &[],
+        )
+        .unwrap();
+    setup
+        .execute("INSERT INTO one VALUES (1, 7, '')", &[])
+        .unwrap();
+    setup
+        .execute(
+            "CREATE TABLE many (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, pad TEXT NOT NULL)",
+            &[],
+        )
+        .unwrap();
+    // 60,000 rows of about 500 bytes, all with one key: no split can make them smaller.
+    for start in (0..60_000).step_by(500) {
+        let rows: Vec<String> = (start..start + 500)
+            .map(|n| format!("({n}, 7, '{n:0>480}')"))
+            .collect();
+        setup
+            .execute(&format!("INSERT INTO many VALUES {}", rows.join(", ")), &[])
+            .unwrap();
+    }
+    // The pad is compared in the join, so the build side holds it.
+    let sql = "SELECT one.id, many.id FROM one JOIN many ON many.k = one.k AND many.pad > one.t";
+    let budget = 96 << 20;
+    let mut session = Session::with_limits(
+        &db,
+        Limits {
+            max_result_bytes: budget,
+            spill_threshold_bytes: 16 << 20,
+            ..Limits::DEFAULT
+        },
+    );
+    let plan = explain(&mut session, sql);
+    assert!(plan.contains("hash"), "{plan}");
+    let before = peak_resident(true);
+    let (rows, _) = stream(&mut session, sql).unwrap();
+    let rise = peak_resident(false).saturating_sub(before);
+    assert_eq!(rows.len(), 60_000);
+    // The deepest split holds all 41 MB of rows. The two splits above it held 16 MiB each
+    // that they had given back (92 MiB at the peak, against 61 MiB once they drop them).
+    assert!(rise < 76 << 20, "{} MiB", rise >> 20);
+    assert!(spill_files(&scratch.spill()).is_empty());
+}

@@ -102,6 +102,7 @@ pub(crate) fn cancelled() -> Error {
 /// is spent, rather than growing without bound. It starts at
 /// [`Limits::max_result_bytes`](crate::Limits::max_result_bytes).
 pub(crate) struct MemoryMeter<'a> {
+    budget: usize,
     remaining: Cell<usize>,
     /// Under `EXPLAIN ANALYZE`: notes which operator holds what.
     profile: Option<&'a Profile>,
@@ -110,6 +111,7 @@ pub(crate) struct MemoryMeter<'a> {
 impl<'a> MemoryMeter<'a> {
     pub(crate) fn new(budget: usize, profile: Option<&'a Profile>) -> Self {
         Self {
+            budget,
             remaining: Cell::new(budget),
             profile,
         }
@@ -126,6 +128,13 @@ impl<'a> MemoryMeter<'a> {
             profile.charge(bytes);
         }
         Ok(())
+    }
+
+    /// The whole budget. No row an operator holds can be larger, so the values of a row are
+    /// checked against it as they are built, before the operator charges the row; an operator
+    /// that spills may still find room for it by writing what it holds to disk.
+    pub(crate) fn budget(&self) -> usize {
+        self.budget
     }
 
     /// Returns bytes an operator no longer holds.

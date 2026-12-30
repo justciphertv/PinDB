@@ -25,7 +25,7 @@ use pincore::relational::{Value, ValueRef};
 
 use crate::binder::{BoundExprKind, BoundOrder, BoundTableRef};
 use crate::exec::context::ExecContext;
-use crate::exec::eval::{self, eval};
+use crate::exec::eval;
 use crate::exec::filter::Filter;
 use crate::exec::run;
 use crate::exec::spill::Sorter;
@@ -86,8 +86,9 @@ fn produce_node<S: Store + ?Sized>(
             let mut out: Vec<Value> = Vec::with_capacity(columns.len());
             produce(store, input, ctx, &mut |row| {
                 out.clear();
+                let mut room = ctx.meter.budget();
                 for column in columns {
-                    out.push(eval(&column.expr, row, ctx.params)?);
+                    out.push(eval::eval_within(&column.expr, row, ctx.params, &mut room)?);
                 }
                 sink(&out)
             })
@@ -196,8 +197,9 @@ fn sort<S: Store + ?Sized>(
         let _ = produce(store, input, ctx, &mut |row| {
             ctx.cancel.tick()?;
             let mut values = Vec::with_capacity(keys.len());
+            let mut room = ctx.meter.budget();
             for key in keys {
-                values.push(eval(&key.expr, row, ctx.params)?);
+                values.push(eval::eval_within(&key.expr, row, ctx.params, &mut room)?);
             }
             sorter.push(values, row.to_vec(), ctx)?;
             Ok(ControlFlow::Continue(()))
@@ -331,8 +333,10 @@ impl<'k> Held<'k> {
     /// Evaluates `row`'s keys and holds a copy of it, unless the threshold already rules it out.
     fn offer(&mut self, row: &[Value], ctx: &ExecContext<'_>) -> Result<()> {
         self.values.clear();
+        let mut room = ctx.meter.budget();
         for key in self.keys {
-            self.values.push(eval(&key.expr, row, ctx.params)?);
+            self.values
+                .push(eval::eval_within(&key.expr, row, ctx.params, &mut room)?);
         }
         if let Some(threshold) = &self.threshold
             && order::compare_keys(&self.values, threshold, self.keys) != std::cmp::Ordering::Less

@@ -29,7 +29,7 @@ use crate::ast::JoinKind;
 use crate::binder::{BoundExpr, BoundTableRef};
 use crate::exec::aggregate::encode;
 use crate::exec::context::{ExecContext, MemoryMeter, memory_limit};
-use crate::exec::eval::{self, eval};
+use crate::exec::eval;
 use crate::exec::filter::Filter;
 use crate::exec::ops::{self, Sink, produce};
 use crate::exec::profile::NodeStats;
@@ -298,19 +298,23 @@ fn join_partition<O: Fn(&[Value], &[Value]) -> std::cmp::Ordering>(
     let mut key = Vec::new();
     while let Some(record) = build_part.read()? {
         ctx.cancel.tick()?;
-        let cost = run::row_cost(record.row.len(), record.row.iter().map(Value::as_ref))?;
+        if !hash_key(right_keys, &record.row, ctx, &mut key)? {
+            continue;
+        }
+        let cost = run::row_cost(record.row.len(), record.row.iter().map(Value::as_ref))?
+            .saturating_add(key.len() + 64);
         if held.saturating_add(cost) > ctx.spill_at && depth < MAX_PARTITION_DEPTH {
-            // Still too large: split this partition again with another hash, both sides.
+            // Still too large: split this partition again with another hash, both sides. The
+            // rows read so far are dropped first, as their bytes are given back.
+            drop(rows);
+            drop(table);
             ctx.meter.release(held);
             return split_partition(
                 build_part, probe_part, left_keys, right_keys, depth, pairs, combined, out, ctx,
             );
         }
-        if !hash_key(right_keys, &record.row, ctx, &mut key)? {
-            continue;
-        }
-        ctx.meter.charge(cost + key.len() + 64)?;
-        held += cost + key.len() + 64;
+        ctx.meter.charge(cost)?;
+        held += cost;
         table.try_reserve(1).map_err(|_| memory_limit())?;
         table.entry(key.clone()).or_default().push(rows.len());
         rows.push(record.row);
@@ -424,8 +428,9 @@ fn hash_key(
     out: &mut Vec<u8>,
 ) -> Result<bool> {
     out.clear();
+    let mut room = ctx.meter.budget();
     for expr in keys {
-        let value = eval(expr, row, ctx.params)?;
+        let value = eval::eval_within(expr, row, ctx.params, &mut room)?;
         let unmatchable = match value {
             Value::Null => true,
             Value::Float32(v) => v.is_nan(),
@@ -586,8 +591,9 @@ impl Probe<'_> {
         }
         let mut state = Matches::default();
         values.clear();
+        let mut room = ctx.meter.budget();
         for expr in key {
-            let value = eval(expr, left, ctx.params)?;
+            let value = eval::eval_within(expr, left, ctx.params, &mut room)?;
             // A NULL key matches no row.
             if matches!(value, Value::Null) {
                 return self.finish(state, left, pairs, combined, sink);

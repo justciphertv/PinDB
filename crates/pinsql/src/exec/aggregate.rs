@@ -21,7 +21,7 @@ use pincore::relational::Value;
 
 use crate::binder::{AggregateFunction, BoundAggregate, BoundExpr};
 use crate::exec::context::{ExecContext, memory_limit};
-use crate::exec::eval::{eval, payload_size};
+use crate::exec::eval::{self, payload_size};
 use crate::exec::ops::{Sink, produce};
 use crate::exec::order::compare_values;
 use crate::exec::run::row_cost;
@@ -313,10 +313,11 @@ impl Group {
         scratch: &mut Vec<u8>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
+        let mut room = ctx.meter.budget();
         for (state, aggregate) in self.states.iter_mut().zip(aggregates) {
             let value = match &aggregate.arg {
                 None => None,
-                Some(arg) => Some(eval(arg, row, ctx.params)?),
+                Some(arg) => Some(eval::eval_within(arg, row, ctx.params, &mut room)?),
             };
             state.add(aggregate, value, scratch, ctx, &mut self.charged)?;
         }
@@ -342,9 +343,10 @@ fn group_cost(keys: &[Value], key_bytes: usize, aggregates: usize) -> Result<usi
 }
 
 fn group_keys(group_by: &[BoundExpr], row: &[Value], ctx: &ExecContext<'_>) -> Result<Vec<Value>> {
+    let mut room = ctx.meter.budget();
     group_by
         .iter()
-        .map(|expr| eval(expr, row, ctx.params))
+        .map(|expr| eval::eval_within(expr, row, ctx.params, &mut room))
         .collect()
 }
 

@@ -34,6 +34,35 @@ pub(crate) fn eval(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<
     )
 }
 
+/// [`eval`] for a value that joins a row an operator holds: every value it builds, and the
+/// result, must fit in `room`, which shrinks by the result's text or blob bytes. A row's
+/// columns share one `room`, so the row fails as soon as it outgrows the statement's budget,
+/// not after it was built whole.
+pub(crate) fn eval_within(
+    expr: &BoundExpr,
+    row: &[Value],
+    params: &[Value],
+    room: &mut usize,
+) -> Result<Value> {
+    let value = if let BoundExprKind::Column(position) = expr.kind
+        && let Some(value) = row.get(position)
+    {
+        if payload_size(value.as_ref()) > *room {
+            return Err(memory_limit(expr.span));
+        }
+        value.clone()
+    } else {
+        eval_from(
+            expr,
+            &|position| Ok(row.get(position).map(Value::as_ref)),
+            params,
+            *room,
+        )?
+    };
+    *room -= payload_size(value.as_ref());
+    Ok(value)
+}
+
 pub(super) fn eval_from<'row>(
     expr: &BoundExpr,
     column: &impl Fn(usize) -> Result<Option<ValueRef<'row>>>,
