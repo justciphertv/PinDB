@@ -1167,6 +1167,13 @@ impl NodeCache {
         Self::with_config(root_page, BufferPoolConfig::default()).expect("default pool capacity")
     }
 
+    /// Whether `config`'s budget holds at least one slot in every shard, as
+    /// [`Self::with_config`] needs.
+    pub(crate) fn fits(config: BufferPoolConfig) -> bool {
+        let available = config.memory_budget_bytes.saturating_sub(size_of::<Self>());
+        (available / CACHE_PAGE_CHARGE).saturating_sub(1) >= READ_CACHE_SHARDS
+    }
+
     pub(crate) fn with_config(root_page: PageRef, config: BufferPoolConfig) -> Result<Self> {
         let available = config.memory_budget_bytes.saturating_sub(size_of::<Self>());
         let pages = (available / CACHE_PAGE_CHARGE).saturating_sub(1);

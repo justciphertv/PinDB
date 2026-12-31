@@ -190,11 +190,14 @@ impl RecoveryJournal {
         self.lag
     }
 
-    /// When the waiting boundary should be recorded, if one is waiting.
+    /// When the waiting boundary should be recorded, if one is waiting. A delay too long to add
+    /// to the clock never comes due: the boundary waits for its commit count, a checkpoint or
+    /// the shutdown.
     pub(crate) fn anchor_due(&self) -> Option<Instant> {
         let lag = self.lag?;
         self.pending?;
-        self.unanchored_since.map(|since| since + lag.delay)
+        self.unanchored_since
+            .and_then(|since| since.checked_add(lag.delay))
     }
 
     /// Accepted boundaries that no slot records yet.

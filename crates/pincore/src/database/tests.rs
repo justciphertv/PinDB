@@ -3828,3 +3828,56 @@ fn a_failed_one_flush_database_does_not_spin() {
     assert!(woke < 10, "the worker woke {woke} times in 200 ms");
     crash(db);
 }
+
+/// A delay too long to add to the clock means the journal record waits for its commit count,
+/// a checkpoint or the shutdown. Adding it used to panic the commit thread.
+#[test]
+fn a_one_flush_delay_too_long_for_the_clock_waits_for_the_count() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        64,
+        start,
+        one_flush(3, std::time::Duration::MAX),
+    )
+    .unwrap();
+    for key in 0..7_u8 {
+        let mut writer = db.begin_write().unwrap();
+        writer.put(&[b'k', key], b"value").unwrap();
+        writer.commit().unwrap();
+    }
+    db.shutdown().unwrap();
+    let tree = WalTree::open(&main.path, &wal.path, 64, start).unwrap();
+    for key in 0..7_u8 {
+        assert_eq!(
+            tree.get(&[b'k', key]).unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+    }
+}
+
+/// A page cache budget too small to use is refused before any file is made, so the corrected
+/// call can create the database.
+#[test]
+fn a_cache_budget_too_small_leaves_no_files() {
+    let (main, wal, start) = files();
+    let small = TransactionConfig {
+        buffer_pool: crate::btree::BufferPoolConfig {
+            memory_budget_bytes: 1,
+            ..crate::btree::BufferPoolConfig::default()
+        },
+        ..TransactionConfig::default()
+    };
+    assert!(Database::create(&main.path, &wal.path, 64, start, small).is_err());
+    assert!(!main.path.exists());
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        64,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    db.shutdown().unwrap();
+}

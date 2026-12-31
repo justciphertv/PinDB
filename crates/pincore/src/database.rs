@@ -904,6 +904,10 @@ fn validate_config(config: TransactionConfig) -> Result<(), DatabaseError> {
     {
         return Err(DatabaseError::TransactionLimit);
     }
+    // Checked before `create` makes any file, so a corrected call can create them.
+    if !NodeCache::fits(config.buffer_pool) {
+        return Err(FilePageError::from(Error::LimitExceeded).into());
+    }
     if config.checkpoint.wal_bytes == Some(0) || config.checkpoint.commits == Some(0) {
         return Err(DatabaseError::InvalidCheckpointPolicy);
     }
