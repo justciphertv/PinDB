@@ -930,3 +930,83 @@ fn foreign_keys_to_same_named_tables_in_two_schemas() {
     drop(tx);
     db.shutdown().unwrap();
 }
+
+/// Keys at the size limit: a parent whose key is too long for any referencing index entry can
+/// be deleted (it used to fail as corruption), and a key longer than the limit is a missing
+/// row for delete and update, as it is for a read.
+#[test]
+fn keys_at_the_size_limit_are_deleted_and_missed_like_reads() {
+    let files = files();
+    let db = create(&files);
+    let mut tx = db.begin_write().unwrap();
+    let text_key = |name: &str| {
+        TableDefinition::new(vec![Column::new(name, DataType::Text)], vec![0]).unwrap()
+    };
+    tx.create_table("public", "tags", text_key("code")).unwrap();
+    tx.create_table_with(
+        "public",
+        "items",
+        TableDefinition::new(
+            vec![
+                Column::new("id", DataType::Int64),
+                Column::new("tag", DataType::Text).nullable(),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+        TableConstraints::new().foreign_key(ForeignKeyDefinition {
+            name: "items_tag_fkey".into(),
+            columns: vec![1],
+            parent_schema: "public".into(),
+            parent_table: "tags".into(),
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::Restrict,
+        }),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let mut stored = Vec::new();
+    for length in 960..1_030 {
+        let code = Value::Text("t".repeat(length));
+        let mut tx = db.begin_write().unwrap();
+        match tx
+            .open_table("public", "tags")
+            .unwrap()
+            .insert(&refs(std::slice::from_ref(&code)))
+        {
+            Ok(()) => {
+                tx.commit().unwrap();
+                stored.push(code);
+            }
+            Err(Error::KeyTooLarge) => {}
+            Err(error) => panic!("{length}: {error}"),
+        }
+    }
+    assert!(!stored.is_empty());
+    for code in &stored {
+        let mut tx = db.begin_write().unwrap();
+        let deleted = tx
+            .open_table("public", "tags")
+            .unwrap()
+            .delete(&refs(std::slice::from_ref(code)));
+        assert!(matches!(deleted, Ok(true)), "{deleted:?}");
+        tx.commit().unwrap();
+    }
+    let long = [Value::Text("t".repeat(1_100))];
+    let read = db.begin_read().unwrap();
+    assert!(
+        read.open_table("public", "tags")
+            .unwrap()
+            .get(&refs(&long))
+            .unwrap()
+            .is_none()
+    );
+    drop(read);
+    let mut tx = db.begin_write().unwrap();
+    let mut tags = tx.open_table("public", "tags").unwrap();
+    assert!(matches!(tags.delete(&refs(&long)), Ok(false)));
+    assert!(matches!(
+        tags.update(&refs(&long), &refs(&[Value::Text("short".into())])),
+        Err(Error::NotFound)
+    ));
+}

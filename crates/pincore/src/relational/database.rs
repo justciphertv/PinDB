@@ -899,6 +899,9 @@ impl ReadTable<'_> {
                     .with_value(&key, |stored| stored == value)?
                 {
                     Some(true) => {}
+                    // While a unique index is built, two rows can hold one value, and its entry
+                    // names only one of them until the build checks it.
+                    Some(false) if !index.is_ready() => report.unbuilt += 1,
                     Some(false) => report.mismatched += 1,
                     None if index.is_ready() => report.missing += 1,
                     None => report.unbuilt += 1,
@@ -923,6 +926,8 @@ impl ReadTable<'_> {
                 })?;
                 match expected.transpose()? {
                     Some((want, _)) if want == key => {}
+                    // An unfinished index may still hold entries the build has not checked.
+                    _ if !index.is_ready() => report.unbuilt += 1,
                     Some(_) => report.mismatched += 1,
                     None => report.unexpected += 1,
                 }
@@ -1331,7 +1336,8 @@ pub struct IndexCheck {
     pub entries: u64,
     /// Rows without their entry in a ready index.
     pub missing: u64,
-    /// Rows without their entry in an index still being built (expected while building).
+    /// Rows without their entry, or entries that disagree with their row, in an index still
+    /// being built (expected while building).
     pub unbuilt: u64,
     /// Entries whose stored value or key disagrees with their row.
     pub mismatched: u64,

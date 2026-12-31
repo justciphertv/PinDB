@@ -1604,3 +1604,72 @@ fn indexes_built_on_one_table_at_once_all_finish() {
     }
     verify(&db);
 }
+
+/// While a unique index is built over two rows that hold one value, its entry names only one
+/// of them: the check counts the other as not built yet, not as damage.
+#[test]
+fn verify_during_a_unique_build_counts_shared_values_as_unbuilt() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    setup(&db);
+    insert(&db, &row(1, Some("same"), "s", 0)).unwrap();
+    insert(&db, &row(2, Some("same"), "s", 0)).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    let (table_id, id) = tx
+        .register_index(
+            "public",
+            "accounts",
+            "by_email",
+            IndexDefinition::new(vec![1]).unique(),
+            false,
+            IndexState::Building,
+        )
+        .unwrap();
+    tx.commit().unwrap();
+    let mut tx = db.begin_write().unwrap();
+    let descriptor = catalog::table_by_id(tx.storage(), db.descriptor_cache(), table_id).unwrap();
+    let index = descriptor.index_by_id(id).unwrap().clone();
+    tx.backfill(&descriptor, &index, None, 1, usize::MAX)
+        .unwrap();
+    tx.commit().unwrap();
+    let report = verify(&db);
+    assert_eq!((report.rows, report.unbuilt), (2, 1), "{report:?}");
+}
+
+/// ANALYZE takes effect on a table with a NaN default, and a dropped table's statistics are
+/// not kept.
+#[test]
+fn statistics_follow_nan_defaults_and_dropped_tables() {
+    let files = files();
+    let db = create(&files, TransactionConfig::default());
+    let mut tx = db.begin_write().unwrap();
+    tx.create_table(
+        "public",
+        "readings",
+        TableDefinition::new(
+            vec![
+                Column::new("id", DataType::Int64),
+                Column::new("value", DataType::Float64).with_default(Value::Float64(f64::NAN)),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    tx.open_table("public", "readings")
+        .unwrap()
+        .insert(&[ValueRef::Int64(1), ValueRef::Float64(2.0)])
+        .unwrap();
+    tx.commit().unwrap();
+    db.analyze("public", "readings", &|| false).unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table("public", "readings").unwrap();
+    let id = table.definition().id().get();
+    assert!(read.statistics(table.definition()).is_some());
+    drop(table);
+    drop(read);
+    let mut tx = db.begin_write().unwrap();
+    tx.drop_table("public", "readings").unwrap();
+    tx.commit().unwrap();
+    assert!(!db.descriptor_cache().statistics.holds(id));
+}

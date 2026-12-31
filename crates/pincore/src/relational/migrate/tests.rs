@@ -746,3 +746,104 @@ fn a_row_that_does_not_fit_the_new_format_is_named() {
     }
     assert!(named, "no length fits format 2 but not format 1");
 }
+
+#[test]
+fn a_row_whose_index_entry_does_not_fit_the_new_format_is_named() {
+    // The index entry holds the text, the number and the primary key: in format 1 the two
+    // numbers take 8 bytes each instead of 1.
+    let mut named = false;
+    for len in 960..1024 {
+        let source_files = files();
+        let source = create(&source_files, KeyFormat::V2);
+        let mut tx = source.begin_write().unwrap();
+        tx.create_table(
+            "public",
+            "tagged",
+            TableDefinition::new(
+                vec![
+                    Column::new("id", DataType::Int64),
+                    Column::new("name", DataType::Text),
+                    Column::new("n", DataType::Int64),
+                ],
+                vec![0],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        source
+            .create_index(
+                "public",
+                "tagged",
+                "by_name",
+                IndexDefinition::new(vec![1, 2]),
+            )
+            .unwrap();
+        let name = "p".repeat(len);
+        let mut tx = source.begin_write().unwrap();
+        let inserted = tx.open_table("public", "tagged").unwrap().insert(&[
+            ValueRef::Int64(5),
+            ValueRef::Text(&name),
+            ValueRef::Int64(0),
+        ]);
+        if inserted.is_err() {
+            continue;
+        }
+        tx.commit().unwrap();
+        let dest = destination();
+        match copy_database(
+            &source,
+            &dest.tree.path,
+            &dest.wal.path,
+            options(KeyFormat::V1),
+        ) {
+            Ok(_) => {}
+            Err(Error::MigrationRow { table, key, error }) => {
+                assert_eq!(table, "public.tagged");
+                assert_eq!(key, vec![Value::Int64(5)]);
+                assert!(matches!(*error, Error::KeyTooLarge), "{error:?}");
+                named = true;
+            }
+            Err(other) => panic!("length {len}: {other:?}"),
+        }
+    }
+    assert!(named, "no length fits format 2 but not format 1");
+}
+
+#[test]
+fn a_check_with_a_nan_literal_migrates() {
+    let source_files = files();
+    let source = create(&source_files, KeyFormat::V1);
+    let mut tx = source.begin_write().unwrap();
+    tx.create_table_with(
+        "public",
+        "readings",
+        TableDefinition::new(
+            vec![
+                Column::new("id", DataType::Int64),
+                Column::new("value", DataType::Float64),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+        TableConstraints::new().check(
+            "not_nan_marker",
+            CheckExpr::Binary(
+                CheckOp::NotEq,
+                Box::new(CheckExpr::Column(1)),
+                Box::new(CheckExpr::Literal(Value::Float64(f64::NAN))),
+            ),
+        ),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let dest = destination();
+    copy_database(
+        &source,
+        &dest.tree.path,
+        &dest.wal.path,
+        options(KeyFormat::V2),
+    )
+    .unwrap();
+    verify_copy(&source, &open(&dest, 77)).unwrap();
+}

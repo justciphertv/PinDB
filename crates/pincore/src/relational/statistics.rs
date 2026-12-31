@@ -95,9 +95,10 @@ impl TableStatistics {
             .find_map(|(index, stats)| (index.get() == id).then_some(stats))
     }
 
-    /// Whether these statistics describe `table`'s current column definitions.
+    /// Whether these statistics describe `table`'s current column definitions. Defaults are
+    /// compared by their bits, so a NaN default equals itself.
     pub fn describes(&self, table: &Table) -> bool {
-        self.definition == *table.layout.definition()
+        super::migrate::same_definition(&self.definition, table.layout.definition())
     }
 }
 
@@ -306,6 +307,15 @@ impl StatisticsStore {
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
             .insert(table.id.0, stats);
+    }
+
+    /// Whether statistics are held for the table with this id, whatever its definition.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, table: u64) -> bool {
+        self.tables
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(&table)
     }
 
     pub(crate) fn remove(&self, table: u64) {

@@ -568,6 +568,9 @@ impl RelationalWrite<'_> {
             );
         }
         self.tx_mut().apply(writes, None)?;
+        // The table's statistics go now, not at commit: a rolled-back drop only leaves the
+        // table to be analyzed again, and a committed one no longer keeps them in memory.
+        self.cache.statistics.remove(id.0);
         Ok(id)
     }
 
@@ -1126,14 +1129,18 @@ impl WriteTable<'_> {
             let index = child
                 .index_by_id(fk.index)
                 .ok_or(Error::Corrupt("missing foreign key index"))?;
-            let Some((Bound::Included(lower), Bound::Excluded(upper))) = index::bounds(
+            let found = match index::bounds(
                 index,
                 child.layout.definition(),
                 &primary,
                 Bound::Unbounded,
                 Bound::Unbounded,
-            )?
-            else {
+            ) {
+                // A prefix over the key limit: no entry is that long, so no row refers to it.
+                Ok(None) | Err(Error::KeyTooLarge) => continue,
+                found => found?,
+            };
+            let Some((Bound::Included(lower), Bound::Excluded(upper))) = found else {
                 return Err(Error::Corrupt("foreign key index range"));
             };
             let range = (
@@ -1427,7 +1434,11 @@ impl WriteTable<'_> {
     /// Replaces an existing row and atomically moves it if its key changes.
     pub fn update(&mut self, old_key: &[ValueRef<'_>], row: &[ValueRef<'_>]) -> Result<()> {
         let _scope = profile::scope(Phase::Overlay);
-        let old_key = self.key(old_key)?.0;
+        let old_key = match self.key(old_key) {
+            // No stored key is longer than the key limit, so no row has this one, as for `get`.
+            Err(Error::KeyTooLarge) => return Err(Error::NotFound),
+            key => key?.0,
+        };
         let (key, value) = self.encode(row)?;
         self.check_row(row)?;
         if !self.has(&old_key)? {
@@ -1459,7 +1470,11 @@ impl WriteTable<'_> {
 
     pub fn delete(&mut self, values: &[ValueRef<'_>]) -> Result<bool> {
         let _scope = profile::scope(Phase::Overlay);
-        let key = self.key(values)?.0;
+        let key = match self.key(values) {
+            // No stored key is longer than the key limit, so no row has this one, as for `get`.
+            Err(Error::KeyTooLarge) => return Ok(false),
+            key => key?.0,
+        };
         if !self.has(&key)? {
             return Ok(false);
         }
@@ -1489,7 +1504,10 @@ impl WriteTable<'_> {
         let _scope = profile::scope(Phase::Overlay);
         let mut deleted = Vec::new();
         for values in keys {
-            let key = self.key(values)?.0;
+            let key = match self.key(values) {
+                Err(Error::KeyTooLarge) => continue,
+                key => key?.0,
+            };
             if !self.has(&key)? {
                 continue;
             }

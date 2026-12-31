@@ -135,7 +135,8 @@ pub fn copy_database(
         tx.commit()?;
     }
     for plan in &plans {
-        copy_rows(&snapshot, &dest, plan, &options, &mut report)?;
+        // Indexes are made on the empty table, so every row's entries are written as the row
+        // is copied, and an entry over the key limit fails with that row's name.
         for index in plan
             .table
             .indexes()
@@ -148,6 +149,7 @@ pub fn copy_database(
             }
             dest.create_index(&plan.schema, plan.table.name(), index.name(), definition)?;
         }
+        copy_rows(&snapshot, &dest, plan, &options, &mut report)?;
     }
     let verified = verify_snapshot(&snapshot, &dest)?;
     dest.shutdown()?;
@@ -510,7 +512,8 @@ fn same_metadata(
     if indexes(ours) != indexes(theirs) {
         return Err(Error::Migration("indexes differ"));
     }
-    if ours.checks() != theirs.checks() {
+    // Compared as written out, so a NaN literal equals itself.
+    if format!("{:?}", ours.checks()) != format!("{:?}", theirs.checks()) {
         return Err(Error::Migration("check constraints differ"));
     }
     let fks = |table: &Table, names: &HashMap<TableId, (&str, &str)>| {
@@ -539,7 +542,7 @@ fn same_metadata(
 
 /// Definition equality with column defaults compared as [`same_row`] compares values, so a NaN
 /// default equals itself.
-fn same_definition(a: &TableDefinition, b: &TableDefinition) -> bool {
+pub(crate) fn same_definition(a: &TableDefinition, b: &TableDefinition) -> bool {
     let owned = |column: &Column| column.default_value().map(|value| value.to_owned());
     a.primary_key() == b.primary_key()
         && a.columns().len() == b.columns().len()
