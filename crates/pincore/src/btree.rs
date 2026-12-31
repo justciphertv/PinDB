@@ -562,16 +562,22 @@ impl BTree {
                 "root count is below the leaf record count",
             ))?;
         let previous = leaf_value(leaf.record(slot)).to_vec();
+        // Verify every reachable page and the count before releasing any branch. This is the
+        // only traversal on deletion of a counted tree. It runs before the leaf is taken for
+        // the edit: in a transaction's store that takes the leaf out of the pages a traversal
+        // reads, and the check then failed on a healthy tree.
+        let visited = if page != self.root && entries == 0 {
+            Some(self.inspect(store.settle()?)?.visited)
+        } else {
+            None
+        };
         let mut leaf = store.own(page, leaf);
         leaf.area.delete(slot)?;
 
         let mut edits = DeleteEdits::default();
         if page == self.root {
             edits.writes.push((page, leaf));
-        } else if entries == 0 {
-            // Verify every reachable page and the count before releasing any
-            // branch. This is the only traversal on deletion of a counted tree.
-            let visited = self.inspect(store.settle()?)?.visited;
+        } else if let Some(visited) = visited {
             edits
                 .frees
                 .extend(visited.into_values().filter(|&page| page != self.root));

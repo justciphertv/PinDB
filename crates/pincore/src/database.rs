@@ -643,6 +643,8 @@ impl Database {
             #[cfg(test)]
             captures: AtomicU64::new(0),
             #[cfg(test)]
+            idle_wakes: AtomicU64::new(0),
+            #[cfg(test)]
             fail_capture: AtomicBool::new(false),
             #[cfg(test)]
             fail_checkpoint: AtomicBool::new(false),
@@ -948,6 +950,9 @@ struct ReadState {
     /// Commits that read the versions they replaced.
     #[cfg(test)]
     captures: AtomicU64,
+    /// Times the worker woke with no command, for a journal record or a nudge.
+    #[cfg(test)]
+    idle_wakes: AtomicU64,
     /// Makes reading the versions a commit replaces fail.
     #[cfg(test)]
     fail_capture: AtomicBool,
@@ -2366,7 +2371,10 @@ fn coordinate(
     let mut barrier = None;
     loop {
         // Read under the lock, then released while waiting, so a committing thread can take it.
+        // A failed database records nothing more, so its waiting boundary is no deadline: the
+        // worker would wake for it at once, skip it and wake again, using a whole core.
         let anchor_due = match state.lock() {
+            Ok(_) if read.failed.load(Ordering::Acquire) => None,
             Ok(guard) => guard.as_ref().and_then(|state| state.tree.anchor_due()),
             Err(_) => return,
         };
@@ -2376,6 +2384,8 @@ fn coordinate(
                 Next::Command(command) => Some(command),
                 Next::Closed => None,
                 Next::AnchorDue | Next::Nudged => {
+                    #[cfg(test)]
+                    read.idle_wakes.fetch_add(1, Ordering::Relaxed);
                     let Ok(mut guard) = state.lock() else {
                         return;
                     };

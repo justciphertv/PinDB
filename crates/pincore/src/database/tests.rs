@@ -3735,3 +3735,96 @@ fn a_commit_on_the_calling_thread_wakes_the_worker_for_the_delayed_journal_recor
     let stats = settled(&db, |stats| stats.delayed_anchors >= 2);
     assert_eq!(stats.delayed_anchors, 2, "{stats:?}");
 }
+
+/// Deleting every key of a tree of several levels in one transaction empties it, in several
+/// orders and key sizes. The check before freeing the pages now runs before the last leaf is
+/// taken for the edit (finding 15 of a review, not reproduced here).
+#[test]
+fn deleting_the_last_keys_in_one_transaction_empties_the_tree() {
+    let orders: [fn(u32) -> Vec<u32>; 4] = [
+        |n| (0..n).collect(),
+        |n| (0..n).rev().collect(),
+        |n| (0..n).map(|i| (i * 7919) % n).collect(),
+        |n| {
+            (0..n)
+                .filter(|i| i % 2 == 0)
+                .chain((0..n).filter(|i| i % 2 == 1))
+                .collect()
+        },
+    ];
+    for (rows, width) in [
+        (40_u32, 4),
+        (300, 4),
+        (2_000, 4),
+        (40, 700),
+        (200, 1_000),
+        (60, 1_024),
+        (1_500, 1_024),
+        (3_000, 200),
+    ] {
+        let key = |index: u32| {
+            let mut key = vec![b'k'; width];
+            key[width - 4..].copy_from_slice(&index.to_be_bytes());
+            key
+        };
+        for (shape, order) in orders.iter().enumerate() {
+            let (main, wal, start) = files();
+            let db = Database::create(
+                &main.path,
+                &wal.path,
+                4_096,
+                start,
+                TransactionConfig {
+                    max_write_bytes: 8 << 20,
+                    max_write_keys: 4_096,
+                    ..TransactionConfig::default()
+                },
+            )
+            .unwrap();
+            for chunk in (0..rows).collect::<Vec<_>>().chunks(200) {
+                let mut seed = db.begin_write().unwrap();
+                for &index in chunk {
+                    seed.put(&key(index), &[3; 300]).unwrap();
+                }
+                seed.commit().unwrap();
+            }
+            db.checkpoint().unwrap();
+            let mut edit = db.begin_write().unwrap();
+            for index in order(rows) {
+                edit.delete(&key(index))
+                    .unwrap_or_else(|error| panic!("{rows} rows, order {shape}: {error}"));
+            }
+            edit.commit()
+                .unwrap_or_else(|error| panic!("{rows} rows, order {shape}: {error}"));
+            assert_eq!(db.begin_read().unwrap().get(&key(0)).unwrap(), None);
+            db.verify().unwrap();
+        }
+    }
+}
+
+/// After a failure the worker of a one-flush database no longer wakes for the journal record
+/// it can no longer write: it used to wake for it, skip it and wake again, using a whole core.
+#[test]
+fn a_failed_one_flush_database_does_not_spin() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        64,
+        start,
+        one_flush(1000, std::time::Duration::from_millis(50)),
+    )
+    .unwrap();
+    let mut writer = db.begin_write().unwrap();
+    writer.put(b"k", b"value").unwrap();
+    writer.commit().unwrap();
+    // The failure arrives while the commit's journal record waits for its delay.
+    db.shared.read.failed.store(true, Ordering::Release);
+    let wakes = || db.shared.read.idle_wakes.load(Ordering::Relaxed);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let before = wakes();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let woke = wakes() - before;
+    assert!(woke < 10, "the worker woke {woke} times in 200 ms");
+    crash(db);
+}
