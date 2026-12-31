@@ -583,7 +583,11 @@ impl BTree {
                 .extend(visited.into_values().filter(|&page| page != self.root));
             edits.writes.push((self.root, Node::new(0, None)?));
         } else {
-            if !plan_merge(store, &mut path, key, page, &leaf, &mut edits)? {
+            // A merge is tried only once the leaf is under half full, as SQLite does: a fuller
+            // leaf rarely fits beside a sibling, and testing that loads the sibling, often from
+            // the file, on every delete.
+            let underfull = leaf.area.free_space() * 2 > NODE_CAPACITY;
+            if !underfull || !plan_merge(store, &mut path, key, page, &leaf, &mut edits)? {
                 edits.writes.push((page, leaf));
             }
             if let Some((_, root)) = edits.writes.iter_mut().find(|(page, _)| *page == self.root) {
@@ -3289,7 +3293,7 @@ mod tests {
             fn allocate(&mut self, payload: &[u8]) -> Result<PageRef> {
                 self.pager.allocate(payload)
             }
-            fn read(&self, page: PageRef) -> Result<Cow<'_, [u8]>> {
+            fn read(&self, page: PageRef) -> Result<std::borrow::Cow<'_, [u8]>> {
                 self.reads.fetch_add(1, AtomicOrdering::Relaxed);
                 Ok(Cow::Borrowed(self.pager.read(page)?))
             }
@@ -3795,6 +3799,68 @@ mod tests {
                 .is_none()
         );
         assert_eq!(parent.encode(), before);
+    }
+
+    /// Counts page reads, so a test can see which pages an operation loads.
+    struct CountingPager<'a>(&'a mut MemoryPager, std::cell::Cell<usize>);
+
+    impl TreePager for CountingPager<'_> {
+        type Error = Error;
+        fn allocated_pages(&self) -> usize {
+            self.0.allocated_pages()
+        }
+        fn free_pages(&self) -> usize {
+            self.0.free_pages()
+        }
+        fn allocate(&mut self, payload: &[u8]) -> Result<PageRef> {
+            self.0.allocate(payload)
+        }
+        fn read(&self, page: PageRef) -> Result<std::borrow::Cow<'_, [u8]>> {
+            self.1.set(self.1.get() + 1);
+            self.0.read(page).map(std::borrow::Cow::Borrowed)
+        }
+        fn write(&mut self, page: PageRef, payload: &[u8]) -> Result<()> {
+            self.0.write(page, payload)
+        }
+        fn free(&mut self, page: PageRef) -> Result<()> {
+            self.0.free(page)
+        }
+    }
+
+    /// A delete that leaves its leaf at least half full loads no sibling; one that leaves it
+    /// under half full still merges it with a sibling that has room.
+    #[test]
+    fn deletes_try_a_merge_only_under_half_full() {
+        let mut pager = MemoryPager::new(256).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        for key in 0..2_000u64 {
+            tree.insert(&mut pager, &key.to_be_bytes(), &[7u8; 40])
+                .unwrap();
+        }
+        let before = tree.validate(&pager).unwrap().leaf_pages;
+        let mut counting = CountingPager(&mut pager, std::cell::Cell::new(0));
+        tree.get(&counting, &1_000u64.to_be_bytes()).unwrap();
+        let lookup = counting.1.replace(0);
+        tree.delete(&mut counting, &1_000u64.to_be_bytes()).unwrap();
+        // The delete reads the path a lookup reads, and the root once more for its count.
+        assert!(
+            counting.1.get() <= lookup + 1,
+            "{} reads, lookup {lookup}",
+            counting.1.get()
+        );
+        assert_eq!(tree.validate(&pager).unwrap().leaf_pages, before);
+
+        // Deleting most keys leaves leaves under half full, and those merge.
+        for key in (0..2_000u64).filter(|key| key % 4 != 0 && *key != 1_000) {
+            tree.delete(&mut pager, &key.to_be_bytes()).unwrap();
+        }
+        let stats = tree.validate(&pager).unwrap();
+        assert_eq!(stats.entries, 499);
+        assert!(
+            stats.leaf_pages * 2 < before,
+            "{} leaves of {before}",
+            stats.leaf_pages
+        );
     }
 
     #[test]

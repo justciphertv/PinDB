@@ -614,6 +614,7 @@ fn run_writes(
     let mut update = s.prepare("UPDATE items SET score = $2 WHERE id = $1")?;
     let mut next_score = fx.rows;
     let before = db.stats()?.checkpoint;
+    let staging_before = pincore::staging_counters();
     drain_samples(false);
     for trial in 0..config.trials {
         let ids = draws(0x0B_0000 + trial as u64, fx.rows, config.update_ops);
@@ -641,6 +642,18 @@ fn run_writes(
         (after.wal_bytes_appended - before.wal_bytes_appended)
             / (config.trials * config.update_ops).max(1) as u64,
         after.automatic - before.automatic
+    );
+    let commits = (config.trials * config.update_ops).max(1) as u64;
+    let (now, then) = (pincore::staging_counters(), staging_before);
+    let per = |a: u64, b: u64| (a - b) / commits;
+    println!(
+        "# staging_per_commit update_indexed stage_us={} read_us={} base_reads={} staged_reads={} check_reads={} node_copies={}",
+        per(now.stage_ns, then.stage_ns) / 1000,
+        per(now.read_ns, then.read_ns) / 1000,
+        per(now.base_reads, then.base_reads),
+        per(now.staged_reads, then.staged_reads),
+        per(now.check_reads, then.check_reads),
+        per(now.node_copies, then.node_copies),
     );
     print_samples("update_indexed", &drain_samples(true));
 
