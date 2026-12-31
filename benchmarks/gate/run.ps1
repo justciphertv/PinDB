@@ -16,7 +16,7 @@
 # removes only a new gate-* subdirectory inside it.
 # Parameters and environment, as run.sh: -Rounds (default 4); GATE_ROWS (default
 # "100000 1000000"); GATE_THREADS (default 1,4,8,16); GATE_PINDB_FORMATS (default
-# "--key-format 2 --row-format 3 --wal 2"); GATE_QUICK=1 for tiny counts that only check the
+# "--key-format 2 --row-format 3 --leaf-format 2 --wal 2"); GATE_QUICK=1 for tiny counts that only check the
 # script. -MinFreeGiB is the free-space floor checked by bench-env.ps1 before anything runs.
 #
 # Memory: Windows has no per-cell high-water mark, so this script samples each concbench
@@ -58,7 +58,7 @@ if (-not $amalgamation -or -not (Test-Path (Join-Path $amalgamation 'sqlite3.c')
 
 $rowsList = if ($env:GATE_ROWS) { $env:GATE_ROWS -split '\s+' } else { @('100000', '1000000') }
 $threads = if ($env:GATE_THREADS) { $env:GATE_THREADS } else { '1,4,8,16' }
-$formats = if ($env:GATE_PINDB_FORMATS) { $env:GATE_PINDB_FORMATS -split '\s+' } else { @('--key-format', '2', '--row-format', '3', '--wal', '2') }
+$formats = if ($env:GATE_PINDB_FORMATS) { $env:GATE_PINDB_FORMATS -split '\s+' } else { @('--key-format', '2', '--row-format', '3', '--leaf-format', '2', '--wal', '2') }
 $quick = $env:GATE_QUICK -eq '1'
 if ($quick) {
     $idxFlags = '--ops 300 --trials 1 --update-ops 30 --insert-batches 4 --cache-mib 16' -split ' '

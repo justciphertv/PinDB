@@ -15,7 +15,7 @@
 #                        run works in a new subdirectory of it and removes only that.
 #   GATE_ROWS            idxbench fixture sizes (default "100000 1000000").
 #   GATE_THREADS         concbench thread counts (default 1,4,8,16).
-#   GATE_PINDB_FORMATS   PinDB format flags (default "--key-format 2 --row-format 3 --wal 2").
+#   GATE_PINDB_FORMATS   PinDB format flags (default "--key-format 2 --row-format 3 --leaf-format 2 --wal 2").
 #   GATE_QUICK=1         small operation counts, to check the script itself; never a result.
 #
 # Every step stops the run on failure. Raw CSVs, logs and env.txt stay in <out>; scoreboard.md is
@@ -36,7 +36,7 @@ mkdir "$PINBENCH_WORK_DIR"
 
 rows_list=${GATE_ROWS:-100000 1000000}
 threads=${GATE_THREADS:-1,4,8,16}
-formats=${GATE_PINDB_FORMATS:---key-format 2 --row-format 3 --wal 2}
+formats=${GATE_PINDB_FORMATS:---key-format 2 --row-format 3 --leaf-format 2 --wal 2}
 if [ "${GATE_QUICK:-0}" = 1 ]; then
   idx_flags="--ops 300 --trials 1 --update-ops 30 --insert-batches 4 --cache-mib 16"
   sql_flags="--ops 300 --trials 1 --update-ops 30 --cache-mib 16"
