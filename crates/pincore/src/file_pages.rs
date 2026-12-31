@@ -11,7 +11,10 @@ use std::{
     fs::{File, TryLockError},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[cfg(all(windows, feature = "windows-direct-journal"))]
@@ -121,11 +124,37 @@ impl From<Error> for FilePageError {
     }
 }
 
+/// Page images published but not yet written to the file. Under the one-flush commit
+/// (ADR 0028) a group's pages wait here until the recovery journal names the group, so a device
+/// that drops the group's flushed WAL bytes cannot leave its pages in the tree. Every read of
+/// the store and of its snapshot files looks here first.
+#[derive(Default)]
+struct HeldImages {
+    /// Entries in `images`, read without the lock so an empty set costs one load.
+    count: AtomicUsize,
+    images: Mutex<std::collections::BTreeMap<u64, Arc<PageImage>>>,
+}
+
+impl HeldImages {
+    fn get(&self, id: PageId) -> Result<Option<Arc<PageImage>>, FilePageError> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        let images = self.images.lock().map_err(|_| FilePageError::NeedsReopen)?;
+        Ok(images.get(&id.get()).cloned())
+    }
+
+    fn len(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+}
+
 /// A read-only capability for the same locked tree file. On Windows the clone shares one
 /// file object and cursor with the store, so every buffered transfer on either handle is
 /// positioned. The version gate still orders publication against snapshot visibility.
 pub(crate) struct SnapshotFile {
     file: File,
+    held: Arc<HeldImages>,
     #[cfg(not(any(unix, windows)))]
     cursor: Arc<Mutex<()>>,
 }
@@ -148,6 +177,10 @@ impl SnapshotFile {
     }
 
     fn read_image_into(&self, id: PageId, image: &mut PageImage) -> Result<(), FilePageError> {
+        if let Some(held) = self.held.get(id)? {
+            *image = *held;
+            return Ok(());
+        }
         let offset = page_offset(id)?;
         #[cfg(any(unix, windows))]
         let result = read_page_at(&self.file, image, offset);
@@ -174,6 +207,7 @@ pub struct FilePageStore {
     read_cursor: Arc<Mutex<()>>,
     state: PageFileState,
     direct: bool,
+    held: Arc<HeldImages>,
 }
 
 impl FilePageStore {
@@ -227,6 +261,7 @@ impl FilePageStore {
             read_cursor: Arc::new(Mutex::new(())),
             state,
             direct,
+            held: Arc::default(),
         })
     }
 
@@ -250,6 +285,7 @@ impl FilePageStore {
     pub(crate) fn snapshot_file(&self) -> Result<SnapshotFile, FilePageError> {
         Ok(SnapshotFile {
             file: self.file.try_clone()?,
+            held: Arc::clone(&self.held),
             #[cfg(not(any(unix, windows)))]
             cursor: Arc::clone(&self.read_cursor),
         })
@@ -276,6 +312,7 @@ impl FilePageStore {
         generation: PageGeneration,
         payload: &[u8],
     ) -> Result<(), FilePageError> {
+        self.refuse_with_held()?;
         #[cfg(any(unix, windows))]
         if !self.direct {
             return self
@@ -307,6 +344,10 @@ impl FilePageStore {
     }
 
     pub(crate) fn read_image(&self, id: PageId) -> Result<PageImage, FilePageError> {
+        if let Some(held) = self.held.get(id)? {
+            self.state.ensure_open()?;
+            return Ok(*held);
+        }
         #[cfg(any(unix, windows))]
         if !self.direct {
             return self.state.read_image(&mut Positioned(&self.file), id);
@@ -327,6 +368,15 @@ impl FilePageStore {
     /// Writes an allocator transition whose old slot and new image have
     /// already been checked by the caller.
     pub(crate) fn write_image(
+        &mut self,
+        id: PageId,
+        image: &PageImage,
+    ) -> Result<(), FilePageError> {
+        self.refuse_with_held()?;
+        self.write_image_unchecked(id, image)
+    }
+
+    fn write_image_unchecked(
         &mut self,
         id: PageId,
         image: &PageImage,
@@ -357,6 +407,23 @@ impl FilePageStore {
         &mut self,
         images: impl Iterator<Item = (PageId, &'image PageImage)>,
     ) -> Result<u64, FilePageError> {
+        self.refuse_with_held()?;
+        self.write_images_unchecked(images)
+    }
+
+    /// A write while images are held could be undone by [`Self::write_held`], so the caller
+    /// writes them first.
+    fn refuse_with_held(&self) -> Result<(), FilePageError> {
+        if self.held.len() != 0 {
+            return Err(Error::Corruption("page write with unwritten pages").into());
+        }
+        Ok(())
+    }
+
+    fn write_images_unchecked<'image>(
+        &mut self,
+        images: impl Iterator<Item = (PageId, &'image PageImage)>,
+    ) -> Result<u64, FilePageError> {
         #[cfg(any(unix, windows))]
         if !self.direct {
             return self
@@ -366,14 +433,92 @@ impl FilePageStore {
         // Direct handles take one aligned page per request.
         let mut writes = 0;
         for (id, image) in images {
-            self.write_image(id, image)?;
+            self.write_image_unchecked(id, image)?;
             writes += 1;
         }
         Ok(writes)
     }
 
+    /// Takes images checked like those of [`Self::write_image`] as written, without writing
+    /// them: reads see them at once, and [`Self::write_held`] writes them later. Returns the
+    /// number of images.
+    pub(crate) fn hold_images(
+        &mut self,
+        images: impl Iterator<Item = (PageId, Arc<PageImage>)>,
+    ) -> Result<u64, FilePageError> {
+        self.state.ensure_open()?;
+        let mut held = self
+            .held
+            .images
+            .lock()
+            .map_err(|_| FilePageError::NeedsReopen)?;
+        let mut count = 0;
+        for (id, image) in images {
+            self.state.write_offset(id)?;
+            held.insert(id.get(), image);
+            self.state.page_count = self.state.page_count.max(id.get());
+            self.state.completed_writes = self.state.completed_writes.wrapping_add(1);
+            count += 1;
+        }
+        self.held.count.store(held.len(), Ordering::Release);
+        Ok(count)
+    }
+
+    /// Images taken by [`Self::hold_images`] that are not written yet.
+    pub(crate) fn held_images(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Writes the images taken by [`Self::hold_images`], in page order, then lets reads go to
+    /// the file. Held slots past the file's end follow one another from it, so the writes
+    /// extend the file without a gap. Returns the number of write requests. After an error the
+    /// store must be reopened.
+    pub(crate) fn write_held(&mut self) -> Result<u64, FilePageError> {
+        if self.held.len() == 0 {
+            return Ok(0);
+        }
+        self.state.ensure_open()?;
+        let images: Vec<(PageId, Arc<PageImage>)> = {
+            let held = self
+                .held
+                .images
+                .lock()
+                .map_err(|_| FilePageError::NeedsReopen)?;
+            let mut images = Vec::new();
+            images
+                .try_reserve_exact(held.len())
+                .map_err(|_| Error::LimitExceeded)?;
+            for (&id, image) in held.iter() {
+                let id = PageId::new(id).ok_or(Error::Corruption("zero held page"))?;
+                images.push((id, Arc::clone(image)));
+            }
+            images
+        };
+        let written = self.write_images_unchecked(images.iter().map(|(id, image)| (*id, &**image)));
+        let writes = match written {
+            Ok(writes) => writes,
+            Err(error) => {
+                self.state.needs_reopen = true;
+                return Err(error);
+            }
+        };
+        // The file now holds every image, so readers that miss the set read the same bytes.
+        let mut held = self
+            .held
+            .images
+            .lock()
+            .map_err(|_| FilePageError::NeedsReopen)?;
+        held.clear();
+        self.held.count.store(0, Ordering::Release);
+        Ok(writes)
+    }
+
     /// Requests synchronization of file content and metadata.
     pub fn sync(&mut self) -> Result<(), FilePageError> {
+        if self.held.len() != 0 {
+            // A sync promises the file holds what was published.
+            return Err(Error::Corruption("tree sync with unwritten pages").into());
+        }
         let file = &self.file;
         self.state.sync(|| file.sync_all())
     }

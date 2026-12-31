@@ -59,9 +59,22 @@ journal names it, so the tree can already hold pages of the groups the device dr
 that is left over those pages, and the database opens, without an error, in a state that never existed, with
 the dropped groups partly applied. A device that keeps what it flushed is not affected, and neither is the
 default two-flush commit, which names each group in the journal before its pages reach the tree. The fix is to
-write a group's pages to the tree only after the journal names it; it is not built yet. Since ADR 0032 a final
+write a group's pages to the tree only after the journal names it, built on Dec 30 (below). Since ADR 0032 a final
 record that fails to decode after the recorded boundary, with nothing after it, is cut as a torn append; on such
 a device it can be an acknowledged group, with the same result.
+
+**Pages wait for the journal (Dec 30, 2026, the fix for finding 43).** With the option on, a group whose
+boundary the journal does not record yet keeps its page images in memory, in a set the tree file's store and
+every snapshot file read first, so reads see the group at once. The images are written to the tree file, in
+page order, as soon as the journal records a boundary: the `lag.commits`-th group, the delay, a checkpoint, a
+rotation, a lag change or the worker's stop. A group that would bring the set past 1024 pages (8 MiB of
+images) records its boundary inline instead, so the set stays bounded. The tree file therefore only ever holds
+pages of groups the journal names, and a device that drops flushed WAL bytes after the recorded boundary finds
+the tree as that boundary left it: recovery replays what WAL is left and opens at the newest complete batch, a
+state that existed. A process stop with pages held loses only memory; their groups are in the synced WAL and
+replayed. A tree sync, and any other page write, is refused while pages are held. No file format changes.
+The correction above still describes a final record that fails to decode: a dropped acknowledged group after
+the boundary is still not detected, which is the window this level gives up.
 
 ## Evidence
 
@@ -75,9 +88,13 @@ a device it can be an acknowledged group, with the same result.
 - `pinpower kill-cycles --one-flush` (process kills with an off-process acknowledgment ledger) passes.
 - Benchmarks: [one-flush-commit](../../benchmarks/raw/one-flush-commit/README.md) (cloud VM, provisional).
 
+- `unrecorded_groups_leave_the_tree_file_untouched` (`wal_tree/one_flush.rs`): 21 unrecorded groups leave the
+  tree file byte for byte as the checkpoint left it; with every WAL byte after the checkpoint dropped, the open
+  finds exactly the checkpointed rows and the tree verifies. It fails without the fix.
+
 ## Not done
 
-Writing a group's pages to the tree only after the journal names it (see the correction above). Physical
+Physical
 power-loss qualification, the probe for valid records after a damaged one, decoder fuzzing beyond
 the existing WAL targets, and real-hardware numbers. Making this the default needs all of them and the owner's
 approval.

@@ -368,3 +368,63 @@ fn every_cut_inside_the_unrecorded_window_recovers_the_acknowledged_prefix() {
     }
     assert!(cases > 300, "{cases}");
 }
+
+/// Finding 43: a group's pages reach the tree file only once the journal names the group. A
+/// device that then drops the flushed WAL bytes of the unrecorded groups finds the tree as the
+/// recorded boundary left it, so the open lands on a state that existed.
+#[test]
+fn unrecorded_groups_leave_the_tree_file_untouched() {
+    let main = TempFile::new();
+    let log = temp_log();
+    let mut tree = WalTree::create(&main.path, &log.path, 64, START).unwrap();
+    tree.set_anchor_lag(lag(100)).unwrap();
+    // Enough keys for several leaves, so later groups change pages that are not the root.
+    for key in 1..=40_u8 {
+        tree.insert(u64::from(key), &[key], &[key; 200]).unwrap();
+    }
+    tree.checkpoint().unwrap();
+    let checkpointed = fs::read(&main.path).unwrap();
+    let end = tree.wal_bytes();
+    for key in 41..=60_u8 {
+        tree.insert(u64::from(key), &[key], &[key; 200]).unwrap();
+    }
+    tree.delete(99, &[3]).unwrap();
+    // The new groups are readable before any of their pages are written.
+    assert_eq!(tree.get(&[60]).unwrap(), Some(vec![60; 200]));
+    assert_eq!(tree.get(&[3]).unwrap(), None);
+    assert_eq!(tree.unanchored_commits(), 21);
+    // Dropping the tree stands in for a process that stops here.
+    drop(tree);
+    assert!(
+        fs::read(&main.path).unwrap() == checkpointed,
+        "tree file changed"
+    );
+
+    // The device keeps the journal and tree but drops every WAL byte after the checkpoint.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&log.path)
+        .unwrap()
+        .set_len(end)
+        .unwrap();
+    let mut tree = WalTree::open(&main.path, &log.path, 64, START).unwrap();
+    for key in 1..=40_u8 {
+        assert_eq!(tree.get(&[key]).unwrap(), Some(vec![key; 200]));
+    }
+    for key in 41..=60_u8 {
+        assert_eq!(tree.get(&[key]).unwrap(), None);
+    }
+    tree.verify().unwrap();
+    // Held pages are written once the journal records their boundary.
+    tree.set_anchor_lag(lag(4)).unwrap();
+    for key in 41..=43_u8 {
+        tree.insert(u64::from(key), &[key], b"v").unwrap();
+    }
+    let before = fs::read(&main.path).unwrap();
+    tree.insert(44, &[44], b"v").unwrap();
+    assert_eq!(tree.unanchored_commits(), 0);
+    assert!(
+        fs::read(&main.path).unwrap() != before,
+        "held pages not written"
+    );
+}

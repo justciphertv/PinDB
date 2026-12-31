@@ -1014,14 +1014,18 @@ impl WalTree {
     /// every build that reads these files recovers them the same way. What the lag gives up is
     /// detection: if the device drops flushed WAL bytes of the last unrecorded groups, recovery
     /// opens at the recorded boundary or a later complete batch without reporting the loss.
-    /// A lag of zero commit groups is refused with `LimitExceeded`.
+    /// An unrecorded group's pages are held in memory, where reads see them, and written to the
+    /// tree file only once the journal names the group, so that open lands on a state that
+    /// existed. A lag of zero commit groups is refused with `LimitExceeded`.
     pub fn set_anchor_lag(&mut self, lag: Option<AnchorLag>) -> Result<(), WalTreeError> {
         self.pager.ensure_open()?;
         if lag.is_some_and(|lag| lag.commits == 0) {
             return Err(FilePageError::Storage(Error::LimitExceeded).into());
         }
         let result = self.journal.set_lag(lag);
-        self.journal_result(result)
+        self.journal_result(result)?;
+        // Changing or ending the lag records the waiting boundary, which covers any held page.
+        self.write_held()
     }
 
     pub fn anchor_lag(&self) -> Option<AnchorLag> {
@@ -1041,12 +1045,24 @@ impl WalTree {
     /// Records and syncs the newest acknowledged boundary if the journal trails it. A failure
     /// requires reopening; the acknowledged commits stay in the synced WAL.
     pub fn anchor(&mut self) -> Result<(), WalTreeError> {
-        if !self.journal.has_pending() {
-            return Ok(());
+        if self.journal.has_pending() {
+            self.pager.ensure_open()?;
+            let result = self.journal.anchor();
+            self.journal_result(result)?;
         }
-        self.pager.ensure_open()?;
-        let result = self.journal.anchor();
-        self.journal_result(result)
+        self.write_held()
+    }
+
+    /// Writes the pages held since the journal last recorded a boundary (ADR 0028). Only once
+    /// the journal names their groups: a device that drops a group's flushed WAL bytes must not
+    /// find its pages in the tree.
+    fn write_held(&mut self) -> Result<(), WalTreeError> {
+        debug_assert!(!self.journal.has_pending() || self.pager.held_pages() == 0);
+        if let Err(error) = self.pager.write_held() {
+            self.pager.require_reopen();
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     fn journal_result(&mut self, result: Result<(), FilePageError>) -> Result<(), WalTreeError> {
@@ -1712,6 +1728,21 @@ impl WalTree {
             self.pager.require_reopen();
             return Err(WalTreeError::BoundaryUpdateFailed { commit, source });
         }
+        // Under the one-flush commit the journal can trail this group. Its pages then stay in
+        // memory until the journal names it, unless too many are held already.
+        let mut hold = self.journal.has_pending();
+        if hold && self.pager.held_pages() + prepared.frames().len() > MAX_HELD_PAGES {
+            if let Err(source) = self.journal.anchor() {
+                self.pager.require_reopen();
+                return Err(WalTreeError::BoundaryUpdateFailed { commit, source });
+            }
+            hold = false;
+        }
+        if !hold && let Err(source) = self.pager.write_held() {
+            self.pager.require_reopen();
+            return Err(WalTreeError::RecoveryRequired { commit, source });
+        }
+        self.pager.set_hold(hold);
         if let Some(cache) = self.read_cache.get_mut() {
             cache.invalidate(prepared.frames().map(|frame| frame.id));
         }
@@ -1722,6 +1753,10 @@ impl WalTree {
         Ok(())
     }
 }
+
+/// Most pages the one-flush commit keeps in memory before it records the journal boundary
+/// early and writes them (8 MiB of images).
+const MAX_HELD_PAGES: usize = 1024;
 
 fn check_transaction_id(transaction_id: u64) -> Result<(), WalTreeError> {
     if transaction_id == 0 {

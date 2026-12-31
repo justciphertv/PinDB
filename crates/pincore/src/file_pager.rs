@@ -36,6 +36,8 @@ pub struct FilePager {
     allocator: SlotAllocator,
     /// Decoded committed nodes for staging. Every change to a committed page invalidates it.
     staging_cache: StagingCache,
+    /// Whether [`Self::publish`] holds images in memory instead of writing them (ADR 0028).
+    hold: bool,
 }
 
 struct SlotAllocator {
@@ -61,6 +63,7 @@ impl FilePager {
                 max_pages,
             },
             staging_cache: StagingCache::new(STAGING_CACHE_PAGES),
+            hold: false,
         })
     }
 
@@ -84,6 +87,7 @@ impl FilePager {
                 max_pages,
             },
             staging_cache: StagingCache::new(STAGING_CACHE_PAGES),
+            hold: false,
         })
     }
 
@@ -107,6 +111,7 @@ impl FilePager {
                 max_pages,
             },
             staging_cache: StagingCache::new(STAGING_CACHE_PAGES),
+            hold: false,
         })
     }
 
@@ -249,13 +254,17 @@ impl FilePager {
                 .invalidate(stage.frames().map(|frame| frame.id));
         }
         let write_scope = profile::scope(Phase::PubTreeWrite);
-        let images = stage.images.len() as u64;
-        let writes = self
-            .store
-            .write_images(stage.images.iter().map(|(id, image)| (*id, image.as_ref())))?;
-        profile::count(Counter::TreeImagesWritten, images);
-        profile::count(Counter::TreeBytesWritten, images * PAGE_SIZE as u64);
-        profile::count(Counter::TreeWrites, writes);
+        if self.hold {
+            self.store.hold_images(stage.images.into_iter())?;
+        } else {
+            let images = stage.images.len() as u64;
+            let writes = self
+                .store
+                .write_images(stage.images.iter().map(|(id, image)| (*id, image.as_ref())))?;
+            profile::count(Counter::TreeImagesWritten, images);
+            profile::count(Counter::TreeBytesWritten, images * PAGE_SIZE as u64);
+            profile::count(Counter::TreeWrites, writes);
+        }
         drop(write_scope);
         let _admit_scope = profile::scope(Phase::PubAdmit);
 
@@ -273,6 +282,33 @@ impl FilePager {
 
     pub fn sync(&mut self) -> Result<(), FilePageError> {
         self.store.sync()
+    }
+
+    /// Makes [`Self::publish`] keep page images in memory, where reads see them, until
+    /// [`Self::write_held`]. The one-flush commit holds a group's pages until the recovery
+    /// journal names the group (ADR 0028).
+    pub(crate) fn set_hold(&mut self, hold: bool) {
+        self.hold = hold;
+    }
+
+    /// Pages published under [`Self::set_hold`] and not written yet.
+    pub(crate) fn held_pages(&self) -> usize {
+        self.store.held_images()
+    }
+
+    /// Writes the held pages to the file. The caller has recorded a journal boundary that
+    /// covers them. A failure requires reopening.
+    pub(crate) fn write_held(&mut self) -> Result<(), FilePageError> {
+        if self.store.held_images() == 0 {
+            return Ok(());
+        }
+        let _scope = profile::scope(Phase::PubTreeWrite);
+        let images = self.store.held_images() as u64;
+        let writes = self.store.write_held()?;
+        profile::count(Counter::TreeImagesWritten, images);
+        profile::count(Counter::TreeBytesWritten, images * PAGE_SIZE as u64);
+        profile::count(Counter::TreeWrites, writes);
+        Ok(())
     }
 }
 
