@@ -199,7 +199,8 @@ fn build<S: Store + ?Sized>(
             return Ok(ControlFlow::Continue(()));
         }
         let cost = run::row_cost(row.len(), row.iter().map(Value::as_ref))?;
-        if held.saturating_add(cost) > ctx.spill_at && !rows.is_empty() && spill::enabled(ctx) {
+        let over = held.saturating_add(cost) > ctx.spill_at || !ctx.meter.fits(cost);
+        if over && !rows.is_empty() && spill::enabled(ctx) {
             let mut spilled = Partitions::new(0)?;
             for (earlier, held_row) in rows.iter().enumerate() {
                 if hash_key(right_keys, held_row, ctx, &mut key)? {
@@ -303,7 +304,8 @@ fn join_partition<O: Fn(&[Value], &[Value]) -> std::cmp::Ordering>(
         }
         let cost = run::row_cost(record.row.len(), record.row.iter().map(Value::as_ref))?
             .saturating_add(key.len() + 64);
-        if held.saturating_add(cost) > ctx.spill_at && depth < MAX_PARTITION_DEPTH {
+        let over = held.saturating_add(cost) > ctx.spill_at || !ctx.meter.fits(cost);
+        if over && depth < MAX_PARTITION_DEPTH {
             // Still too large: split this partition again with another hash, both sides. The
             // rows read so far are dropped first, as their bytes are given back.
             drop(rows);

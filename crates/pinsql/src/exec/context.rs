@@ -137,6 +137,13 @@ impl<'a> MemoryMeter<'a> {
         self.budget
     }
 
+    /// Whether `bytes` more can be charged now. An operator that can write what it holds to
+    /// disk does so when the answer is no, rather than fail: several operators share the
+    /// budget, and each spill threshold alone does not keep them inside it.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        bytes <= self.remaining.get()
+    }
+
     /// Returns bytes an operator no longer holds.
     pub(crate) fn release(&self, bytes: usize) {
         self.remaining

@@ -512,8 +512,11 @@ fn join_state_is_charged_to_the_budget() {
             &format!("INSERT INTO big VALUES {}", values.join(", ")),
         );
     }
+    // Without temporary files: with them the join would write its rows to disk once the budget
+    // runs out (tests/spill.rs).
     let limits = Limits {
         max_result_bytes: 256 << 10,
+        spill_threshold_bytes: usize::MAX,
         ..Limits::DEFAULT
     };
     let mut s = Session::with_limits(&db, limits);

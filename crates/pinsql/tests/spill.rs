@@ -437,7 +437,10 @@ fn a_spill_does_not_delete_directories_of_other_programs() {
         let own: Vec<_> = fs::read_dir(scratch.spill())
             .unwrap()
             .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("pinsql-"))
+            .filter(|entry| {
+                entry.file_type().unwrap().is_dir()
+                    && entry.file_name().to_string_lossy().starts_with("pinsql-")
+            })
             .collect();
         assert_eq!(own.len(), 1, "{own:?}");
         let mode = own[0].metadata().unwrap().permissions().mode();
@@ -579,4 +582,137 @@ fn a_partition_split_again_releases_its_rows() {
     // that they had given back (92 MiB at the peak, against 61 MiB once they drop them).
     assert!(rise < 76 << 20, "{} MiB", rise >> 20);
     assert!(spill_files(&scratch.spill()).is_empty());
+}
+
+/// With a memory limit below the spill threshold (the default threshold is 128 MiB), or with
+/// several operators sharing the budget, sorts and hash joins write to disk once the budget
+/// runs out, instead of failing.
+#[test]
+fn sorts_and_joins_spill_when_the_budget_runs_out() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scratch = Scratch::new("budget");
+    let db = scratch.database();
+    fixture(&db);
+    let mut small = Session::with_limits(
+        &db,
+        Limits {
+            max_result_bytes: 1 << 20,
+            ..Limits::DEFAULT
+        },
+    );
+    let mut roomy = Session::with_limits(
+        &db,
+        Limits {
+            max_result_bytes: 256 << 20,
+            spill_threshold_bytes: usize::MAX,
+            ..Limits::DEFAULT
+        },
+    );
+    for sql in [
+        "SELECT k, id, pad FROM big ORDER BY k DESC, pad",
+        "SELECT big.id, big.pad, other.id, other.w FROM big JOIN other ON other.k = big.k",
+        "SELECT big.id, other.w FROM big JOIN other ON other.k = big.k ORDER BY other.w, big.id",
+    ] {
+        let (rows, _) = stream(&mut small, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let (expected, _) = stream(&mut roomy, sql).unwrap();
+        assert!(rows == expected, "{sql}: rows or their order differ");
+        assert!(spill_files(&scratch.spill()).is_empty(), "{sql}");
+    }
+}
+
+/// A cleaner that empties the temporary folder takes this process's spill directory with it.
+/// The next statement that needs disk makes a new one.
+#[test]
+fn a_removed_spill_directory_is_made_again() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scratch = Scratch::new("removed");
+    let db = scratch.database();
+    fixture(&db);
+    let sql = "SELECT k, id FROM big ORDER BY k, id";
+    let mut session = Session::with_limits(&db, limits());
+    let (first, _) = stream(&mut session, sql).unwrap();
+    fs::remove_dir_all(scratch.spill()).unwrap();
+    let (again, _) = stream(&mut session, sql).unwrap_or_else(|e| panic!("after removal: {e}"));
+    assert_eq!(first, again);
+    assert!(spill_files(&scratch.spill()).is_empty());
+}
+
+/// Processes that start together and spill into one directory do not remove each other's
+/// subdirectory. Each of six child processes runs this test binary's `spill_child` test,
+/// whose every sort makes a new subdirectory; without the directory lock some failed in every
+/// run.
+#[test]
+fn processes_starting_together_keep_their_spill_directories() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scratch = Scratch::new("together");
+    let exe = std::env::current_exe().unwrap();
+    for _ in 0..2 {
+        let children: Vec<_> = (0..6)
+            .map(|child| {
+                std::process::Command::new(&exe)
+                    .args(["--exact", "spill_child", "--include-ignored", "--quiet"])
+                    .env(
+                        "PINSQL_SPILL_CHILD",
+                        scratch.0.join(format!("child{child}")),
+                    )
+                    .env("PINSQL_SPILL_DIR", scratch.spill())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+    }
+}
+
+/// One child of [`processes_starting_together_keep_their_spill_directories`]: 80 sorts that
+/// each spill, each making a new subdirectory, in a process of its own.
+#[test]
+#[ignore = "run by processes_starting_together_keep_their_spill_directories"]
+fn spill_child() {
+    let (Some(dir), Some(spill)) = (
+        std::env::var_os("PINSQL_SPILL_CHILD"),
+        std::env::var_os("PINSQL_SPILL_DIR"),
+    ) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    pinsql::set_spill_directory(Some(PathBuf::from(spill)));
+    let db = Scratch(dir).database();
+    let mut session = Session::new(&db);
+    session
+        .execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, pad TEXT NOT NULL)",
+            &[],
+        )
+        .unwrap();
+    let rows: Vec<String> = (0..2_000)
+        .map(|n| format!("({n}, '{:0>100}')", n * 7 % 2_000))
+        .collect();
+    session
+        .execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")), &[])
+        .unwrap();
+    for _ in 0..80 {
+        pinsql::set_spill_directory(Some(PathBuf::from(
+            std::env::var_os("PINSQL_SPILL_DIR").unwrap(),
+        )));
+        let mut sorting = Session::with_limits(
+            &db,
+            Limits {
+                spill_threshold_bytes: 16 << 10,
+                ..Limits::DEFAULT
+            },
+        );
+        let (rows, _) = stream(&mut sorting, "SELECT pad FROM t ORDER BY pad").unwrap();
+        assert_eq!(rows.len(), 2_000);
+    }
 }

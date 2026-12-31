@@ -62,6 +62,9 @@ static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 /// process. `None` turns spilling off: such operators then stay in memory, up to
 /// [`Limits::max_result_bytes`](crate::Limits::max_result_bytes). The default is `pinsql-spill`
 /// in [`std::env::temp_dir`]. Statements already running keep the directory they started with.
+/// Each process writes in a subdirectory of its own, `pinsql-<pid>-<time>`, and locks the file
+/// `pinsql-spill.lock` in the directory while it cleans up and makes that subdirectory. If the
+/// subdirectory is removed from outside, the next statement that needs it makes a new one.
 pub fn set_spill_directory(directory: Option<PathBuf>) {
     let mut state = STATE
         .lock()
@@ -98,6 +101,9 @@ impl Drop for Root {
 }
 
 const LOCK: &str = "lock";
+/// The file in the spill directory locked while a process cleans up and makes its own
+/// subdirectory.
+const BASE_LOCK: &str = "pinsql-spill.lock";
 /// The start of the name of each process's subdirectory. Builds before Dec 29, 2026 named them
 /// `p<pid>-<time>`, which [`remove_stale`] also recognizes.
 const PREFIX: &str = "pinsql-";
@@ -163,6 +169,16 @@ fn root() -> Result<Option<Arc<Root>>> {
         return Ok(None);
     };
     fs::create_dir_all(&base).map_err(io_error)?;
+    // Held while this process cleans up and makes its subdirectory, so another process doing
+    // the same cannot take a subdirectory whose lock is not yet held for one left behind.
+    let guard = private_file()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(base.join(BASE_LOCK))
+        .map_err(io_error)?;
+    guard.lock().map_err(io_error)?;
     remove_stale(&base);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -184,9 +200,26 @@ fn root() -> Result<Option<Arc<Root>>> {
         }
         Err(TryLockError::Error(error)) => return Err(io_error(error)),
     }
+    drop(guard);
     let root = Arc::new(Root { path, _lock: lock });
     state.root = Some(Arc::clone(&root));
     Ok(Some(root))
+}
+
+/// Forgets this process's subdirectory once it has been removed from outside, as a cleaner of
+/// the temporary folder may do: the next [`root`] makes a new one. Files still open in the old
+/// one keep it until they are dropped.
+fn forget_root(gone: &Arc<Root>) {
+    let mut state = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state
+        .root
+        .as_ref()
+        .is_some_and(|root| Arc::ptr_eq(root, gone))
+    {
+        state.root = None;
+    }
 }
 
 /// Removes what this module left in the subdirectories of `base` whose lock file nobody holds:
@@ -275,20 +308,32 @@ impl SpillFile {
 
     /// [`SpillFile::create`] with `buffer`-byte buffers.
     fn with_buffer(buffer: usize) -> Result<Self> {
-        let root = root()?.ok_or_else(|| {
-            Error::new(
-                ErrorKind::LimitExceeded,
-                "statement exceeds its memory budget and temporary files are off",
-            )
-        })?;
-        let n = NEXT_FILE.fetch_add(1, AtomicOrdering::Relaxed);
-        let path = root.path.join(format!("{n}.run"));
-        let file = private_file()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(io_error)?;
+        let open = || -> Result<(Arc<Root>, PathBuf, io::Result<File>)> {
+            let root = root()?.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::LimitExceeded,
+                    "statement exceeds its memory budget and temporary files are off",
+                )
+            })?;
+            let n = NEXT_FILE.fetch_add(1, AtomicOrdering::Relaxed);
+            let path = root.path.join(format!("{n}.run"));
+            let file = private_file()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            Ok((root, path, file))
+        };
+        let (mut root, mut path, mut file) = open()?;
+        // The subdirectory was removed from outside: make a new one, once.
+        if file
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            forget_root(&root);
+            (root, path, file) = open()?;
+        }
+        let file = file.map_err(io_error)?;
         Ok(Self {
             path,
             writer: Some(BufWriter::with_capacity(buffer, file)),
@@ -507,8 +552,9 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
         // The runs' buffers count toward the threshold, up to half of it: the sort with its
         // runs holds no more than the threshold other operators plan around, unless the
         // threshold is so small that [`MIN_RUNS`] buffers take more than half of it.
-        let buffers = (self.runs.len() * run_buffer(ctx)).min(ctx.spill_at / 2);
-        let over = self.held.saturating_add(buffers).saturating_add(cost) > ctx.spill_at;
+        let buffers = (self.runs.len() * run_buffer(ctx)).min(sort_room(ctx) / 2);
+        let over = self.held.saturating_add(buffers).saturating_add(cost) > ctx.spill_at
+            || !ctx.meter.fits(cost);
         if over && !self.rows.is_empty() && enabled(ctx) {
             self.spill(ctx)?;
         }
@@ -644,9 +690,15 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
 
 type ControlFlow = std::ops::ControlFlow<()>;
 
-/// The buffer of a sort's run: a sixteenth of the spill threshold, between 4 KiB and [`BUFFER`].
+/// What a sort sizes its runs' buffers by: the spill threshold, or the budget when that is
+/// smaller.
+fn sort_room(ctx: &ExecContext<'_>) -> usize {
+    ctx.spill_at.min(ctx.meter.budget())
+}
+
+/// The buffer of a sort's run: a sixteenth of [`sort_room`], between 4 KiB and [`BUFFER`].
 fn run_buffer(ctx: &ExecContext<'_>) -> usize {
-    (ctx.spill_at / 16).clamp(4 << 10, BUFFER)
+    (sort_room(ctx) / 16).clamp(4 << 10, BUFFER)
 }
 
 /// Runs a sort may always keep, however small its threshold, so merges stay few.
@@ -655,7 +707,7 @@ const MIN_RUNS: usize = 8;
 /// Whether `runs` sorted runs, with their buffers, are more than a sort may keep: more than
 /// [`FAN_IN`], or buffers over half the threshold, but always [`MIN_RUNS`].
 fn too_many_runs(runs: usize, ctx: &ExecContext<'_>) -> bool {
-    runs > FAN_IN || (runs > MIN_RUNS && runs.saturating_mul(run_buffer(ctx)) > ctx.spill_at / 2)
+    runs > FAN_IN || (runs > MIN_RUNS && runs.saturating_mul(run_buffer(ctx)) > sort_room(ctx) / 2)
 }
 
 /// The current first record of one merge input.
