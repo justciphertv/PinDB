@@ -2,7 +2,8 @@
 
 **Status: Accepted.** The owner chose it on Dec 27, 2026 ("Free memory on close"), knowing that it adds one
 `unsafe` call. Measurements: [release-memory-on-shutdown](../../benchmarks/raw/release-memory-on-shutdown/README.md).
-No file or format changes. The `unsafe` block still needs the independent review that AGENTS.md asks for.
+No file or format changes. The `unsafe` block was reviewed on Dec 31, 2026 (below), by the same assistant that
+wrote it, so whether that counts as the independent review AGENTS.md asks for is the owner's decision.
 
 ## Context
 
@@ -50,3 +51,33 @@ when no call in the process has run for a second: one clock read and one atomic 
 coordinator. The gate's highest cell fell from 67.8 to 58.2 MiB (three rounds each), and from 81.1 to 59.1
 MiB with 2,000 updates per thread; reads and writes were level with fsync off (five and six rounds;
 [release-memory-while-working](../../benchmarks/raw/release-memory-while-working/README.md)).
+
+## Review of the unsafe call (Dec 31, 2026)
+
+Reviewed at `1cad486` by Claude, which also wrote the call (Dec 27), on the owner's request ("Review the unsafe
+call"). Not independent of the author. Verdict: **sound as written; no change needed.**
+
+- **Invariant.** `libc::malloc_trim(__pad: size_t) -> c_int` (libc 0.2.192) matches glibc's `int malloc_trim(size_t
+  pad)`. It takes no pointers, so no Rust reference or allocation is passed to C. glibc documents it as MT-Safe: it
+  takes each arena's lock in turn and gives back only free chunks (shrinking the heap top, or `MADV_DONTNEED` on free
+  pages inside it), so live allocations, including those other threads are using, are not touched. Ignoring the
+  return value is correct; it only says whether anything was released.
+- **Where it compiles.** The `unsafe` block and the `libc` dependency exist only for
+  `cfg(all(target_os = "linux", target_env = "gnu"))`; Windows, macOS, musl and Android get the empty function. The
+  allowance is `#[allow(unsafe_code)]` on that one function, under the crate's `unsafe_code = "deny"`. With a
+  different global allocator on glibc the call only trims glibc's own heap, which is harmless.
+- **Where it runs.** `Database::shutdown` after the worker is joined and the shared state dropped, and
+  `commit_here` after the coordinator lock is released (`database.rs` around line 472), so no PinDB lock is held
+  during the call. It is never called from a signal handler or after `fork`.
+- **Tests.** The three focused tests in `release_memory.rs` pass, including releases while four threads allocate and
+  check their buffers. As an extra check, the `release_memory`, `database::` (99) and `relational::` (137) unit
+  tests and a 16-thread `concbench` run passed with glibc's heap checker preloaded
+  (`libc_malloc_debug.so`, `glibc.malloc.check=3`, `glibc.malloc.perturb=165`), which aborts on heap corruption.
+- **Costs, not safety.** The call is process-wide and holds each arena's lock briefly, so threads of the host process
+  allocating in that arena wait for it; the one commit per second that runs it pays about 1 ms, as the addendum
+  measured. It runs before that commit's own write set is dropped (`WriteTransaction::commit`), so those buffers are
+  released by the next call.
+- **Other unsafe code.** This is not the only `unsafe` in `pincore`: `format/accelerated.rs` (hardware CRC32C since
+  Dec 16, guarded by runtime feature detection; see `HARDWARE_ACCELERATION.md`) has its own narrow allowance and was
+  not part of this review. The counting allocators in `pinfuzz` and `pinprofile` are tools, not library code.
+
