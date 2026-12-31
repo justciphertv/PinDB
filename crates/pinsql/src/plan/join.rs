@@ -197,6 +197,7 @@ pub(super) fn plan_from(
         drop_unused_copies(&mut node, slots.len() - 1, &derived_local);
     }
     if !residual.is_empty() {
+        access::infallible_first(&mut residual);
         node = PlanNode::Filter {
             input: Box::new(node),
             predicates: residual,
@@ -326,11 +327,13 @@ fn join_node(
             used: Vec::new(),
         };
         if !right_filter.is_empty() {
+            access::infallible_first(&mut right_filter);
             right = PlanNode::Filter {
                 input: Box::new(right),
                 predicates: right_filter,
             };
         }
+        access::infallible_first(&mut kept);
         return PlanNode::Join {
             kind,
             left: Box::new(left),
@@ -355,6 +358,7 @@ fn join_node(
             None => kept.push(conjunct),
         }
     }
+    access::infallible_first(&mut kept);
     let strategy = if left_keys.is_empty() {
         JoinStrategy::NestedLoop
     } else {

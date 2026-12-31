@@ -812,7 +812,8 @@ fn scan_with_conjuncts(
     choice: Choice,
     needed: Option<&[bool]>,
 ) -> PlanNode {
-    let (access, residual) = access::choose(&table, conjuncts, choice, needed);
+    let (access, mut residual) = access::choose(&table, conjuncts, choice, needed);
+    access::infallible_first(&mut residual);
     let scan = PlanNode::Scan {
         table,
         access: Box::new(access),

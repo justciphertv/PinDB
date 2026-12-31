@@ -164,6 +164,43 @@ pub(super) fn split_conjuncts(expr: BoundExpr, out: &mut Vec<BoundExpr>) {
     }
 }
 
+/// Puts the conjuncts that cannot fail first, keeping the written order within each group.
+/// A row a guard such as `d <> 0` rejects is then never given to `x / d`, wherever the two
+/// were written (WHERE or an inner join's ON) and whatever order a costed plan joins the
+/// tables in, as long as both run at the same scan or join.
+pub(super) fn infallible_first(conjuncts: &mut [BoundExpr]) {
+    conjuncts.sort_by_key(may_fail);
+}
+
+/// Whether evaluating `expr` can raise an error: integer arithmetic can overflow or divide by
+/// zero, and a concatenation can outgrow the value limit. Comparisons, NOT, IS NULL and the
+/// lossless widenings of already-checked operands cannot.
+pub(super) fn may_fail(expr: &BoundExpr) -> bool {
+    match &expr.kind {
+        BoundExprKind::Literal(_)
+        | BoundExprKind::Parameter(_)
+        | BoundExprKind::Column(_)
+        | BoundExprKind::OuterColumn(_)
+        | BoundExprKind::Aggregate(_) => false,
+        BoundExprKind::Negate(_) => true,
+        BoundExprKind::Not(operand)
+        | BoundExprKind::Widen(operand)
+        | BoundExprKind::IsNull { operand, .. } => may_fail(operand),
+        BoundExprKind::Binary { op, left, right } => {
+            matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                    | BinaryOp::Concat
+            ) || may_fail(left)
+                || may_fail(right)
+        }
+    }
+}
+
 /// Joins conjuncts with AND, left to right, as a balanced tree: `n` conjuncts add about
 /// `log2(n)` levels, where a left-deep chain would add `n` and could overflow the stack of
 /// every recursive walk over the tree. The parser bounds the height of what it builds, and a

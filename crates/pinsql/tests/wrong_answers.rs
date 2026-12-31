@@ -252,3 +252,46 @@ fn distinct_sorted_after_analyze() {
         assert_eq!(&ints(&mut session, sql), expected, "{sql}");
     }
 }
+
+/// A guard such as `u.k > 0` keeps rows away from `10 / u.k` in a join, written in WHERE or in
+/// ON and before or after the expression, before and after ANALYZE.
+#[test]
+fn a_guard_protects_a_division_in_a_join() {
+    let scratch = Scratch::new("guard");
+    let db = scratch.database();
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, k BIGINT NOT NULL)",
+    );
+    run(
+        &mut s,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, uid BIGINT NOT NULL)",
+    );
+    run(
+        &mut s,
+        "INSERT INTO u VALUES (1, 0), (2, 5), (3, 2), (4, 0)",
+    );
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (10, 1), (11, 2), (12, 3), (13, 4), (14, 2)",
+    );
+    let queries = [
+        "SELECT t.id FROM t JOIN u ON u.id = t.uid WHERE u.k > 0 AND 10 / u.k > 1 ORDER BY t.id",
+        "SELECT t.id FROM t JOIN u ON u.id = t.uid WHERE 10 / u.k > 1 AND u.k > 0 ORDER BY t.id",
+        "SELECT t.id FROM t JOIN u ON u.id = t.uid AND u.k > 0 WHERE 10 / u.k > 1 ORDER BY t.id",
+        "SELECT t.id FROM u JOIN t ON t.uid = u.id WHERE 10 / u.k > 1 AND u.k <> 0 ORDER BY t.id",
+    ];
+    for analyzed in [false, true] {
+        if analyzed {
+            run(&mut s, "ANALYZE");
+        }
+        for sql in queries {
+            assert_eq!(
+                ints(&mut s, sql),
+                vec![vec![11], vec![12], vec![14]],
+                "{sql}, analyzed: {analyzed}"
+            );
+        }
+    }
+}

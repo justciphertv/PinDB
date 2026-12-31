@@ -175,13 +175,17 @@ PinSQL is not SQLite-compatible. These are deliberate:
   order, and the rows a `LIMIT` keeps, of a statement that does not pin its order. SQLite also
   gives no order guarantee without `ORDER BY`.
 - **Both operands of `AND` and `OR` are always evaluated.** An error in the right operand is raised
-  even when the left operand decides the result. On one table, `WHERE` conjuncts are evaluated
-  in order, and a row rejected by an earlier conjunct is not evaluated by later ones. In a join
-  that order does not hold: each conjunct goes to the scan or join that first has every column
-  it reads (INDEX_QUERY_PLANNING.md, Joins), so a guard on one table, such as `b.d <> 0`, does
-  not protect an expression that reads only another table, such as `a.x / a.d`. A guard works
-  when it reads the same table as the expression and comes before it. SQLite does not promise an
-  order either.
+  even when the left operand decides the result. The top-level conjuncts of `WHERE` and of an
+  inner join's `ON` are separate checks: a row rejected by one is not evaluated by the others
+  that run after it. Each conjunct runs at the scan or join that first has every column it reads
+  (INDEX_QUERY_PLANNING.md, Joins), and there the conjuncts that cannot fail (comparisons,
+  `NOT`, `IS NULL`) run before those that can (arithmetic, which can overflow or divide by zero,
+  and `||`), each group in the written order. So a guard such as `u.k > 0` protects `10 / u.k`
+  when it reads the same tables, whether it is written before or after it, in `WHERE` or in
+  `ON`, and statistics do not change that. A guard on another table, such as `b.d <> 0`, does
+  not protect an expression that reads only `a`, such as `a.x / a.d`. Until Dec 30, 2026 the
+  written order decided, and in a join the order of a costed plan could put the guard last.
+  SQLite does not promise an order either.
 - **`UPDATE` is row-at-a-time in primary-key order, whatever the access path.** Targets read
   through a secondary index are put back into primary-key order before the first write, so an
   index never changes whether an `UPDATE` succeeds. The target rows are collected before any write
