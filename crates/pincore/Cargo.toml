@@ -9,16 +9,11 @@ repository.workspace = true
 publish = false
 
 [features]
-# Qualification only: databases created without an explicit key format use format 2, so
-# the whole relational and SQL suite runs against compact keys.
-test-key-format-2 = []
-# Qualification only: databases created without explicit formats use row format 3 (which
-# requires key format 2), so the whole relational and SQL suite runs against compact rows.
-# `--all-features` enables it, so the gate also runs a configuration without it.
-test-row-format-3 = []
-# Qualification only: databases created without explicit formats use compact leaves (leaf
-# format 2, which requires key format 2 and row format 3).
-test-leaf-format-2 = []
+# Qualification only: databases created without explicit formats use the original formats
+# (key format 1, row formats 1-2, leaf format 1) and new transaction configurations default to
+# WAL v1, so the whole relational and SQL suite also runs against them. `--all-features` enables
+# it, so the gate runs the suite once with the current defaults and once with these (ADR 0034).
+test-legacy-formats = []
 windows-direct-journal = []
 fuzzing = []
 force-portable-crc32c = []

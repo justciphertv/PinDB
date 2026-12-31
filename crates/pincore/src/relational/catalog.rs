@@ -159,12 +159,12 @@ pub enum LeafFormat {
 }
 
 impl LeafFormat {
-    /// The format `RelationalDatabase::create` records when none is named: layout 0, or compact
-    /// leaves under the qualification-only `test-leaf-format-2` feature.
-    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-leaf-format-2") {
-        Self::V2
-    } else {
+    /// The format `RelationalDatabase::create` records when none is named: compact leaves
+    /// (ADR 0034), or layout 0 under the qualification-only `test-legacy-formats` feature.
+    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-legacy-formats") {
         Self::V1
+    } else {
+        Self::V2
     };
 }
 

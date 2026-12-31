@@ -71,8 +71,9 @@ pub struct TransactionConfig {
     pub max_write_keys: usize,
     /// When the commit worker checkpoints on its own, and whether shutdown does.
     pub checkpoint: CheckpointPolicy,
-    /// The WAL record format later commits are written in. [`WalFormat::V1`] by default;
-    /// [`WalFormat::V2`] is opt-in and unreadable by builds that predate it.
+    /// The WAL record format later commits are written in. [`WalFormat::DEFAULT_NEW`] (WAL v2)
+    /// by default (ADR 0034); builds that predate WAL v2 refuse its records with
+    /// `UnsupportedFormat(2)`. Set [`WalFormat::V1`] to keep a log those builds read.
     pub wal_format: WalFormat,
     /// Write each new WAL generation over the retired log instead of truncating it, which makes
     /// the commit flush cheaper where growing a file is expensive. On by default. Keeps up to
@@ -196,7 +197,7 @@ impl Default for TransactionConfig {
             max_write_bytes: 1024 * 1024,
             max_write_keys: 4096,
             checkpoint: CheckpointPolicy::default(),
-            wal_format: WalFormat::V1,
+            wal_format: WalFormat::DEFAULT_NEW,
             reuse_wal_space: true,
             verify_on_open: VerifyOnOpen::AfterUncleanShutdown,
             reader_cache_pages: 32,

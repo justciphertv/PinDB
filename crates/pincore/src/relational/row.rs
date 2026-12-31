@@ -28,15 +28,12 @@ pub enum RowFormat {
 }
 
 impl RowFormat {
-    /// The format `RelationalDatabase::create` records when none is named: the current
-    /// format, or format 3 under the qualification-only `test-row-format-3` feature.
-    pub const DEFAULT_NEW: Self = if cfg!(any(
-        feature = "test-row-format-3",
-        feature = "test-leaf-format-2"
-    )) {
-        Self::V3
-    } else {
+    /// The format `RelationalDatabase::create` records when none is named: format 3 (ADR 0034),
+    /// or formats 1-2 under the qualification-only `test-legacy-formats` feature.
+    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-legacy-formats") {
         Self::Current
+    } else {
+        Self::V3
     };
 }
 

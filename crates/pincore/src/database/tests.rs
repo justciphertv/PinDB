@@ -322,7 +322,12 @@ fn compact_wal_recovers_torn_root_without_snapshot_history() {
     let mut tree = WalTree::create(&main.path, &wal.path, 64, start).unwrap();
     tree.enable_wal_deltas().unwrap();
     // This test repairs the tree from the WAL, so shutdown must not checkpoint it away.
-    let db = Database::from_tree(tree, policy(CheckpointPolicy::MANUAL)).unwrap();
+    // `PNWD` deltas are a revision-1 record, so the writer stays on WAL v1.
+    let config = TransactionConfig {
+        wal_format: crate::wal_v2::WalFormat::V1,
+        ..policy(CheckpointPolicy::MANUAL)
+    };
+    let db = Database::from_tree(tree, config).unwrap();
     let old = db.begin_read().unwrap();
     for byte in [1, 2, 3, 4] {
         let mut edit = db.begin_write().unwrap();

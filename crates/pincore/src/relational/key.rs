@@ -30,17 +30,12 @@ pub enum KeyFormat {
 }
 
 impl KeyFormat {
-    /// The format `RelationalDatabase::create` records when none is named: format 1, or
-    /// format 2 under the qualification-only `test-key-format-2` and `test-row-format-3` features
-    /// (row format 3 requires key format 2).
-    pub const DEFAULT_NEW: Self = if cfg!(any(
-        feature = "test-key-format-2",
-        feature = "test-row-format-3",
-        feature = "test-leaf-format-2"
-    )) {
-        Self::V2
-    } else {
+    /// The format `RelationalDatabase::create` records when none is named: format 2 (ADR 0034),
+    /// or format 1 under the qualification-only `test-legacy-formats` feature.
+    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-legacy-formats") {
         Self::V1
+    } else {
+        Self::V2
     };
 
     /// The catalog meta version that records this key format.

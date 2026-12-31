@@ -10,7 +10,7 @@ started · **Decision** waits on the owner.
 
 | Item | Status | What exists | What a preview still needs |
 |---|---|---|---|
-| Default formats for new databases | Decision | `RelationalDatabase::create` records key format 1, row format 1-2, leaf format 1 (layout 0) and `TransactionConfig::default()` uses WAL v1. Every gate and scoreboard run uses key 2, row 3, leaf 2 and WAL v2 (`benchmarks/gate/run.sh`) | Decide which formats new databases get, so a default user gets what the benchmarks measured; then a compatibility line per format in the release notes |
+| Default formats for new databases | Done | Since ADR 0034 (Dec 31) `RelationalDatabase::create` records key format 2, row format 3 and compact leaves, and `TransactionConfig::default()` writes WAL v2: the formats every gate and scoreboard run uses | A compatibility line per format in the release notes |
 | Installation | Partial | Workspace builds with the pinned toolchain (`rust-toolchain.toml`, Rust 1.101.0; `rust-version = "1.101"`); all crates are `publish = false`. External dependencies: `getrandom` (with `cfg-if`, and `r-efi` on UEFI targets) and, on Linux with glibc, `libc` (ADR 0031) | Decide the published crate set and names (`pincore`, `pinsql`, `pindb-types`); a facade crate; `cargo add` instructions. `docs/README.md` still calls PinCore dependency-free |
 | Quickstart | Partial | `docs/README.md` "Getting started" has storage, table and PinSQL snippets; they are not compiled by CI | A runnable `examples/quickstart.rs` checked by CI; open → create table → insert → query → checkpoint → shutdown, including error handling |
 | Working SQL examples | Partial | `SQL_DIALECT.md` lists statements (current at `6de63ca`, including Phase 14 joins, grouping, statistics, `EXPLAIN COSTS`, `EXPLAIN ANALYZE`, spilling sorts and hash joins); tests contain many | A short cookbook: DDL with constraints, indexes, prepared statements, transactions, streaming visits, `EXPLAIN` |
@@ -52,14 +52,14 @@ cause. Evidence: [page-decode](../benchmarks/raw/page-decode/README.md#unexplain
 - The competitive gate has moved since the Phase 13.6 note above: three cloud runs at `0610f96`
   (`benchmarks/raw/gate-cloud-0610f96`, provisional) passed 24, 21 and 26 of 43 workloads, with 11, 18 and 14
   unresolved and 8, 4 and 3 failed. File size now passes (157.8 MB against SQLite's 174.0 MB at 1M rows). Peak memory
-  (0.67-0.70x) and first read after open (0.21-0.31x) still fail. These runs use the non-default formats in the
-  first row of the table.
+  (0.67-0.70x) and first read after open (0.21-0.31x) still fail. These runs use the formats that ADR 0034 made the
+  default.
 
 ### Proposed pre-alpha minimum (not approved)
 
 A pre-alpha tag is the owner's decision. A smaller bar than the preview gate above, offered for that decision:
 
-1. Decide the default formats for new databases.
+1. ~~Decide the default formats for new databases.~~ Done (ADR 0034).
 2. The independent review of the ADR 0031 unsafe call.
 3. A runnable quickstart checked by CI on all three platforms.
 4. `LIMITATIONS.md`, a `CHANGELOG.md` first entry and a short API and on-disk stability note marked pre-alpha.

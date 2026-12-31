@@ -206,10 +206,11 @@ fn run(args: &Args) -> Fallible<bool> {
     Ok(true)
 }
 
-/// `--wal v1` (the default) or `--wal v2`.
+/// `--wal v1` or `--wal v2`; without it, the default for new configurations (WAL v2, ADR 0034).
 fn wal_format(args: &Args) -> Fallible<pincore::wal_v2::WalFormat> {
     match args.value("wal") {
-        None | Some("v1") => Ok(pincore::wal_v2::WalFormat::V1),
+        None => Ok(pincore::wal_v2::WalFormat::DEFAULT_NEW),
+        Some("v1") => Ok(pincore::wal_v2::WalFormat::V1),
         Some("v2") => Ok(pincore::wal_v2::WalFormat::V2_DEFAULT),
         Some(other) => Err(format!("--wal must be v1 or v2, not {other}").into()),
     }

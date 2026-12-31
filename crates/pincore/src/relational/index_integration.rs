@@ -782,8 +782,8 @@ fn index_definitions_are_validated() {
 }
 
 /// Both key formats in one build: each persists its format across reopen, enforces
-/// uniqueness, and answers the same scans with the same rows, so format 2 is covered even
-/// where `test-key-format-2` is off and format 1 where it is on.
+/// uniqueness, and answers the same scans with the same rows, so format 1 is covered even
+/// where `test-legacy-formats` is off and format 2 where it is on.
 #[test]
 fn both_key_formats_persist_and_answer_scans_identically() {
     let defaulted = files();

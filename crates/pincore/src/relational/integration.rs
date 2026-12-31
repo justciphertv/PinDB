@@ -53,6 +53,37 @@ fn database(tree: &TempFile, wal: &TempFile, start: WalStart) -> RelationalDatab
     .unwrap()
 }
 
+/// A database created with no formats named gets the formats the release gate measures
+/// (ADR 0034): key format 2, row format 3, compact leaves and WAL v2, and keeps them on reopen.
+#[cfg(not(feature = "test-legacy-formats"))]
+#[test]
+fn default_create_uses_the_benchmarked_formats() {
+    let (tree, wal, start) = files();
+    assert_eq!(
+        TransactionConfig::default().wal_format,
+        crate::wal_v2::WalFormat::V2_DEFAULT
+    );
+    let db = database(&tree, &wal, start);
+    assert_eq!(db.key_format(), KeyFormat::V2);
+    assert_eq!(db.row_format(), RowFormat::V3);
+    assert_eq!(db.leaf_format(), LeafFormat::V2);
+    setup(&db);
+    db.shutdown().unwrap();
+    let db = RelationalDatabase::open(
+        &tree.path,
+        &wal.path,
+        256,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (db.key_format(), db.row_format(), db.leaf_format()),
+        (KeyFormat::V2, RowFormat::V3, LeafFormat::V2)
+    );
+    db.shutdown().unwrap();
+}
+
 fn setup(db: &RelationalDatabase) {
     let mut tx = db.begin_write().unwrap();
     tx.create_schema("app").unwrap();

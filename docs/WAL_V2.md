@@ -1,7 +1,9 @@
 # WAL v2: format, implementation, compatibility and recovery
 
-Status: **implemented, opt-in** (`TransactionConfig::wal_format = WalFormat::V2 { .. }`).
-WAL revision 1 stays the default until qualification and owner review. Approved by the owner
+Status: **implemented, the default since Dec 31, 2026** (`TransactionConfig::default().wal_format` is
+`WalFormat::DEFAULT_NEW`, [ADR 0034](adr/0034-benchmarked-formats-by-default.md)). `WalFormat::V1` still writes
+revision 1, and an existing database opened with the default configuration starts writing revision 2; see
+the downgrade steps below. Approved by the owner
 for rule L only (Phase 13.6C); rule K and logical record replay are out of scope. Design
 evidence: [research/HYBRID_WAL_ARCHITECTURE.md](research/HYBRID_WAL_ARCHITECTURE.md);
 original proposal: [research/WAL_FORMAT_V2.md](research/WAL_FORMAT_V2.md), whose deviations

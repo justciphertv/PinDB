@@ -50,10 +50,10 @@ const MIN_COMPACT_GAP: usize = 8;
 const RUN_MERGE_GAP: usize = 8;
 
 /// Which WAL record format the writer emits. Readers accept every format.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// [`TransactionConfig::default`](crate::TransactionConfig) uses [`Self::DEFAULT_NEW`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WalFormat {
-    /// Revision-1 batches of full page images. The default.
-    #[default]
+    /// Revision-1 batches of full page images.
     V1,
     /// Revision-2 batches: compact images and byte deltas against earlier frames of the same
     /// generation. Builds before WAL v2 reject such a log with `UnsupportedFormat(2)`.
@@ -61,10 +61,25 @@ pub enum WalFormat {
     V2 { anchor_pages: usize },
 }
 
+impl Default for WalFormat {
+    fn default() -> Self {
+        Self::DEFAULT_NEW
+    }
+}
+
 impl WalFormat {
     /// WAL v2 with the default anchor budget.
     pub const V2_DEFAULT: Self = Self::V2 {
         anchor_pages: DEFAULT_ANCHOR_PAGES,
+    };
+
+    /// The format a default [`TransactionConfig`](crate::TransactionConfig) writes: WAL v2 with
+    /// the default anchor budget (ADR 0034), or revision 1 under the qualification-only
+    /// `test-legacy-formats` feature.
+    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-legacy-formats") {
+        Self::V1
+    } else {
+        Self::V2_DEFAULT
     };
 
     pub(crate) fn validate(self) -> Result<()> {

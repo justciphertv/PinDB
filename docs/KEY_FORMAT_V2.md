@@ -1,7 +1,7 @@
 # Key format 2
 
-Status: **implemented, opt-in.** New databases use key format 1 unless created with
-`RelationalDatabase::create_with_key_format(.., KeyFormat::V2)`. Approved in
+Status: **implemented, the default for new databases since Dec 31, 2026** ([ADR 0034](adr/0034-benchmarked-formats-by-default.md)).
+Format 1 is still created by `RelationalDatabase::create_with_key_format(.., KeyFormat::V1)`. Approved in
 [ADR 0015](adr/0015-compact-key-format.md); the design and its measurements are in
 [research/COMPACT_INDEX_LAYOUT.md](research/COMPACT_INDEX_LAYOUT.md). Converting a database
 between formats is a verified copy ([KEY_FORMAT_MIGRATION.md](KEY_FORMAT_MIGRATION.md)).
@@ -122,16 +122,15 @@ measured footprint).
 | Bounds select exactly the matching entries, including unterminated components and prefixes | `bounds_select_exactly_the_matching_entries` |
 | Truncated, non-canonical and lone-`00` entries are rejected; NULL into NOT NULL fails | `compact_entries_are_smaller_and_corruption_is_rejected` |
 | Every accepted entry re-encodes byte-for-byte; accepted varints are canonical and ordered | fuzz target `compact_key` (`pinfuzz --target compact_key`, `tests/decoder_corruption.rs`) |
-| The whole relational and SQL suite (unique and foreign-key constraints, prepared statements, snapshots, recovery) on format 2 | every test, built with `--features pincore/test-key-format-2` |
+| The whole relational and SQL suite (unique and foreign-key constraints, prepared statements, snapshots, recovery) on format 2 | every test in the default build (ADR 0034); format 1 with `--features pincore/test-legacy-formats` |
 
-`test-key-format-2` is a qualification-only feature: it makes `RelationalDatabase::create`
-choose format 2. Because `--all-features` enables it, the qualification gate also runs a
-configuration with every other feature and format 1, so neither format depends on
-`--all-features` for coverage.
+`test-legacy-formats` is a qualification-only feature: it makes `RelationalDatabase::create`
+choose format 1 (it replaced `test-key-format-2` when format 2 became the default). Because
+`--all-features` enables it, the qualification gate runs the suite once on each format.
 
 ## Limitations
 
-- Format 2 is opt-in; the default stays format 1 until a separate default-format decision.
+- Format 2 became the default for new databases on Dec 31, 2026 (ADR 0034).
 - Earlier builds cannot read format 2. Downgrading is a verified copy into a format-1 database.
 - Record framing (1-byte key lengths, 2-byte slots) and prefix compression are not part of
   format 2; they change the page format and need separate approval.

@@ -33,8 +33,8 @@ and a key that repeats its namespace and most of its neighbours' leading bytes.
    it divides, an upper bound for any page built from part of them.
 4. **Leaf format 2, catalog meta version 4** (key format 2, row format 3, compact leaves).
    `RelationalDatabase::create_with_all_formats` and `MigrationOptions::leaf_format` choose it;
-   `create_with_formats(key 2, row 3)` takes `LeafFormat::DEFAULT_NEW`, which is leaf format 1 except under
-   the qualification-only feature `test-leaf-format-2`. Builds that predate it refuse version 4 with
+   `create_with_formats(key 2, row 3)` takes `LeafFormat::DEFAULT_NEW`, which was leaf format 1 except under
+   the qualification-only feature `test-leaf-format-2`; since ADR 0034 it is compact leaves. Builds that predate it refuse version 4 with
    `UnsupportedFormat(4)`, and refuse a compact page itself as nonzero reserved bytes. Converting a
    database is the verified copy of `relational::migrate`.
 5. **Integrity is unchanged.** Page header, CRC32C, page ids and generations, node header, child references,
@@ -49,5 +49,6 @@ and a key that repeats its namespace and most of its neighbours' leading bytes.
 - (−) Each key a caller receives from a compact leaf is copied into the cursor's buffer; full page checks
   parse every record header.
 - (−) A new decoder: covered by the slotted-page model and exactness tests, the whole suite run with every
-  tree compact (`PINDB_TEST_COMPACT_LEAVES`) and with `test-leaf-format-2`, and the SQLite differential.
+  tree compact (`PINDB_TEST_COMPACT_LEAVES`) and with `test-leaf-format-2` (now the default, ADR 0034), and
+  the SQLite differential.
 - Older files keep working unchanged, and nothing converts them in place.
