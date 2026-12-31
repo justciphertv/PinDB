@@ -373,6 +373,10 @@ fn every_cut_inside_the_unrecorded_window_recovers_the_acknowledged_prefix() {
 /// device that then drops the flushed WAL bytes of the unrecorded groups finds the tree as the
 /// recorded boundary left it, so the open lands on a state that existed.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "reads the tree file while its handle holds it; Windows file locks are mandatory"
+)]
 fn unrecorded_groups_leave_the_tree_file_untouched() {
     let main = TempFile::new();
     let log = temp_log();

@@ -419,6 +419,17 @@ fn analyze_of_many_tables_can_be_cancelled() {
             &format!("INSERT INTO t{table:03} VALUES (1), (2), (3)"),
         );
     }
+    // A large table right after the one the watcher waits for, so ANALYZE is still working
+    // when the cancel lands, however fast the machine is.
+    for batch in 0..30 {
+        let values: Vec<String> = (0..1000)
+            .map(|row| format!("({})", 4 + batch * 1000 + row))
+            .collect();
+        run(
+            &mut s,
+            &format!("INSERT INTO t002 VALUES {}", values.join(", ")),
+        );
+    }
     let token = pinsql::CancelToken::new();
     s.set_cancel_token(Some(token.clone()));
     let has_statistics = |name: &str| {
