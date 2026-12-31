@@ -151,9 +151,9 @@ The strategy of each join is a fixed rule, in this order:
 
 Conjuncts the strategy does not enforce stay in the join's condition and are tested on every
 candidate pair. On a read snapshot the left side streams; inside `BEGIN` an index nested loop
-reads the left rows first ([query memory](QUERY_MEMORY.md)). Covering scans and sort elision
-apply to a single-table `SELECT` only; a join's result is sorted in memory when it has
-`ORDER BY`.
+reads the left rows first ([query memory](QUERY_MEMORY.md)). A join keeps the order of its
+first table, so when every `ORDER BY` key is a column of that table, that table's access path
+can provide the order and the sort is skipped; any other `ORDER BY` sorts the join's result.
 
 ## Columns copied by operator scans
 

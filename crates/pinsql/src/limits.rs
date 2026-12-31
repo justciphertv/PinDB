@@ -8,6 +8,12 @@ pub const MAX_JOINED_TABLES: usize = 64;
 /// Resource limits applied while lexing, parsing and binding SQL.
 ///
 /// Exceeding a limit returns [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded).
+///
+/// Thread stack: with the default limits, the largest statements (a join of
+/// [`MAX_JOINED_TABLES`] tables, or an expression [`Limits::max_expression_depth`] deep) run on
+/// a 1 MiB thread stack in a release build. A debug build's frames are several times larger and
+/// need about 2 MiB, the stack Rust gives a new thread by default; a 1 MiB stack overflows
+/// there. Raising `max_expression_depth` raises what either needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     /// Maximum SQL source length in bytes. Must not exceed `u32::MAX`.

@@ -165,9 +165,12 @@ PinSQL is not SQLite-compatible. These are deliberate:
   with no match. Columns of a LEFT JOIN's right table are nullable. `CROSS JOIN` takes no `ON`.
 - **A `SELECT` names at most 64 tables**, the `FROM` table and its joins, as in SQLite
   (`pinsql::MAX_JOINED_TABLES`). More is refused with `LimitExceeded`.
-- **Join output order follows the left table.** Without `ORDER BY`, each row of the first table
-  comes out with its matches in turn, in the order of each side's access path; a hash join keeps
-  that order too. SQLite may reorder the tables; PinSQL joins them in the written order.
+- **Join output order follows the first table joined.** Without `ORDER BY`, each row of the first
+  table comes out with its matches in turn, in the order of each side's access path; a hash join
+  keeps that order too. Without statistics PinSQL joins the tables in the written order. Once
+  every table of an inner join has statistics (`ANALYZE`), the cost planner may join them in
+  another order (COST_MODEL.md), so that order, and the rows a `LIMIT` without `ORDER BY` keeps,
+  can change. A `LEFT JOIN` keeps the written order. SQLite may reorder the tables too.
 - **Without `ORDER BY`, row order follows the access path.** A scan by primary key, or a
   full scan, returns rows in primary-key order. A scan through a secondary index returns them in
   index order (rows with equal index values in primary-key order). Which path is used is decided
@@ -213,7 +216,9 @@ PinSQL is not SQLite-compatible. These are deliberate:
   snapshot of the table and keeps row counts, NULL counts, distinct-value estimates and
   histograms in the database handle for the planner. Unlike SQLite's `sqlite_stat1`, nothing is
   written to the file: statistics are gone when the handle is dropped, and `ANALYZE` is refused
-  inside `BEGIN`. Statistics only change which plan runs, never the result. See
+  inside `BEGIN`. Statistics only change which plan runs, never which rows a statement returns
+  or changes: they can change the order of rows that no `ORDER BY` fixes, and so the rows a
+  `LIMIT` without `ORDER BY` keeps. See
   [STATISTICS.md](STATISTICS.md).
 - **Constraints are checked per row, immediately.** CHECK, UNIQUE and FOREIGN KEY are enforced
   by the engine as each row is written, for SQL, prepared statements and the typed API alike.

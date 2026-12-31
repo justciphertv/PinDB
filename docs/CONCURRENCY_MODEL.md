@@ -8,6 +8,6 @@ Snapshot acquisition locks only a registry shard. The coordinator installs retai
 
 The FIFO drains immediately by default. An optional short yielding window can collect additional requests after the first empty poll when at least two writes are ready. Checkpoint and rotation requests stop collection and remain FIFO barriers. Logical validation includes earlier accepted members. If group preparation or history reservation fails safely, the worker may stage requests individually in FIFO order. A failure after entering an ambiguous persistence path stops further commits and is never retried. The worker acknowledges each accepted request after publication.
 
-Shutdown takes ownership of the last database handle, joins the coordinator, and releases file ownership. A live handle or transaction yields `InUse`. Dropping the last handle also joins. Applications that want WAL retirement before closing can request rotation explicitly.
+Shutdown takes ownership of the last database handle, joins the coordinator, and releases file ownership. A live handle or transaction yields `InUse`. Dropping the last handle closes the coordinator's queue and does not wait for it: the coordinator finishes the work already queued and exits on its own. Only shutdown joins it, because a process that is exiting may already have stopped the thread. Applications that want WAL retirement before closing can request rotation explicitly.
 
 [Transaction architecture](TRANSACTION_ARCHITECTURE.md) · [Commit protocol](WAL_ARCHITECTURE.md)

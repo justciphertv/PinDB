@@ -296,3 +296,51 @@ fn a_greedy_join_order_does_not_pair_unlinked_tables() {
     let elapsed = started.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
 }
+
+/// The largest statements the default limits allow: a join of 64 tables, and a sum of 127
+/// terms, the deepest expression.
+fn deepest_statements(s: &mut Session<'_>) -> Vec<String> {
+    run(
+        s,
+        "CREATE TABLE z (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)",
+    );
+    run(s, "INSERT INTO z VALUES (1, 1)");
+    let mut join = String::from("SELECT t0.id FROM z t0");
+    for table in 1..64 {
+        join.push_str(&format!(
+            " JOIN z t{table} ON t{table}.id = t{}.id",
+            table - 1
+        ));
+    }
+    let sum = format!("SELECT {} FROM z", vec!["v"; 127].join(" + "));
+    vec![join, sum]
+}
+
+/// The thread stack each build needs for the deepest statements: 1 MiB in a release build
+/// (the stack of a thread the program starts may be smaller than the 2 MiB a Rust thread
+/// gets), 4 MiB in a debug build, whose frames are several times larger.
+#[test]
+fn the_deepest_statements_fit_the_documented_stack() {
+    let scratch = Scratch::new("deepest");
+    let db = scratch.database();
+    let mut s = Session::new(&db);
+    let statements = deepest_statements(&mut s);
+    let stack = if cfg!(debug_assertions) {
+        4 << 20
+    } else {
+        1 << 20
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn_scoped(scope, || {
+                let mut s = Session::new(&db);
+                for sql in &statements {
+                    assert_eq!(count(&mut s, sql), 1);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
