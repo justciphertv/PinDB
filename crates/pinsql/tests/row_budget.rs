@@ -3,6 +3,7 @@
 
 //! Rows that operators hold are held to the statement's memory limit while they are built. A
 //! statement's rise in peak resident memory is measured on Linux.
+#![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
 
@@ -83,7 +84,6 @@ fn run(session: &mut Session<'_>, sql: &str) -> QueryResult {
 
 const LIMIT: usize = 16 << 20;
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_projected_row_is_held_to_the_limit_while_it_is_built() {
     let scratch = Scratch::new("project");

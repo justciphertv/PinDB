@@ -29,6 +29,10 @@ fn commit(tree: &mut WalTree, model: &mut Model, key: u64) {
 /// before the append. Opening repairs the torn ones back to the commits before them, accepts
 /// a whole record, and then keeps working.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "reads the log while its handle holds it; Windows file locks are mandatory"
+)]
 fn every_append_torn_inside_written_ahead_zeros_recovers_the_commits_before_it() {
     for format in [WalFormat::V1, WalFormat::V2_DEFAULT] {
         let source = Files::new();

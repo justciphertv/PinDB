@@ -293,6 +293,7 @@ pub(crate) fn remove_stale(base: &Path) {
 /// A builder for a directory only this user can enter, where the platform has such modes: the
 /// files hold rows of the user's tables.
 fn private_dir() -> fs::DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -301,6 +302,7 @@ fn private_dir() -> fs::DirBuilder {
 
 /// Options for a file only this user can read, where the platform has such modes.
 fn private_file() -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);

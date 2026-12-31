@@ -1341,11 +1341,12 @@ fn print_storage_phase(
     batches: usize,
     elapsed_ns: u128,
     sizes: FileSizes,
-    previous_wal: u64,
+    growth: u64,
 ) {
     // Prototype batch layout. Checkpoints and rotations do not use this
-    // frame accounting. Each of these workloads has a known batch count.
-    let growth = sizes.wal.saturating_sub(previous_wal);
+    // frame accounting. Each of these workloads has a known batch count. `growth` is how far the
+    // log's end moved, not the file's length: on Linux the file is extended with zeros ahead of
+    // the log (ADR 0032).
     let batch_headers = batches as u64 * 72;
     let frame_size = pincore::format::PAGE_SIZE as u64 + 8;
     assert!(growth >= batch_headers && (growth - batch_headers).is_multiple_of(frame_size));
@@ -1374,7 +1375,7 @@ fn run_storage(
     let files = ScratchDatabase::new()?;
     let capacity = config.rows as usize;
     let mut tree = WalTree::create(&files.tree, &files.wal, capacity, files.start)?;
-    let initial = files.file_sizes()?;
+    let initial = tree.wal_bytes();
     println!(
         "phase,rows,operations,batches,elapsed_ns,tree_bytes,wal_bytes,journal_bytes,wal_growth_bytes,wal_frames,tree_bytes_written"
     );
@@ -1392,7 +1393,7 @@ fn run_storage(
         next_id as usize - 1,
         elapsed,
         files.file_sizes()?,
-        initial.wal,
+        tree.wal_bytes() - initial,
     );
     let start = Instant::now();
     let checkpoint = tree.checkpoint()?.expect("seed commits");
@@ -1417,7 +1418,7 @@ fn run_storage(
     let keys = update_keys(config);
     let values: Vec<_> = keys.iter().map(|&key| update_value(1, key)).collect();
     for phase in ["update", "same_value", "delete"] {
-        let before = files.file_sizes()?;
+        let before = tree.wal_bytes();
         let start = Instant::now();
         for (key, value) in keys.iter().zip(&values) {
             if phase == "delete" {
@@ -1428,20 +1429,16 @@ fn run_storage(
             next_id += 1;
         }
         let elapsed = start.elapsed().as_nanos();
-        let sizes = files.file_sizes()?;
-        let batches = if sizes.wal == before.wal {
-            0
-        } else {
-            keys.len()
-        };
+        let growth = tree.wal_bytes() - before;
+        let batches = if growth == 0 { 0 } else { keys.len() };
         print_storage_phase(
             phase,
             config.rows,
             keys.len(),
             batches,
             elapsed,
-            sizes,
-            before.wal,
+            files.file_sizes()?,
+            growth,
         );
     }
     tree.checkpoint()?;

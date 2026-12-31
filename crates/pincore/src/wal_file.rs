@@ -1655,6 +1655,10 @@ mod tests {
     /// over them, header or body, is a torn append the strict scan refuses and the inspecting
     /// scan reports, at the record's start.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "reads the log while its handle holds it; Windows file locks are mandatory"
+    )]
     fn an_append_torn_inside_zeros_written_ahead_is_an_incomplete_tail() {
         let formats = [
             (WalFormat::V1, false),
@@ -1697,6 +1701,10 @@ mod tests {
 
     /// A checkpoint record torn inside zeros is judged the same way.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "reads the log while its handle holds it; Windows file locks are mandatory"
+    )]
     fn a_checkpoint_torn_inside_zeros_written_ahead_is_an_incomplete_tail() {
         let temp = TempFile::new();
         let (id, image) = image();
@@ -1730,6 +1738,10 @@ mod tests {
     /// Zeros after a record do not excuse damage inside it: a record whose own last byte was
     /// written but which fails its checksum is still corruption, as it is at the end of a file.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "reads the log while its handle holds it; Windows file locks are mandatory"
+    )]
     fn a_damaged_record_before_zeros_written_ahead_is_still_refused() {
         let (_, end, after) = written_ahead(WalFormat::V1, false);
         let record = after[end..]
