@@ -201,7 +201,7 @@ fn build<S: Store + ?Sized>(
         let cost = run::row_cost(row.len(), row.iter().map(Value::as_ref))?;
         let over = held.saturating_add(cost) > ctx.spill_at || !ctx.meter.fits(cost);
         if over && !rows.is_empty() && spill::enabled(ctx) {
-            let mut spilled = Partitions::new(0)?;
+            let mut spilled = Partitions::new(ctx, 0)?;
             for (earlier, held_row) in rows.iter().enumerate() {
                 if hash_key(right_keys, held_row, ctx, &mut key)? {
                     spilled.write(&key, earlier as u64, held_row, ctx)?;
@@ -247,7 +247,7 @@ fn grace<S: Store + ?Sized>(
     sink: &mut Sink<'_>,
 ) -> Result<ControlFlow<()>> {
     let mut out = Sorter::new(spill::position_order);
-    let mut probed = Partitions::new(0)?;
+    let mut probed = Partitions::new(ctx, 0)?;
     let mut key = Vec::new();
     let mut combined = Vec::new();
     let mut position = 0u64;
@@ -359,7 +359,7 @@ fn split_partition<O: Fn(&[Value], &[Value]) -> std::cmp::Ordering>(
     ctx: &ExecContext<'_>,
 ) -> Result<()> {
     build_part.rewind_reader()?;
-    let mut builds = Partitions::new(depth)?;
+    let mut builds = Partitions::new(ctx, depth)?;
     let mut key = Vec::new();
     while let Some(record) = build_part.read()? {
         ctx.cancel.tick()?;
@@ -368,7 +368,7 @@ fn split_partition<O: Fn(&[Value], &[Value]) -> std::cmp::Ordering>(
         }
     }
     drop(build_part);
-    let mut probes = Partitions::new(depth)?;
+    let mut probes = Partitions::new(ctx, depth)?;
     while let Some(record) = probe_part.read()? {
         ctx.cancel.tick()?;
         if hash_key(left_keys, &record.row, ctx, &mut key)? {

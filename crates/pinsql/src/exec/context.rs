@@ -174,6 +174,8 @@ pub(crate) struct ExecContext<'a> {
     /// Most bytes of temporary files ([`Limits::max_spill_bytes`]), and what was written.
     pub(crate) spill_cap: u64,
     pub(crate) spilled: Cell<u64>,
+    /// The spill directory, fixed when the statement starts.
+    pub(crate) spill: super::spill::StatementSpill,
 }
 
 impl<'a> ExecContext<'a> {
@@ -199,6 +201,7 @@ impl<'a> ExecContext<'a> {
             spill_at: limits.spill_threshold_bytes,
             spill_cap: limits.max_spill_bytes,
             spilled: Cell::new(0),
+            spill: super::spill::StatementSpill::now(),
         }
     }
 }

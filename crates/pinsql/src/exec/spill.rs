@@ -21,7 +21,7 @@
 //! **How much.** Each statement may write at most
 //! [`Limits::max_spill_bytes`](crate::Limits::max_spill_bytes) to temporary files.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -157,18 +157,63 @@ fn remove_own(path: &Path) {
     let _ = fs::remove_dir(path);
 }
 
-/// This process's subdirectory, made on first use; `None` when spilling is off.
-fn root() -> Result<Option<Arc<Root>>> {
+/// The spill directory a statement uses, fixed when it starts, and the process subdirectory
+/// in it that the statement's files go to once it needs one. A later [`set_spill_directory`]
+/// does not move a statement that is already running.
+pub(crate) struct StatementSpill {
+    directory: Option<PathBuf>,
+    root: RefCell<Option<Arc<Root>>>,
+}
+
+impl StatementSpill {
+    /// The directory configured now.
+    pub(crate) fn now() -> Self {
+        Self {
+            directory: spill_directory(),
+            root: RefCell::new(None),
+        }
+    }
+
+    fn root(&self) -> Result<Option<Arc<Root>>> {
+        let Some(directory) = &self.directory else {
+            return Ok(None);
+        };
+        if let Some(root) = &*self.root.borrow() {
+            return Ok(Some(Arc::clone(root)));
+        }
+        let root = root_for(directory)?;
+        *self.root.borrow_mut() = Some(Arc::clone(&root));
+        Ok(Some(root))
+    }
+
+    /// Forgets the subdirectory once it has been removed from outside (see [`forget_root`]).
+    fn forget(&self, gone: &Arc<Root>) {
+        self.root.borrow_mut().take();
+        forget_root(gone);
+    }
+}
+
+/// This process's subdirectory of `base`, made on first use. The one in the configured
+/// directory is shared by the process's statements; one in a directory configured before is
+/// made for the statement that still uses it.
+fn root_for(base: &Path) -> Result<Arc<Root>> {
     let mut state = STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(root) = &state.root {
-        return Ok(Some(Arc::clone(root)));
+    if configured(&state).as_deref() != Some(base) {
+        drop(state);
+        return make_root(base);
     }
-    let Some(base) = configured(&state) else {
-        return Ok(None);
-    };
-    fs::create_dir_all(&base).map_err(io_error)?;
+    if let Some(root) = &state.root {
+        return Ok(Arc::clone(root));
+    }
+    let root = make_root(base)?;
+    state.root = Some(Arc::clone(&root));
+    Ok(root)
+}
+
+fn make_root(base: &Path) -> Result<Arc<Root>> {
+    fs::create_dir_all(base).map_err(io_error)?;
     // Held while this process cleans up and makes its subdirectory, so another process doing
     // the same cannot take a subdirectory whose lock is not yet held for one left behind.
     let guard = private_file()
@@ -179,7 +224,7 @@ fn root() -> Result<Option<Arc<Root>>> {
         .open(base.join(BASE_LOCK))
         .map_err(io_error)?;
     guard.lock().map_err(io_error)?;
-    remove_stale(&base);
+    remove_stale(base);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
@@ -201,9 +246,7 @@ fn root() -> Result<Option<Arc<Root>>> {
         Err(TryLockError::Error(error)) => return Err(io_error(error)),
     }
     drop(guard);
-    let root = Arc::new(Root { path, _lock: lock });
-    state.root = Some(Arc::clone(&root));
-    Ok(Some(root))
+    Ok(Arc::new(Root { path, _lock: lock }))
 }
 
 /// Forgets this process's subdirectory once it has been removed from outside, as a cleaner of
@@ -277,7 +320,7 @@ fn spill_limit() -> Error {
 
 /// Whether operators of this statement may write temporary files.
 pub(crate) fn enabled(ctx: &ExecContext<'_>) -> bool {
-    ctx.spill_at != usize::MAX && spill_directory().is_some()
+    ctx.spill_at != usize::MAX && ctx.spill.directory.is_some()
 }
 
 /// One temporary file: written once, then read from the start. Deleted on drop.
@@ -302,14 +345,14 @@ impl Drop for SpillFile {
 }
 
 impl SpillFile {
-    pub(crate) fn create() -> Result<Self> {
-        Self::with_buffer(BUFFER)
+    pub(crate) fn create(ctx: &ExecContext<'_>) -> Result<Self> {
+        Self::with_buffer(ctx, BUFFER)
     }
 
     /// [`SpillFile::create`] with `buffer`-byte buffers.
-    fn with_buffer(buffer: usize) -> Result<Self> {
+    fn with_buffer(ctx: &ExecContext<'_>, buffer: usize) -> Result<Self> {
         let open = || -> Result<(Arc<Root>, PathBuf, io::Result<File>)> {
-            let root = root()?.ok_or_else(|| {
+            let root = ctx.spill.root()?.ok_or_else(|| {
                 Error::new(
                     ErrorKind::LimitExceeded,
                     "statement exceeds its memory budget and temporary files are off",
@@ -330,7 +373,7 @@ impl SpillFile {
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         {
-            forget_root(&root);
+            ctx.spill.forget(&root);
             (root, path, file) = open()?;
         }
         let file = file.map_err(io_error)?;
@@ -589,7 +632,7 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
         }
         self.sort_held();
         let buffer = run_buffer(ctx);
-        let mut file = SpillFile::with_buffer(buffer)?;
+        let mut file = SpillFile::with_buffer(ctx, buffer)?;
         for record in &self.rows {
             ctx.cancel.tick()?;
             file.write(
@@ -627,7 +670,7 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
         let freed: usize = group.iter().map(|run| run.buffer).sum();
         let merged_bytes: u64 = group.iter().map(|run| run.bytes).sum();
         let buffer = run_buffer(ctx);
-        let mut merged = SpillFile::with_buffer(buffer)?;
+        let mut merged = SpillFile::with_buffer(ctx, buffer)?;
         let _ = merge(&self.order, group, Vec::new(), ctx, &mut |record| {
             merged.write(
                 &record.keys,
@@ -666,7 +709,7 @@ impl<O: Fn(&[Value], &[Value]) -> Ordering> Sorter<O> {
         // Too many runs for one merge: merge groups into longer runs first.
         while self.runs.len() > FAN_IN {
             let group: Vec<SpillFile> = self.runs.drain(..FAN_IN).collect();
-            let mut merged = SpillFile::create()?;
+            let mut merged = SpillFile::create(ctx)?;
             let _ = merge(&self.order, group, Vec::new(), ctx, &mut |record| {
                 merged.write(
                     &record.keys,
@@ -804,10 +847,10 @@ pub(crate) struct Partitions {
 pub(crate) const PARTITIONS: usize = 16;
 
 impl Partitions {
-    pub(crate) fn new(seed: u64) -> Result<Self> {
+    pub(crate) fn new(ctx: &ExecContext<'_>, seed: u64) -> Result<Self> {
         let mut files = Vec::with_capacity(PARTITIONS);
         for _ in 0..PARTITIONS {
-            files.push(SpillFile::create()?);
+            files.push(SpillFile::create(ctx)?);
         }
         Ok(Self { files, seed })
     }

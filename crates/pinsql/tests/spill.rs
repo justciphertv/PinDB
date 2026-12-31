@@ -716,3 +716,51 @@ fn spill_child() {
         assert_eq!(rows.len(), 2_000);
     }
 }
+
+/// A statement keeps the spill directory it started with: one set while it runs is used by
+/// the statements that start after.
+#[test]
+fn a_running_statement_keeps_its_spill_directory() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scratch = Scratch::new("moved");
+    let db = scratch.database();
+    fixture(&db);
+    let other = scratch.0.join("other");
+    let sql = "SELECT k, id, pad FROM big ORDER BY k DESC, pad";
+    let mut session = Session::with_limits(
+        &db,
+        Limits {
+            spill_threshold_bytes: 16 << 10,
+            ..limits()
+        },
+    );
+    // Once the statement's first run file appears, another thread moves the directory.
+    let watched = scratch.spill();
+    let moved = std::sync::atomic::AtomicBool::new(false);
+    let rows = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..2_000_000 {
+                if !spill_files(&watched).is_empty() {
+                    pinsql::set_spill_directory(Some(other.clone()));
+                    moved.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        });
+        stream(&mut session, sql).unwrap().0
+    });
+    assert!(moved.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(rows.len(), 24_000);
+    let entries = fs::read_dir(&other).map_or(0, |entries| entries.count());
+    assert_eq!(
+        entries, 0,
+        "the running statement wrote in the new directory"
+    );
+    // The next statement uses the new directory.
+    stream(&mut session, sql).unwrap();
+    assert!(fs::read_dir(&other).unwrap().count() > 0);
+    pinsql::set_spill_directory(Some(scratch.spill()));
+}
