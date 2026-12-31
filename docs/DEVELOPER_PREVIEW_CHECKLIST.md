@@ -1,29 +1,33 @@
 # Developer preview readiness checklist
 
-Status as of 2026-12-17 (repository `main` after Phase 13.5). **No release has been published,
-and none is approved by this document.** PinDB is not production-ready: physical power-loss
-qualification has not been run, the public API is not stable, and the SQL subset is small.
+Status as of 2026-12-31 (repository `main` at `982f28b`, after Phase 14 and the Dec 26-31 speed work).
+**No release has been published, and none is approved by this document.** PinDB is not production-ready:
+physical power-loss qualification has not been run, the public API is not stable, and every performance
+number is from a cloud VM and provisional.
 
 Legend: **Done** exists and is current · **Partial** exists but needs work · **Missing** not
-started.
+started · **Decision** waits on the owner.
 
 | Item | Status | What exists | What a preview still needs |
 |---|---|---|---|
-| Installation | Partial | Workspace builds with the pinned toolchain (`rust-toolchain.toml`, Rust 1.101.0); all crates are `publish = false` | Decide the published crate set and names (`pincore`, `pinsql`, `pindb-types`); a facade crate; a minimum supported Rust version; `cargo add` instructions |
-| Quickstart | Partial | `docs/README.md` "Getting started" has storage, table and PinSQL snippets | A runnable `examples/quickstart.rs` checked by CI; open → create table → insert → query → checkpoint → shutdown, including error handling |
-| Working SQL examples | Partial | `SQL_DIALECT.md` lists statements; tests contain many | A short cookbook: DDL with constraints, indexes, prepared statements, transactions, streaming visits, `EXPLAIN` |
-| SQL compatibility matrix | Done | `SQL_DIALECT.md` support table and intentional differences from SQLite | Keep current as Phase 14 adds operators |
-| Architecture overview | Done | `docs/README.md` Architecture, `pindb.md`, per-subsystem docs and ADRs | A one-page diagram for new readers |
-| Reproducible benchmark instructions | Done | `benchmarking.md`, raw evidence under `benchmarks/raw/` with scripts, matched SQLite harnesses | A single scripted "reproduce the headline table" entry point |
-| Known limitations | Partial | Phase reports and `PHASE13_5_REPORT.md` section 7 | One user-facing `LIMITATIONS.md`: SQL subset, transaction size limits, no automatic checkpoint, startup linear in file size, write gap versus SQLite |
-| Durability guarantees | Partial | `PHYSICAL_DURABILITY_TESTING.md`, `WAL_ARCHITECTURE.md`, `WAL_V2.md` (recovery failure matrix), crash-matrix and process-kill qualification for WAL v1 and v2 | Physical power-loss qualification on target hardware (v1 and v2); a plain statement of what an acknowledged commit guarantees and on which platforms; direct journal and WAL v2 clearly labelled opt-in |
-| Public API stability expectations | Missing | APIs changed between phases (for example `QueryResult::Select.columns` became `Arc<[ResultColumn]>`; Phase 13.6C added the public field `TransactionConfig::wal_format`) | A stability policy: 0.x semver, what may change, deprecation practice, on-disk format compatibility promise (now three WAL record kinds; a pending key-format proposal) |
-| MPL-2.0 licensing | Partial | `LICENSE`, workspace `license = "MPL-2.0"`, SPDX headers in sources | Include the notices of the linked dependencies (`getrandom`, `cfg-if`, `libc`, all MIT or Apache-2.0) in release packages; add license and advisory checks to CI |
-| Contribution guidelines | Partial | `pindb.md` §23 contributor rules | `CONTRIBUTING.md` at the root: build, test gate, benchmark rules, commit style, DCO/CLA decision |
-| Release notes | Missing | Phase reports and `OPTIMIZATION_LOG.md` | `CHANGELOG.md` with a first preview entry |
-| Security policy | Partial | README "Security" section | `SECURITY.md` with supported versions and a contact |
-| CI | Partial | `.github/workflows/ci.yml` for Linux, macOS, Windows | Confirm the macOS runtime job runs (native macOS runtime qualification has not been done); add the SQLite differential and a short fuzz smoke |
-| Repository instructions | Done | `AGENTS.md` (Phase 13.6) | Keep current |
+| Default formats for new databases | Decision | `RelationalDatabase::create` records key format 1, row format 1-2, leaf format 1 (layout 0) and `TransactionConfig::default()` uses WAL v1. Every gate and scoreboard run uses key 2, row 3, leaf 2 and WAL v2 (`benchmarks/gate/run.sh`) | Decide which formats new databases get, so a default user gets what the benchmarks measured; then a compatibility line per format in the release notes |
+| Installation | Partial | Workspace builds with the pinned toolchain (`rust-toolchain.toml`, Rust 1.101.0; `rust-version = "1.101"`); all crates are `publish = false`. External dependencies: `getrandom` (with `cfg-if`, and `r-efi` on UEFI targets) and, on Linux with glibc, `libc` (ADR 0031) | Decide the published crate set and names (`pincore`, `pinsql`, `pindb-types`); a facade crate; `cargo add` instructions. `docs/README.md` still calls PinCore dependency-free |
+| Quickstart | Partial | `docs/README.md` "Getting started" has storage, table and PinSQL snippets; they are not compiled by CI | A runnable `examples/quickstart.rs` checked by CI; open → create table → insert → query → checkpoint → shutdown, including error handling |
+| Working SQL examples | Partial | `SQL_DIALECT.md` lists statements (current at `6de63ca`, including Phase 14 joins, grouping, statistics, `EXPLAIN COSTS`, `EXPLAIN ANALYZE`, spilling sorts and hash joins); tests contain many | A short cookbook: DDL with constraints, indexes, prepared statements, transactions, streaming visits, `EXPLAIN` |
+| SQL compatibility matrix | Done | `SQL_DIALECT.md` support table and intentional differences from SQLite | Keep current |
+| Architecture overview | Done | `docs/README.md` Architecture, `pindb.md`, per-subsystem docs and ADRs 0001-0033 | A one-page diagram for new readers |
+| Reproducible benchmark instructions | Done | `benchmarks/gate/run.sh` (Linux) and `run.ps1` (Windows) run every matched pair and write one scoreboard; latest raw evidence `benchmarks/raw/gate-cloud-0610f96` | Refresh the stale summaries: `docs/README.md` "Performance at a glance" (Dec 25), `BENCHMARK_RESULTS.md` (Dec 16), the status table in `COMPETITIVE_PERFORMANCE_REQUIREMENTS.md` (Dec 19) |
+| Known limitations | Partial | Phase reports and `PHASE13_5_REPORT.md` section 7. Since then automatic checkpoint and rotation thresholds exist, and a clean close makes the next open fast (clean-close record, `937e1bf`), so those two Phase 13.5 limits no longer hold | One user-facing `LIMITATIONS.md`: SQL subset, hash aggregate and `DISTINCT` do not spill, transaction size limits, first read after open about 4x slower than SQLite, peak memory about 1.4x SQLite's, the default-format gap above |
+| Durability guarantees | Partial | `PHYSICAL_DURABILITY_TESTING.md`, `WAL_ARCHITECTURE.md`, `WAL_V2.md` (recovery failure matrix), crash matrix and process-kill qualification for WAL v1 and v2, the opt-in one-flush commit (ADR 0028), the zero-filled WAL ahead of the log (ADR 0032) and compact leaves (ADR 0033, 160 kill cycles) | Physical power-loss qualification on target hardware; a plain statement of what an acknowledged commit guarantees and on which platforms; opt-in modes (direct journal, one flush per commit) clearly labelled |
+| Public API stability expectations | Missing | APIs changed between phases; the on-disk format now has key formats 1-2, row formats 1-3, leaf formats 1-2 (catalog meta versions up to 4) and WAL v1-v2 | A stability policy: 0.x semver, what may change, deprecation practice, and the on-disk compatibility promise (which formats a release reads and writes) |
+| MPL-2.0 licensing | Partial | `LICENSE`, workspace `license = "MPL-2.0"`, SPDX headers in sources | Include the notices of the linked dependencies (`getrandom`, `cfg-if`, `libc`, `r-efi`) in release packages; add license and advisory checks to CI |
+| Unsafe code | Partial | The workspace denies unsafe code except one `malloc_trim` call on Linux glibc (ADR 0031) | The independent review that `AGENTS.md` requires for that call |
+| Contribution guidelines | Partial | `pindb.md` §23 contributor rules; `AGENTS.md` | `CONTRIBUTING.md` at the root: build, test gate, benchmark rules, commit style, DCO/CLA decision |
+| Release notes | Missing | Phase reports, ADRs and `OPTIMIZATION_LOG.md` | `CHANGELOG.md` with a first preview entry |
+| Security policy | Partial | README "Security" section points to the repository's Security tab | `SECURITY.md` with supported versions and a contact |
+| CI | Partial | `.github/workflows/ci.yml` on Linux, macOS and Windows: fmt, Clippy, tests with default and all features (all features include the compact-leaf, key-2 and row-3 test defaults), doc tests, the Windows direct journal, PinBench smoke tests | macOS jobs were cancelled twice waiting for a runner (Dec 27), so confirm macOS runs; add the SQLite differential (`benchmarks/sqldiff.py`) and a short fuzz smoke |
+| Open correctness questions | Partial | Fixes for both code reviews are on `main` | The unexplained Windows checksum failure below; review findings 15 (first review) and 53 (second review), not reproduced, wait on the reviewer's tests |
+| Repository instructions | Done | `AGENTS.md` | Keep current |
 
 ## Preview gate
 
@@ -42,3 +46,22 @@ cause. Evidence: [page-decode](../benchmarks/raw/page-decode/README.md#unexplain
   Historical v1 fixtures written by the pre-v2 build are checked by `wal_v1_fixtures.rs`.
 - A preview release is still blocked by the competitive gate: 8 of 15 requirements are behind
   SQLite, including footprint (about 3× larger) and both insert workloads.
+
+## Update (2026-12-31)
+
+- The competitive gate has moved since the Phase 13.6 note above: three cloud runs at `0610f96`
+  (`benchmarks/raw/gate-cloud-0610f96`, provisional) passed 24, 21 and 26 of 43 workloads, with 11, 18 and 14
+  unresolved and 8, 4 and 3 failed. File size now passes (157.8 MB against SQLite's 174.0 MB at 1M rows). Peak memory
+  (0.67-0.70x) and first read after open (0.21-0.31x) still fail. These runs use the non-default formats in the
+  first row of the table.
+
+### Proposed pre-alpha minimum (not approved)
+
+A pre-alpha tag is the owner's decision. A smaller bar than the preview gate above, offered for that decision:
+
+1. Decide the default formats for new databases.
+2. The independent review of the ADR 0031 unsafe call.
+3. A runnable quickstart checked by CI on all three platforms.
+4. `LIMITATIONS.md`, a `CHANGELOG.md` first entry and a short API and on-disk stability note marked pre-alpha.
+5. A durability statement that says physical power-loss qualification is outstanding.
+6. The Windows checksum failure listed as a known open issue in the release notes.
