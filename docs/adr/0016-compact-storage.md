@@ -1,7 +1,8 @@
 # ADR 0016. Compact persistent storage (row format 3, record framing 2, leaf prefix groups)
 
-**Status: Proposed. Not implemented. Needs the owner's approval before any persistent format
-changes** (AGENTS.md: no new on-disk format without specification, version identification,
+**Status: Proposed; partly superseded.** Row format 3 is implemented. Record Framing 2 is implemented
+for leaves by [ADR 0033](0033-compact-leaves.md), with one key prefix per leaf in place of prefix groups.
+The rest still **needs the owner's approval before any persistent format changes** (AGENTS.md: no new on-disk format without specification, version identification,
 compatibility and migration rules, recovery and corruption validation, and approval).
 
 ## Context

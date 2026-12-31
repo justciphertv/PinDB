@@ -29,7 +29,7 @@
 //!
 //! Usage: `idxbench [--rows N] [--trials T] [--ops N] [--update-ops N] [--insert-batches N]
 //! [--cache-mib N] [--cache-ways 1|4] [--wal 1|2] [--wal-reuse 0|1]
-//! [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3] [--analyze 0|1]
+//! [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3] [--leaf-format 1|2] [--analyze 0|1]
 //! [--commit-flushes 1|2]` (buffer pool size, default 16; WAL record revision, default 1;
 //! `--commit-flushes 1` is the opt-in one-flush commit of ADR 0028, default 2).
 //! Output as in `sqlbench`: a `#` header (including the `EXPLAIN` of each read), then
@@ -45,7 +45,7 @@ use std::{
 use pincore::{
     btree::{BufferPoolConfig, BufferPoolPolicy},
     database::{CheckpointPolicy, TransactionConfig},
-    relational::{KeyFormat, RelationalDatabase, RowFormat, Value, ValueRef},
+    relational::{KeyFormat, LeafFormat, RelationalDatabase, RowFormat, Value, ValueRef},
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
     wal_v2::WalFormat,
@@ -128,6 +128,7 @@ struct Config {
     checkpoint_mib: u64,
     key_format: u64,
     row_format: u64,
+    leaf_format: u64,
     /// `--analyze 1`: run `ANALYZE` before the reads are prepared, so the cost-based planner
     /// (Phase 14F) plans them. Default 0: the rule planner, as before Phase 14F.
     analyze: bool,
@@ -150,6 +151,7 @@ fn parse_args() -> BenchResult<Config> {
         checkpoint_mib: 64,
         key_format: 1,
         row_format: 1,
+        leaf_format: 1,
         analyze: false,
         commit_flushes: 2,
     };
@@ -178,6 +180,7 @@ fn parse_args() -> BenchResult<Config> {
             "--checkpoint-mib" if value > 0 => config.checkpoint_mib = value,
             "--key-format" if matches!(value, 1 | 2) => config.key_format = value,
             "--row-format" if matches!(value, 1 | 3) => config.row_format = value,
+            "--leaf-format" if matches!(value, 1 | 2) => config.leaf_format = value,
             "--analyze" if matches!(value, 0 | 1) => config.analyze = value == 1,
             "--commit-flushes" if matches!(value, 1 | 2) => config.commit_flushes = value,
             _ => return Err(format!("unknown flag {flag}").into()),
@@ -444,7 +447,7 @@ fn database(dir: &PathBuf, options: &Config) -> BenchResult<RelationalDatabase> 
     } else {
         KeyFormat::V1
     };
-    let db = RelationalDatabase::create_with_formats(
+    let db = RelationalDatabase::create_with_all_formats(
         dir.join("tree"),
         dir.join("wal"),
         max_pages,
@@ -455,6 +458,11 @@ fn database(dir: &PathBuf, options: &Config) -> BenchResult<RelationalDatabase> 
             RowFormat::V3
         } else {
             RowFormat::Current
+        },
+        if options.leaf_format == 2 {
+            LeafFormat::V2
+        } else {
+            LeafFormat::V1
         },
     )?;
     if env::var_os("PINBENCH_COMMIT_SAMPLES").is_none() {

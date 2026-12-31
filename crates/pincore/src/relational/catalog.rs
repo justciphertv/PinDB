@@ -146,13 +146,37 @@ impl Table {
     }
 }
 
-/// The key and row formats of one database, recorded together as the catalog meta version.
+/// How a database lays out the records of its leaf pages (`docs/specs/btree-node.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LeafFormat {
+    /// Layout 0: 4-byte slots and a 2-byte key length in every record.
+    #[default]
+    V1,
+    /// Compact leaves (layout 1, ADR 0033): each leaf stores the key prefix its records share
+    /// once, 2-byte slots and self-delimiting records. Requires key format 2 and row format 3.
+    /// Builds without it reject the database with `UnsupportedFormat(4)`.
+    V2,
+}
+
+impl LeafFormat {
+    /// The format `RelationalDatabase::create` records when none is named: layout 0, or compact
+    /// leaves under the qualification-only `test-leaf-format-2` feature.
+    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-leaf-format-2") {
+        Self::V2
+    } else {
+        Self::V1
+    };
+}
+
+/// The key, row and leaf formats of one database, recorded together as the catalog meta
+/// version.
 ///
-/// | version | key format | row format |
-/// |---|---|---|
-/// | 1 | 1 | current |
-/// | 2 | 2 | current |
-/// | 3 | 2 | row format 3 |
+/// | version | key format | row format | leaf format |
+/// |---|---|---|---|
+/// | 1 | 1 | current | 1 |
+/// | 2 | 2 | current | 1 |
+/// | 3 | 2 | row format 3 | 1 |
+/// | 4 | 2 | row format 3 | 2 (compact leaves) |
 ///
 /// Builds that predate a version reject it with `UnsupportedFormat(version)` before reading
 /// any row or index entry: [`KeyFormat::from_version`] knows only 1 and 2.
@@ -160,32 +184,46 @@ impl Table {
 pub(crate) struct StorageFormat {
     pub(crate) key: KeyFormat,
     pub(crate) row: RowFormat,
+    pub(crate) leaf: LeafFormat,
 }
 
 impl StorageFormat {
     /// Row format 3 requires key format 2.
     pub(crate) fn new(key: KeyFormat, row: RowFormat) -> Result<Self> {
+        Self::with_leaves(key, row, LeafFormat::V1)
+    }
+
+    /// Row format 3 requires key format 2, and compact leaves require both.
+    pub(crate) fn with_leaves(key: KeyFormat, row: RowFormat, leaf: LeafFormat) -> Result<Self> {
         if row == RowFormat::V3 && key != KeyFormat::V2 {
             return Err(Error::InvalidDefinition(
                 "row format 3 requires key format 2",
             ));
         }
-        Ok(Self { key, row })
+        if leaf == LeafFormat::V2 && row != RowFormat::V3 {
+            return Err(Error::InvalidDefinition(
+                "leaf format 2 requires key format 2 and row format 3",
+            ));
+        }
+        Ok(Self { key, row, leaf })
     }
 
     pub(crate) fn version(self) -> u16 {
-        match self.row {
-            RowFormat::Current => self.key.version(),
-            RowFormat::V3 => 3,
+        match (self.row, self.leaf) {
+            (RowFormat::Current, _) => self.key.version(),
+            (RowFormat::V3, LeafFormat::V1) => 3,
+            (RowFormat::V3, LeafFormat::V2) => 4,
         }
     }
 
     pub(crate) fn from_version(version: u16) -> Result<Self> {
         match version {
             3 => Self::new(KeyFormat::V2, RowFormat::V3),
+            4 => Self::with_leaves(KeyFormat::V2, RowFormat::V3, LeafFormat::V2),
             other => Ok(Self {
                 key: KeyFormat::from_version(other)?,
                 row: RowFormat::Current,
+                leaf: LeafFormat::V1,
             }),
         }
     }
@@ -196,6 +234,7 @@ impl From<KeyFormat> for StorageFormat {
         Self {
             key,
             row: RowFormat::Current,
+            leaf: LeafFormat::V1,
         }
     }
 }
@@ -339,6 +378,10 @@ impl DescriptorCache {
 
     pub(crate) fn row_format(&self) -> RowFormat {
         self.format.row
+    }
+
+    pub(crate) fn leaf_format(&self) -> LeafFormat {
+        self.format.leaf
     }
 
     pub(crate) fn storage_format(&self) -> StorageFormat {

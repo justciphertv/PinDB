@@ -59,6 +59,7 @@ fn options(format: KeyFormat) -> MigrationOptions {
     MigrationOptions {
         key_format: format,
         row_format: RowFormat::Current,
+        leaf_format: LeafFormat::V1,
         max_pages: 8192,
         start: start(77),
         config: TransactionConfig::default(),
@@ -469,6 +470,7 @@ fn verification_detects_a_changed_copy() {
 fn v3_options() -> MigrationOptions {
     MigrationOptions {
         row_format: RowFormat::V3,
+        leaf_format: LeafFormat::V1,
         ..options(KeyFormat::V2)
     }
 }
@@ -541,6 +543,7 @@ fn migration_into_and_out_of_row_format_3_is_verified() {
     let invalid = MigrationOptions {
         key_format: KeyFormat::V1,
         row_format: RowFormat::V3,
+        leaf_format: LeafFormat::V1,
         ..options(KeyFormat::V1)
     };
     assert!(copy_database(&source, &bad.tree.path, &bad.wal.path, invalid).is_err());

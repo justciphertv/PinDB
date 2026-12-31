@@ -427,6 +427,21 @@ impl WalTree {
         max_pages: usize,
         start: WalStart,
     ) -> Result<Self, WalTreeError> {
+        #[cfg(test)]
+        let compact = std::env::var_os("PINDB_TEST_COMPACT_LEAVES").is_some();
+        #[cfg(not(test))]
+        let compact = false;
+        Self::create_with_leaves(main_path, wal_path, max_pages, start, compact)
+    }
+
+    /// As [`Self::create`], with a compact root leaf (layout 1) when `compact_leaves`.
+    pub fn create_with_leaves(
+        main_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        compact_leaves: bool,
+    ) -> Result<Self, WalTreeError> {
         let binding = encode_generation_header(start, BINDING_MAGIC).map_err(WalFileError::from)?;
         let capacity = file_capacity(max_pages)?;
         let wal_path = wal_path.as_ref();
@@ -435,7 +450,7 @@ impl WalTree {
         check_distinct_paths(main_path.as_ref(), wal_path)?;
         let mut pager = FilePager::create(&main_path, capacity)?;
         pager.allocate(&binding)?;
-        let tree = BTree::create(&mut pager)?;
+        let tree = BTree::create_with_leaves(&mut pager, compact_leaves)?;
         pager.sync()?;
         let journal =
             RecoveryJournal::create(boundary_path, start).map_err(WalTreeError::Journal)?;

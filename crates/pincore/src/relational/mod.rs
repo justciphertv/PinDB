@@ -19,6 +19,7 @@ pub(crate) mod row3;
 mod statistics;
 mod types;
 mod write;
+pub use catalog::LeafFormat;
 pub(crate) use catalog::{META, is_catalog_key, is_reserved_key};
 pub use catalog::{SchemaId, Table};
 pub use check::{Check, CheckExpr, CheckOp, MAX_CHECK_DEPTH};

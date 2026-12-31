@@ -33,7 +33,7 @@
 //! `peak_rss_kib` is the process `VmHWM` reset before each cell (Linux; empty elsewhere).
 //!
 //! Usage: `concbench [--rows N] [--threads 1,4,8,16] [--read-ops N] [--update-ops N]
-//! [--cache-mib N] [--wal 1|2] [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3]
+//! [--cache-mib N] [--wal 1|2] [--checkpoint-mib N] [--key-format 1|2] [--row-format 1|3] [--leaf-format 1|2]
 //! [--startup-trials N] [--commit-flushes 1|2]`. `--commit-flushes 1` selects the opt-in one-flush
 //! commit (ADR 0028) with its default lag; the default 2 is the two-flush commit. The work directory comes from `PINBENCH_WORK_DIR`.
 
@@ -54,7 +54,7 @@ use std::{
 use pincore::{
     btree::BufferPoolConfig,
     database::{CheckpointPolicy, DatabaseError, TransactionConfig},
-    relational::{KeyFormat, RelationalDatabase, RowFormat, Value, ValueRef},
+    relational::{KeyFormat, LeafFormat, RelationalDatabase, RowFormat, Value, ValueRef},
     wal::WalIdentity,
     wal_file::{WalPosition, WalStart},
     wal_tree::AnchorLag,
@@ -89,6 +89,7 @@ struct Config {
     checkpoint_mib: u64,
     key_format: u64,
     row_format: u64,
+    leaf_format: u64,
     startup_trials: usize,
     commit_flushes: u64,
 }
@@ -104,6 +105,7 @@ fn parse_args() -> BenchResult<Config> {
         checkpoint_mib: 64,
         key_format: 1,
         row_format: 1,
+        leaf_format: 1,
         startup_trials: 5,
         commit_flushes: 2,
     };
@@ -127,6 +129,7 @@ fn parse_args() -> BenchResult<Config> {
             "--checkpoint-mib" if number > 0 => config.checkpoint_mib = number,
             "--key-format" if matches!(number, 1 | 2) => config.key_format = number,
             "--row-format" if matches!(number, 1 | 3) => config.row_format = number,
+            "--leaf-format" if matches!(number, 1 | 2) => config.leaf_format = number,
             "--startup-trials" if number > 0 => config.startup_trials = number.try_into()?,
             "--commit-flushes" if matches!(number, 1 | 2) => config.commit_flushes = number,
             _ => return Err(format!("unknown or invalid flag {flag} {value}").into()),
@@ -206,7 +209,12 @@ fn create(dir: &Path, options: &Config) -> BenchResult<RelationalDatabase> {
     } else {
         RowFormat::Current
     };
-    Ok(RelationalDatabase::create_with_formats(
+    let leaf_format = if options.leaf_format == 2 {
+        LeafFormat::V2
+    } else {
+        LeafFormat::V1
+    };
+    Ok(RelationalDatabase::create_with_all_formats(
         dir.join("tree"),
         dir.join("wal"),
         max_pages(options)?,
@@ -214,6 +222,7 @@ fn create(dir: &Path, options: &Config) -> BenchResult<RelationalDatabase> {
         config_of(options),
         key_format,
         row_format,
+        leaf_format,
     )?)
 }
 

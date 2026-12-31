@@ -16,6 +16,9 @@ test-key-format-2 = []
 # requires key format 2), so the whole relational and SQL suite runs against compact rows.
 # `--all-features` enables it, so the gate also runs a configuration without it.
 test-row-format-3 = []
+# Qualification only: databases created without explicit formats use compact leaves (leaf
+# format 2, which requires key format 2 and row format 3).
+test-leaf-format-2 = []
 windows-direct-journal = []
 fuzzing = []
 force-portable-crc32c = []

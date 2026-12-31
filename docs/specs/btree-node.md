@@ -23,6 +23,24 @@ Every byte outside the header, the directory and the live records is zero. Delet
 - An update that does not grow a record rewrites it in place. A larger record is relocated, and the old bytes count as free space for the size check.
 - A record that cannot fit returns `PageFull` and leaves the area unchanged. A slot index outside the directory returns `SlotOutOfRange`.
 
+## Compact area (layout 1)
+
+A compact area ([ADR 0033](../adr/0033-compact-leaves.md)) stores a key prefix once for all its records, 2-byte directory entries and self-delimiting records. Header bytes 4 and 5 identify it; a build that knows only the layout above rejects it as nonzero reserved bytes.
+
+| Offset | Bytes | Field | Valid values |
+| ---: | ---: | --- | --- |
+| 0 | 2 | Record count `n` | `8 + p + 2n` must not exceed the heap start |
+| 2 | 2 | Heap start | From the directory end through the area size |
+| 4 | 1 | Layout | `1` |
+| 5 | 1 | Prefix length `p` | 0 to 255, and `8 + p` within the area |
+| 6 | 2 | Reserved | Zero |
+| 8 | `p` | Prefix | Any bytes: the first `p` bytes of every key in the area |
+| `8 + p` | `2n` | Directory | One record offset (from the area start) per record, in logical order |
+
+A record is `uvar(s << 1 | v) suffix [uvar(w) value]`, where `uvar` is canonical LEB128 of one or two bytes (values below 16,384; a two-byte form never encodes a value below 128), `s` is the suffix length and `v` is 1 when the record has a value. A record with a value stores its length `w`, which is at least 1; a record without one stores no length byte. A record's key is the prefix followed by its suffix, at most 1,024 bytes; a value is at most 2,048 bytes. A record starts at or after the heap start and ends inside the area.
+
+The decoder rejects everything the layout 0 decoder rejects (directory or heap start out of bounds, overlapping records, nonzero reserved bytes, nonzero free space), and a record that does not parse as a canonical compact record inside the area, a key or value over its limit, and keys that are not strictly ascending. The read decoder keeps the header, directory, record parse and limit checks and leaves overlap, free space and key order to the full decoder, as for layout 0. Inserts, updates, deletes and compaction work as in layout 0, with a record's own header giving its length and 2 bytes of free space per directory entry. The prefix never changes in place: a node that needs a shorter one is rebuilt.
+
 ## B+ tree node
 
 Each tree node fills one page payload of exactly 8,160 bytes. The payload is a 24-byte node header followed by an 8,136-byte slotted area.
@@ -39,7 +57,7 @@ Each tree node fills one page payload of exactly 8,160 bytes. The payload is a 2
 
 A link is a page reference. Identifier and generation are either both nonzero or both zero, meaning no link. In a leaf, the link is the right sibling, and the rightmost leaf has no link. In an interior node, the link is the leftmost child and must be present.
 
-Records compare keys as unsigned bytes in lexicographic order. Every record starts with a 2-byte key length of at most 1,024, followed by the key.
+Records compare keys as unsigned bytes in lexicographic order. In a layout 0 area every record starts with a 2-byte key length of at most 1,024, followed by the key. A leaf may instead hold a compact area (layout 1), whose records are keys and values in that layout's form; interior nodes are always layout 0, and a compact interior node is rejected.
 
 - A leaf record continues with the value, which takes the rest of the record and is at most 2,048 bytes.
 - An interior record continues with a 16-byte child reference, an 8-byte identifier and an 8-byte generation, both nonzero. An interior node has at least one record.
@@ -47,6 +65,8 @@ Records compare keys as unsigned bytes in lexicographic order. Every record star
 In an interior node with leftmost child `c0` and records `(k1, c1)` through `(kn, cn)`, `c0` holds keys below `k1` and `ci` holds keys greater than or equal to `ki` and below `k(i+1)`, or below the parent's upper bound for `cn`. A child's level is exactly one less than its parent's, so every leaf is at the same depth.
 
 ## Tree operations
+
+- A tree's root leaf is created in layout 0 or, for a database with compact leaves, in layout 1, and every leaf a split, redistribution or merge builds takes the layout of the leaf it comes from. A compact leaf built from a list of records stores the prefix its first and last keys share (at most 255 bytes); an insert whose key does not start with a leaf's prefix rebuilds the leaf with the prefix both share, or splits it when the records no longer fit. Balancing sizes compact records with the prefix of all the records it divides, which no page built from part of them exceeds.
 
 - The maximum key and value sizes ensure that two maximum leaf records, or three maximum interior records with their slots, fit in one node. An overflowing node can therefore always split into two halves that fit. Compile-time assertions check this bound.
 - An append to the rightmost leaf prefers the densest feasible split that fills the left leaf to between 87.5% and 98% of its record capacity (interior nodes stop at 90%, to leave room for new separators). An insert that ends a run of related keys splits right after it, or right before it, when the left leaf stays at least 87.5% full, and a sequential insert inside a node splits right after it whatever the fill. Other splits choose the point that minimizes the larger half. A leaf split copies the first key of the right half into the parent and links the left leaf to the new right leaf. An interior split moves the middle record up. The record's child becomes the new right node's leftmost child.

@@ -14,7 +14,7 @@ use std::{
 use super::catalog::{self, DescriptorCache, META, NAME_TAG, PUBLIC, SCHEMA_TAG, StorageFormat};
 use super::index::{self, Component, Components, Index, IndexDefinition, IndexId, IndexState};
 use super::{
-    Error, KeyFormat, PrimaryKey, Result, RowFormat, RowRef, SchemaId, Table, TableId,
+    Error, KeyFormat, LeafFormat, PrimaryKey, Result, RowFormat, RowRef, SchemaId, Table, TableId,
     TableStatistics, Value, ValueRef, key, statistics,
 };
 use crate::btree::LeafSet;
@@ -74,7 +74,8 @@ impl RelationalDatabase {
 
     /// As [`Self::create_with_key_format`], also recording the row format. Row format 3
     /// requires key format 2 (`InvalidDefinition` otherwise). Neither format changes in
-    /// place; converting is a verified copy (`relational::migrate::copy_database`).
+    /// place; converting is a verified copy (`relational::migrate::copy_database`). Key format
+    /// 2 with row format 3 takes the default leaf format, [`LeafFormat::DEFAULT_NEW`].
     pub fn create_with_formats(
         tree: impl AsRef<Path>,
         wal: impl AsRef<Path>,
@@ -84,8 +85,45 @@ impl RelationalDatabase {
         key_format: KeyFormat,
         row_format: RowFormat,
     ) -> Result<Self> {
-        let format = StorageFormat::new(key_format, row_format)?;
-        let storage = Database::create(tree, wal, max_pages, start, config)?;
+        let leaf_format = if row_format == RowFormat::V3 {
+            LeafFormat::DEFAULT_NEW
+        } else {
+            LeafFormat::V1
+        };
+        Self::create_with_all_formats(
+            tree,
+            wal,
+            max_pages,
+            start,
+            config,
+            key_format,
+            row_format,
+            leaf_format,
+        )
+    }
+
+    /// As [`Self::create_with_formats`], also naming the leaf format. Compact leaves (leaf
+    /// format 2) require key format 2 and row format 3 (`InvalidDefinition` otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_all_formats(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+        key_format: KeyFormat,
+        row_format: RowFormat,
+        leaf_format: LeafFormat,
+    ) -> Result<Self> {
+        let format = StorageFormat::with_leaves(key_format, row_format, leaf_format)?;
+        let storage = Database::create_with_leaves(
+            tree,
+            wal,
+            max_pages,
+            start,
+            config,
+            leaf_format == LeafFormat::V2,
+        )?;
         Self::initialize(storage, start, config, |storage, identity| {
             write_bootstrap(storage, identity, format)?;
             storage.mark_relational();
@@ -123,6 +161,7 @@ impl RelationalDatabase {
                 }
             };
             if !has_meta {
+                // The interrupted create left a layout 0 root, so its leaves stay layout 0.
                 write_bootstrap(
                     storage,
                     identity,
@@ -208,6 +247,11 @@ impl RelationalDatabase {
     /// The key format recorded when the database was created.
     pub fn key_format(&self) -> KeyFormat {
         self.cache.key_format()
+    }
+
+    /// The leaf format recorded when the database was created.
+    pub fn leaf_format(&self) -> LeafFormat {
+        self.cache.leaf_format()
     }
 
     /// The row format recorded when the database was created.

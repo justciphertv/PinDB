@@ -421,13 +421,13 @@ fn damaged_catalog_records_are_reported_on_open() {
         start.identity.database_id,
         5,
     );
-    marker[4] = 4;
+    marker[4] = 5;
     tx.put_reserved(catalog::META, &marker).unwrap();
     tx.commit().unwrap();
     raw.shutdown().unwrap();
     assert!(matches!(
         RelationalDatabase::open(&tree.path, &wal.path, 256, start, config),
-        Err(Error::UnsupportedFormat(4))
+        Err(Error::UnsupportedFormat(5))
     ));
 }
 

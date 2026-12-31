@@ -3015,11 +3015,20 @@ mod clean_close_open {
         let tree = open(&main, &wal, start, VerifyOnOpen::Always);
         let (free, _) = tree.allocator_state();
         drop(tree);
-        // Damage the payload of one live, non-root page while the database is closed.
-        let live = (3..)
-            .find(|id| !free.iter().any(|page| page.id().get() == *id))
-            .unwrap();
+        // Damage the payload of one live leaf while the database is closed: one another leaf
+        // links to, so neither the root nor the first leaf, which an open may read.
         let mut bytes = std::fs::read(&main.path).unwrap();
+        let next_leaves: Vec<u64> = (3..=(bytes.len() / PAGE_SIZE) as u64)
+            .filter(|id| !free.iter().any(|page| page.id().get() == *id))
+            .filter_map(|id| {
+                let page = &bytes[(id as usize - 1) * PAGE_SIZE..id as usize * PAGE_SIZE];
+                let slot = crate::format::decode_slot(page, PageId::new(id).unwrap()).ok()?;
+                let payload = slot.payload.filter(|payload| payload.first() == Some(&1))?;
+                Some(u64::from_le_bytes(payload[8..16].try_into().unwrap()))
+            })
+            .filter(|&next| next != 0)
+            .collect();
+        let live = *next_leaves.first().unwrap();
         let offset = (live as usize - 1) * PAGE_SIZE + PAGE_SIZE / 2;
         bytes[offset] ^= 0xff;
         std::fs::write(&main.path, &bytes).unwrap();
@@ -3450,7 +3459,7 @@ fn a_misordered_page_is_refused_by_writes_verify_and_full_read_checks() {
             let payload = decoded.payload?;
             let leaf = id != root.id() && payload.first() == Some(&1);
             let node = Node::decode(payload).ok().filter(|_| leaf)?;
-            let first = crate::btree::record_key_for_tests(node.record_for_tests(0)).to_vec();
+            let first = node.key_for_tests(0);
             Some((offset, PageRef::from_parts(id, decoded.generation), first))
         })
         .expect("a non-root leaf");
@@ -3462,8 +3471,18 @@ fn a_misordered_page_is_refused_by_writes_verify_and_full_read_checks() {
     .unwrap()
     .payload
     .to_vec();
-    let directory = crate::btree::NODE_HEADER_SIZE_FOR_TESTS + crate::slotted::HEADER_SIZE;
-    let (first, second) = payload[directory..directory + 8].split_at_mut(4);
+    // Layout 0 slots are 4 bytes after the area header; a compact leaf's are 2 bytes after
+    // its prefix.
+    let area = crate::btree::NODE_HEADER_SIZE_FOR_TESTS;
+    let (directory, width) = if payload[area + 4] == 1 {
+        (
+            area + crate::slotted::HEADER_SIZE + usize::from(payload[area + 5]),
+            2,
+        )
+    } else {
+        (area + crate::slotted::HEADER_SIZE, 4)
+    };
+    let (first, second) = payload[directory..directory + 2 * width].split_at_mut(width);
     first.swap_with_slice(second);
     let image = crate::format::encode_page(page.id(), page.generation(), &payload).unwrap();
     bytes[offset..offset + PAGE_SIZE].copy_from_slice(&image);

@@ -502,8 +502,24 @@ impl Database {
         start: WalStart,
         config: TransactionConfig,
     ) -> Result<Self, DatabaseError> {
+        Self::create_with_leaves(tree, wal, max_pages, start, config, false)
+    }
+
+    /// As [`Self::create`], with compact leaves (layout 1) when `compact_leaves`: every leaf
+    /// takes the layout of the root leaf created here.
+    pub fn create_with_leaves(
+        tree: impl AsRef<Path>,
+        wal: impl AsRef<Path>,
+        max_pages: usize,
+        start: WalStart,
+        config: TransactionConfig,
+        compact_leaves: bool,
+    ) -> Result<Self, DatabaseError> {
         validate_config(config)?;
-        Self::from_tree(WalTree::create(tree, wal, max_pages, start)?, config)
+        Self::from_tree(
+            WalTree::create_with_leaves(tree, wal, max_pages, start, compact_leaves)?,
+            config,
+        )
     }
 
     /// Opens and recovers the files. A torn final WAL record that recovery can prove was never

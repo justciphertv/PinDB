@@ -35,7 +35,8 @@ impl KeyFormat {
     /// (row format 3 requires key format 2).
     pub const DEFAULT_NEW: Self = if cfg!(any(
         feature = "test-key-format-2",
-        feature = "test-row-format-3"
+        feature = "test-row-format-3",
+        feature = "test-leaf-format-2"
     )) {
         Self::V2
     } else {

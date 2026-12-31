@@ -7,6 +7,7 @@
 
 use crate::format::all_zero;
 use pindb_types::{Error, Result};
+use std::cmp::Ordering;
 
 /// Bytes reserved at the start of a slotted area for its header.
 pub const HEADER_SIZE: usize = 8;
@@ -14,6 +15,144 @@ pub const HEADER_SIZE: usize = 8;
 pub const SLOT_SIZE: usize = 4;
 /// Largest supported slotted area, bounded by 16-bit offsets.
 pub const MAX_AREA_SIZE: usize = u16::MAX as usize;
+/// Bytes used by one directory entry of a compact area (layout 1): the record offset alone.
+pub const COMPACT_SLOT_SIZE: usize = 2;
+/// Longest key prefix a compact area stores once for all its records.
+pub const MAX_PREFIX: usize = u8::MAX as usize;
+/// Header byte 4: the area layout. 0 is the original layout, whose header bytes 4 to 7 are zero.
+const LAYOUT_COMPACT: u8 = 1;
+/// Longest key a compact area holds, prefix included: the tree's key limit.
+pub(crate) const COMPACT_MAX_KEY: usize = 1024;
+/// Longest value a compact record holds: the tree's value limit.
+pub(crate) const COMPACT_MAX_VALUE: usize = 2048;
+/// Largest length a compact record header holds: two LEB128 bytes.
+const MAX_UVAR: usize = (1 << 14) - 1;
+
+/// Bytes of the canonical LEB128 encoding of `value` (at most [`MAX_UVAR`]).
+#[inline]
+const fn uvar_len(value: usize) -> usize {
+    if value < 0x80 { 1 } else { 2 }
+}
+
+/// Writes `value` (at most [`MAX_UVAR`]) as canonical LEB128 and returns its length.
+#[inline]
+fn put_uvar(out: &mut [u8], value: usize) -> usize {
+    debug_assert!(value <= MAX_UVAR);
+    if value < 0x80 {
+        out[0] = value as u8;
+        1
+    } else {
+        out[0] = (value & 0x7f) as u8 | 0x80;
+        out[1] = (value >> 7) as u8;
+        2
+    }
+}
+
+/// A canonical LEB128 value of one or two bytes at the start of `bytes`, and its length.
+#[inline]
+fn get_uvar(bytes: &[u8]) -> Option<(usize, usize)> {
+    let first = *bytes.first()?;
+    if first < 0x80 {
+        return Some((usize::from(first), 1));
+    }
+    let second = *bytes.get(1)?;
+    // A second byte of 0 would encode a value one byte holds; a high bit would need a third.
+    if second == 0 || second >= 0x80 {
+        return None;
+    }
+    Some((usize::from(first & 0x7f) | usize::from(second) << 7, 2))
+}
+
+/// Bytes of a compact record holding a key suffix and a value:
+/// `uvar(suffix_len << 1 | has_value) suffix [uvar(value_len) value]`.
+#[inline]
+pub(crate) const fn compact_record_len(suffix_len: usize, value_len: usize) -> usize {
+    let has_value = (value_len > 0) as usize;
+    uvar_len(suffix_len << 1 | has_value)
+        + suffix_len
+        + if value_len > 0 {
+            uvar_len(value_len) + value_len
+        } else {
+            0
+        }
+}
+
+/// Writes a compact record into `out`, exactly [`compact_record_len`] bytes.
+pub(crate) fn write_compact_record(out: &mut [u8], suffix: &[u8], value: &[u8]) {
+    write_compact_parts(out, &[], suffix, value);
+}
+
+/// [`write_compact_record`] for a key suffix given in two parts, `head` then `tail`.
+pub(crate) fn write_compact_parts(out: &mut [u8], head: &[u8], tail: &[u8], value: &[u8]) {
+    let has_value = usize::from(!value.is_empty());
+    let suffix_len = head.len() + tail.len();
+    let mut at = put_uvar(out, suffix_len << 1 | has_value);
+    out[at..at + head.len()].copy_from_slice(head);
+    at += head.len();
+    out[at..at + tail.len()].copy_from_slice(tail);
+    at += tail.len();
+    if !value.is_empty() {
+        at += put_uvar(&mut out[at..], value.len());
+        out[at..at + value.len()].copy_from_slice(value);
+        at += value.len();
+    }
+    debug_assert_eq!(at, out.len());
+}
+
+/// The suffix and value positions of the compact record at the start of `bytes`, and its
+/// length: `(suffix_start, suffix_len, value_start, value_len)`. `None` when the record is not
+/// canonical or runs past `bytes`.
+#[inline]
+fn parse_compact(bytes: &[u8]) -> Option<(usize, usize, usize, usize, usize)> {
+    let (header, at) = get_uvar(bytes)?;
+    let suffix_len = header >> 1;
+    let suffix_end = at.checked_add(suffix_len)?;
+    if header & 1 == 0 {
+        return (suffix_end <= bytes.len()).then_some((at, suffix_len, suffix_end, 0, suffix_end));
+    }
+    let (value_len, width) = get_uvar(bytes.get(suffix_end..)?)?;
+    // A record flagged as holding a value never holds an empty one: that has no length byte.
+    if value_len == 0 {
+        return None;
+    }
+    let value_start = suffix_end + width;
+    let end = value_start.checked_add(value_len)?;
+    (end <= bytes.len()).then_some((at, suffix_len, value_start, value_len, end))
+}
+
+/// A LEB128 value of a record a [`SlottedPage`] checked, at the start of `bytes`: no checks
+/// beyond staying inside `bytes`.
+#[inline(always)]
+fn checked_uvar(bytes: &[u8]) -> (usize, usize) {
+    match bytes {
+        [first, ..] if *first < 0x80 => (usize::from(*first), 1),
+        [first, second, ..] => (usize::from(first & 0x7f) | usize::from(*second) << 7, 2),
+        _ => (0, 1),
+    }
+}
+
+/// The key suffix and value of the compact record at the start of `record`, which must be one
+/// a [`SlottedPage`] checked (anything else reads as empty parts, never out of bounds).
+#[inline(always)]
+pub(crate) fn compact_parts(record: &[u8]) -> (&[u8], &[u8]) {
+    let (header, at) = checked_uvar(record);
+    let Some(suffix) = record.get(at..at + (header >> 1)) else {
+        return (&[], &[]);
+    };
+    if header & 1 == 0 {
+        return (suffix, &[]);
+    }
+    let rest = &record[at + suffix.len()..];
+    let (value_len, width) = checked_uvar(rest);
+    (suffix, rest.get(width..width + value_len).unwrap_or(&[]))
+}
+
+/// The key suffix of the compact record at the start of `record`, as [`compact_parts`].
+#[inline(always)]
+pub(crate) fn compact_suffix(record: &[u8]) -> &[u8] {
+    let (header, at) = checked_uvar(record);
+    record.get(at..at + (header >> 1)).unwrap_or(&[])
+}
 
 /// An ordered list of variable-length records stored in a fixed-size area.
 #[derive(Clone)]
@@ -25,6 +164,11 @@ pub struct SlottedPage {
     start: usize,
     /// Sum of the record lengths, kept up to date so free-space questions need no directory walk.
     live: usize,
+    /// Layout 1 (compact): 2-byte directory entries, self-delimiting records and a key prefix
+    /// stored once after the header. Layout 0 otherwise.
+    compact: bool,
+    /// Where the directory starts: after the header, and in a compact area after the prefix.
+    dir: usize,
 }
 
 impl PartialEq for SlottedPage {
@@ -43,8 +187,36 @@ impl std::fmt::Debug for SlottedPage {
     }
 }
 
+/// Byte-order comparison of two keys, eight bytes at a time as big-endian integers (which order
+/// exactly like their bytes), then the tail. Same result as `a.cmp(b)`; avoids a `memcmp` call
+/// per binary-search probe for the short keys nodes hold.
+#[inline]
+pub(crate) fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut a_rest, mut b_rest) = (a, b);
+    while let (Some((x, a_tail)), Some((y, b_tail))) = (
+        a_rest.split_first_chunk::<8>(),
+        b_rest.split_first_chunk::<8>(),
+    ) {
+        match u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y)) {
+            Ordering::Equal => (a_rest, b_rest) = (a_tail, b_tail),
+            unequal => return unequal,
+        }
+    }
+    // At least one side has fewer than eight bytes left: compare them in a short loop rather
+    // than through a `memcmp` call.
+    for (x, y) in a_rest.iter().zip(b_rest) {
+        if x != y {
+            return x.cmp(y);
+        }
+    }
+    a_rest.len().cmp(&b_rest.len())
+}
+
 /// Largest area [`SlottedPage::decode`] checks with stack bitmaps: a node's area fits.
 const MARKED_AREA: usize = 8192;
+/// Most records a compact area of [`MARKED_AREA`] bytes holds: each takes a 2-byte slot and at
+/// least one byte.
+const MAX_COMPACT_RECORDS: usize = MARKED_AREA / (COMPACT_SLOT_SIZE + 1) + 1;
 /// Words of one bitmap: a bit for every byte position up to and including the area's end.
 const MARK_WORDS: usize = MARKED_AREA / 64 + 1;
 
@@ -147,11 +319,22 @@ fn outside_zero(bytes: &[u8], heap_start: usize, word: usize, outside: u64) -> b
     zero
 }
 
+/// What [`check_area`] found: the sum of the record lengths, whether the area is compact
+/// (layout 1) and where its directory starts.
+struct Checked {
+    live: usize,
+    compact: bool,
+    dir: usize,
+}
+
 /// The checks of [`SlottedPage::decode`] on an encoded area, or with `layout` false those of
-/// [`SlottedPage::decode_bounds`]. Returns the sum of the record lengths.
-fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<usize> {
+/// [`SlottedPage::decode_bounds`].
+fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<Checked> {
     if !(HEADER_SIZE..=MAX_AREA_SIZE).contains(&bytes.len()) {
         return Err(Error::Corruption("invalid slotted area size"));
+    }
+    if bytes[4] == LAYOUT_COMPACT && bytes[6..HEADER_SIZE] == [0, 0] {
+        return check_compact(bytes, marked_area, layout);
     }
     if bytes[4..HEADER_SIZE].iter().any(|&byte| byte != 0) {
         return Err(Error::Corruption("nonzero slotted header reserved bytes"));
@@ -189,13 +372,121 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<usize> {
                 .map(|_| offset);
         }
     }
+    let checked = Checked {
+        live: total,
+        compact: false,
+        dir: HEADER_SIZE,
+    };
     if !layout {
-        return Ok(total);
+        return Ok(checked);
     }
+    check_extents(
+        bytes,
+        directory_end,
+        heap_start,
+        marked_area,
+        packed_from,
+        directory.len(),
+        directory.iter().map(slot),
+    )?;
+    Ok(checked)
+}
+
+/// [`check_area`] for a compact area (layout 1): header byte 5 is the prefix length, the prefix
+/// follows the header, then one 2-byte offset per record. Every record must parse as a
+/// canonical compact record inside the area.
+fn check_compact(bytes: &[u8], marked_area: usize, layout: bool) -> Result<Checked> {
+    let prefix_len = usize::from(bytes[5]);
+    let dir = HEADER_SIZE + prefix_len;
+    let directory_end = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]))
+        .checked_mul(COMPACT_SLOT_SIZE)
+        .and_then(|size| size.checked_add(dir))
+        .filter(|&end| end <= bytes.len())
+        .ok_or(Error::Corruption("slot directory out of bounds"))?;
+    let heap_start = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+    if heap_start < directory_end || heap_start > bytes.len() {
+        return Err(Error::Corruption("invalid record heap start"));
+    }
+    let (directory, _) = bytes[dir..directory_end].as_chunks::<COMPACT_SLOT_SIZE>();
+    // One pass parses every record: its bounds, the key and value limits and, for the full
+    // checks, key order (every key shares the prefix, so suffixes order like keys). Lengths
+    // of a node-sized area are kept for the layout checks; a larger area parses again.
+    let keep = layout && bytes.len() <= MARKED_AREA;
+    let mut lengths = [0u16; MAX_COMPACT_RECORDS];
+    let mut packed_from = Some(bytes.len());
+    let mut total = 0;
+    let mut previous: Option<&[u8]> = None;
+    for (slot, entry) in directory.iter().enumerate() {
+        let offset = usize::from(u16::from_le_bytes(*entry));
+        if offset < heap_start || offset >= bytes.len() {
+            return Err(Error::Corruption("record out of bounds"));
+        }
+        let record = &bytes[offset..];
+        let (suffix, suffix_len, _, value_len, length) =
+            parse_compact(record).ok_or(Error::Corruption("malformed compact record"))?;
+        if prefix_len + suffix_len > COMPACT_MAX_KEY || value_len > COMPACT_MAX_VALUE {
+            return Err(Error::Corruption("malformed node record"));
+        }
+        if layout {
+            let key = &record[suffix..suffix + suffix_len];
+            if previous.is_some_and(|previous| compare_keys(previous, key).is_ge()) {
+                return Err(Error::Corruption("node keys out of order"));
+            }
+            previous = Some(key);
+        }
+        if keep {
+            lengths[slot] = length as u16;
+        }
+        total += length;
+        packed_from = packed_from
+            .filter(|&from| offset + length == from)
+            .map(|_| offset);
+    }
+    let checked = Checked {
+        live: total,
+        compact: true,
+        dir,
+    };
+    if !layout {
+        return Ok(checked);
+    }
+    let extent = |(slot, entry): (usize, &[u8; COMPACT_SLOT_SIZE])| {
+        let offset = usize::from(u16::from_le_bytes(*entry));
+        let length = if keep {
+            usize::from(lengths[slot])
+        } else {
+            parse_compact(&bytes[offset..]).map_or(0, |(.., length)| length)
+        };
+        (offset, length)
+    };
+    check_extents(
+        bytes,
+        directory_end,
+        heap_start,
+        marked_area,
+        packed_from,
+        directory.len(),
+        directory.iter().enumerate().map(extent),
+    )?;
+    Ok(checked)
+}
+
+/// The layout checks shared by both layouts, given each record's `(offset, length)` inside the
+/// heap: no two records overlap and every byte outside them, from the directory's end on, is
+/// zero. `packed_from` is where records pushed in slot order reached, if they all did.
+fn check_extents(
+    bytes: &[u8],
+    directory_end: usize,
+    heap_start: usize,
+    marked_area: usize,
+    packed_from: Option<usize>,
+    count: usize,
+    extents: impl Iterator<Item = (usize, usize)>,
+) -> Result<()> {
     if packed_from == Some(heap_start) {
         // The records tile the heap exactly: no overlap and no gap to check.
         return if all_zero(&bytes[directory_end..heap_start]) {
-            Ok(total)
+            Ok(())
         } else {
             Err(Error::Corruption("nonzero slotted free space"))
         };
@@ -208,18 +499,17 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<usize> {
     let mut starts = [0u64; MARK_WORDS];
     let mut ends = [0u64; MARK_WORDS];
     let (mut live, mut repeated) = (0usize, false);
-    let mut extents: Vec<u32> = Vec::with_capacity(if marked { 0 } else { directory.len() });
+    let mut records: Vec<u32> = Vec::with_capacity(if marked { 0 } else { count });
     let mut sorted = true;
-    for &entry in directory {
-        let (offset, length) = slot(&entry);
+    for (offset, length) in extents {
         if length > 0 {
             if marked {
                 repeated |= mark(&mut starts, offset) | mark(&mut ends, offset + length);
                 live += 1;
             } else {
                 let extent = (offset as u32) << 16 | length as u32;
-                sorted &= extents.last().is_none_or(|&last| last <= extent);
-                extents.push(extent);
+                sorted &= records.last().is_none_or(|&last| last <= extent);
+                records.push(extent);
             }
         }
     }
@@ -232,15 +522,14 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<usize> {
             &ends,
             live,
             repeated,
-        )
-        .map(|()| total);
+        );
     }
     if !sorted {
-        extents.sort_unstable();
+        records.sort_unstable();
     }
     let split = |extent: u32| ((extent >> 16) as usize, (extent & 0xffff) as usize);
     let mut covered_to = heap_start;
-    for &extent in &extents {
+    for &extent in &records {
         let (offset, length) = split(extent);
         if offset < covered_to {
             return Err(Error::Corruption("overlapping records"));
@@ -250,7 +539,7 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<usize> {
     // Free space: between the directory and the heap, between records, and after the last.
     let mut zero = all_zero(&bytes[directory_end..heap_start]);
     let mut covered_to = heap_start;
-    for &extent in &extents {
+    for &extent in &records {
         let (offset, length) = split(extent);
         zero &= all_zero(&bytes[covered_to..offset]);
         covered_to = offset + length;
@@ -258,7 +547,7 @@ fn check_area(bytes: &[u8], marked_area: usize, layout: bool) -> Result<usize> {
     if !(zero && all_zero(&bytes[covered_to..])) {
         return Err(Error::Corruption("nonzero slotted free space"));
     }
-    Ok(total)
+    Ok(())
 }
 
 impl SlottedPage {
@@ -271,6 +560,34 @@ impl SlottedPage {
             buf: vec![0; area_size],
             start: 0,
             live: 0,
+            compact: false,
+            dir: HEADER_SIZE,
+        };
+        page.set_heap_start(area_size);
+        Ok(page)
+    }
+
+    /// Creates an empty compact area (layout 1) of exactly `area_size` bytes whose records all
+    /// share `prefix`, which is stored once. Records pushed into it are compact records
+    /// ([`write_compact_record`]) of the key after the prefix and the value.
+    pub(crate) fn new_compact(area_size: usize, prefix: &[u8]) -> Result<Self> {
+        if !(HEADER_SIZE..=MAX_AREA_SIZE).contains(&area_size)
+            || prefix.len() > MAX_PREFIX
+            || HEADER_SIZE + prefix.len() > area_size
+        {
+            return Err(Error::LimitExceeded);
+        }
+        let dir = HEADER_SIZE + prefix.len();
+        let mut buf = vec![0; area_size];
+        buf[4] = LAYOUT_COMPACT;
+        buf[5] = prefix.len() as u8;
+        buf[HEADER_SIZE..dir].copy_from_slice(prefix);
+        let mut page = Self {
+            buf,
+            start: 0,
+            live: 0,
+            compact: true,
+            dir,
         };
         page.set_heap_start(area_size);
         Ok(page)
@@ -298,11 +615,13 @@ impl SlottedPage {
 
     /// The checks of [`Self::decode`], or with `layout` false those of [`Self::decode_bounds`].
     fn decode_checked(bytes: &[u8], marked_area: usize, layout: bool) -> Result<Self> {
-        let live = check_area(bytes, marked_area, layout)?;
+        let checked = check_area(bytes, marked_area, layout)?;
         Ok(Self {
             buf: bytes.to_vec(),
             start: 0,
-            live,
+            live: checked.live,
+            compact: checked.compact,
+            dir: checked.dir,
         })
     }
 
@@ -312,11 +631,13 @@ impl SlottedPage {
         let area = image
             .get(start..)
             .ok_or(Error::Corruption("invalid slotted area size"))?;
-        let live = check_area(area, MARKED_AREA, layout)?;
+        let checked = check_area(area, MARKED_AREA, layout)?;
         Ok(Self {
             buf: image,
             start,
-            live,
+            live: checked.live,
+            compact: checked.compact,
+            dir: checked.dir,
         })
     }
 
@@ -328,6 +649,18 @@ impl SlottedPage {
     /// built in memory, whose buffer holds the area alone.
     pub(crate) fn into_image(self) -> Option<Vec<u8>> {
         (self.start != 0).then_some(self.buf)
+    }
+
+    /// Whether this is a compact area (layout 1).
+    #[inline]
+    pub(crate) fn is_compact(&self) -> bool {
+        self.compact
+    }
+
+    /// The key prefix every record of a compact area shares; empty in layout 0.
+    #[inline]
+    pub(crate) fn prefix(&self) -> &[u8] {
+        &self.area()[HEADER_SIZE..self.dir]
     }
 
     #[inline]
@@ -345,6 +678,15 @@ impl SlottedPage {
         &mut self.buf[self.start..]
     }
 
+    #[inline]
+    fn slot_size(&self) -> usize {
+        if self.compact {
+            COMPACT_SLOT_SIZE
+        } else {
+            SLOT_SIZE
+        }
+    }
+
     /// Number of records in the directory.
     #[inline]
     pub fn len(&self) -> usize {
@@ -358,8 +700,7 @@ impl SlottedPage {
 
     pub fn get(&self, slot: usize) -> Result<&[u8]> {
         self.check_slot(slot)?;
-        let (offset, length) = self.slot(slot);
-        Ok(&self.area()[offset..offset + length])
+        Ok(self.record_in(slot))
     }
 
     /// The record in `slot`, which must be below [`Self::len`]: [`Self::get`] without the range
@@ -373,15 +714,18 @@ impl SlottedPage {
         &self.buf[at..at + length]
     }
 
+    /// The bytes from the start of the compact record in `slot` (below [`Self::len`]) to the
+    /// end of the area: the record, without the work of finding where it ends.
+    #[inline(always)]
+    pub(crate) fn compact_record_from(&self, slot: usize) -> &[u8] {
+        debug_assert!(self.compact && slot < self.len());
+        let offset = usize::from(self.read_u16(self.dir + slot * COMPACT_SLOT_SIZE));
+        &self.buf[self.start + offset..]
+    }
+
     /// Records in directory order.
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        let area = self.area();
-        let (directory, _) = area[HEADER_SIZE..self.directory_end()].as_chunks::<SLOT_SIZE>();
-        directory.iter().map(move |slot| {
-            let offset = usize::from(u16::from_le_bytes([slot[0], slot[1]]));
-            let length = usize::from(u16::from_le_bytes([slot[2], slot[3]]));
-            &area[offset..offset + length]
-        })
+        (0..self.len()).map(|slot| self.record_in(slot))
     }
 
     /// Bytes available for records and slots once fragments are compacted.
@@ -405,9 +749,11 @@ impl SlottedPage {
     /// The contiguous gap is a lower bound. Only sum slot lengths when fragments could matter.
     #[inline]
     pub fn can_insert(&self, record_len: usize) -> bool {
-        record_len.checked_add(SLOT_SIZE).is_some_and(|needed| {
-            needed <= self.contiguous_free_space() || needed <= self.free_space()
-        })
+        record_len
+            .checked_add(self.slot_size())
+            .is_some_and(|needed| {
+                needed <= self.contiguous_free_space() || needed <= self.free_space()
+            })
     }
 
     /// Inserts a record so that it becomes slot `slot`, shifting later slots.
@@ -418,7 +764,8 @@ impl SlottedPage {
         Ok(())
     }
 
-    /// Insert a slot backed by zeroed free space, for encoding directly into the heap.
+    /// Insert a slot backed by zeroed free space, for encoding directly into the heap. In a
+    /// compact area the caller must fill it with exactly one compact record.
     pub(crate) fn insert_space(&mut self, slot: usize, len: usize) -> Result<&mut [u8]> {
         if slot > self.len() {
             return Err(Error::SlotOutOfRange(slot));
@@ -426,16 +773,17 @@ impl SlottedPage {
         if !self.can_insert(len) {
             return Err(Error::PageFull);
         }
-        if self.contiguous_free_space() < len + SLOT_SIZE {
+        let slot_size = self.slot_size();
+        if self.contiguous_free_space() < len + slot_size {
             self.compact();
         }
         let offset = self.heap_start() - len;
         self.set_heap_start(offset);
         let count = self.len();
-        let position = HEADER_SIZE + slot * SLOT_SIZE;
-        let end = HEADER_SIZE + count * SLOT_SIZE;
+        let position = self.dir + slot * slot_size;
+        let end = self.dir + count * slot_size;
         self.area_mut()
-            .copy_within(position..end, position + SLOT_SIZE);
+            .copy_within(position..end, position + slot_size);
         self.set_slot_count(count + 1);
         self.set_slot(slot, offset, len);
         self.live += len;
@@ -463,13 +811,15 @@ impl SlottedPage {
             return Err(Error::PageFull);
         }
         self.area_mut()[offset..offset + length].fill(0);
-        self.set_slot(slot, self.heap_start(), 0);
-        if self.contiguous_free_space() < record.len() {
+        // Leave the slot without a record while the heap is compacted around it.
+        self.live -= length;
+        let removed = self.take_slot(slot);
+        if self.contiguous_free_space() < record.len() + self.slot_size() {
             self.compact();
         }
         let offset = self.allocate(record);
-        self.set_slot(slot, offset, record.len());
-        self.live = self.live - length + record.len();
+        self.restore_slot(removed, offset, record.len());
+        self.live += record.len();
         Ok(())
     }
 
@@ -479,13 +829,7 @@ impl SlottedPage {
         self.check_slot(slot)?;
         let (offset, length) = self.slot(slot);
         self.area_mut()[offset..offset + length].fill(0);
-        let count = self.len();
-        let position = HEADER_SIZE + slot * SLOT_SIZE;
-        let end = HEADER_SIZE + count * SLOT_SIZE;
-        self.area_mut()
-            .copy_within(position + SLOT_SIZE..end, position);
-        self.area_mut()[end - SLOT_SIZE..end].fill(0);
-        self.set_slot_count(count - 1);
+        self.take_slot(slot);
         self.live -= length;
         Ok(())
     }
@@ -501,6 +845,33 @@ impl SlottedPage {
             let offset = self.allocate(record);
             self.set_slot(slot, offset, record.len());
         }
+    }
+
+    /// Removes `slot` from the directory, shifting later entries down and zeroing the last, and
+    /// returns its position for [`Self::restore_slot`].
+    fn take_slot(&mut self, slot: usize) -> usize {
+        let slot_size = self.slot_size();
+        let count = self.len();
+        let position = self.dir + slot * slot_size;
+        let end = self.dir + count * slot_size;
+        self.area_mut()
+            .copy_within(position + slot_size..end, position);
+        self.area_mut()[end - slot_size..end].fill(0);
+        self.set_slot_count(count - 1);
+        slot
+    }
+
+    /// Puts a slot [`Self::take_slot`] removed back at its position, now for the record at
+    /// `offset`.
+    fn restore_slot(&mut self, slot: usize, offset: usize, length: usize) {
+        let slot_size = self.slot_size();
+        let count = self.len();
+        let position = self.dir + slot * slot_size;
+        let end = self.dir + count * slot_size;
+        self.area_mut()
+            .copy_within(position..end, position + slot_size);
+        self.set_slot_count(count + 1);
+        self.set_slot(slot, offset, length);
     }
 
     /// Copies a record below the heap start. Callers ensure the gap fits it.
@@ -528,18 +899,12 @@ impl SlottedPage {
 
     /// The sum of the record lengths, from the directory.
     fn counted_live_bytes(&self) -> usize {
-        // Whole slots from the directory slice: one bounds check, not two per slot.
-        let (directory, _) =
-            self.area()[HEADER_SIZE..self.directory_end()].as_chunks::<SLOT_SIZE>();
-        directory
-            .iter()
-            .map(|slot| usize::from(u16::from_le_bytes([slot[2], slot[3]])))
-            .sum()
+        (0..self.len()).map(|slot| self.slot(slot).1).sum()
     }
 
     #[inline]
     fn directory_end(&self) -> usize {
-        HEADER_SIZE + self.len() * SLOT_SIZE
+        self.dir + self.len() * self.slot_size()
     }
 
     #[inline]
@@ -547,8 +912,15 @@ impl SlottedPage {
         usize::from(self.read_u16(2))
     }
 
-    #[inline]
+    /// The offset and length of the record in `slot`. A compact record's length comes from its
+    /// own header, which the checks on decode, or the writer, made sure is in the area.
+    #[inline(always)]
     fn slot(&self, slot: usize) -> (usize, usize) {
+        if self.compact {
+            let offset = usize::from(self.read_u16(self.dir + slot * COMPACT_SLOT_SIZE));
+            let length = parse_compact(&self.area()[offset..]).map_or(0, |(.., length)| length);
+            return (offset, length);
+        }
         let position = HEADER_SIZE + slot * SLOT_SIZE;
         (
             usize::from(self.read_u16(position)),
@@ -568,6 +940,10 @@ impl SlottedPage {
 
     #[inline]
     fn set_slot(&mut self, slot: usize, offset: usize, length: usize) {
+        if self.compact {
+            self.write_u16(self.dir + slot * COMPACT_SLOT_SIZE, offset);
+            return;
+        }
         let position = HEADER_SIZE + slot * SLOT_SIZE;
         self.write_u16(position, offset);
         self.write_u16(position + 2, length);
@@ -846,18 +1222,74 @@ mod tests {
     }
 
     /// The layout rules checked byte by byte, without the decoder's shortcuts.
+    /// The length of a canonical compact record at the start of `bytes`, by its definition.
+    fn compact_length_by_definition(bytes: &[u8]) -> Option<usize> {
+        let uvar = |bytes: &[u8]| -> Option<(usize, usize)> {
+            match bytes {
+                [first, ..] if *first < 0x80 => Some((usize::from(*first), 1)),
+                [first, second, ..] if (1..0x80).contains(second) => {
+                    Some((usize::from(first & 0x7f) + 128 * usize::from(*second), 2))
+                }
+                _ => None,
+            }
+        };
+        let (header, mut length) = uvar(bytes)?;
+        length += header / 2;
+        if header % 2 == 1 {
+            let (value, width) = uvar(bytes.get(length..)?)?;
+            if value == 0 {
+                return None;
+            }
+            length += width + value;
+        }
+        (length <= bytes.len()).then_some(length)
+    }
+
     fn valid_by_definition(bytes: &[u8]) -> bool {
         let field = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
         let (count, heap) = (field(0), field(2));
-        let directory_end = HEADER_SIZE + count * SLOT_SIZE;
-        if bytes[4..HEADER_SIZE] != [0; 4] || heap < directory_end || heap > bytes.len() {
+        let compact = bytes[4] == 1 && bytes[6..HEADER_SIZE] == [0; 2];
+        let (dir, slot_size) = if compact {
+            (HEADER_SIZE + usize::from(bytes[5]), COMPACT_SLOT_SIZE)
+        } else {
+            (HEADER_SIZE, SLOT_SIZE)
+        };
+        let directory_end = dir + count * slot_size;
+        if (!compact && bytes[4..HEADER_SIZE] != [0; 4])
+            || directory_end > bytes.len()
+            || heap < directory_end
+            || heap > bytes.len()
+        {
             return false;
         }
         let mut used = vec![false; bytes.len()];
         used[..directory_end].fill(true);
+        let mut previous: Option<Vec<u8>> = None;
         for slot in 0..count {
-            let at = HEADER_SIZE + slot * SLOT_SIZE;
-            let (offset, length) = (field(at), field(at + 2));
+            let at = dir + slot * slot_size;
+            let offset = field(at);
+            let length = if compact {
+                if offset < heap || offset >= bytes.len() {
+                    return false;
+                }
+                match compact_length_by_definition(&bytes[offset..]) {
+                    Some(length) => {
+                        // Compact keys ascend strictly; every test key is within the limits.
+                        let suffix = compact_parts(&bytes[offset..offset + length]).0.to_vec();
+                        if previous
+                            .as_ref()
+                            .is_some_and(|previous| *previous >= suffix)
+                        {
+                            return false;
+                        }
+                        previous = Some(suffix);
+                        length
+                    }
+                    None => return false,
+                }
+            } else {
+                field(at + 2)
+            };
             if offset < heap || offset + length > bytes.len() {
                 return false;
             }
@@ -976,6 +1408,190 @@ mod tests {
             );
             assert_eq!(SlottedPage::decode(page.as_bytes()).unwrap(), page);
         }
+    }
+
+    /// A compact record of `suffix` and `value`.
+    fn compact(suffix: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut record = vec![0; compact_record_len(suffix.len(), value.len())];
+        write_compact_record(&mut record, suffix, value);
+        record
+    }
+
+    #[test]
+    fn compact_records_round_trip_at_every_length_boundary() {
+        for suffix_len in [0, 1, 63, 64, 1024] {
+            for value_len in [0, 1, 127, 128, 2048] {
+                let suffix = vec![7u8; suffix_len];
+                let value = vec![9u8; value_len];
+                let record = compact(&suffix, &value);
+                assert_eq!(record.len(), compact_record_len(suffix_len, value_len));
+                assert_eq!(compact_parts(&record), (&suffix[..], &value[..]));
+                assert_eq!(compact_suffix(&record), &suffix[..]);
+                assert_eq!(compact_length_by_definition(&record), Some(record.len()));
+                assert!(parse_compact(&record[..record.len() - 1]).is_none());
+            }
+        }
+        // Not canonical: a two-byte length that one byte holds, a flagged empty value, three
+        // length bytes.
+        assert!(parse_compact(&[0x82, 0x00, 1]).is_none());
+        assert!(parse_compact(&[0x03, 7, 0x00]).is_none());
+        assert!(parse_compact(&[0x80, 0x80, 0x01]).is_none());
+        assert_eq!(compact(b"ab", b""), [4, b'a', b'b']);
+        assert_eq!(compact(b"a", b"xyz"), [3, b'a', 3, b'x', b'y', b'z']);
+    }
+
+    #[test]
+    fn compact_area_has_pinned_layout() {
+        let mut page = SlottedPage::new_compact(48, b"pre").unwrap();
+        assert!(page.is_compact());
+        assert_eq!(page.prefix(), b"pre");
+        assert_eq!(page.free_space(), 48 - HEADER_SIZE - 3);
+        page.push(&compact(b"a", b"")).unwrap();
+        page.insert(0, &compact(b"", b"vv")).unwrap();
+        // Header: two records, heap at 42, layout 1, prefix of 3 bytes; prefix; offsets.
+        assert_eq!(
+            &page.as_bytes()[..HEADER_SIZE + 3 + 4],
+            &[2, 0, 42, 0, 1, 3, 0, 0, b'p', b'r', b'e', 42, 0, 46, 0]
+        );
+        assert_eq!(&page.as_bytes()[42..], &[1, 2, b'v', b'v', 2, b'a']);
+        let decoded = SlottedPage::decode(page.as_bytes()).unwrap();
+        assert_eq!(decoded, page);
+        assert!(decoded.is_compact());
+        assert_eq!(decoded.prefix(), b"pre");
+        assert_eq!(records(&decoded), [compact(b"", b"vv"), compact(b"a", b"")]);
+        assert_eq!(
+            page.free_space(),
+            48 - HEADER_SIZE - 3 - 2 * COMPACT_SLOT_SIZE - 6
+        );
+        // An old reader's check: bytes 4 to 7 are not zero.
+        assert_eq!(
+            SlottedPage::new_compact(48, &[0; MAX_PREFIX + 1]).err(),
+            Some(Error::LimitExceeded)
+        );
+        assert_eq!(
+            SlottedPage::new_compact(10, b"pre").err(),
+            Some(Error::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn compact_operations_match_a_vector_model() {
+        let mut state = 0xc01d_cafe_u64;
+        let mut next = move |bound: usize| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            usize::try_from((z ^ (z >> 31)) % bound as u64).unwrap()
+        };
+        for prefix in [&b""[..], b"x", b"longer prefix"] {
+            let mut page = SlottedPage::new_compact(600, prefix).unwrap();
+            let mut model: Vec<Vec<u8>> = Vec::new();
+            // Records keep their keys in strict order, as a compact area requires: a key is
+            // a byte and a length, so distinct keys of 0 to 69 bytes sort by both.
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            for step in 0..5_000 {
+                let byte = u8::try_from(step % 251).unwrap();
+                let suffix = vec![byte; next(70)];
+                let value = vec![byte; next(3) * next(90)];
+                let record = compact(&suffix, &value);
+                match next(4) {
+                    0 | 1 => {
+                        let Err(slot) = keys.binary_search(&suffix) else {
+                            continue;
+                        };
+                        let used = HEADER_SIZE
+                            + prefix.len()
+                            + model.len() * COMPACT_SLOT_SIZE
+                            + model.iter().map(Vec::len).sum::<usize>();
+                        let fits = used + COMPACT_SLOT_SIZE + record.len() <= 600;
+                        assert_eq!(page.can_insert(record.len()), fits);
+                        let result = page.insert(slot, &record);
+                        assert_eq!(result.is_ok(), fits);
+                        if fits {
+                            model.insert(slot, record);
+                            keys.insert(slot, suffix);
+                        }
+                    }
+                    2 if !model.is_empty() => {
+                        let slot = next(model.len());
+                        let record = compact(&keys[slot], &value);
+                        if page.update(slot, &record).is_ok() {
+                            model[slot] = record;
+                        }
+                    }
+                    _ if !model.is_empty() => {
+                        let slot = next(model.len());
+                        page.delete(slot).unwrap();
+                        model.remove(slot);
+                        keys.remove(slot);
+                    }
+                    _ => {}
+                }
+                assert_eq!(records(&page), model, "step {step}");
+                let live: usize = model.iter().map(Vec::len).sum();
+                assert_eq!(
+                    page.free_space(),
+                    600 - HEADER_SIZE - prefix.len() - model.len() * COMPACT_SLOT_SIZE - live
+                );
+                let decoded = SlottedPage::decode(page.as_bytes()).unwrap();
+                assert_eq!(decoded, page);
+                assert_eq!(decoded.prefix(), prefix);
+                assert!(valid_by_definition(page.as_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_accepts_exactly_the_valid_compact_layouts() {
+        let mut state = 0xc0de_c0de_u64;
+        let mut next = move |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            usize::try_from((state >> 33) % bound as u64).unwrap()
+        };
+        let (mut accepted, mut rejected) = (0, 0);
+        for round in 0..20_000 {
+            let prefix = vec![5u8; next(4)];
+            let mut page = SlottedPage::new_compact(96, &prefix).unwrap();
+            // Ascending keys; a damaged byte can still put them out of order.
+            let mut byte = 0u8;
+            for _ in 0..next(7) {
+                byte += 1 + next(30) as u8;
+                let record = compact(&vec![byte; 1 + next(8)], &vec![byte; next(2) * next(6)]);
+                let _ = page.push(&record);
+            }
+            if round % 4 == 3 && !page.is_empty() {
+                page.delete(next(page.len())).unwrap();
+            }
+            let mut bytes = page.as_bytes().to_vec();
+            for _ in 0..next(4) {
+                let end = if next(3) == 0 {
+                    bytes.len()
+                } else {
+                    page.directory_end()
+                };
+                let at = next(end);
+                bytes[at] = if next(2) == 0 {
+                    next(97) as u8
+                } else {
+                    bytes[at] ^ (1 << next(8))
+                };
+            }
+            let valid = valid_by_definition(&bytes);
+            assert_eq!(SlottedPage::decode(&bytes).is_ok(), valid, "{bytes:?}");
+            assert_eq!(
+                SlottedPage::decode_marked_up_to(&bytes, 0).is_ok(),
+                valid,
+                "{bytes:?}"
+            );
+            if valid { accepted += 1 } else { rejected += 1 }
+        }
+        assert!(
+            accepted > 4_000 && rejected > 4_000,
+            "{accepted} {rejected}"
+        );
     }
 
     /// Random areas, valid and broken: the bitmap walk gives the sort's verdict every time.

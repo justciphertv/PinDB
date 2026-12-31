@@ -30,7 +30,10 @@ pub enum RowFormat {
 impl RowFormat {
     /// The format `RelationalDatabase::create` records when none is named: the current
     /// format, or format 3 under the qualification-only `test-row-format-3` feature.
-    pub const DEFAULT_NEW: Self = if cfg!(feature = "test-row-format-3") {
+    pub const DEFAULT_NEW: Self = if cfg!(any(
+        feature = "test-row-format-3",
+        feature = "test-leaf-format-2"
+    )) {
         Self::V3
     } else {
         Self::Current

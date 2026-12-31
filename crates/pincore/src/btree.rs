@@ -31,7 +31,11 @@ use crate::{
     file_pages::FilePageError,
     format::MAX_PAYLOAD_SIZE,
     pager::{MemoryPager, PageRef, TreePager},
-    slotted::{self, SLOT_SIZE, SlottedPage},
+    slotted::{
+        self, COMPACT_SLOT_SIZE, MAX_PREFIX, SLOT_SIZE, SlottedPage, compact_parts,
+        compact_record_len, compact_suffix, compare_keys, write_compact_parts,
+        write_compact_record,
+    },
     write_back::STAGE_COUNTERS,
 };
 
@@ -51,10 +55,6 @@ type PagerResult<P, T> = std::result::Result<T, <P as TreePager>::Error>;
 const NODE_HEADER_SIZE: usize = 24;
 #[cfg(test)]
 pub(crate) const NODE_HEADER_SIZE_FOR_TESTS: usize = NODE_HEADER_SIZE;
-#[cfg(test)]
-pub(crate) fn record_key_for_tests(record: &[u8]) -> &[u8] {
-    record_key(record)
-}
 const AREA_SIZE: usize = MAX_PAYLOAD_SIZE - NODE_HEADER_SIZE;
 const NODE_CAPACITY: usize = AREA_SIZE - slotted::HEADER_SIZE;
 const LEAF: u8 = 1;
@@ -70,6 +70,8 @@ const MAX_INTERIOR_RECORD: usize = KEY_LENGTH_SIZE + MAX_KEY_SIZE + CHILD_SIZE;
 const _: () = assert!(2 * (MAX_LEAF_RECORD + SLOT_SIZE) <= NODE_CAPACITY);
 const _: () = assert!(3 * (MAX_INTERIOR_RECORD + SLOT_SIZE) <= NODE_CAPACITY);
 const _: () = assert!(MAX_KEY_SIZE <= u16::MAX as usize);
+const _: () = assert!(slotted::COMPACT_MAX_KEY == MAX_KEY_SIZE);
+const _: () = assert!(slotted::COMPACT_MAX_VALUE == MAX_VALUE_SIZE);
 
 /// Shape of a tree reported by [`BTree::validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +125,20 @@ pub(crate) struct InsertGap {
 impl BTree {
     /// Allocates an empty root leaf.
     pub fn create<P: TreePager>(pager: &mut P) -> PagerResult<P, Self> {
-        let root = pager.allocate(&Node::new(0, None)?.encode())?;
+        // Tests run every tree they create with compact leaves when asked to, so the whole
+        // suite covers both layouts.
+        #[cfg(test)]
+        let compact = std::env::var_os("PINDB_TEST_COMPACT_LEAVES").is_some();
+        #[cfg(not(test))]
+        let compact = false;
+        Self::create_with_leaves(pager, compact)
+    }
+
+    /// Allocates an empty root leaf, compact (layout 1) when `compact`. Every leaf a split or
+    /// a merge builds takes the layout of the leaf it came from, so the root's layout is the
+    /// tree's.
+    pub fn create_with_leaves<P: TreePager>(pager: &mut P, compact: bool) -> PagerResult<P, Self> {
+        let root = pager.allocate(&Node::empty_leaf(compact)?.encode())?;
         Ok(Self { root })
     }
 
@@ -187,10 +202,7 @@ impl BTree {
         read: impl FnOnce(&[u8]) -> T,
     ) -> PagerResult<P, Option<T>> {
         let leaf = self.read_leaf(pager, cache, resolve, Some(key))?;
-        Ok(leaf
-            .search(key)
-            .ok()
-            .map(|slot| read(leaf_value(leaf.record(slot)))))
+        Ok(leaf.search(key).ok().map(|slot| read(leaf.value_at(slot))))
     }
 
     fn read_leaf<'cache, P: TreePager>(
@@ -226,17 +238,11 @@ impl BTree {
     ) -> PagerResult<P, Option<T>> {
         if let Some(range) = near.find(key) {
             let leaf = &range.leaf;
-            return Ok(leaf
-                .search(key)
-                .ok()
-                .map(|slot| read(leaf_value(leaf.record(slot)))));
+            return Ok(leaf.search(key).ok().map(|slot| read(leaf.value_at(slot))));
         }
         let range = self.leaf_range(pager, resolve, key)?;
         let leaf = &range.leaf;
-        let value = leaf
-            .search(key)
-            .ok()
-            .map(|slot| read(leaf_value(leaf.record(slot))));
+        let value = leaf.search(key).ok().map(|slot| read(leaf.value_at(slot)));
         near.insert(range);
         Ok(value)
     }
@@ -302,7 +308,7 @@ impl BTree {
         let (page, leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let (slot, previous) = match leaf.search(key) {
             Ok(slot) => {
-                let old_value = leaf_value(leaf.record(slot));
+                let old_value = leaf.value_at(slot);
                 if value == old_value {
                     return Ok(Some(old_value.to_vec()));
                 }
@@ -317,7 +323,7 @@ impl BTree {
             && slot > 0
             && store
                 .previous_insert()
-                .is_some_and(|last| last == record_key(leaf.record(slot - 1)));
+                .is_some_and(|last| leaf.key_at(slot - 1).cmp_full(last).is_eq());
         let root = path.first().map_or(&*leaf, |(_, root)| &**root);
         let entries = self
             .entry_count(store, root)?
@@ -334,8 +340,8 @@ impl BTree {
         // Ordinary inserts need no temporary record. Splits and replacements
         // still need a standalone image while rearranging the existing heap.
         let replacement = previous.as_ref().map(|_| leaf_record(key, value));
-        let stored = if let Some(record) = &replacement {
-            leaf.area.update(slot, record)
+        let stored = if replacement.is_some() {
+            leaf.replace_value(slot, key, value)
         } else {
             leaf.insert_record(slot, key, value)
         };
@@ -374,7 +380,8 @@ impl BTree {
         if store.free_pages() < path.len() + 2 {
             return Err(Error::LimitExceeded.into());
         }
-        let mut records: Vec<_> = leaf.area.iter().collect();
+        let logical = leaf.logical_records();
+        let mut records: Vec<&[u8]> = logical.slices();
         let record = replacement.unwrap_or_else(|| leaf_record(key, value));
         // A long run of adjacent inserts is a table or index appended to in key order, even
         // with other namespaces after it in the leaf. Short runs (clustered writes) are not.
@@ -479,7 +486,7 @@ impl BTree {
         let Some(leaf) = store.dirty_mut(page) else {
             return Ok(false);
         };
-        if slot < leaf.area.len() && key >= record_key(leaf.record(slot)) {
+        if slot < leaf.area.len() && leaf.key_at(slot).cmp_full(key).is_le() {
             return Ok(false);
         }
         match leaf.insert_record(slot, key, value) {
@@ -561,7 +568,7 @@ impl BTree {
             .ok_or(Error::Corruption(
                 "root count is below the leaf record count",
             ))?;
-        let previous = leaf_value(leaf.record(slot)).to_vec();
+        let previous = leaf.value_at(slot).to_vec();
         // Verify every reachable page and the count before releasing any branch. This is the
         // only traversal on deletion of a counted tree. It runs before the leaf is taken for
         // the edit: in a transaction's store that takes the leaf out of the pages a traversal
@@ -581,7 +588,9 @@ impl BTree {
             edits
                 .frees
                 .extend(visited.into_values().filter(|&page| page != self.root));
-            edits.writes.push((self.root, Node::new(0, None)?));
+            edits
+                .writes
+                .push((self.root, Node::empty_leaf(leaf.area.is_compact())?));
         } else {
             // A merge is tried only once the leaf is under half full, as SQLite does: a fuller
             // leaf rarely fits beside a sibling, and testing that loads the sibling, often from
@@ -682,6 +691,8 @@ impl BTree {
             within_to: 0,
             leaves_left: pager.allocated_pages(),
             finished: empty,
+            key: Vec::new(),
+            key_prefixed: false,
         })
     }
 
@@ -797,7 +808,8 @@ impl BTree {
         entries: u32,
         hint: Split,
     ) -> PagerResult<S::Pager, Option<(Vec<u8>, PageRef)>> {
-        let middle = split_point(records, !node.is_leaf(), hint)?;
+        let costing = Costing::leaves(node.is_leaf() && node.area.is_compact(), records);
+        let middle = split_point(records, !node.is_leaf(), hint, costing)?;
         let (left_records, right_records) = records.split_at(middle);
         let (separator, right_link, right_records) = if node.is_leaf() {
             (
@@ -813,21 +825,31 @@ impl BTree {
                 &right_records[1..],
             )
         };
-        let right = store.allocate(Node::with_records(node.level, right_link, right_records)?)?;
+        let compact = node.area.is_compact();
+        let right = store.allocate(Node::with_layout(
+            node.level,
+            right_link,
+            right_records,
+            compact,
+        )?)?;
         let left_link = if node.is_leaf() {
             Some(right)
         } else {
             node.link
         };
-        let left = Node::with_records(node.level, left_link, left_records)?;
+        let left = Node::with_layout(node.level, left_link, left_records, compact)?;
         if page != self.root {
             store.put(page, left)?;
             return Ok(Some((separator, right)));
         }
         let left = store.allocate(left)?;
         let level = node.level.checked_add(1).ok_or(Error::LimitExceeded)?;
-        let mut root =
-            Node::with_records(level, Some(left), &[interior_record(&separator, right)])?;
+        let mut root = Node::with_layout(
+            level,
+            Some(left),
+            &[interior_record(&separator, right)],
+            false,
+        )?;
         root.root_entries = entries;
         store.put(page, root)?;
         Ok(None)
@@ -863,6 +885,10 @@ pub struct Cursor<'pager, P: TreePager = MemoryPager> {
     within_to: usize,
     leaves_left: usize,
     finished: bool,
+    /// The key last lent from a compact leaf, rebuilt from its prefix and suffix.
+    key: Vec<u8>,
+    /// Whether `key` starts with the current leaf's prefix.
+    key_prefixed: bool,
 }
 
 /// Whether `key` is within the upper bound of a scan.
@@ -872,6 +898,53 @@ fn within(upper: &Bound<Vec<u8>>, key: &[u8]) -> bool {
         Bound::Included(upper) => key <= upper.as_slice(),
         Bound::Excluded(upper) => key < upper.as_slice(),
         Bound::Unbounded => true,
+    }
+}
+
+/// [`within`] for a key in its stored parts.
+#[inline]
+fn within_key(upper: &Bound<Vec<u8>>, key: Key<'_>) -> bool {
+    match upper {
+        Bound::Included(upper) => key.cmp_full(upper).is_le(),
+        Bound::Excluded(upper) => key.cmp_full(upper).is_lt(),
+        Bound::Unbounded => true,
+    }
+}
+
+/// The full key and the value of `slot` of `leaf`, which must be below its length. A compact
+/// leaf's key is rebuilt in `buf`; a layout 0 leaf lends its own.
+#[inline(always)]
+fn lend_entry<'a>(leaf: &'a Node, slot: usize, buf: &'a mut Vec<u8>) -> (&'a [u8], &'a [u8]) {
+    let (stored, value) = leaf.entry_in(slot);
+    let prefix = leaf.area.prefix();
+    if prefix.is_empty() {
+        return (stored, value);
+    }
+    // The caller filled `buf` with this leaf's prefix ([`lend_prefix`]); replace the rest.
+    debug_assert!(buf.starts_with(prefix));
+    buf.truncate(prefix.len());
+    extend_short(buf, stored);
+    (buf.as_slice(), value)
+}
+
+/// Starts `buf` with the prefix of `leaf`, for [`lend_entry`] to complete keys after it.
+#[inline]
+fn lend_prefix(leaf: &Node, buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.extend_from_slice(leaf.area.prefix());
+}
+
+/// `buf.extend_from_slice(bytes)` for the few bytes of a key suffix, eight at a time rather
+/// than through a `memcpy` call.
+#[inline(always)]
+fn extend_short(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.reserve(bytes.len());
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        buf.extend_from_slice(chunk);
+    }
+    for &byte in tail {
+        buf.push(byte);
     }
 }
 
@@ -893,23 +966,27 @@ impl<P: TreePager> Cursor<'_, P> {
             return Ok(None);
         }
         // `advance_to_record` left `slot` below the leaf's count.
-        let (key, value) = split_entry(self.leaf.area.record_in(self.slot));
         if self.slot >= self.within_to {
-            if !within(&self.upper, key) {
+            if !within_key(&self.upper, self.leaf.key_at(self.slot)) {
                 self.finished = true;
                 return Ok(None);
             }
             // Keys ascend within a leaf, so if its last key is in range, all of the rest is and
             // needs no comparison with the bound.
             let last = self.leaf.area.len() - 1;
-            self.within_to = if within(&self.upper, record_key(self.leaf.record(last))) {
+            self.within_to = if within_key(&self.upper, self.leaf.key_at(last)) {
                 last + 1
             } else {
                 self.slot + 1
             };
         }
+        let slot = self.slot;
         self.slot += 1;
-        Ok(Some((key, value)))
+        if !self.key_prefixed {
+            lend_prefix(&self.leaf, &mut self.key);
+            self.key_prefixed = true;
+        }
+        Ok(Some(lend_entry(&self.leaf, slot, &mut self.key)))
     }
 
     /// Offers the remaining in-range entries to `visit` a leaf at a time, until it breaks or
@@ -925,15 +1002,19 @@ impl<P: TreePager> Cursor<'_, P> {
                 return Ok(None);
             }
             let leaf: &Node = &self.leaf;
+            if !self.key_prefixed {
+                lend_prefix(leaf, &mut self.key);
+                self.key_prefixed = true;
+            }
             let count = leaf.area.len();
-            let whole = within(&self.upper, record_key(leaf.record(count - 1)));
+            let whole = within_key(&self.upper, leaf.key_at(count - 1));
             let mut slot = self.slot;
             let mut outcome = None;
             let mut ended = false;
             while slot < count {
                 // `slot < count`: read it without the range check, and split it without
                 // building an error (a record `split_record` rejects reads as empty, as before).
-                let (key, value) = split_entry(leaf.area.record_in(slot));
+                let (key, value) = lend_entry(leaf, slot, &mut self.key);
                 if !whole && !within(&self.upper, key) {
                     ended = true;
                     break;
@@ -981,14 +1062,19 @@ impl<P: TreePager> Cursor<'_, P> {
                 return Ok(None);
             }
             let leaf: &Node = &self.leaf;
+            if !self.key_prefixed {
+                lend_prefix(leaf, &mut self.key);
+                self.key_prefixed = true;
+            }
             let count = leaf.area.len();
-            let whole = within(&self.upper, record_key(leaf.record(count - 1)));
+            let whole = within_key(&self.upper, leaf.key_at(count - 1));
             let mut checked = leaf.mark.load(AtomicOrdering::Acquire) == mark;
             // Only a visit of the whole leaf checks it: then the check reads no record the visit
             // would not, and a short range never pays for the rest of its leaf.
             if !checked && whole && self.slot == 0 {
+                let buf = &mut self.key;
                 checked = (0..count).all(|slot| {
-                    let (key, value) = split_entry(leaf.area.record_in(slot));
+                    let (key, value) = lend_entry(leaf, slot, buf);
                     check(key, value)
                 });
                 if checked {
@@ -999,7 +1085,7 @@ impl<P: TreePager> Cursor<'_, P> {
             let mut outcome = None;
             let mut ended = false;
             while slot < count {
-                let (key, value) = split_entry(leaf.area.record_in(slot));
+                let (key, value) = lend_entry(leaf, slot, &mut self.key);
                 if !whole && !within(&self.upper, key) {
                     ended = true;
                     break;
@@ -1047,15 +1133,20 @@ impl<P: TreePager> Cursor<'_, P> {
             if leaf.area.is_empty() {
                 continue;
             }
-            if self.leaf.area.len().checked_sub(1).is_some_and(|slot| {
-                record_key(leaf.record(0)) <= record_key(self.leaf.record(slot))
-            }) {
+            if self
+                .leaf
+                .area
+                .len()
+                .checked_sub(1)
+                .is_some_and(|slot| leaf.key_at(0).cmp_key(self.leaf.key_at(slot)).is_le())
+            {
                 self.next_leaf = None;
                 return Err(Error::Corruption("leaf siblings out of order").into());
             }
             self.leaf = leaf;
             self.slot = 0;
             self.within_to = 0;
+            self.key_prefixed = false;
         }
         Ok(true)
     }
@@ -1666,9 +1757,11 @@ impl<P: TreePager> Validation<'_, P> {
         if self.visited.insert(page.id(), page).is_some() {
             return Err(Error::Corruption("page reachable twice").into());
         }
-        for record in node.area.iter() {
-            let key = record_key(record);
-            if lower.is_some_and(|lower| key < lower) || upper.is_some_and(|upper| key >= upper) {
+        for slot in 0..node.area.len() {
+            let key = node.key_at(slot);
+            if lower.is_some_and(|lower| key.cmp_full(lower).is_lt())
+                || upper.is_some_and(|upper| key.cmp_full(upper).is_ge())
+            {
                 return Err(Error::Corruption("key outside separator bounds").into());
             }
         }
@@ -1749,15 +1842,69 @@ impl Node {
         *self.mark.get_mut() = 0;
     }
 
+    /// [`Self::with_layout`] in layout 0.
+    #[cfg(test)]
     fn with_records(
         level: u16,
         link: Option<PageRef>,
         records: &[impl AsRef<[u8]>],
     ) -> Result<Self> {
-        let mut node = Self::new(level, link)?;
+        Self::with_layout(level, link, records, false)
+    }
+
+    /// An empty leaf, compact (layout 1) when `compact`.
+    fn empty_leaf(compact: bool) -> Result<Self> {
+        if compact {
+            Self::with_layout(0, None, &[] as &[&[u8]], true)
+        } else {
+            Self::new(0, None)
+        }
+    }
+
+    /// A node of `records` (layout 0 framing, in key order). A leaf is compact (layout 1) when
+    /// `compact`, storing once the prefix its first and last keys share; interior nodes are
+    /// always layout 0.
+    fn with_layout(
+        level: u16,
+        link: Option<PageRef>,
+        records: &[impl AsRef<[u8]>],
+        compact: bool,
+    ) -> Result<Self> {
+        if !compact || level != 0 {
+            let mut node = Self::new(level, link)?;
+            for record in records {
+                node.area.push(record.as_ref())?;
+                node.check_order_at(node.area.len() - 1)?;
+            }
+            return Ok(node);
+        }
+        let shared = match (records.first(), records.last()) {
+            (Some(first), Some(last)) => {
+                shared_prefix(record_key(first.as_ref()), record_key(last.as_ref()))
+            }
+            _ => 0,
+        };
+        let prefix = records
+            .first()
+            .map_or(&[][..], |first| &record_key(first.as_ref())[..shared]);
+        let mut node = Self {
+            level,
+            root_entries: 0,
+            link,
+            area: SlottedPage::new_compact(AREA_SIZE, prefix)?,
+            mark: AtomicU64::new(0),
+        };
         for record in records {
-            node.area.push(record.as_ref())?;
-            node.check_order_at(node.area.len() - 1)?;
+            let (key, value) = split_record(record.as_ref())?;
+            let suffix = key
+                .strip_prefix(prefix)
+                .ok_or(Error::Corruption("node keys out of order"))?;
+            let slot = node.area.len();
+            let dst = node
+                .area
+                .insert_space(slot, compact_record_len(suffix.len(), value.len()))?;
+            write_compact_record(dst, suffix, value);
+            node.check_order_at(slot)?;
         }
         Ok(node)
     }
@@ -1858,6 +2005,14 @@ impl Node {
         if !leaf && node.area.is_empty() {
             return Err(Error::Corruption("interior node without separators"));
         }
+        if node.area.is_compact() {
+            // The area's checks covered each record's bounds, its limits and, with `layout`,
+            // key order.
+            if !leaf {
+                return Err(Error::Corruption("compact interior node"));
+            }
+            return Ok(node);
+        }
         let mut previous: Option<&[u8]> = None;
         for record in node.area.iter() {
             let (key, rest) = split_record(record)?;
@@ -1877,9 +2032,10 @@ impl Node {
         Ok(node)
     }
 
+    /// The whole key in `slot`.
     #[cfg(test)]
-    pub(crate) fn record_for_tests(&self, slot: usize) -> &[u8] {
-        self.area.record_in(slot)
+    pub(crate) fn key_for_tests(&self, slot: usize) -> Vec<u8> {
+        self.key_at(slot).to_vec()
     }
 
     /// Refuses a record just placed in `slot` whose key is not strictly between its neighbours'.
@@ -1887,7 +2043,8 @@ impl Node {
     /// order without a check of the whole node when it is written. Reads leave key order to
     /// this (ADR 0026).
     fn check_order_at(&self, slot: usize) -> Result<()> {
-        let key = |slot: usize| record_key(self.area.record_in(slot));
+        // The keys of one node share its prefix, so their stored parts order like them.
+        let key = |slot: usize| self.stored_key(slot);
         let (len, current) = (self.area.len(), key(slot));
         if (slot > 0 && compare_keys(key(slot - 1), current).is_ge())
             || (slot + 1 < len && compare_keys(current, key(slot + 1)).is_ge())
@@ -1946,6 +2103,26 @@ impl Node {
     }
 
     fn insert_record(&mut self, slot: usize, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.area.is_compact() {
+            if strip_key_prefix(key, self.area.prefix()).is_none() {
+                // A key outside the leaf's prefix: keep less of it, once, if the leaf still
+                // fits; otherwise the caller splits.
+                let area = self.widened_area(key)?;
+                if !area.can_insert(compact_record_len(
+                    key.len() - area.prefix().len(),
+                    value.len(),
+                )) {
+                    return Err(Error::PageFull);
+                }
+                self.area = area;
+            }
+            let suffix = &key[self.area.prefix().len()..];
+            let dst = self
+                .area
+                .insert_space(slot, compact_record_len(suffix.len(), value.len()))?;
+            write_compact_record(dst, suffix, value);
+            return self.check_order_at(slot);
+        }
         let dst = self
             .area
             .insert_space(slot, KEY_LENGTH_SIZE + key.len() + value.len())?;
@@ -1961,14 +2138,118 @@ impl Node {
         self.area.get(slot).unwrap_or_default()
     }
 
+    /// The stored key and the value of the record in `slot`, which must be below the length:
+    /// the key after the prefix in a compact leaf, the whole key otherwise.
+    #[inline(always)]
+    fn entry_in(&self, slot: usize) -> (&[u8], &[u8]) {
+        if self.area.is_compact() {
+            compact_parts(self.area.compact_record_from(slot))
+        } else {
+            split_entry(self.area.record_in(slot))
+        }
+    }
+
+    /// The stored part of the key in `slot`, which must be below the length.
+    #[inline(always)]
+    fn stored_key(&self, slot: usize) -> &[u8] {
+        if self.area.is_compact() {
+            compact_suffix(self.area.compact_record_from(slot))
+        } else {
+            record_key(self.area.record_in(slot))
+        }
+    }
+
+    /// The key in `slot`, which must be below the length.
+    #[inline(always)]
+    pub(crate) fn key_at(&self, slot: usize) -> Key<'_> {
+        Key {
+            prefix: self.area.prefix(),
+            rest: self.stored_key(slot),
+        }
+    }
+
+    /// The value of the leaf record in `slot`, or nothing for a slot past the end.
+    fn value_at(&self, slot: usize) -> &[u8] {
+        if slot >= self.area.len() {
+            return &[];
+        }
+        self.entry_in(slot).1
+    }
+
+    /// Every record in layout 0 framing (`key length, key, value`), the form balancing moves
+    /// between pages: a layout 0 node lends its own, a compact leaf rebuilds each.
+    fn logical_records(&self) -> LogicalRecords<'_> {
+        if !self.area.is_compact() {
+            return LogicalRecords::Lent(&self.area);
+        }
+        let prefix = self.area.prefix();
+        let count = self.area.len();
+        // One buffer for all of them: a compact leaf holds hundreds of short records.
+        let mut bytes = Vec::with_capacity(
+            self.area.as_bytes().len() + count * (KEY_LENGTH_SIZE + prefix.len()),
+        );
+        let mut ends = Vec::with_capacity(count);
+        for slot in 0..count {
+            let (rest, value) = self.entry_in(slot);
+            bytes.extend_from_slice(&key_length_of(prefix.len() + rest.len()));
+            bytes.extend_from_slice(prefix);
+            bytes.extend_from_slice(rest);
+            bytes.extend_from_slice(value);
+            ends.push(bytes.len());
+        }
+        LogicalRecords::Rebuilt { bytes, ends }
+    }
+
+    /// Replaces the value of the record in `slot`, whose key is `key`.
+    fn replace_value(&mut self, slot: usize, key: &[u8], value: &[u8]) -> Result<()> {
+        if !self.area.is_compact() {
+            return self.area.update(slot, &leaf_record(key, value));
+        }
+        let suffix = &key[self.area.prefix().len()..];
+        let mut record = vec![0; compact_record_len(suffix.len(), value.len())];
+        write_compact_record(&mut record, suffix, value);
+        self.area.update(slot, &record)
+    }
+
+    /// This compact leaf's records in an area whose prefix is also a prefix of `key`;
+    /// `PageFull` when they do not fit.
+    fn widened_area(&self, key: &[u8]) -> Result<SlottedPage> {
+        let keep = shared_prefix(self.area.prefix(), key);
+        let mut area = SlottedPage::new_compact(AREA_SIZE, &self.area.prefix()[..keep])?;
+        let old = self.area.prefix();
+        for slot in 0..self.area.len() {
+            let (rest, value) = self.entry_in(slot);
+            let added = &old[keep..];
+            let dst = area.insert_space(
+                slot,
+                compact_record_len(added.len() + rest.len(), value.len()),
+            )?;
+            write_compact_parts(dst, added, rest, value);
+        }
+        Ok(area)
+    }
+
     /// Binary search over keys: `Ok(slot)` on a match, otherwise the slot at
     /// which the key would be inserted.
     fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
         let (mut low, mut high) = (0, self.area.len());
+        let prefix = self.area.prefix();
+        let key = if prefix.is_empty() {
+            key
+        } else if let Some(rest) = strip_key_prefix(key, prefix) {
+            rest
+        } else {
+            // Every key here starts with the prefix, so `key` sorts before or after them all.
+            return Err(if compare_keys(key, prefix).is_lt() {
+                0
+            } else {
+                high
+            });
+        };
         while low < high {
             let middle = low + (high - low) / 2;
             // `middle < len`, so the slot is there: no range check or `Result` per probe.
-            match compare_keys(record_key(self.area.record_in(middle)), key) {
+            match compare_keys(self.stored_key(middle), key) {
                 Ordering::Less => low = middle + 1,
                 Ordering::Greater => high = middle,
                 Ordering::Equal => return Ok(middle),
@@ -2120,10 +2401,6 @@ impl DeleteEdits {
     }
 }
 
-/// Leaves whose combined use is above this share of two pages split instead of
-/// redistributing: moving records then frees too little to be worth a sibling rewrite.
-const REDISTRIBUTE_LIMIT: usize = NODE_CAPACITY * 2 * 15 / 16;
-
 /// Structural change counters, cumulative since process start (profiling only).
 struct BalanceCounters {
     splits: AtomicU64,
@@ -2180,8 +2457,8 @@ enum Rebalanced {
 }
 
 /// Splits `records` into three runs of about equal size, each fitting a page.
-fn three_cuts(records: &[&[u8]]) -> Option<(usize, usize)> {
-    let cost = |record: &&[u8]| record.len() + SLOT_SIZE;
+fn three_cuts(records: &[&[u8]], costing: Costing) -> Option<(usize, usize)> {
+    let cost = |record: &&[u8]| costing.cost(record);
     let mut prefix = Vec::with_capacity(records.len() + 1);
     prefix.push(0);
     for record in records {
@@ -2201,7 +2478,7 @@ fn three_cuts(records: &[&[u8]]) -> Option<(usize, usize)> {
                 continue;
             }
             let parts = [prefix[a], prefix[b] - prefix[a], total - prefix[b]];
-            if parts.iter().any(|&part| part > NODE_CAPACITY) {
+            if parts.iter().any(|&part| part > costing.capacity()) {
                 continue;
             }
             let largest = parts.into_iter().max().unwrap_or(0);
@@ -2236,8 +2513,7 @@ fn redistribute<S: NodeStore>(
     if parent.child_at(index)? != page {
         return Err(Error::Corruption("parent does not reference child").into());
     }
-    let cost = |record: &&[u8]| record.len() + SLOT_SIZE;
-    let total: usize = records.iter().map(cost).sum();
+    let compact = leaf.area.is_compact();
     // Right sibling first: an insert into a leaf splits toward the right anyway.
     let candidates = [
         (index < parent.area.len()).then_some((index, true)),
@@ -2250,8 +2526,27 @@ fn redistribute<S: NodeStore>(
         if !sibling.is_leaf() || sibling.root_entries != 0 {
             return Err(Error::Corruption("leaf sibling is not a leaf").into());
         }
-        let used = NODE_CAPACITY - sibling.area.free_space();
-        if total + used > REDISTRIBUTE_LIMIT {
+        let sibling_logical = sibling.logical_records();
+        let sibling_records: Vec<&[u8]> = sibling_logical.slices();
+        // Both pages are built from this costing: the prefix of the two pages' records together.
+        let costing = {
+            let (first, last) = if right {
+                (records.first(), sibling_records.last().or(records.last()))
+            } else {
+                (sibling_records.first().or(records.first()), records.last())
+            };
+            let ends: Vec<&[u8]> = first.into_iter().chain(last).copied().collect();
+            Costing::leaves(compact, &ends)
+        };
+        let cost = |record: &&[u8]| costing.cost(record);
+        let capacity = costing.capacity();
+        let total: usize = records.iter().map(cost).sum();
+        let used: usize = sibling_records.iter().map(cost).sum();
+        // Leaves whose combined use is above this share of two pages split instead of
+        // redistributing: moving records then frees too little to be worth a sibling rewrite.
+        if total + used > capacity * 2 * 15 / 16 {
+            drop(sibling_records);
+            drop(sibling_logical);
             full_pair.get_or_insert((separator, right, sibling_page, sibling));
             continue;
         }
@@ -2266,7 +2561,7 @@ fn redistribute<S: NodeStore>(
             } else {
                 (total - prefix, prefix)
             };
-            if stays > NODE_CAPACITY || used + moves > NODE_CAPACITY {
+            if stays > capacity || used + moves > capacity {
                 continue;
             }
             let imbalance = stays.abs_diff(used + moves);
@@ -2280,19 +2575,19 @@ fn redistribute<S: NodeStore>(
         let new_separator = record_key(records[keep]);
         let (right_child, left_node, right_node) = if right {
             let mut moved: Vec<&[u8]> = records[keep..].to_vec();
-            moved.extend(sibling.area.iter());
+            moved.extend(&sibling_records);
             (
                 sibling_page,
-                Node::with_records(leaf.level, leaf.link, &records[..keep])?,
-                Node::with_records(sibling.level, sibling.link, &moved)?,
+                Node::with_layout(leaf.level, leaf.link, &records[..keep], compact)?,
+                Node::with_layout(sibling.level, sibling.link, &moved, compact)?,
             )
         } else {
-            let mut joined: Vec<&[u8]> = sibling.area.iter().collect();
+            let mut joined: Vec<&[u8]> = sibling_records.clone();
             joined.extend_from_slice(&records[..keep]);
             (
                 page,
-                Node::with_records(sibling.level, sibling.link, &joined)?,
-                Node::with_records(leaf.level, leaf.link, &records[keep..])?,
+                Node::with_layout(sibling.level, sibling.link, &joined, compact)?,
+                Node::with_layout(leaf.level, leaf.link, &records[keep..], compact)?,
             )
         };
         let separator_record = interior_record(new_separator, right_child);
@@ -2300,6 +2595,8 @@ fn redistribute<S: NodeStore>(
         if separator_record.len() > parent.area.free_space() + parent.record(separator).len() {
             continue;
         }
+        drop(sibling_records);
+        drop(sibling_logical);
         drop(sibling);
         path.pop();
         // Take the parent through the store (moving a buffered one) to change its separator.
@@ -2339,17 +2636,18 @@ fn redistribute<S: NodeStore>(
     if lower_link != Some(upper_page) {
         return Err(Error::Corruption("leaf sibling link disagrees with parent").into());
     }
+    let sibling_logical = sibling.logical_records();
     let (upper_link, mut all) = if right {
         (sibling.link, records.to_vec())
     } else {
-        (leaf.link, sibling.area.iter().collect::<Vec<_>>())
+        (leaf.link, sibling_logical.slices())
     };
     if right {
-        all.extend(sibling.area.iter());
+        all.extend(sibling_logical.slices());
     } else {
         all.extend_from_slice(records);
     }
-    let Some((a, b)) = three_cuts(&all) else {
+    let Some((a, b)) = three_cuts(&all, Costing::leaves(compact, &all)) else {
         return Ok(Rebalanced::No);
     };
     let middle_key = record_key(all[a]).to_vec();
@@ -2358,13 +2656,16 @@ fn redistribute<S: NodeStore>(
     if rewritten.len() > parent.area.free_space() + parent.record(separator).len() {
         return Ok(Rebalanced::No);
     }
-    let middle = store.allocate(Node::with_records(
+    let middle = store.allocate(Node::with_layout(
         leaf.level,
         Some(upper_page),
         &all[a..b],
+        compact,
     )?)?;
-    let lower = Node::with_records(leaf.level, Some(middle), &all[..a])?;
-    let upper = Node::with_records(leaf.level, upper_link, &all[b..])?;
+    let lower = Node::with_layout(leaf.level, Some(middle), &all[..a], compact)?;
+    let upper = Node::with_layout(leaf.level, upper_link, &all[b..], compact)?;
+    drop(all);
+    drop(sibling_logical);
     drop(sibling);
     path.pop();
     let mut parent_node = store.own(parent_page, parent);
@@ -2504,10 +2805,11 @@ fn borrow_child(
     } else {
         (child, borrower.leftmost()?)
     };
-    let repaired = Node::with_records(
+    let repaired = Node::with_layout(
         borrower.level,
         Some(leftmost),
         &[interior_record(old_key, moved_child)],
+        false,
     )?;
     match parent
         .area
@@ -2544,36 +2846,34 @@ fn merge_nodes(
             Some(interior_record(separator, right.leftmost()?)),
         )
     };
-    let left_last = left
-        .area
-        .len()
-        .checked_sub(1)
-        .map(|slot| record_key(left.record(slot)));
-    let right_first = right.area.iter().next().map(record_key);
-    if left_last.is_some_and(|key| key >= separator)
-        || right_first.is_some_and(|key| key < separator)
+    let left_last = left.area.len().checked_sub(1).map(|slot| left.key_at(slot));
+    let right_first = (!right.area.is_empty()).then(|| right.key_at(0));
+    if left_last.is_some_and(|key| key.cmp_full(separator).is_ge())
+        || right_first.is_some_and(|key| key.cmp_full(separator).is_lt())
     {
         return Err(Error::Corruption("sibling keys outside separator bounds"));
     }
-
-    let middle_cost = middle.as_ref().map_or(0, |record| record.len() + SLOT_SIZE);
-    let right_cost = NODE_CAPACITY - right.area.free_space();
-    if middle_cost + right_cost > left.area.free_space()
-        || (middle.is_some() && right_first == Some(separator))
+    if middle.is_some() && right_first.is_some_and(|key| key.cmp_full(separator).is_eq()) {
+        return Ok(None);
+    }
+    let compact = left.is_leaf() && left.area.is_compact();
+    let (left_logical, right_logical) = (left.logical_records(), right.logical_records());
+    let records: Vec<&[u8]> = left_logical
+        .slices()
+        .into_iter()
+        .chain(middle.as_deref())
+        .chain(right_logical.slices())
+        .collect();
+    let costing = Costing::leaves(compact, &records);
+    if records
+        .iter()
+        .map(|record| costing.cost(record))
+        .sum::<usize>()
+        > costing.capacity()
     {
         return Ok(None);
     }
-    let mut merged = Node::new(left.level, link)?;
-    for record in left
-        .area
-        .iter()
-        .chain(middle.as_deref())
-        .chain(right.area.iter())
-    {
-        merged.area.push(record)?;
-        merged.check_order_at(merged.area.len() - 1)?;
-    }
-    Ok(Some(merged))
+    Node::with_layout(left.level, link, &records, compact).map(Some)
 }
 
 pub(crate) fn read_node<P: TreePager>(pager: &P, page: PageRef) -> PagerResult<P, Node> {
@@ -2626,9 +2926,10 @@ fn run_end(records: &[&[u8]], slot: usize, key: &[u8]) -> bool {
 /// sizes leave no split near that fill. A run end splits right after the inserted record, or
 /// right before it, when the left leaf stays at least 7/8 full. Interior nodes promote the
 /// middle record.
-fn split_point(records: &[&[u8]], interior: bool, hint: Split) -> Result<usize> {
+fn split_point(records: &[&[u8]], interior: bool, hint: Split, costing: Costing) -> Result<usize> {
     let append = hint == Split::Append;
-    let cost = |record: &&[u8]| record.len() + SLOT_SIZE;
+    let cost = |record: &&[u8]| costing.cost(record);
+    let capacity = costing.capacity();
     let total: usize = records.iter().map(cost).sum();
     let mut left = 0;
     let mut best: Option<(usize, usize)> = None;
@@ -2636,17 +2937,17 @@ fn split_point(records: &[&[u8]], interior: bool, hint: Split) -> Result<usize> 
     // Close an ascending leaf near capacity. Interior nodes still need room
     // for new separators from splits anywhere in their subtree.
     let target = if interior {
-        NODE_CAPACITY * 9 / 10
+        capacity * 9 / 10
     } else {
-        NODE_CAPACITY * 98 / 100
+        capacity * 98 / 100
     };
-    let append_fill = NODE_CAPACITY * 7 / 8..=target;
+    let append_fill = capacity * 7 / 8..=target;
     for (middle, record) in records.iter().enumerate() {
         let promoted = if interior { cost(record) } else { 0 };
         let right = total - left - promoted;
         let feasible = middle > 0
-            && left <= NODE_CAPACITY
-            && right <= NODE_CAPACITY
+            && left <= capacity
+            && right <= capacity
             && (!interior || middle + 1 < records.len());
         if feasible {
             if append && append_fill.contains(&left) {
@@ -2656,7 +2957,7 @@ fn split_point(records: &[&[u8]], interior: bool, hint: Split) -> Result<usize> 
             // before it; later inserts of the run then go to the right page.
             if let Split::RunEnd(after) = hint
                 && (middle == after || middle + 1 == after)
-                && left >= NODE_CAPACITY * 7 / 8
+                && left >= capacity * 7 / 8
             {
                 dense = Some(middle);
             }
@@ -2682,10 +2983,7 @@ pub(crate) fn leaf_entries_for_test(payload: &[u8]) -> Option<Vec<(Vec<u8>, Vec<
     let node = Node::decode(payload).ok()?;
     (node.level == 0).then(|| {
         (0..node.area.len())
-            .map(|slot| {
-                let (key, value) = split_entry(node.area.record_in(slot));
-                (key.to_vec(), value.to_vec())
-            })
+            .map(|slot| (node.key_at(slot).to_vec(), node.value_at(slot).to_vec()))
             .collect()
     })
 }
@@ -2696,10 +2994,36 @@ pub(crate) fn leaf_entries_for_test(payload: &[u8]) -> Option<Vec<(Vec<u8>, Vec<
 pub(crate) fn crafted_leaf_for_test(payload: &[u8], entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let old = Node::decode(payload).unwrap();
     let mut node = Node::new(0, old.link).unwrap();
+    if old.area.is_compact() {
+        // The prefix all the entries share, in whatever order they come.
+        let prefix = entries.iter().fold(None::<&[u8]>, |prefix, (key, _)| {
+            Some(prefix.map_or(&key[..], |prefix| &prefix[..shared_prefix(prefix, key)]))
+        });
+        node.area = SlottedPage::new_compact(AREA_SIZE, prefix.unwrap_or_default()).unwrap();
+        let skip = node.area.prefix().len();
+        // Without the prefix the entries can outgrow the page: keep those that fit.
+        for (key, value) in entries {
+            if node
+                .area
+                .push(&compact_record_for_test(&key[skip..], value))
+                .is_err()
+            {
+                break;
+            }
+        }
+        return node.encode();
+    }
     for (key, value) in entries {
         node.area.push(&leaf_record(key, value)).unwrap();
     }
     node.encode()
+}
+
+#[cfg(test)]
+fn compact_record_for_test(suffix: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut record = vec![0; compact_record_len(suffix.len(), value.len())];
+    write_compact_record(&mut record, suffix, value);
+    record
 }
 
 fn leaf_record(key: &[u8], value: &[u8]) -> Vec<u8> {
@@ -2720,7 +3044,11 @@ fn interior_record(key: &[u8], child: PageRef) -> Vec<u8> {
 
 /// Keys are limited to `MAX_KEY_SIZE` bytes, which fits in 16 bits.
 fn key_length(key: &[u8]) -> [u8; KEY_LENGTH_SIZE] {
-    u16::try_from(key.len()).unwrap_or(u16::MAX).to_le_bytes()
+    key_length_of(key.len())
+}
+
+fn key_length_of(length: usize) -> [u8; KEY_LENGTH_SIZE] {
+    u16::try_from(length).unwrap_or(u16::MAX).to_le_bytes()
 }
 
 /// Splits a record into its key and the bytes after it.
@@ -2735,29 +3063,138 @@ fn split_record(record: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok(rest.split_at(length))
 }
 
-/// Byte-order comparison of two keys, eight bytes at a time as big-endian integers (which order
-/// exactly like their bytes), then the tail. Same result as `a.cmp(b)`; avoids a `memcmp` call
-/// per binary-search probe for the short keys nodes hold.
-#[inline]
-fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
-    let (mut a_rest, mut b_rest) = (a, b);
-    while let (Some((x, a_tail)), Some((y, b_tail))) = (
-        a_rest.split_first_chunk::<8>(),
-        b_rest.split_first_chunk::<8>(),
-    ) {
-        match u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y)) {
-            Ordering::Equal => (a_rest, b_rest) = (a_tail, b_tail),
-            unequal => return unequal,
+/// A node's records in layout 0 framing ([`Node::logical_records`]): lent by a layout 0 area,
+/// rebuilt into one buffer for a compact one.
+enum LogicalRecords<'a> {
+    Lent(&'a SlottedPage),
+    Rebuilt { bytes: Vec<u8>, ends: Vec<usize> },
+}
+
+impl LogicalRecords<'_> {
+    fn slices(&self) -> Vec<&[u8]> {
+        match self {
+            Self::Lent(area) => area.iter().collect(),
+            Self::Rebuilt { bytes, ends } => {
+                let mut start = 0;
+                ends.iter()
+                    .map(|&end| {
+                        let record = &bytes[start..end];
+                        start = end;
+                        record
+                    })
+                    .collect()
+            }
         }
     }
-    // At least one side has fewer than eight bytes left: compare them in a short loop rather
-    // than through a `memcmp` call.
-    for (x, y) in a_rest.iter().zip(b_rest) {
-        if x != y {
-            return x.cmp(y);
+}
+
+/// A key as a node stores it: the prefix a compact leaf keeps once, and the rest in the
+/// record. In layout 0 the prefix is empty.
+#[derive(Clone, Copy)]
+pub(crate) struct Key<'a> {
+    prefix: &'a [u8],
+    rest: &'a [u8],
+}
+
+impl Key<'_> {
+    /// This key against a whole key, in byte order.
+    #[inline]
+    pub(crate) fn cmp_full(self, other: &[u8]) -> Ordering {
+        if self.prefix.is_empty() {
+            return compare_keys(self.rest, other);
+        }
+        let shared = self.prefix.len().min(other.len());
+        match compare_keys(self.prefix, &other[..shared]) {
+            Ordering::Equal if shared == self.prefix.len() => {
+                compare_keys(self.rest, &other[shared..])
+            }
+            // `other` is a strict prefix of the prefix: it sorts first.
+            Ordering::Equal => Ordering::Greater,
+            unequal => unequal,
         }
     }
-    a_rest.len().cmp(&b_rest.len())
+
+    /// This key against another stored key.
+    pub(crate) fn cmp_key(self, other: Key<'_>) -> Ordering {
+        if other.prefix.is_empty() {
+            return self.cmp_full(other.rest);
+        }
+        self.cmp_full(&other.to_vec())
+    }
+
+    pub(crate) fn len(self) -> usize {
+        self.prefix.len() + self.rest.len()
+    }
+
+    pub(crate) fn to_vec(self) -> Vec<u8> {
+        let mut key = Vec::with_capacity(self.len());
+        key.extend_from_slice(self.prefix);
+        key.extend_from_slice(self.rest);
+        key
+    }
+}
+
+/// `key` after `prefix` when it starts with it: `strip_prefix` with [`compare_keys`]'s
+/// comparison rather than a `memcmp` call.
+#[inline(always)]
+fn strip_key_prefix<'a>(key: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let (head, rest) = key.split_at_checked(prefix.len())?;
+    compare_keys(head, prefix).is_eq().then_some(rest)
+}
+
+/// The length of the longest prefix two keys share, at most [`MAX_PREFIX`].
+fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .zip(b)
+        .take(MAX_PREFIX)
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// How balancing sizes the records of the pages it builds from one list of records. Layout 0
+/// pages cost a record its length and a 4-byte slot. A compact leaf stores the prefix its first
+/// and last keys share once, so a record costs a 2-byte slot and its compact form without the
+/// prefix; any run of the list shares at least the prefix of the whole list, so costs taken
+/// with that prefix never fall short for a page built from part of it.
+#[derive(Clone, Copy)]
+struct Costing {
+    compact: bool,
+    prefix: usize,
+}
+
+impl Costing {
+    const LAYOUT_0: Self = Self {
+        compact: false,
+        prefix: 0,
+    };
+
+    /// The costing for leaf records `records` (layout 0 framing, in key order) placed on
+    /// compact pages when `compact`.
+    fn leaves(compact: bool, records: &[&[u8]]) -> Self {
+        if !compact {
+            return Self::LAYOUT_0;
+        }
+        let prefix = match (records.first(), records.last()) {
+            (Some(first), Some(last)) => shared_prefix(record_key(first), record_key(last)),
+            _ => 0,
+        };
+        Self { compact, prefix }
+    }
+
+    #[inline]
+    fn cost(self, record: &[u8]) -> usize {
+        if !self.compact {
+            return record.len() + SLOT_SIZE;
+        }
+        let (key, value) = split_entry(record);
+        COMPACT_SLOT_SIZE + compact_record_len(key.len().saturating_sub(self.prefix), value.len())
+    }
+
+    /// Bytes a page has for records and their slots.
+    #[inline]
+    fn capacity(self) -> usize {
+        NODE_CAPACITY - if self.compact { self.prefix } else { 0 }
+    }
 }
 
 /// A record's key and value, or two empty slices for a record [`split_record`] would reject.
@@ -2786,10 +3223,6 @@ fn record_key(record: &[u8]) -> &[u8] {
         return &[];
     }
     rest.get(..length).unwrap_or(&[])
-}
-
-fn leaf_value(record: &[u8]) -> &[u8] {
-    split_record(record).map_or(&[], |(_, value)| value)
 }
 
 fn child_ref(record: &[u8]) -> Result<PageRef> {
@@ -3080,8 +3513,8 @@ mod tests {
         let cost = 64;
         let record = vec![0; cost - SLOT_SIZE];
         let records = vec![record.as_slice(); NODE_CAPACITY / cost + 1];
-        let leaf = split_point(&records, false, Split::Append).unwrap();
-        let interior = split_point(&records, true, Split::Append).unwrap();
+        let leaf = split_point(&records, false, Split::Append, Costing::LAYOUT_0).unwrap();
+        let interior = split_point(&records, true, Split::Append, Costing::LAYOUT_0).unwrap();
         assert_eq!(leaf, NODE_CAPACITY * 98 / 100 / cost);
         assert_eq!(interior, NODE_CAPACITY * 9 / 10 / cost);
     }
@@ -4176,5 +4609,217 @@ mod miss_cost {
             pages.len(),
             records as f64 / pages.len() as f64
         );
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+    use std::collections::BTreeMap as Model;
+
+    /// Keys in a few namespaces with shared leading bytes, so leaves get prefixes of many
+    /// lengths and inserts often land outside a leaf's prefix.
+    fn key(space: u8, number: u64) -> Vec<u8> {
+        let mut key = vec![0x21, space, 3];
+        key.extend_from_slice(&number.to_be_bytes()[3..]);
+        key
+    }
+
+    #[test]
+    fn compact_trees_match_a_model_through_splits_merges_and_prefix_changes() {
+        let mut state = 0x00c0_ffee_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut pager = MemoryPager::new(4_096).unwrap();
+        let tree = BTree::create_with_leaves(&mut pager, true).unwrap();
+        let mut model = Model::new();
+        for step in 0..30_000u64 {
+            let space = next(4) as u8;
+            let bits = 8 + next(24);
+            let key = key(space, next(1 << bits));
+            let value = vec![step as u8; [0, 0, 1, 7, 40, 300][next(6) as usize]];
+            if next(3) == 0 {
+                assert_eq!(tree.delete(&mut pager, &key).unwrap(), model.remove(&key));
+            } else {
+                assert_eq!(
+                    tree.insert(&mut pager, &key, &value).unwrap(),
+                    model.insert(key, value)
+                );
+            }
+            if step % 3_000 == 0 {
+                let stats = tree.validate(&pager).unwrap();
+                assert_eq!(stats.entries, model.len());
+            }
+        }
+        let stats = tree.validate(&pager).unwrap();
+        assert_eq!(stats.entries, model.len());
+        let scanned: Vec<(Vec<u8>, Vec<u8>)> = tree
+            .range(&pager, Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            scanned.iter().eq(model
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+                .iter())
+        );
+        for (key, value) in model.iter().step_by(97) {
+            assert_eq!(tree.get(&pager, key).unwrap().as_ref(), Some(value));
+        }
+        // Every leaf is compact, and the tree spans many of them.
+        assert!(stats.leaf_pages > 50);
+        let mut cursor = tree
+            .scan_from(&pager, None, Bound::Unbounded, Bound::Unbounded)
+            .unwrap();
+        assert!(cursor.leaf.area.is_compact());
+        assert!(cursor.next_entry().unwrap().is_some());
+        // Deleting everything leaves an empty compact root.
+        for key in model.keys() {
+            tree.delete(&mut pager, key).unwrap();
+        }
+        assert_eq!(tree.validate(&pager).unwrap().entries, 0);
+        let root = read_node(&pager, tree.root()).unwrap();
+        assert!(root.is_leaf() && root.area.is_compact());
+    }
+
+    #[test]
+    fn compact_leaves_pack_more_entries_than_layout_0() {
+        let mut leaves = Vec::new();
+        for compact in [false, true] {
+            let mut pager = MemoryPager::new(4_096).unwrap();
+            let tree = BTree::create_with_leaves(&mut pager, compact).unwrap();
+            for number in 0..20_000u64 {
+                tree.insert(&mut pager, &key(1, number * 7_919 % 20_000), b"")
+                    .unwrap();
+            }
+            leaves.push(tree.validate(&pager).unwrap().leaf_pages);
+        }
+        // Each entry drops a 2-byte slot half, a 2-byte key length and the shared bytes.
+        assert!(leaves[1] * 10 < leaves[0] * 7, "{leaves:?}");
+    }
+
+    #[test]
+    fn a_key_against_a_split_key_orders_like_the_whole_key() {
+        let keys: [&[u8]; 7] = [b"", b"a", b"ab", b"abc", b"abd", b"b", b"abcz"];
+        for prefix_len in 0..=3 {
+            for whole in keys {
+                if whole.len() < prefix_len {
+                    continue;
+                }
+                let split = Key {
+                    prefix: &whole[..prefix_len],
+                    rest: &whole[prefix_len..],
+                };
+                for other in keys {
+                    assert_eq!(
+                        split.cmp_full(other),
+                        whole.cmp(other),
+                        "{whole:?} {other:?}"
+                    );
+                    let other_split = Key {
+                        prefix: &[],
+                        rest: other,
+                    };
+                    assert_eq!(split.cmp_key(other_split), whole.cmp(other));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_probe {
+    use super::*;
+    use std::time::Instant;
+
+    fn entry_key(grp: u32, score: u32, id: u32) -> Vec<u8> {
+        let mut key = vec![0x21, 1, 3, 0x82];
+        key.extend_from_slice(&grp.to_be_bytes()[2..]);
+        key.push(0x83);
+        key.extend_from_slice(&score.to_be_bytes()[1..]);
+        key.push(0x83);
+        key.extend_from_slice(&id.to_be_bytes()[1..]);
+        key
+    }
+
+    #[test]
+    #[ignore]
+    fn layout_cost() {
+        let n = 100_000u32;
+        for compact in [false, true] {
+            let mut pager = MemoryPager::new(20_000).unwrap();
+            let tree = BTree::create_with_leaves(&mut pager, compact).unwrap();
+            let keys: Vec<Vec<u8>> = (0..n)
+                .map(|id| entry_key(id % (n / 16), id * 7919 % n, id))
+                .collect();
+            let start = Instant::now();
+            for id in 0..n {
+                tree.insert(&mut pager, &keys[id as usize], b"").unwrap();
+            }
+            let insert = start.elapsed().as_nanos() as f64 / f64::from(n);
+            let stats = tree.validate(&pager).unwrap();
+            let cache = NodeCache::with_config(
+                tree.root(),
+                BufferPoolConfig {
+                    memory_budget_bytes: 256 << 20,
+                    ..BufferPoolConfig::default()
+                },
+            )
+            .unwrap();
+            let probe: Vec<&Vec<u8>> = (0..200_000u32)
+                .map(|i| &keys[(i * 7_777 % n) as usize])
+                .collect();
+            for key in &probe[..20_000] {
+                tree.with_value_from(&pager, Some(&cache), key, |v| v.len())
+                    .unwrap();
+            }
+            let start = Instant::now();
+            let mut found = 0;
+            for key in &probe {
+                found += tree
+                    .with_value_from(&pager, Some(&cache), key, |v| v.len())
+                    .unwrap()
+                    .map_or(0, |_| 1);
+            }
+            let get = start.elapsed().as_nanos() as f64 / probe.len() as f64;
+            let mut sorted = keys.clone();
+            sorted.sort();
+            let start = Instant::now();
+            let mut rows = 0;
+            for i in 0..2_000usize {
+                let lower = &sorted[i * 37 % (sorted.len() - 2000)];
+                let mut cursor = tree
+                    .scan_from(
+                        &pager,
+                        Some(&cache),
+                        Bound::Included(lower),
+                        Bound::Unbounded,
+                    )
+                    .unwrap();
+                let mut taken = 0;
+                cursor
+                    .visit_entries(|key, _| {
+                        rows += key.len();
+                        taken += 1;
+                        if taken == 1024 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .unwrap();
+            }
+            let scan = start.elapsed().as_nanos() as f64 / 2_000.0 / 1024.0;
+            println!(
+                "compact {compact}: leaves {} insert {insert:.0} ns get {get:.0} ns scan {scan:.1} ns/row ({found} {rows})",
+                stats.leaf_pages
+            );
+        }
     }
 }

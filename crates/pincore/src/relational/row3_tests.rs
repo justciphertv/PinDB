@@ -589,7 +589,14 @@ fn meta_version_three_is_rejected_by_the_current_decoder() {
             RowFormat::Current
         );
     }
-    for version in [0u16, 4, 255] {
+    // Version 4 is row format 3 with compact leaves.
+    let mut bytes = v3_meta.clone();
+    bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(
+        catalog::meta_format(&bytes).unwrap(),
+        StorageFormat::with_leaves(KeyFormat::V2, RowFormat::V3, catalog::LeafFormat::V2).unwrap()
+    );
+    for version in [0u16, 5, 255] {
         let mut bytes = v3_meta.clone();
         bytes[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(

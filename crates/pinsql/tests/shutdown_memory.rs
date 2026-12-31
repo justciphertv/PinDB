@@ -19,7 +19,9 @@ use pincore::{
 };
 use pinsql::Session;
 
-const ROWS: u64 = 60_000;
+// Enough rows that the load grows the process well past what stays resident after any
+// shutdown (compact leaves need fewer pages for the same rows).
+const ROWS: u64 = 100_000;
 const BATCH: u64 = 800;
 
 /// The resident set of this process, in KiB.
@@ -95,8 +97,9 @@ fn shutdown_returns_the_memory_of_a_load_on_the_calling_thread() {
     db.shutdown().unwrap();
     let after = resident_kib();
     fs::remove_dir_all(&dir).unwrap();
-    // Measured on a Linux cloud VM: 16 MiB grown, 5 MiB still resident after shutdown with the
-    // release and 14 MiB without it.
+    // Measured on a Linux cloud VM with 60,000 rows: 16 MiB grown, 5 MiB still resident after
+    // shutdown with the release and 14 MiB without it. Compact leaves grew the process only about
+    // 10 MiB for those rows, too close to what stays resident, so the test now loads 100,000.
     let grown = loaded.saturating_sub(before);
     assert!(
         grown > 8 << 10,

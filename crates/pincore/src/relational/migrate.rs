@@ -24,7 +24,7 @@ use std::{
 };
 
 use super::{
-    Column, Error, ForeignKeyDefinition, IndexDefinition, IndexState, KeyFormat,
+    Column, Error, ForeignKeyDefinition, IndexDefinition, IndexState, KeyFormat, LeafFormat,
     RelationalDatabase, RelationalRead, Result, RowFormat, Table, TableConstraints,
     TableDefinition, TableId, Value, ValueRef,
 };
@@ -37,6 +37,8 @@ pub struct MigrationOptions {
     pub key_format: KeyFormat,
     /// Row format of the destination. Row format 3 requires key format 2.
     pub row_format: RowFormat,
+    /// Leaf format of the destination. Compact leaves require key format 2 and row format 3.
+    pub leaf_format: LeafFormat,
     /// Page capacity of the destination tree.
     pub max_pages: usize,
     /// WAL start (and database identity) of the destination.
@@ -105,7 +107,7 @@ pub fn copy_database(
             .map_err(|_| Error::Migration("marker"))?;
     }
 
-    let dest = RelationalDatabase::create_with_formats(
+    let dest = RelationalDatabase::create_with_all_formats(
         tree,
         wal,
         options.max_pages,
@@ -113,6 +115,7 @@ pub fn copy_database(
         options.config,
         options.key_format,
         options.row_format,
+        options.leaf_format,
     )?;
     let mut report = MigrationReport::default();
     let mut tx = dest.begin_write()?;
