@@ -78,6 +78,6 @@ call"). Not independent of the author. Verdict: **sound as written; no change ne
   measured. It runs before that commit's own write set is dropped (`WriteTransaction::commit`), so those buffers are
   released by the next call.
 - **Other unsafe code.** This is not the only `unsafe` in `pincore`: `format/accelerated.rs` (hardware CRC32C since
-  Dec 16, guarded by runtime feature detection; see `HARDWARE_ACCELERATION.md`) has its own narrow allowance and was
-  not part of this review. The counting allocators in `pinfuzz` and `pinprofile` are tools, not library code.
+  Dec 16, guarded by runtime feature detection; see `HARDWARE_ACCELERATION.md`) has its own narrow allowance; it was
+  reviewed separately on the same day (`HARDWARE_ACCELERATION.md`). The counting allocators in `pinfuzz` and `pinprofile` are tools, not library code.
 

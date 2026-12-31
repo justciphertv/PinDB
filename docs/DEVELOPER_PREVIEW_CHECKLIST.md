@@ -21,7 +21,7 @@ started · **Decision** waits on the owner.
 | Durability guarantees | Partial | `PHYSICAL_DURABILITY_TESTING.md`, `WAL_ARCHITECTURE.md`, `WAL_V2.md` (recovery failure matrix), crash matrix and process-kill qualification for WAL v1 and v2, the opt-in one-flush commit (ADR 0028), the zero-filled WAL ahead of the log (ADR 0032) and compact leaves (ADR 0033, 160 kill cycles) | Physical power-loss qualification on target hardware; a plain statement of what an acknowledged commit guarantees and on which platforms; opt-in modes (direct journal, one flush per commit) clearly labelled |
 | Public API stability expectations | Missing | APIs changed between phases; the on-disk format now has key formats 1-2, row formats 1-3, leaf formats 1-2 (catalog meta versions up to 4) and WAL v1-v2 | A stability policy: 0.x semver, what may change, deprecation practice, and the on-disk compatibility promise (which formats a release reads and writes) |
 | MPL-2.0 licensing | Partial | `LICENSE`, workspace `license = "MPL-2.0"`, SPDX headers in sources | Include the notices of the linked dependencies (`getrandom`, `cfg-if`, `libc`, `r-efi`) in release packages; add license and advisory checks to CI |
-| Unsafe code | Partial | `pincore` denies unsafe code except two narrow allowances: the `malloc_trim` call on Linux glibc (ADR 0031) and the hardware CRC32C rounds (`format/accelerated.rs`). The `pinfuzz` and `pinprofile` tools have counting allocators | The `malloc_trim` call was reviewed on Dec 31 by the assistant that wrote it (ADR 0031): the owner decides whether that counts as independent. The CRC32C module's review status is not recorded |
+| Unsafe code | Partial | `pincore` denies unsafe code except two narrow allowances: the `malloc_trim` call on Linux glibc (ADR 0031) and the hardware CRC32C rounds (`format/accelerated.rs`). The `pinfuzz` and `pinprofile` tools have counting allocators | The `malloc_trim` call was reviewed on Dec 31 by the assistant that wrote it (ADR 0031): the owner decides whether that counts as independent. The CRC32C module was reviewed on Dec 31 too (`HARDWARE_ACCELERATION.md`), also by Claude, which wrote it. 32-bit x86 is not tested anywhere |
 | Contribution guidelines | Partial | `pindb.md` §23 contributor rules; `AGENTS.md` | `CONTRIBUTING.md` at the root: build, test gate, benchmark rules, commit style, DCO/CLA decision |
 | Release notes | Missing | Phase reports, ADRs and `OPTIMIZATION_LOG.md` | `CHANGELOG.md` with a first preview entry |
 | Security policy | Partial | README "Security" section points to the repository's Security tab | `SECURITY.md` with supported versions and a contact |
@@ -60,8 +60,8 @@ cause. Evidence: [page-decode](../benchmarks/raw/page-decode/README.md#unexplain
 A pre-alpha tag is the owner's decision. A smaller bar than the preview gate above, offered for that decision:
 
 1. ~~Decide the default formats for new databases.~~ Done (ADR 0034).
-2. The independent review of the unsafe code: the ADR 0031 call was reviewed on Dec 31 by its author; the CRC32C
-   module is not yet reviewed.
+2. The independent review of the unsafe code: the ADR 0031 call and the CRC32C module were both reviewed on Dec 31,
+   by the same assistant that wrote them; the owner decides whether that is enough.
 3. A runnable quickstart checked by CI on all three platforms.
 4. `LIMITATIONS.md`, a `CHANGELOG.md` first entry and a short API and on-disk stability note marked pre-alpha.
 5. A durability statement that says physical power-loss qualification is outstanding.
