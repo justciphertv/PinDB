@@ -1551,3 +1551,56 @@ fn statistics_stop_applying_when_the_columns_change() {
     let table = read.open_table("public", "accounts").unwrap();
     assert!(read.statistics(table.definition()).is_none());
 }
+
+/// Several indexes built on one table at once: each build's last step and cleanup conflict
+/// with the others' schema changes and are retried, so every build finishes and none is left
+/// `Building` with its name taken.
+#[test]
+fn indexes_built_on_one_table_at_once_all_finish() {
+    let files = files();
+    let db = Arc::new(create(&files, TransactionConfig::default()));
+    setup(&db);
+    for id in 0..200 {
+        insert(&db, &row(id, Some(&format!("{id}@x")), "s", id)).unwrap();
+    }
+    let mut names = Vec::new();
+    for round in 0..6 {
+        let handles: Vec<_> = (0..6)
+            .map(|thread| {
+                let db = Arc::clone(&db);
+                std::thread::spawn(move || {
+                    let name = format!("by_{round}_{thread}");
+                    let column = 1 + thread % 3;
+                    db.create_index(
+                        "public",
+                        "accounts",
+                        &name,
+                        IndexDefinition::new(vec![column]),
+                    )
+                    .map(|_| name)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let name = handle
+                .join()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{error}"));
+            let read = db.begin_read().unwrap();
+            let status = read.index_status("public", &name).unwrap();
+            assert!(
+                matches!(status, Some((_, IndexState::Ready))),
+                "{name}: {status:?}"
+            );
+            drop(read);
+            names.push(name);
+        }
+        verify(&db);
+        for name in names.drain(..) {
+            let mut tx = db.begin_write().unwrap();
+            tx.drop_index("public", &name).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+    verify(&db);
+}

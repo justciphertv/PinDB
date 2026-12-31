@@ -322,7 +322,7 @@ impl RelationalDatabase {
         name: &str,
         definition: IndexDefinition,
     ) -> Result<IndexId> {
-        self.create_index_with(schema, table, name, definition, false, None)
+        self.create_index_with(schema, table, name, definition, false, None, &|| false)
     }
 
     /// [`create_index`](Self::create_index) for a definition worked out against the table with
@@ -337,9 +337,41 @@ impl RelationalDatabase {
         name: &str,
         definition: IndexDefinition,
     ) -> Result<IndexId> {
-        self.create_index_with(schema, table, name, definition, false, Some(table_id))
+        self.create_index_with(
+            schema,
+            table,
+            name,
+            definition,
+            false,
+            Some(table_id),
+            &|| false,
+        )
     }
 
+    /// [`create_index_on`](Self::create_index_on) that stops between its steps once
+    /// `cancelled` returns true: the unfinished index is removed and the call fails with
+    /// [`Error::Cancelled`].
+    pub fn create_index_on_cancellable(
+        &self,
+        schema: &str,
+        table: &str,
+        table_id: u64,
+        name: &str,
+        definition: IndexDefinition,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<IndexId> {
+        self.create_index_with(
+            schema,
+            table,
+            name,
+            definition,
+            false,
+            Some(table_id),
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_index_with(
         &self,
         schema: &str,
@@ -348,26 +380,40 @@ impl RelationalDatabase {
         definition: IndexDefinition,
         constraint: bool,
         expected: Option<u64>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<IndexId> {
-        let mut tx = self.begin_write()?;
-        // Checked in the transaction that registers the index: a replacement committed after
-        // its snapshot rewrites the descriptor it writes, so one of the two commits conflicts.
-        if let Some(expected) = expected
-            && tx.table(schema, table)?.id.get() != expected
-        {
-            return Err(Error::Storage(DatabaseError::Conflict));
-        }
-        let (table_id, id) = tx.register_index(
-            schema,
-            table,
-            name,
-            definition,
-            constraint,
-            IndexState::Building,
-        )?;
-        tx.commit()?;
-        if let Err(error) = self.complete_index(table_id, id) {
-            let _ = self.abandon_index(table_id, id);
+        // Registering conflicts with any schema change on the table committed meanwhile, such
+        // as another index's, and is retried like the later steps. The table's id is checked
+        // in the transaction that registers the index: a replacement committed after its
+        // snapshot rewrites the descriptor it writes, so one of the two commits conflicts.
+        let registered = retry_conflicts(|| {
+            let mut tx = self.begin_write()?;
+            if let Some(expected) = expected
+                && tx.table(schema, table)?.id.get() != expected
+            {
+                return Ok(None);
+            }
+            let ids = tx.register_index(
+                schema,
+                table,
+                name,
+                definition.clone(),
+                constraint,
+                IndexState::Building,
+            )?;
+            tx.commit()?;
+            Ok(Some(ids))
+        })?;
+        // A replaced table: the caller looks it up again.
+        let (table_id, id) = registered.ok_or(Error::Storage(DatabaseError::Conflict))?;
+        if let Err(error) = self.complete_index(table_id, id, cancelled) {
+            if let Err(cleanup) = self.abandon_index(table_id, id) {
+                return Err(Error::IndexLeftBuilding {
+                    index: name.to_owned(),
+                    error: Box::new(error),
+                    cleanup: Box::new(cleanup),
+                });
+            }
             return Err(error);
         }
         Ok(id)
@@ -377,17 +423,24 @@ impl RelationalDatabase {
     /// [`create_index`](Self::create_index). Entries that already exist are kept.
     pub fn resume_index(&self, schema: &str, name: &str) -> Result<IndexId> {
         let (table, id) = self.begin_write()?.index_location(schema, name)?;
-        self.complete_index(table, id)?;
+        self.complete_index(table, id, &|| false)?;
         Ok(id)
     }
 
-    fn complete_index(&self, table: TableId, id: IndexId) -> Result<()> {
-        const ATTEMPTS: usize = 64;
+    fn complete_index(
+        &self,
+        table: TableId,
+        id: IndexId,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let batch = (self.config.max_write_keys / 2).clamp(1, 1024);
         // Half the write set, as for the key count, leaves room for the step's other keys.
         let max_bytes = (self.config.max_write_bytes / 2).max(1);
         let mut after: Option<Vec<u8>> = None;
         loop {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             let mut attempt = 0;
             let next = loop {
                 let mut tx = self.begin_write()?;
@@ -415,17 +468,41 @@ impl RelationalDatabase {
                 None => break,
             }
         }
-        let mut tx = self.begin_write()?;
-        tx.finish_index(table, id)?;
-        tx.commit()?;
-        Ok(())
+        // Like each fill step, the last step and the cleanup are retried when another schema
+        // change, such as a second index on the table, commits first.
+        retry_conflicts(|| {
+            let mut tx = self.begin_write()?;
+            tx.finish_index(table, id)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     fn abandon_index(&self, table: TableId, id: IndexId) -> Result<()> {
-        let mut tx = self.begin_write()?;
-        tx.remove_index(table, id)?;
-        tx.commit()?;
-        Ok(())
+        retry_conflicts(|| {
+            let mut tx = self.begin_write()?;
+            match tx.remove_index(table, id) {
+                // Already gone: a concurrent DROP removed it.
+                Err(Error::NotFound) => return Ok(()),
+                other => other?,
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+}
+
+/// Attempts at one step of an index build that conflicts with concurrent changes.
+const ATTEMPTS: usize = 64;
+
+/// Runs `step` again while it fails with `Conflict`, at most [`ATTEMPTS`] times.
+fn retry_conflicts<T>(mut step: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 0;
+    loop {
+        match step() {
+            Err(Error::Storage(DatabaseError::Conflict)) if attempt + 1 < ATTEMPTS => attempt += 1,
+            other => return other,
+        }
     }
 }
 

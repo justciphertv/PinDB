@@ -84,6 +84,13 @@ pub enum Error {
         key: Vec<Value>,
         error: Box<Error>,
     },
+    /// An index build failed with `error`, and removing the unfinished index failed too with
+    /// `cleanup`: the index named `index` is left `Building` until it is dropped or resumed.
+    IndexLeftBuilding {
+        index: String,
+        error: Box<Error>,
+        cleanup: Box<Error>,
+    },
 }
 
 impl From<DatabaseError> for Error {
@@ -114,6 +121,15 @@ impl fmt::Display for Error {
                 f,
                 "key-format migration failed: row {key:?} of {table} cannot be copied: {error}"
             ),
+            Self::IndexLeftBuilding {
+                index,
+                error,
+                cleanup,
+            } => write!(
+                f,
+                "{error}; the unfinished index {index} could not be removed ({cleanup}) and must \
+                 be dropped or resumed"
+            ),
             other => f.write_str(match other {
                 Self::TypeMismatch => "value has the wrong type",
                 Self::NullRequired => "column requires a non-null value",
@@ -141,7 +157,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Storage(error) => Some(error),
-            Self::MigrationRow { error, .. } => Some(error.as_ref()),
+            Self::MigrationRow { error, .. } | Self::IndexLeftBuilding { error, .. } => {
+                Some(error.as_ref())
+            }
             _ => None,
         }
     }

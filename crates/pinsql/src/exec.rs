@@ -292,6 +292,10 @@ impl<'db> Session<'db> {
         let cancel = self.cancel.clone();
         let cancelled = move || cancel.as_ref().is_some_and(CancelToken::is_cancelled);
         for (schema, name) in tables {
+            // Checked between tables too: each of many small tables finishes too soon to look.
+            if cancelled() {
+                return Err(context::cancelled());
+            }
             match self.db.analyze(&schema, &name, &cancelled) {
                 // Dropped since the list was read: nothing to gather.
                 Err(pincore::relational::Error::NotFound) => {}
@@ -513,12 +517,16 @@ impl<'db> Session<'db> {
         // The definition's column numbers are those of the table the plan was made for. If
         // another session replaced the table since, the build conflicts instead of indexing
         // whatever column now has that number; a retry plans against the new table.
-        match self.db.create_index_on(
+        // Cancelling stops the build between its steps and removes the unfinished index.
+        let cancel = self.cancel.clone();
+        let cancelled = move || cancel.as_ref().is_some_and(CancelToken::is_cancelled);
+        match self.db.create_index_on_cancellable(
             &table.schema,
             &table.name,
             table.stamp.table_id().get(),
             &create.name,
             create.definition.clone(),
+            &cancelled,
         ) {
             Ok(_) => Ok(QueryResult::Ddl),
             // Another session created the name since the check above.

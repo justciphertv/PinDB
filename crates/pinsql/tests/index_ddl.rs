@@ -344,3 +344,103 @@ fn if_not_exists_refuses_an_unfinished_index() {
     }
     assert!(refused > 0, "no attempt saw the build unfinished");
 }
+
+/// CREATE INDEX stops between its build steps when the statement is cancelled, and removes the
+/// unfinished index. Another thread cancels once the index appears in the catalog; a build
+/// that wins the race and finishes is dropped and tried again.
+#[test]
+fn create_index_can_be_cancelled() {
+    let scratch = Scratch::new("cancel-build");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    run(
+        &mut s,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)",
+    );
+    for start in (0..40_000).step_by(1_000) {
+        let rows: Vec<String> = (start..start + 1_000)
+            .map(|n| format!("({n}, {})", n % 97))
+            .collect();
+        run(&mut s, &format!("INSERT INTO t VALUES {}", rows.join(", ")));
+    }
+    let token = pinsql::CancelToken::new();
+    s.set_cancel_token(Some(token.clone()));
+    let mut cancelled = false;
+    for _ in 0..10 {
+        token.reset();
+        let result = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                for _ in 0..2_000_000 {
+                    let read = db.begin_read().unwrap();
+                    if read.index_status("public", "t_v").unwrap().is_some() {
+                        token.cancel();
+                        return;
+                    }
+                    drop(read);
+                    std::thread::yield_now();
+                }
+            });
+            let result = s.execute("CREATE INDEX t_v ON t (v)", &[]);
+            watcher.join().unwrap();
+            result
+        });
+        match result {
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::Cancelled, "{error}");
+                let read = db.begin_read().unwrap();
+                assert_eq!(read.index_status("public", "t_v").unwrap(), None);
+                cancelled = true;
+                break;
+            }
+            Ok(_) => {
+                token.reset();
+                run(&mut s, "DROP INDEX t_v");
+            }
+        }
+    }
+    assert!(cancelled, "every build finished before the cancel");
+    token.reset();
+    run(&mut s, "CREATE INDEX t_v ON t (v)");
+}
+
+/// ANALYZE of every table checks for cancellation between tables, however small each is.
+#[test]
+fn analyze_of_many_tables_can_be_cancelled() {
+    let scratch = Scratch::new("cancel-analyze");
+    let db = database(&scratch);
+    let mut s = Session::new(&db);
+    for table in 0..300 {
+        run(
+            &mut s,
+            &format!("CREATE TABLE t{table:03} (id BIGINT PRIMARY KEY)"),
+        );
+        run(
+            &mut s,
+            &format!("INSERT INTO t{table:03} VALUES (1), (2), (3)"),
+        );
+    }
+    let token = pinsql::CancelToken::new();
+    s.set_cancel_token(Some(token.clone()));
+    let has_statistics = |name: &str| {
+        let read = db.begin_read().unwrap();
+        let table = read.open_table("public", name).unwrap();
+        read.statistics(table.definition()).is_some()
+    };
+    let result = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            for _ in 0..2_000_000 {
+                if has_statistics("t001") {
+                    token.cancel();
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        });
+        let result = s.execute("ANALYZE", &[]);
+        watcher.join().unwrap();
+        result
+    });
+    let error = result.expect_err("ANALYZE finished every table before the cancel");
+    assert_eq!(error.kind(), ErrorKind::Cancelled, "{error}");
+    assert!(!has_statistics("t299"));
+}
