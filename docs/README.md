@@ -20,7 +20,9 @@
 
 ## Overview
 
-PinCore is a dependency-free Rust library for local data. It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. PinSQL adds SQL (joins, aggregates and ORDER BY included) and prepared statements over that API. [Relational API](RELATIONAL_API.md) · [SQL dialect](SQL_DIALECT.md)
+PinDB is pre-alpha: usable for evaluation, not production-ready, and not yet released. [Known limitations](LIMITATIONS.md) · [Stability](STABILITY.md) · [Changelog](../CHANGELOG.md)
+
+PinCore is a Rust library for local data with two small dependencies: `getrandom` for random log identities and, on Linux with glibc, `libc` for one call that returns freed memory ([ADR 0031](adr/0031-release-freed-memory-on-shutdown.md)). It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. PinSQL adds SQL (joins, aggregates and ORDER BY included) and prepared statements over that API. [Relational API](RELATIONAL_API.md) · [SQL dialect](SQL_DIALECT.md)
 
 ## Getting started
 
@@ -106,7 +108,31 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 
 ## Performance at a glance
 
-### Latest updates
+### Against SQLite today (Dec 31, 2026, provisional)
+
+Three release-gate runs at `0610f96` on a 4-CPU cloud VM with a virtual disk, against SQLite 3.45.1, with the formats
+new databases now get ([ADR 0034](adr/0034-benchmarked-formats-by-default.md)). PinDB passed 24, 21 and 26 of 43
+workloads; the rest were too close to call or behind. Each figure is PinDB's advantage, the range across the three
+runs: above 1 means PinDB was faster or smaller. These runs do not qualify a status in
+[COMPETITIVE_PERFORMANCE_REQUIREMENTS.md](COMPETITIVE_PERFORMANCE_REQUIREMENTS.md). [Raw results](../benchmarks/raw/gate-cloud-0610f96/README.md)
+
+| Workload | PinDB vs SQLite |
+| --- | ---: |
+| Concurrent durable writers, 4 / 8 / 16 threads | 2.09-2.34x / 2.98-3.29x / 3.58-4.49x |
+| Concurrent readers, 4 / 8 / 16 threads | 2.59-2.72x / 1.74-1.94x / 1.61-1.73x |
+| Durable single-row updates, 100k / 1M rows | 1.11-1.46x / 1.03-1.12x |
+| Prepared point reads, 100k / 1M rows | 1.50-1.62x / 0.79-1.00x |
+| Covering range scan of 1,024 rows, 1M rows | 0.97-1.72x |
+| File size, 1M rows | 1.10x (157.8 MB against 174.0 MB) |
+| Log bytes per indexed insert commit, 1M rows | 2.12x |
+| Indexed batch inserts, 1M rows | 0.80-0.95x |
+| Unique-index lookups, 1M rows | 0.67-0.86x |
+| Peak memory over the concurrency cells | 0.67-0.70x (49.5 against 34.5 MiB) |
+| First read after open | 0.21-0.31x |
+
+No result here has been measured on physical hardware yet. [Known limitations](LIMITATIONS.md#performance)
+
+### Earlier updates
 
 - **Phase 13.5 complete.** Review fixes (including a Windows positioned-write bug and a false `HistoryFull`), cheaper commit staging (512 scattered keys 9.0 → ~4.5 ms), commits that no longer wait for snapshot readers doing I/O (lock wait p99 up to 25 ms → under 1 µs), prepared point reads **1.47 µs** against SQLite 3.55.0's 4.17 µs. Indexed inserts (25.0 vs 6.5 µs/row) and durable updates (1.59 vs 0.76 ms) still trail SQLite. `shutdown()` does not checkpoint. Storage figures are provisional (drive 97% full). [Phase 13.5 report](PHASE13_5_REPORT.md) · [Phase 14 proposal](PHASE14_PROPOSAL.md) · [Developer preview checklist](DEVELOPER_PREVIEW_CHECKLIST.md)
 - **Phase 12 complete.** Prepared point reads went from 3.26 to **1.62 µs** (SQLite 3.95 µs) and prepared 32-row ranges from 19.7 to **8.30 µs** on Windows NVMe. A bounded result-chunk cache recovered the Phase 12G Linux large-result regression, and a `pinpower` harness prepares physical power-loss qualification, which has not been run yet. [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Physical durability testing](PHYSICAL_DURABILITY_TESTING.md)
@@ -115,7 +141,7 @@ cargo run --release -p pincore --example pinbench --locked --offline --features 
 - **Contiguous SQL results (Phase 12G).** Materialized `SELECT` rows are now packed into contiguous chunks instead of one vector per row. Prepared 32-row ranges fell from **10.60 to 9.04 µs** on Windows NVMe and from 8.38 to 7.97 µs on Linux; a 1,024-row result makes **17 allocations instead of 1,040**. On Linux with default glibc settings, results of roughly 10,000 rows or more on some table shapes are slower; see [query memory](QUERY_MEMORY.md#result-layout-phase-12g).
 - **Faster small-table lookups.** Tables with a single INT64 primary key now encode borrowed lookup keys in a stack buffer. Typed lookups at 16,384 rows rose **15.9%**, from 1.94 million/s to **2.25 million/s**. The one-million-row change (+2.1%) was within run-to-run noise.
 - **Projection costs little.** On one shared snapshot, decoded owner projections matched raw point reads: **791,249/s** versus **789,437/s** at one million rows with a 128 MiB pool. Shrinking the pool to 16 MiB cut throughput 8.7× through cache misses, so cache residency rather than row decoding limits large-table reads.
-- **Cache policy comparison.** The new `--relational-cache-compare` mode alternates the direct-mapped and four-way caches within each trial. Four-way was **3–11% faster** when the working set overflowed the pool, but **14.7% slower** on the 64 MiB mixed replay with 37.5% more misses. Direct mapping remains the default.
+- **Cache policy comparison.** The new `--relational-cache-compare` mode alternates the direct-mapped and four-way caches within each trial. Four-way was **3–11% faster** when the working set overflowed the pool, but **14.7% slower** on the 64 MiB mixed replay with 37.5% more misses. Direct mapping stayed the default then; four-way has been the default since Dec 27, 2026 ([ADR 0030](adr/0030-four-way-page-cache-by-default.md)).
 - **Typed product and event fixtures.** Products reached **525,621 typed projections/s** and **14.3 million scanned rows/s** at one million rows. Events with composite keys and BLOBs of up to 512 bytes reached **64,586 projections/s**.
 - **Main-file byte attribution.** The one-million-account tree used 70.7 MB across 8,630 pages with 89.25% leaf occupancy. Encoded rows took 39.0 MB, table prefixes 9.0 MB and key fields 8.0 MB. Future layout work should target payload and key size before the split policy.
 - **Row format 2.** Leading fixed-width primary-key columns are no longer stored in the row and are rebuilt from the key. The account row shrank from 39 to 31 bytes and the one-million-row file from 70.7 MB to 61.3 MB (−13.3%). Point projections were about 2% faster, with 6.1% fewer pool misses at 16 MiB. Format 1 rows remain readable. [Details](RELATIONAL_PROFILE.md#row-format-2-primary-key-elision)
@@ -191,8 +217,8 @@ The shared database handle provides repeatable snapshots and private write trans
 | Native relational API | Implemented | Catalog, typed tables, transactional DDL, binary rows, composite primary keys and range scans. |
 | SQL and query execution | Implemented subset | CREATE/DROP, INSERT, SELECT, UPDATE and DELETE. Primary-key point, prefix and range reads and full scans. ORDER BY with top-k and sort elision. Aggregates, GROUP BY, HAVING and DISTINCT. Inner, LEFT and CROSS joins. |
 | SQL sessions | Implemented subset | Autocommit, BEGIN/COMMIT/ROLLBACK, and reusable prepared statements with snapshot-aware schema checks. |
-| Broader SQL operators | In progress (Phase 14) | ORDER BY, aggregation and joins (14A to 14D) are in; cost-based planning, subqueries, set operations and executable named savepoints are open. |
-| Platform support | Unverified | Windows runtime checks passed locally. Linux and macOS cross-target checks passed. Native runtime verification remains open on those platforms. |
+| Broader SQL operators | Implemented subset (Phase 14) | ORDER BY, aggregation, joins, statistics (`ANALYZE`), cost-based planning, `EXPLAIN COSTS` and `EXPLAIN ANALYZE`, and sorts and hash joins that spill to disk. Subqueries, set operations and executable named savepoints are open. |
+| Platform support | Partly verified | CI runs the full test suite and the quickstart on Linux, macOS and Windows. Benchmarks and process-kill cycles have run on Linux and Windows only, and 32-bit x86 is untested. |
 
 ## Reliability and validation
 
@@ -213,11 +239,13 @@ Phase 11 passed **532 default tests** and **533 all-features tests**. Five SQL s
 
 Phase 12 passed **562 default**, **563 all-features** and **563 direct-journal** tests and six doctests on Windows, and **560** tests in each configuration on a Linux VM. Fifteen fuzz targets ran on Linux with no findings, 15,000 generated statements matched SQLite, and `pinpower` process-kill cycles recovered every acknowledged commit (Windows 14 cycles, Linux 20). [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md#10-verification)
 
-The [CI workflow](../.github/workflows/ci.yml) defines jobs for Linux, macOS, and Windows. Phase 10 passed Linux x86-64, Linux ARM64 and macOS ARM64 cross-target Clippy checks. The runtime suite ran on Windows. Linux and macOS runtime validation, physical power-loss testing, and production qualification remain open.
+On Dec 31, 2026 the workspace passed **1,013 tests** with the default formats and **1,015** with all features, which also runs the suite on the original formats, plus 12 SQLite differential runs and 120 process-kill cycles on a Linux VM.
+
+The [CI workflow](../.github/workflows/ci.yml) runs formatting, Clippy, the tests with default and all features, the doc tests and the quickstart on Linux, macOS and Windows. Physical power-loss testing and production qualification remain open.
 
 ## Development status
 
-PinDB is in active development. The storage and native relational APIs are available for engineering evaluation. Production deployment should wait for durability and concurrency qualification, a stable compatibility contract, and SQL conformance testing.
+PinDB is pre-alpha. The storage, native relational and SQL APIs are available for evaluation, and they may change without notice ([stability](STABILITY.md)). Production use should wait for physical durability qualification, a stable compatibility contract and SQL conformance testing. Read the [known limitations](LIMITATIONS.md) and the [changelog](../CHANGELOG.md) first.
 
 ## Documentation
 
@@ -239,9 +267,10 @@ PinDB is in active development. The storage and native relational APIs are avail
 | [Optimization history](OPTIMIZATION_LOG.md) · [Architecture decisions](adr) | Implementation changes, trade-offs, and verification. |
 | [Phase 12 report](PHASE12_PERFORMANCE_REPORT.md) · [Physical durability testing](PHYSICAL_DURABILITY_TESTING.md) | Phase 12 results, Phase 13 readiness, and the power-loss qualification procedure. |
 | [Phase 13 report](PHASE13_REPORT.md) · [Phase 13.5 report](PHASE13_5_REPORT.md) · [Phase 14 proposal](PHASE14_PROPOSAL.md) | Indexes and constraints; storage hardening, qualification and the Phase 14 readiness decision; the next phase's plan. |
+| [Known limitations](LIMITATIONS.md) · [Stability](STABILITY.md) · [Changelog](../CHANGELOG.md) | What pre-alpha users should know, what may change, and what is in the first pre-alpha. |
 | [Developer preview checklist](DEVELOPER_PREVIEW_CHECKLIST.md) · [Storage roadmap](research/STORAGE_ROADMAP.md) | What a public preview still needs; deferred storage work. |
 | [WAL v2](WAL_V2.md) · [Phase 13.6C–D report](PHASE13_6CD_REPORT.md) | WAL v2 (rule L) format, compatibility, migration and recovery failure matrix; the default since Dec 31, 2026 (ADR 0034). |
-| [Compact index research](research/COMPACT_INDEX_FORMAT.md) · [Proposed key layout](research/COMPACT_INDEX_LAYOUT.md) · [ADR 0015](adr/0015-compact-key-format.md) | Phase 13.6D compact key and index-entry prototype; proposal awaiting owner approval; not implemented. |
+| [Compact index research](research/COMPACT_INDEX_FORMAT.md) · [Key format 2](KEY_FORMAT_V2.md) · [ADR 0015](adr/0015-compact-key-format.md) · [ADR 0033](adr/0033-compact-leaves.md) | Compact keys and compact leaves (one shared key prefix per index page); both implemented and the default for new databases since Dec 31, 2026 (ADR 0034). |
 | [Hybrid WAL research](research/HYBRID_WAL_ARCHITECTURE.md) · [WAL v2 proposal](research/WAL_FORMAT_V2.md) · [Background checkpointing](research/BACKGROUND_CHECKPOINTING.md) · [ADR 0014](adr/0014-hybrid-wal-direction.md) | Phase 13.6B write-amplification prototype and proposals, rule L since implemented (see WAL v2); rule K and background checkpointing not implemented. |
 | [Development roadmap](pindb.md#20-implementation-roadmap-and-acceptance-gates) · [Contributor guidance](pindb.md#23-agent-and-contributor-execution-rules) | Milestones, acceptance gates, and engineering practices. |
 | [Security disclosure](#security) | How to report a suspected vulnerability privately. |
@@ -251,13 +280,13 @@ PinDB is in active development. The storage and native relational APIs are avail
 | Development area | Status and next work |
 | --- | --- |
 | Storage engine foundation | **Implemented.** Extend storage limits and preserve format compatibility. |
-| Scalable buffer pool | **In development.** Paired trials kept direct mapping as the default. Next, reduce misses for working sets larger than the pool. |
+| Scalable buffer pool | **In development.** A four-way cache is the default (ADR 0030), and compact leaves let large indexes fit it. Next, peak memory, about 1.4x SQLite's. |
 | Write amplification | **In development.** Measure random batches and checkpoint traffic. |
 | Concurrent read/write architecture | **Implemented.** Extend sustained read/write and snapshot retention qualification. |
 | Transaction isolation | **Implemented for key-value, relational and SQL transactions.** Qualify snapshot isolation under sustained histories. |
 | Relational foundation | **Implemented and audited.** Native tables, typed data, and snapshot-visible schema changes. The [Phase 10 audit](PHASE10_AUDIT.md) found no critical issue; composite-key prefix scans, the raw-API catalog guard and recovery of an interrupted `create` (`open_completing_bootstrap`) are now in place. |
-| SQL execution and query optimization | **Implemented with secondary indexes, constraints, `EXPLAIN`, `ORDER BY`, aggregates and inner and left joins.** Access paths and join strategies use fixed rules; tables join in written order. Cost-based planning is a later stage of [Phase 14](PHASE14_PROPOSAL.md). |
-| Production qualification | **Unverified.** Physical power-loss testing (procedure and `pinpower` harness ready, not yet run) and a macOS runtime suite remain open; the Linux suite and fuzzing run on a VM. A developer preview also needs the items in the [checklist](DEVELOPER_PREVIEW_CHECKLIST.md). Decoder fuzzing has started; a [Unified Commit WAL](research/UNIFIED_COMMIT_WAL.md) study evaluates one flush per commit. |
+| SQL execution and query optimization | **Implemented with secondary indexes, constraints, `EXPLAIN`, `ORDER BY`, aggregates and inner and left joins.** Access paths, join order and join strategies are chosen by a cost model fed by `ANALYZE` statistics ([Phase 14](PHASE14_PROPOSAL.md)). |
+| Production qualification | **Unverified.** Physical power-loss testing (procedure and `pinpower` harness ready, not yet run) and a macOS runtime suite remain open; the Linux suite and fuzzing run on a VM. A developer preview also needs the items in the [checklist](DEVELOPER_PREVIEW_CHECKLIST.md). Decoders and the SQL front end are fuzzed, and one flush per commit is available as an opt-in mode ([ADR 0028](adr/0028-one-flush-commit-with-lagged-journal.md)). |
 | Developer ecosystem | **Planned.** Stabilize the native API and develop tooling and language bindings. |
 
 ## Security
