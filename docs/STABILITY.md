@@ -1,7 +1,7 @@
 # Stability (pre-alpha)
 
-PinDB is pre-alpha: version `0.1.0` in the workspace, no release published, and every crate marked
-`publish = false`. Expect breaking changes.
+PinDB is pre-alpha: version `0.1.0-pre-alpha.1` in the workspace, and every crate is marked `publish = false`,
+so nothing is on crates.io. Expect breaking changes.
 
 ## Rust API
 

@@ -2,7 +2,8 @@
 
 ## Supported versions
 
-PinDB is pre-alpha and no version has been released. Security fixes land on the `main` branch only.
+PinDB is pre-alpha. Security fixes land on the `main` branch only; earlier pre-alpha tags, starting with
+`v0.1.0-pre-alpha.1`, do not get separate fixes.
 
 ## Reporting a vulnerability
 

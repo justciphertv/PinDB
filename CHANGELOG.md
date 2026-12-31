@@ -1,8 +1,8 @@
 # Changelog
 
-## First pre-alpha (unreleased)
+## 0.1.0-pre-alpha.1 (2026-12-31)
 
-The first public pre-alpha of PinDB, an embedded transactional database in Rust. Not production-ready; see
+The first pre-alpha of PinDB, an embedded transactional database in Rust. Not production-ready; see
 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/STABILITY.md](docs/STABILITY.md).
 
 ### What it is

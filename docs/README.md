@@ -20,7 +20,7 @@
 
 ## Overview
 
-PinDB is pre-alpha: usable for evaluation, not production-ready, and not yet released. [Known limitations](LIMITATIONS.md) · [Stability](STABILITY.md) · [Changelog](../CHANGELOG.md)
+PinDB is pre-alpha (`0.1.0-pre-alpha.1`): usable for evaluation and not production-ready. [Known limitations](LIMITATIONS.md) · [Stability](STABILITY.md) · [Changelog](../CHANGELOG.md)
 
 PinCore is a Rust library for local data with two small dependencies: `getrandom` for random log identities and, on Linux with glibc, `libc` for one call that returns freed memory ([ADR 0031](adr/0031-release-freed-memory-on-shutdown.md)). It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. PinSQL adds SQL (joins, aggregates and ORDER BY included) and prepared statements over that API. [Relational API](RELATIONAL_API.md) · [SQL dialect](SQL_DIALECT.md)
 

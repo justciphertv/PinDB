@@ -1,6 +1,6 @@
 # Known limitations (pre-alpha)
 
-PinDB is pre-alpha. It is not production-ready, and no release has been published yet. This page lists what a
+PinDB is pre-alpha (`0.1.0-pre-alpha.1`) and not production-ready. This page lists what a
 user should know before trying it. It is current as of Dec 31, 2026 (`main` after ADR 0034).
 
 ## Durability
