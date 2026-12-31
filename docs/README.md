@@ -291,7 +291,7 @@ PinDB is pre-alpha. The storage, native relational and SQL APIs are available fo
 
 ## Security
 
-Use the [repository’s Security tab](https://github.com/justciphertv/PinDB/security) to report a suspected vulnerability privately if GitHub offers that option. Keep vulnerability details, credentials, and sensitive data out of public issues.
+Report a suspected vulnerability privately as [SECURITY.md](../SECURITY.md) describes, through the [repository’s Security tab](https://github.com/justciphertv/PinDB/security). Keep vulnerability details, credentials, and sensitive data out of public issues. To contribute, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## License and ownership
 
