@@ -31,6 +31,8 @@ jobs:
         run: cargo test --workspace --all-targets --all-features --locked --offline
       - name: Run doc tests
         run: cargo test --workspace --doc --locked --offline
+      - name: Run the quickstart example
+        run: cargo run -p pinsql --example quickstart --locked --offline
       - name: Smoke-test PinBench memory reads
         run: cargo run --release -p pincore --example pinbench --locked --offline -- --smoke
       - name: Smoke-test PinBench WAL reads and writes

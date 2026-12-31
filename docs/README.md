@@ -31,6 +31,15 @@ cargo build --workspace --locked --offline
 cargo run --release -p pincore --example pinbench --locked --offline -- --smoke
 ```
 
+For a first program, [the quickstart](../crates/pinsql/examples/quickstart.rs) opens a database, creates a table
+and an index, writes rows in one transaction, queries them with a prepared statement, checkpoints, reopens and reads
+them back. CI runs it on Linux, macOS and Windows. Before relying on PinDB, read the [known limitations](LIMITATIONS.md)
+and the [stability policy](STABILITY.md).
+
+```sh
+cargo run -p pinsql --example quickstart --locked --offline
+```
+
 ### Use the Rust storage API
 
 This example runs against the workspace’s `pincore` crate with an in-memory pager. To run it in this checkout, save it as `crates/pincore/examples/quickstart.rs` and run `cargo run -p pincore --example quickstart --locked --offline`.
