@@ -52,6 +52,21 @@ coordinator. The gate's highest cell fell from 67.8 to 58.2 MiB (three rounds ea
 MiB with 2,000 updates per thread; reads and writes were level with fsync off (five and six rounds;
 [release-memory-while-working](../../benchmarks/raw/release-memory-while-working/README.md)).
 
+## Addendum: release every 100 ms (Jan 1, 2027)
+
+The owner chose to lower peak memory next ("Lower memory"). The gate's concurrency cells last well under a second
+each, so a release at most once a second rarely ran inside them. `RELEASE_INTERVAL` is now 100 ms. Six alternating
+runs of the gate's `concbench` settings on the cloud VM: highest cell 48.0 to 52.2 MiB before, 42.5 to 45.3 MiB
+after (SQLite 34.5). Batch inserts and durable updates at 100,000 and 1,000,000 rows were level (14 and 6
+alternating rounds), and the release's `madvise` calls took about 15 ms more over a 3-second run with up to 16
+threads. The call, where it runs and its safety argument are unchanged.
+
+With one glibc heap (`MALLOC_ARENA_MAX=1`, a test only) the same cells peak at about 37 MiB. Of PinDB's own heap
+the largest parts are the writer's cache of recently rewritten pages (`STAGING_CACHE_PAGES`, 2,048 decoded nodes)
+and the WAL v2 delta anchors (up to 2,048 page images until the next checkpoint). Shrinking the first to 256 pages
+saved about 6 MiB more but made durable updates at 100,000 rows 12 to 18% slower, so it was left as it is.
+Halving the anchors saved little.
+
 ## Review of the unsafe call (Dec 31, 2026)
 
 Reviewed at `1cad486` by Claude, which also wrote the call (Dec 27), on the owner's request ("Review the unsafe

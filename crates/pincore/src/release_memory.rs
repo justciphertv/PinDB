@@ -8,7 +8,7 @@
 //! on the calling thread (ADR 0029) frees its pages into that thread's heap, which then stays
 //! resident after shutdown. `malloc_trim` releases the free pages anywhere in every heap. While a
 //! database runs, threads that commit their own transactions leave freed memory in their heaps
-//! the same way, so a commit on the calling thread also releases it, at most once a second. See
+//! the same way, so a commit on the calling thread also releases it, at most every 100 ms. See
 //! `docs/adr/0031-release-freed-memory-on-shutdown.md`.
 
 use std::sync::OnceLock;
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The shortest time between two releases while databases run.
-const RELEASE_INTERVAL: Duration = Duration::from_secs(1);
+const RELEASE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Milliseconds since this process first asked, before which no periodic release runs.
 static NEXT_RELEASE_MS: AtomicU64 = AtomicU64::new(0);
