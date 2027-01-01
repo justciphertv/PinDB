@@ -21,7 +21,8 @@ cargo run -p pinsql --example quickstart --locked
 `--all-features` also runs the whole suite on the original on-disk formats (`test-legacy-formats`) and with the
 portable checksum (`force-portable-crc32c`). On Windows, also run the tests with
 `--features pincore/windows-direct-journal`. [CI](.github/workflows/ci.yml) runs all of this on Linux, macOS and
-Windows, and a pull request needs it green.
+Windows, and a pull request needs it green. `scripts/gate.sh` runs every CI step locally, plus Clippy for the Windows
+and macOS targets (`rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin`).
 
 ## What a change needs
 

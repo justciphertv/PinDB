@@ -40,10 +40,16 @@ assignment; these hold across phases.
 - **Never push unqualified code.** Qualify the exact committed revision from a clean worktree
   (`D:/pindb-build/gate-wt.sh <worktree> <target-dir> <log>`); do not edit a tree while a gate
   runs against it.
-- Gate = `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D
-  warnings`, `cargo test --workspace --all-targets` in default, `--all-features` and
-  `--features pincore/windows-direct-journal`, and `cargo test --workspace --doc`. Linux
-  qualification runs on the boxd VM `pindb-linux`; stop it afterwards.
+- Gate = `scripts/gate.sh <worktree> <target-dir>`: every step of `.github/workflows/ci.yml`
+  (fmt, Clippy with default and all features, tests with default, all and
+  `pincore/windows-direct-journal` features, doc tests, the quickstart and the PinBench smoke
+  tests) plus Clippy for `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`. A gate that skips
+  any of these is not a gate. Linux qualification runs on the boxd VM `pindb-linux`; stop it
+  afterwards.
+- **CI must be green on Linux, macOS and Windows.** After every push, wait for its run
+  (`scripts/ci-wait.sh <commit>`) before calling the work done. A red run is fixed before any
+  other work, and nothing but the fix is pushed on top of it. (Owner, Dec 31, 2026: "Check CI
+  before every push".)
 - Chains that can lead to a commit or push must fail fast (`cmd || exit 1` per step).
 - Build output and scratch go on `D:/pindb-build` (`CARGO_TARGET_DIR`, `TMP`, `TEMP`); C: is
   nearly full. Benchmarks that need the NVMe drive put scratch on C: and remove it afterwards.
