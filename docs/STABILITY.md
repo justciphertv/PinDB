@@ -5,11 +5,15 @@ so nothing is on crates.io. Expect breaking changes.
 
 ## Rust API
 
+- The `pindb` crate is the supported surface: `Database`, `Connection`, `Transaction`, `Statement`, `Rows`,
+  `Error` and the rest of its root. `pincore`, `pinsql` and `pindb-types` are internal engine crates: they stay
+  public for tests, benchmarks and tools, but their APIs change without notice, even after `pindb` settles.
 - Any public type, function or field may change or disappear between commits, without a deprecation period.
   Enums and error types may gain variants.
 - Once releases begin they follow 0.x semver: a minor release (0.y) may break the API, a patch release (0.y.z) does
   not.
-- Which crates are published, and under which names, is not decided yet (`pincore`, `pinsql`, `pindb-types`).
+- Which crates are published, and under which names, is not decided yet. `pindb` is the proposed name for the
+  public crate; whether it is free on crates.io has not been checked.
 
 ## On-disk formats
 

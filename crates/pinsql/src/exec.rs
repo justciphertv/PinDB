@@ -37,6 +37,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -81,10 +82,11 @@ pub enum QueryResult {
 /// Without `BEGIN` every statement is its own transaction (autocommit). `BEGIN` holds one write
 /// transaction until `COMMIT` or `ROLLBACK`. Dropping the session rolls back an open transaction.
 pub struct Session<'db> {
-    db: &'db RelationalDatabase,
     limits: Limits,
     explicit: Option<RelationalWrite<'static>>,
     cancel: Option<CancelToken>,
+    // Last, so an open transaction is dropped (rolled back) before an owned handle.
+    db: Cow<'db, RelationalDatabase>,
 }
 
 impl<'db> Session<'db> {
@@ -94,14 +96,39 @@ impl<'db> Session<'db> {
     }
 
     pub fn with_limits(db: &'db RelationalDatabase, limits: Limits) -> Self {
+        Self::from_cow(Cow::Borrowed(db), limits)
+    }
+
+    fn from_cow(db: Cow<'db, RelationalDatabase>, limits: Limits) -> Self {
         Self {
-            db,
             limits,
             explicit: None,
             cancel: None,
+            db,
         }
     }
 
+    /// The database this session runs on.
+    pub fn database(&self) -> &RelationalDatabase {
+        &self.db
+    }
+
+    /// The limits this session parses and runs with.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+}
+
+impl Session<'static> {
+    /// A session that owns its own handle on `db` (a cheap clone of a shared database), so it
+    /// borrows nothing and can be stored or sent to another thread. Otherwise the same as
+    /// [`Session::with_limits`].
+    pub fn owning(db: RelationalDatabase, limits: Limits) -> Self {
+        Self::from_cow(Cow::Owned(db), limits)
+    }
+}
+
+impl<'db> Session<'db> {
     /// Watches `token` while statements run: once it is cancelled, the running statement and
     /// every later one except `COMMIT` and `ROLLBACK` fail with [`ErrorKind::Cancelled`] until the
     /// token is reset. `None` stops watching. A cancelled write statement leaves no effects; a
@@ -144,6 +171,42 @@ impl<'db> Session<'db> {
     /// Prepares and runs `sql` once. Parameter values are checked against the statement.
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         let parsed = parse(sql, &self.limits)?;
+        self.execute_parsed(parsed, params)
+    }
+
+    /// As [`Self::execute`], but parses `sql` first and runs it only when `accept` returns
+    /// true for the parsed statement; otherwise returns `Ok(None)` and changes nothing. Lets a
+    /// caller refuse a kind of statement (for example a write where rows were expected) without
+    /// parsing the text twice.
+    pub fn execute_if(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        accept: impl FnOnce(&Statement) -> bool,
+    ) -> Result<Option<QueryResult>> {
+        let parsed = parse(sql, &self.limits)?;
+        if !accept(&parsed.statement) {
+            return Ok(None);
+        }
+        self.execute_parsed(parsed, params).map(Some)
+    }
+
+    /// Runs a `;`-separated script without parameters, one statement after another, and stops
+    /// at the first error. Statements before it keep their effects (each is its own
+    /// transaction unless the script opened one with `BEGIN`). The whole script is parsed
+    /// before the first statement runs, so a syntax error anywhere runs nothing.
+    pub fn execute_script(&mut self, script: &str) -> Result<()> {
+        for parsed in crate::parse_script(script, &self.limits)? {
+            self.execute_parsed(parsed, &[])?;
+        }
+        Ok(())
+    }
+
+    fn execute_parsed(
+        &mut self,
+        parsed: crate::ast::ParsedStatement,
+        params: &[Value],
+    ) -> Result<QueryResult> {
         if self.explicit.is_none() && matches!(parsed.statement, Statement::Select(_)) {
             self.refuse_if_cancelled()?;
             let mut read = self.db.begin_read()?;

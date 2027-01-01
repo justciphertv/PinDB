@@ -22,7 +22,7 @@
 
 PinDB is pre-alpha (`0.1.0-pre-alpha.1`): usable for evaluation and not production-ready. [Known limitations](LIMITATIONS.md) · [Stability](STABILITY.md) · [Changelog](../CHANGELOG.md)
 
-PinCore is a Rust library for local data with two small dependencies: `getrandom` for random log identities and, on Linux with glibc, `libc` for one call that returns freed memory ([ADR 0031](adr/0031-release-freed-memory-on-shutdown.md)). It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. PinSQL adds SQL (joins, aggregates and ORDER BY included) and prepared statements over that API. [Relational API](RELATIONAL_API.md) · [SQL dialect](SQL_DIALECT.md)
+PinDB's public API is the `pindb` crate: one path opens a database, and connections run SQL, prepared statements and transactions. Underneath, PinCore is a Rust library for local data with two small dependencies: `getrandom` for random log identities and, on Linux with glibc, `libc` for one call that returns freed memory ([ADR 0031](adr/0031-release-freed-memory-on-shutdown.md)). It combines an 8 KiB page format, a B+ tree, a bounded cache for validated nodes, and owned or borrowed reads. Writers can submit transactions concurrently to a single owner that groups persistence work while preserving transaction boundaries. Recovery validates the write-ahead log and its independently recorded commit boundary before replaying pages. The native relational API provides a durable catalog, typed tables, binary rows, composite primary keys, and snapshot-consistent reads. PinSQL adds SQL (joins, aggregates and ORDER BY included) and prepared statements over that API. [Relational API](RELATIONAL_API.md) · [SQL dialect](SQL_DIALECT.md)
 
 ## Getting started
 
@@ -33,14 +33,40 @@ cargo build --workspace --locked --offline
 cargo run --release -p pincore --example pinbench --locked --offline -- --smoke
 ```
 
-For a first program, [the quickstart](../crates/pinsql/examples/quickstart.rs) opens a database, creates a table
-and an index, writes rows in one transaction, queries them with a prepared statement, checkpoints, reopens and reads
-them back. CI runs it on Linux, macOS and Windows. Before relying on PinDB, read the [known limitations](LIMITATIONS.md)
+For a first program, [the quickstart](../crates/pindb/examples/quickstart.rs) opens a database from one path,
+creates a table and an index, writes rows in one transaction, queries them with a prepared statement, closes, reopens
+and reads them back. CI runs it on Linux, macOS and Windows. Before relying on PinDB, read the [known limitations](LIMITATIONS.md)
 and the [stability policy](STABILITY.md).
 
 ```sh
-cargo run -p pinsql --example quickstart --locked --offline
+cargo run -p pindb --example quickstart --locked --offline
 ```
+
+### Use the pindb crate
+
+The `pindb` crate is the supported API. The other crates are the engine underneath and change without notice.
+
+```rust
+use pindb::{Database, params};
+
+fn main() -> pindb::Result<()> {
+    let db = Database::open("app.pindb")?; // creates the files if missing
+    let conn = db.connect()?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")?;
+
+    let tx = conn.transaction()?;
+    tx.execute("INSERT INTO notes VALUES (?, ?)", params![1, "first"])?;
+    tx.commit()?; // dropping `tx` instead rolls back
+
+    let body: String = conn.query_one("SELECT body FROM notes WHERE id = ?", params![1])?;
+    assert_eq!(body, "first");
+    drop(conn);
+    db.close()
+}
+```
+
+A `Database` is `Send + Sync` and cheap to clone; give each thread its own `Connection`. Errors carry an
+`ErrorKind` (`Constraint`, `Conflict`, `Busy`, `CommitUnknown` and so on) that says what the caller can do.
 
 ### Use the Rust storage API
 

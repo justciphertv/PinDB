@@ -1,12 +1,16 @@
 # Changelog
 
-## 0.1.0-pre-alpha.1 (2026-12-31)
+## 0.1.0-pre-alpha.1 (2027-01-01)
 
 The first pre-alpha of PinDB, an embedded transactional database in Rust. Not production-ready; see
 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/STABILITY.md](docs/STABILITY.md).
 
 ### What it is
 
+- **`pindb` crate:** the public API. `Database::open("app.pindb")` creates or opens a database from one path,
+  `connect` gives a connection, and connections run SQL, prepared statements and transactions that roll back unless
+  committed. Rows convert to Rust types, and every failure is one `Error` with a stable `ErrorKind`. The engine
+  crates underneath stay public but are internal ([STABILITY.md](docs/STABILITY.md)).
 - **PinCore storage engine:** 8 KiB checksummed pages, a B+ tree, a validated page cache, a write-ahead log with
   checkpoints and recovery, snapshot reads and concurrent writers grouped by one commit owner.
 - **Native relational API:** a durable catalog, typed tables, composite primary keys, secondary and unique indexes,
@@ -14,7 +18,7 @@ The first pre-alpha of PinDB, an embedded transactional database in Rust. Not pr
 - **PinSQL:** SQL over that API with prepared statements, inner and left joins, `GROUP BY` and aggregates,
   `ORDER BY` and `LIMIT`, statistics with `ANALYZE`, `EXPLAIN`, `EXPLAIN COSTS` and `EXPLAIN ANALYZE`, and sorts and
   hash joins that spill to disk ([SQL_DIALECT.md](docs/SQL_DIALECT.md)).
-- **Quickstart:** `cargo run -p pinsql --example quickstart --locked --offline`, run by CI on Linux, macOS and
+- **Quickstart:** `cargo run -p pindb --example quickstart --locked --offline`, run by CI on Linux, macOS and
   Windows.
 
 ### Formats in this release

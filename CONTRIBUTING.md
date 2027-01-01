@@ -15,7 +15,7 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --locked
 cargo test --workspace --all-targets --all-features --locked
 cargo test --workspace --doc --locked
-cargo run -p pinsql --example quickstart --locked
+cargo run -p pindb --example quickstart --locked
 ```
 
 `--all-features` also runs the whole suite on the original on-disk formats (`test-legacy-formats`) and with the

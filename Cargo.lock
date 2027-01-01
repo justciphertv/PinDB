@@ -35,6 +35,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pindb"
+version = "0.1.0-pre-alpha.1"
+dependencies = [
+ "getrandom",
+ "pincore",
+ "pindb-types",
+ "pinsql",
+]
+
+[[package]]
 name = "pindb-types"
 version = "0.1.0-pre-alpha.1"
 

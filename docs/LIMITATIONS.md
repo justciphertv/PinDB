@@ -24,14 +24,23 @@ user should know before trying it. It is current as of Dec 31, 2026 (`main` afte
   compact leaves and WAL v2 ([ADR 0034](adr/0034-benchmarked-formats-by-default.md)). Builds older than Dec 31,
   2026 refuse such files with `UnsupportedFormat`, and an existing database opened with the default configuration
   starts writing WAL v2 ([WAL_V2.md](WAL_V2.md) has the way back). See [STABILITY.md](STABILITY.md).
-- One process at a time: a database's files are locked exclusively while open.
+- One process at a time: a database's files are locked exclusively while open. A second open fails with `Busy`.
+- `pindb::Database` opens with a 1 GiB file size limit by default (`OpenOptions::max_size_bytes`). Opening reserves
+  about 2 MiB of memory for each GiB of that limit, so raise it only as far as needed.
+- There is no read-only open (every open runs recovery and can write) and no database held only in memory;
+  `Database::temporary` uses files in a temporary directory.
 - Keys are at most 1,024 bytes and stored values at most 2,048 bytes, so a row must encode to 2,048 bytes or less.
 
 ## Transactions
 
-- With the default configuration a write transaction holds at most 4,096 changed keys and 1 MiB of changed data
-  (`TransactionConfig::max_write_keys`, `max_write_bytes`); a larger one fails with `WriteLimit`. Raise the limits
-  or split the work.
+- Through the `pindb` API a write transaction holds at most 65,536 changed keys (each row changed counts one, plus
+  one per index entry) and 8 MiB of changed data (`OpenOptions::max_transaction_rows`, `max_transaction_bytes`).
+  The key count cannot go higher, and the pages one commit changes must also fit in one log batch of 1,024 pages
+  (8 MiB), so 20,000 rows of about 430 bytes already fail at commit. A transaction over either limit fails with
+  `LimitExceeded` and changes nothing; split the work. (The engine's own `TransactionConfig` defaults are 4,096 keys
+  and 1 MiB.)
+- A transaction near the largest size costs memory while it is open: about 45 MB peak for 17,000 rows of 430
+  bytes on the cloud VM, against 6 MB idle.
 - Savepoints exist in the native API, but PinSQL parses `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` and refuses to run
   them.
 

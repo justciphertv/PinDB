@@ -222,6 +222,28 @@ impl FilePageStore {
         Self::open_with_policy(path.as_ref(), false, false)
     }
 
+    /// Opens an existing file for reading only, under a shared lock that is released when the
+    /// store is dropped. Used to read a page without keeping or changing the file: an exclusive
+    /// holder (an open database) makes this fail with [`FilePageError::Busy`].
+    pub(crate) fn open_shared_for_read(path: &Path) -> Result<Self, FilePageError> {
+        let file = File::open(path)?;
+        match file.try_lock_shared() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(FilePageError::Busy),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page store needs a regular file",
+            )
+            .into());
+        }
+        let length = metadata.len();
+        Self::from_locked(file, length - length % FILE_PAGE_SIZE, false)
+    }
+
     pub(crate) fn open_journal(path: &Path, create: bool) -> Result<Self, FilePageError> {
         let direct = cfg!(all(windows, feature = "windows-direct-journal"));
         Self::open_with_policy(path, create, direct)

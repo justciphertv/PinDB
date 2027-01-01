@@ -1878,6 +1878,53 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
+/// The WAL generation start that `main_path`'s tree was created with, read from its binding
+/// page: the value [`WalTree::open`] and the database opens expect. The file is opened for
+/// reading under a shared lock and left unchanged; an open database holding it fails the read
+/// with [`FilePageError::Busy`]. The open that follows still checks the tree, the WAL and the
+/// recovery journal against each other, so this only spares the caller storing the start.
+pub fn recorded_start(main_path: impl AsRef<Path>) -> Result<WalStart, WalTreeError> {
+    let mut store = FilePageStore::open_shared_for_read(main_path.as_ref())?;
+    let binding = store.read(PageId::new(BINDING_ID).unwrap(), PageGeneration::INITIAL)?;
+    let corrupt = || {
+        WalTreeError::Page(FilePageError::Storage(Error::Corruption(
+            "tree file has no valid WAL binding",
+        )))
+    };
+    let header: &[u8] = binding
+        .get(..crate::wal_file::FILE_HEADER_SIZE)
+        .ok_or_else(corrupt)?;
+    let field = |range: std::ops::Range<usize>| -> [u8; 8] { header[range].try_into().unwrap() };
+    let start = WalStart {
+        identity: crate::wal::WalIdentity {
+            database_id: header[8..24].try_into().unwrap(),
+            epoch: u64::from_le_bytes(field(24..32)),
+        },
+        position: crate::wal_file::WalPosition {
+            first_lsn: u64::from_le_bytes(field(32..40)),
+            commit_sequence: u64::from_le_bytes(field(40..48)),
+        },
+    };
+    // Accept the value only if encoding it gives back the stored page exactly, so magic,
+    // version, zero fields and checksum are all checked by the one encoder.
+    for magic in [BINDING_MAGIC, LEGACY_BINDING_MAGIC] {
+        if encode_generation_header(start, magic).is_ok_and(|encoded| encoded[..] == *header) {
+            return Ok(start);
+        }
+    }
+    Err(corrupt())
+}
+
+/// The files a database keeps beside its tree file and its WAL: the tree's clean-close record,
+/// the recovery journal and the alternate WAL, in that order. Any of them may be absent.
+pub fn companion_paths(main_path: &Path, wal_path: &Path) -> [PathBuf; 3] {
+    [
+        clean_close::path_for(main_path),
+        journal_path(wal_path),
+        alternate_wal_path(wal_path),
+    ]
+}
+
 fn alternate_wal_path(wal_path: &Path) -> PathBuf {
     let mut name = wal_path.as_os_str().to_os_string();
     name.push(".alternate");
@@ -1955,6 +2002,62 @@ mod tests {
             commit_sequence: 1,
         },
     };
+
+    #[test]
+    fn recorded_start_reads_the_binding_back_across_rotation() {
+        let main = TempFile::new();
+        let log = temp_log();
+        let start = WalStart {
+            identity: WalIdentity {
+                database_id: *b"recorded-start-1",
+                epoch: 3,
+            },
+            position: WalPosition {
+                first_lsn: 7,
+                commit_sequence: 9,
+            },
+        };
+        let mut tree = WalTree::create(&main.path, &log.path, 32, start).unwrap();
+        // The open tree holds its file exclusively.
+        assert!(matches!(
+            recorded_start(&main.path),
+            Err(WalTreeError::Page(FilePageError::Busy))
+        ));
+        tree.insert(7, b"key", b"value").unwrap();
+        tree.checkpoint().unwrap();
+        tree.rotate_wal().unwrap().unwrap();
+        drop(tree);
+        let before = fs::read(&main.path).unwrap();
+        assert_eq!(recorded_start(&main.path).unwrap(), start);
+        assert_eq!(
+            fs::read(&main.path).unwrap(),
+            before,
+            "the read changes nothing"
+        );
+        // The start read back opens the tree after the rotation.
+        let tree = WalTree::open(
+            &main.path,
+            &log.path,
+            32,
+            recorded_start(&main.path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get(b"key").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+        drop(tree);
+
+        // One flipped byte in the binding page is refused, not misread.
+        let mut damaged = before.clone();
+        damaged[100] ^= 1;
+        fs::write(&main.path, &damaged).unwrap();
+        assert!(recorded_start(&main.path).is_err());
+        // So is a file too short to hold one.
+        fs::write(&main.path, &before[..100]).unwrap();
+        assert!(recorded_start(&main.path).is_err());
+        assert!(recorded_start(main.path.with_extension("missing")).is_err());
+    }
 
     #[test]
     fn ordered_inserts_pack_leaves_and_keep_recovery_compatible() {

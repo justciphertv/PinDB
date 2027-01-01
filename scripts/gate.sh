@@ -36,7 +36,7 @@ step cargo clippy --workspace --all-targets --all-features --locked --offline --
 step cargo test --workspace --all-targets --locked --offline
 step cargo test --workspace --all-targets --all-features --locked --offline
 step cargo test --workspace --doc --locked --offline
-step cargo run -p pinsql --example quickstart --locked --offline
+step cargo run -p pindb --example quickstart --locked --offline
 for smoke in "--smoke" "--wal --smoke" "--wal --borrowed --reads-only --smoke" "--storage --smoke" \
   "--mixed --smoke" "--queue --smoke"; do
   # shellcheck disable=SC2086
