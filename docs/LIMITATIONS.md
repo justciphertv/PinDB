@@ -59,8 +59,9 @@ runs ([gate-cloud-0610f96](../benchmarks/raw/gate-cloud-0610f96/README.md)) PinD
 against SQLite 3.45.1. Where it is still behind:
 
 - **First read after open:** about 4x slower than SQLite (0.21 to 0.31x).
-- **Peak memory:** about 1.25x SQLite's in the concurrency cells: 42.5 to 45.3 against 34.5 MiB since the
-  release interval change of Jan 1, 2027 (ADR 0031); the last full gate run, before it, measured 49.5.
+- **Peak memory:** about 1.08x SQLite's in the concurrency cells: 36.4 to 38.3 against 34.5 MiB since committed
+  pages are shared by the writer and readers (ADR 0035, Jan 1, 2027); the last full gate run, before the changes of
+  that day, measured 49.5.
 - **Some index work:** indexed batch inserts 0.80 to 0.95x, unique-index lookups at 1M rows about 0.85x, and
   covering scans on small cached tables 0.85 to 0.98x.
 

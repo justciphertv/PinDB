@@ -65,7 +65,8 @@ With one glibc heap (`MALLOC_ARENA_MAX=1`, a test only) the same cells peak at a
 the largest parts are the writer's cache of recently rewritten pages (`STAGING_CACHE_PAGES`, 2,048 decoded nodes)
 and the WAL v2 delta anchors (up to 2,048 page images until the next checkpoint). Shrinking the first to 256 pages
 saved about 6 MiB more but made durable updates at 100,000 rows 12 to 18% slower, so it was left as it is.
-Halving the anchors saved little.
+Halving the anchors saved little. [ADR 0035](0035-shared-committed-nodes.md) later shared those nodes with the
+read cache, which let the writer's cache shrink to 256 pages.
 
 ## Review of the unsafe call (Dec 31, 2026)
 

@@ -21,7 +21,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -36,7 +36,7 @@ use crate::{
 
 /// Pages held by a [`StagingCache`]: 2,048 decoded nodes, about 16 MiB. Tests use a tiny
 /// cache so that every test also exercises eviction and collisions.
-pub(crate) const STAGING_CACHE_PAGES: usize = if cfg!(test) { 7 } else { 2048 };
+pub(crate) const STAGING_CACHE_PAGES: usize = if cfg!(test) { 7 } else { 256 };
 
 /// Decoded nodes of committed pages, owned by the file pager and used only by staging.
 ///
@@ -58,6 +58,18 @@ pub(crate) struct StagingCache {
     pages: usize,
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Where else committed nodes are held: a database's read cache. A miss here takes a
+    /// fully checked node from it before the writer reads storage, so this cache can stay
+    /// small without decoding a page the readers already hold.
+    committed: OnceLock<Weak<dyn CommittedNodes>>,
+    shared_hits: AtomicU64,
+}
+
+/// Committed nodes held outside a [`StagingCache`], such as a database's read cache.
+pub(crate) trait CommittedNodes: Send + Sync {
+    /// A node for exactly this committed reference, if one is held. It may not have had every
+    /// check a writer needs; the staging cache checks [`Node::fully_checked`].
+    fn committed(&self, page: PageRef) -> Option<Arc<Node>>;
 }
 
 impl StagingCache {
@@ -67,7 +79,14 @@ impl StagingCache {
             pages: pages.max(1),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            committed: OnceLock::new(),
+            shared_hits: AtomicU64::new(0),
         }
+    }
+
+    /// Also looks for committed nodes in `source` (set once; later calls are ignored).
+    pub(crate) fn share_committed(&self, source: Weak<dyn CommittedNodes>) {
+        let _ = self.committed.set(source);
     }
 
     fn slot(&self, id: PageId) -> usize {
@@ -82,6 +101,17 @@ impl StagingCache {
             .filter(|(cached, _)| *cached == page)
             .map(|(_, node)| Arc::clone(node));
         drop(slots);
+        // Only a node with every check a writer needs may be changed (ADR 0026).
+        let found = found.or_else(|| {
+            let shared = self
+                .committed
+                .get()
+                .and_then(Weak::upgrade)?
+                .committed(page)
+                .filter(|node| node.fully_checked())?;
+            self.shared_hits.fetch_add(1, Ordering::Relaxed);
+            Some(shared)
+        });
         let counter = if found.is_some() {
             &self.hits
         } else {
@@ -128,6 +158,16 @@ impl StagingCache {
         if let Ok(mut slots) = self.slots.lock() {
             slots.iter_mut().for_each(|slot| *slot = None);
         }
+    }
+
+    /// Whether committed nodes are also looked for in a shared source.
+    pub(crate) fn shares_committed(&self) -> bool {
+        self.committed.get().is_some()
+    }
+
+    /// Hits found in the shared source since creation, counted among the hits.
+    pub(crate) fn shared_hits(&self) -> u64 {
+        self.shared_hits.load(Ordering::Relaxed)
     }
 
     /// Hits and misses since creation.
@@ -487,6 +527,46 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    #[test]
+    fn staging_takes_only_fully_checked_nodes_from_the_shared_source() {
+        use super::{CommittedNodes, StagingCache};
+        use crate::{
+            btree::{BTree, Node},
+            pager::{MemoryPager, PageRef},
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Source(Mutex<Option<Arc<Node>>>);
+        impl CommittedNodes for Source {
+            fn committed(&self, _: PageRef) -> Option<Arc<Node>> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        let mut pager = MemoryPager::new(8).unwrap();
+        let tree = BTree::create(&mut pager).unwrap();
+        tree.insert(&mut pager, b"key", b"value").unwrap();
+        let root = tree.root();
+        let payload = pager.read(root).unwrap().to_vec();
+
+        let source = Arc::new(Source(Mutex::new(None)));
+        let shared: Arc<dyn CommittedNodes> = source.clone();
+        let cache = StagingCache::new(4);
+        cache.share_committed(Arc::downgrade(&shared));
+        assert!(cache.get(root).is_none());
+        *source.0.lock().unwrap() = Some(Arc::new(Node::decode_for_read(&payload).unwrap()));
+        assert!(
+            cache.get(root).is_none(),
+            "a node with the lighter read checks is refused"
+        );
+        *source.0.lock().unwrap() = Some(Arc::new(Node::decode(&payload).unwrap()));
+        assert!(cache.get(root).is_some());
+        assert_eq!(cache.shared_hits(), 1);
+        assert_eq!(cache.stats(), (1, 2));
+        drop((shared, source));
+        assert!(cache.get(root).is_none(), "a dropped source is not used");
+    }
 
     use crate::{
         file_pages::tests::TempFile,

@@ -1397,6 +1397,49 @@ impl NodeCache {
         found
     }
 
+    /// A resident node for exactly this reference, without loading anything or counting a
+    /// lookup. For a writer that looks for a committed node before it reads storage.
+    pub(crate) fn peek(&self, page: PageRef) -> Option<Arc<Node>> {
+        if page == self.root_page {
+            return self.root.get().map(Arc::clone);
+        }
+        let (shard, set) = self.index(page.id());
+        let mut state = lock_cache(&self.shards[shard].resident);
+        let start = set * self.ways;
+        state.resident(start..start + self.ways, page)
+    }
+
+    /// Admits a node that a commit just published for exactly this reference, sharing it with
+    /// the writer that built it, so readers and writers hold one copy. The caller holds the
+    /// history write lock and has invalidated the page's older entries. A set whose every way is
+    /// in use keeps its nodes, so publication never pushes out what readers use.
+    pub(crate) fn admit_published(&self, page: PageRef, node: &Arc<Node>) {
+        if page == self.root_page {
+            let _ = self.root.set(Arc::clone(node));
+            return;
+        }
+        let (shard, set) = self.index(page.id());
+        let mut state = lock_cache(&self.shards[shard].resident);
+        let start = set * self.ways;
+        let entries = &state.slots[start..start + self.ways];
+        if entries.iter().flatten().any(|entry| entry.page == page) {
+            return;
+        }
+        // Only a free way: a published node never evicts what readers loaded. The way this
+        // page's older version held, invalidated before publication, is free again.
+        let Some(way) = entries.iter().position(Option::is_none) else {
+            return;
+        };
+        let stamp = state.next_stamp;
+        state.next_stamp = stamp.wrapping_add(1);
+        state.slots[start + way] = Some(CacheEntry {
+            page,
+            node: Arc::clone(node),
+            stamp,
+        });
+        state.stats.reads.resident_pages += 1;
+    }
+
     /// A node for this reference that another loader admitted after this caller's miss, without
     /// counting a second lookup.
     pub(crate) fn coalesced(&self, page: PageRef) -> Option<Arc<Node>> {
@@ -1810,6 +1853,9 @@ pub(crate) struct Node {
     /// shared, and both ways of taking one for change ([`own_node`] and a store's `dirty_mut`)
     /// clear the mark, so a mark always describes the records as they are.
     mark: AtomicU64,
+    /// Whether the node had every check a writer needs: built in memory, or decoded with the
+    /// layout checks that reads may skip (ADR 0026). Only such a node may be changed.
+    checked: bool,
 }
 
 impl Clone for Node {
@@ -1822,6 +1868,7 @@ impl Clone for Node {
             link: self.link,
             area: self.area.clone(),
             mark: AtomicU64::new(self.mark.load(AtomicOrdering::Acquire)),
+            checked: self.checked,
         }
     }
 }
@@ -1834,7 +1881,13 @@ impl Node {
             link,
             area: SlottedPage::new(AREA_SIZE)?,
             mark: AtomicU64::new(0),
+            checked: true,
         })
+    }
+
+    /// Whether the node had every check a writer needs (see the field).
+    pub(crate) fn fully_checked(&self) -> bool {
+        self.checked
     }
 
     /// Clears the mark before the node is changed.
@@ -1893,6 +1946,7 @@ impl Node {
             link,
             area: SlottedPage::new_compact(AREA_SIZE, prefix)?,
             mark: AtomicU64::new(0),
+            checked: true,
         };
         for record in records {
             let (key, value) = split_record(record.as_ref())?;
@@ -2001,6 +2055,7 @@ impl Node {
             link,
             area,
             mark: AtomicU64::new(0),
+            checked: layout,
         };
         if !leaf && node.area.is_empty() {
             return Err(Error::Corruption("interior node without separators"));

@@ -1594,6 +1594,11 @@ fn missing_reads_database(main: &TempFile, wal: &TempFile, start: WalStart) -> D
         ..TransactionConfig::default()
     };
     let db = Database::create(&main.path, &wal.path, 1024, start, config).unwrap();
+    // These tests need reads that miss: commits must not hand their nodes to the read cache.
+    db.shared
+        .read
+        .share_published
+        .store(false, Ordering::Relaxed);
     for batch in 0..8u16 {
         let mut edit = db.begin_write().unwrap();
         for index in batch * 50..batch * 50 + 50 {
@@ -3903,5 +3908,138 @@ fn a_cache_budget_too_small_leaves_no_files() {
         TransactionConfig::default(),
     )
     .unwrap();
+    db.shutdown().unwrap();
+}
+
+fn shared_staging_hits(db: &Database) -> u64 {
+    db.shared
+        .coordinator
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .tree
+        .staging_shared_hits()
+}
+
+fn page_loads(db: &Database) -> u64 {
+    let stats = db.stats().unwrap();
+    stats.unlocked_page_loads + stats.locked_page_loads
+}
+
+fn shared_key(index: u16) -> [u8; 32] {
+    let mut key = [0xab; 32];
+    key[..2].copy_from_slice(&index.to_be_bytes());
+    key
+}
+
+#[test]
+fn published_nodes_are_shared_with_readers_and_the_next_writer() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        1024,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut edit = db.begin_write().unwrap();
+    for index in 0..300 {
+        edit.put(&shared_key(index), &[1; 200]).unwrap();
+    }
+    edit.commit().unwrap();
+
+    // Reads of the pages the commit wrote use the nodes it shared: at most one page (the
+    // one a split moved out of the stage early) is loaded.
+    let loads = page_loads(&db);
+    let view = db.begin_read().unwrap();
+    for index in 0..300 {
+        assert_eq!(view.get(&shared_key(index)).unwrap().unwrap(), [1; 200]);
+    }
+    assert!(
+        page_loads(&db) - loads <= 1,
+        "{} loads",
+        page_loads(&db) - loads
+    );
+    drop(view);
+
+    // A writer whose own small cache misses takes those committed nodes instead of reading
+    // storage, and the values it writes are the ones read back.
+    let hits = shared_staging_hits(&db);
+    let mut edit = db.begin_write().unwrap();
+    for index in (0..300).step_by(7) {
+        edit.put(&shared_key(index), &[2; 200]).unwrap();
+    }
+    edit.commit().unwrap();
+    assert!(shared_staging_hits(&db) > hits);
+    let view = db.begin_read().unwrap();
+    for index in 0..300 {
+        let expected = if index % 7 == 0 { 2 } else { 1 };
+        assert_eq!(
+            view.get(&shared_key(index)).unwrap().unwrap(),
+            [expected; 200]
+        );
+    }
+    drop(view);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn writes_after_lightly_checked_reads_stay_correct() {
+    let (main, wal, start) = files();
+    let db = Database::create(
+        &main.path,
+        &wal.path,
+        1024,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let mut edit = db.begin_write().unwrap();
+    for index in 0..300 {
+        edit.put(&shared_key(index), &[1; 200]).unwrap();
+    }
+    edit.commit().unwrap();
+    db.shutdown().unwrap();
+
+    // After a reopen the read cache holds leaves that reads decoded with the lighter checks
+    // of ADR 0026. A writer must not take them (write_back's unit test checks the refusal);
+    // it reads and checks those pages itself, and the result reads back whole.
+    let db = Database::open(
+        &main.path,
+        &wal.path,
+        1024,
+        start,
+        TransactionConfig::default(),
+    )
+    .unwrap();
+    let view = db.begin_read().unwrap();
+    for index in 0..300 {
+        view.get(&shared_key(index)).unwrap().unwrap();
+    }
+    drop(view);
+    for round in 0..3u8 {
+        let mut edit = db.begin_write().unwrap();
+        for index in (u16::from(round)..300).step_by(7) {
+            edit.put(&shared_key(index), &[10 + round; 200]).unwrap();
+        }
+        edit.commit().unwrap();
+    }
+    let view = db.begin_read().unwrap();
+    for index in 0..300u16 {
+        let expected = match index % 7 {
+            0 => 10,
+            1 => 11,
+            2 => 12,
+            _ => 1,
+        };
+        assert_eq!(
+            view.get(&shared_key(index)).unwrap().unwrap(),
+            [expected; 200]
+        );
+    }
+    drop(view);
+    db.verify().unwrap();
     db.shutdown().unwrap();
 }

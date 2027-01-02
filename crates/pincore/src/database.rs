@@ -668,6 +668,8 @@ impl Database {
             fail_checkpoint: AtomicBool::new(false),
             #[cfg(test)]
             load_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            share_published: AtomicBool::new(true),
             pins: Pins::new(config.max_active_transactions, sequence, pages),
             current: RwLock::new(History {
                 sequence,
@@ -681,6 +683,11 @@ impl Database {
                 reclaimed: 0,
             }),
         });
+        // Writers take committed nodes the readers hold instead of decoding them again, and
+        // publication shares the nodes it wrote with the readers: one copy of each.
+        let shared: std::sync::Weak<dyn crate::write_back::CommittedNodes> =
+            Arc::downgrade(&read) as _;
+        tree.share_committed_nodes(shared);
         // The coordinator publishes these itself once it starts; until then stats read the
         // values it would publish first.
         let tracker = CheckpointTracker::new(config.checkpoint, &tree);
@@ -984,6 +991,10 @@ struct ReadState {
     /// Runs after each unlocked snapshot read, before its publication count is rechecked.
     #[cfg(test)]
     load_hook: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Whether publication hands the nodes it wrote to the read cache (tests of missing reads
+    /// turn it off).
+    #[cfg(test)]
+    share_published: AtomicBool,
     pins: Pins,
     current: RwLock<History>,
 }
@@ -1464,6 +1475,15 @@ impl ReadState {
             payload_len,
             self.check_pages_on_read,
         )?)
+    }
+}
+
+impl crate::write_back::CommittedNodes for ReadState {
+    fn committed(&self, page: PageRef) -> Option<Arc<Node>> {
+        if self.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.read().ok()?.cache.peek(page)
     }
 }
 
@@ -3087,6 +3107,7 @@ fn persist_commit(
             let _scope = profile::scope(Phase::PubInvalidate);
             state.cache.invalidate(stage.frames().map(|frame| frame.id));
         }
+        let published = stage.published_nodes();
         let result = pager.publish(stage);
         if let Some(sample) = &mut sample {
             sample.persistence.publication = Some(lap(&mut gate_clock));
@@ -3104,6 +3125,19 @@ fn persist_commit(
             read.failed.store(true, Ordering::Release);
             return Err(error);
         }
+        #[cfg(test)]
+        let published = if read.share_published.load(Ordering::Relaxed) {
+            published
+        } else {
+            Vec::new()
+        };
+        {
+            let _scope = profile::scope(Phase::PubAdmit);
+            for (page, node) in &published {
+                state.cache.admit_published(*page, node);
+            }
+        }
+        drop(published);
         // Keep the history write gate until all images and conflict keys are
         // installed. New pins can register, but cannot resolve pages through
         // this gate until publication completes. Group pins never read again.

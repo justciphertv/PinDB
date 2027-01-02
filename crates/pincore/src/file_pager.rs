@@ -11,7 +11,7 @@ use std::{
     cmp::Ordering,
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{Arc, Weak, atomic::Ordering::Relaxed},
 };
 
 use pindb_types::{Error, PageGeneration, PageId};
@@ -26,7 +26,7 @@ use crate::{
     pager::{PageRef, TreePager},
     profile::{self, Counter, Phase},
     wal::{MAX_BATCH_PAGES, PageFrame},
-    write_back::{STAGE_COUNTERS, STAGING_CACHE_PAGES, StagedView, StagingCache},
+    write_back::{CommittedNodes, STAGE_COUNTERS, STAGING_CACHE_PAGES, StagedView, StagingCache},
 };
 
 /// A bounded allocator whose free slots and generations survive reopening a
@@ -212,6 +212,16 @@ impl FilePager {
         self.staging_cache.stats()
     }
 
+    /// Staging hits that came from the shared source (see [`Self::share_committed_nodes`]).
+    pub fn staging_shared_hits(&self) -> u64 {
+        self.staging_cache.shared_hits()
+    }
+
+    /// Lets staging take committed nodes that `source` holds instead of reading storage.
+    pub(crate) fn share_committed_nodes(&self, source: Weak<dyn CommittedNodes>) {
+        self.staging_cache.share_committed(source);
+    }
+
     /// Creates a private write set with a limit on distinct page images.
     /// Dropping the stage discards its changes.
     pub fn stage(&mut self, max_frames: usize) -> Result<StagedPager<'_>, FilePageError> {
@@ -273,9 +283,13 @@ impl FilePager {
         self.allocator.free_slots.clear();
         self.allocator.free_slots.extend(stage.allocator.free_slots);
         self.allocator.live_pages = stage.allocator.live_pages;
-        // Every image is now committed, so the nodes they were encoded from are too.
-        for (page, node) in stage.nodes.into_values() {
-            self.staging_cache.admit(page, node);
+        // Every image is now committed, so the nodes they were encoded from are too. With a
+        // shared source, publication hands them to it instead (the database's read cache),
+        // where readers may evict them: held here too, they could not be.
+        if !self.staging_cache.shares_committed() {
+            for (page, node) in stage.nodes.into_values() {
+                self.staging_cache.admit(page, node);
+            }
         }
         Ok(())
     }
@@ -470,6 +484,15 @@ pub(crate) struct PreparedStage {
 }
 
 impl PreparedStage {
+    /// The nodes the stage's images were encoded from, with their references: what readers
+    /// may share once the stage is published.
+    pub(crate) fn published_nodes(&self) -> Vec<(PageRef, Arc<Node>)> {
+        self.nodes
+            .values()
+            .map(|(page, node)| (*page, Arc::clone(node)))
+            .collect()
+    }
+
     pub(crate) fn frames(&self) -> impl ExactSizeIterator<Item = PageFrame<'_>> {
         page_frames(&self.images)
     }

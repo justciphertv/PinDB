@@ -985,6 +985,19 @@ impl WalTree {
         self.pager.staging_cache_stats()
     }
 
+    /// Staging hits taken from the shared source, counted among the staging hits.
+    pub fn staging_shared_hits(&self) -> u64 {
+        self.pager.staging_shared_hits()
+    }
+
+    /// Lets staging take committed nodes that `source` holds instead of reading storage.
+    pub(crate) fn share_committed_nodes(
+        &self,
+        source: std::sync::Weak<dyn crate::write_back::CommittedNodes>,
+    ) {
+        self.pager.share_committed_nodes(source);
+    }
+
     pub fn buffer_pool_stats(&self) -> BufferPoolStats {
         self.read_cache().details()
     }
