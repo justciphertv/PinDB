@@ -551,18 +551,6 @@ fn check_extents(
 }
 
 impl SlottedPage {
-    /// An area with no bytes, that no operation may read: it only fills a node kept as a spare
-    /// allocation ([`crate::btree::Node::vacant`]) and allocates nothing.
-    pub(crate) const fn vacant() -> Self {
-        Self {
-            buf: Vec::new(),
-            start: 0,
-            live: 0,
-            compact: false,
-            dir: 0,
-        }
-    }
-
     /// Creates an empty area of exactly `area_size` bytes.
     pub fn new(area_size: usize) -> Result<Self> {
         if !(HEADER_SIZE..=MAX_AREA_SIZE).contains(&area_size) {

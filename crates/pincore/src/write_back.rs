@@ -29,7 +29,7 @@ use std::{
 use pindb_types::PageId;
 
 use crate::{
-    btree::{InsertGap, Node, NodeStore, own_node_keeping, read_node, share_node},
+    btree::{InsertGap, Node, NodeStore, own_node, read_node},
     pager::{PageRef, TreePager},
     profile::Phase,
 };
@@ -343,8 +343,6 @@ pub(crate) struct NodeBuffer<'pager, P: StagedView> {
     gap: Option<InsertGap>,
     /// Consecutive adjacent inserts ending at `last_insert`.
     run: usize,
-    /// The shared allocation of the last node taken for change, reused by the next `put`.
-    spare: Option<Arc<Node>>,
     /// An empty tree path whose allocation the next insert reuses.
     path: Vec<(PageRef, Arc<Node>)>,
 }
@@ -390,7 +388,6 @@ impl<'pager, P: StagedView> NodeBuffer<'pager, P> {
             last_insert: None,
             gap: None,
             run: 0,
-            spare: None,
             path: Vec::new(),
         }
     }
@@ -485,8 +482,7 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
         if self.dirty.len() >= FLUSH_PAGES && !self.dirty.contains_key(&key(page)) {
             self.flush()?;
         }
-        let node = share_node(node, &mut self.spare);
-        self.dirty.insert(key(page), (page, node));
+        self.dirty.insert(key(page), (page, Arc::new(node)));
         Ok(())
     }
 
@@ -511,7 +507,7 @@ impl<P: StagedView> NodeStore for NodeBuffer<'_, P> {
         {
             self.dirty.remove(&key);
         }
-        own_node_keeping(node, &mut self.spare)
+        own_node(node)
     }
 
     fn allocate(&mut self, node: Node) -> PagerResult<P, PageRef> {
