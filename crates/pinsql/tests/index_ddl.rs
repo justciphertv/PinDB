@@ -404,9 +404,25 @@ fn create_index_can_be_cancelled() {
 }
 
 /// ANALYZE of every table checks for cancellation between tables, however small each is.
+///
+/// The cancel comes from another thread once the second table has statistics, so a runner that
+/// leaves that thread waiting can let ANALYZE finish first (seen once on Windows CI). Each try
+/// starts from a new database; the test fails only when every try finishes before the cancel.
 #[test]
 fn analyze_of_many_tables_can_be_cancelled() {
-    let scratch = Scratch::new("cancel-analyze");
+    let tries = 5;
+    for attempt in 0..tries {
+        if analyze_cancelled_between_tables(attempt) {
+            return;
+        }
+    }
+    panic!("ANALYZE finished every table before the cancel in all {tries} tries");
+}
+
+/// One try of [`analyze_of_many_tables_can_be_cancelled`]: false when ANALYZE finished before
+/// the cancel reached it.
+fn analyze_cancelled_between_tables(attempt: usize) -> bool {
+    let scratch = Scratch::new(&format!("cancel-analyze-{attempt}"));
     let db = database(&scratch);
     let mut s = Session::new(&db);
     for table in 0..300 {
@@ -437,9 +453,10 @@ fn analyze_of_many_tables_can_be_cancelled() {
         let table = read.open_table("public", name).unwrap();
         read.statistics(table.definition()).is_some()
     };
+    let done = std::sync::atomic::AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
-            for _ in 0..2_000_000 {
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
                 if has_statistics("t001") {
                     token.cancel();
                     return;
@@ -448,10 +465,14 @@ fn analyze_of_many_tables_can_be_cancelled() {
             }
         });
         let result = s.execute("ANALYZE", &[]);
+        done.store(true, std::sync::atomic::Ordering::Release);
         watcher.join().unwrap();
         result
     });
-    let error = result.expect_err("ANALYZE finished every table before the cancel");
+    let Err(error) = result else {
+        return false;
+    };
     assert_eq!(error.kind(), ErrorKind::Cancelled, "{error}");
     assert!(!has_statistics("t299"));
+    true
 }
