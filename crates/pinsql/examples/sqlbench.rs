@@ -185,6 +185,22 @@ fn check_typed(id: u64, row: &[Value], balance: i64) -> BenchResult<()> {
     Ok(())
 }
 
+fn check_view(id: u64, row: pinsql::exec::RowView<'_>, balance: i64) -> BenchResult<()> {
+    let ok = match (row.len(), row.get(0), row.get(1), row.get(2)) {
+        (
+            3,
+            Some(ValueRef::Int64(got)),
+            Some(ValueRef::Text(name)),
+            Some(ValueRef::Int64(stored)),
+        ) => got == i64::try_from(id)? && name_matches(id, name.as_bytes()) && stored == balance,
+        _ => false,
+    };
+    if !ok {
+        return Err(format!("row for {id} is {row:?}, expected balance {balance}").into());
+    }
+    Ok(())
+}
+
 fn check_ref(id: u64, row: &[ValueRef<'_>], balance: i64) -> BenchResult<()> {
     let ok = match row {
         [
@@ -208,7 +224,7 @@ fn check_rows(result: QueryResult, ids: &[u64], balances: &[i64]) -> BenchResult
         return Err(format!("expected {} rows, got {}", ids.len(), rows.len()).into());
     }
     for ((row, id), balance) in rows.iter().zip(ids).zip(balances) {
-        check_typed(*id, row, *balance)?;
+        check_view(*id, row, *balance)?;
     }
     Ok(())
 }

@@ -321,7 +321,7 @@ fn constraint_index_backs_queries() {
     let plan = |s: &mut Session<'_>, sql: &str| match run(s, sql) {
         QueryResult::Select { rows, .. } => rows
             .iter()
-            .map(|row| format!("{:?}", row[0]))
+            .map(|row| format!("{:?}", row.get(0).unwrap().to_owned()))
             .collect::<Vec<_>>()
             .join("\n"),
         other => panic!("{other:?}"),
@@ -449,10 +449,12 @@ fn engine_check_evaluation_matches_pinsql() {
         for (id, row) in rows.iter().enumerate() {
             run(&mut s, &format!("INSERT INTO u VALUES ({id}, {row})"));
             let expected = match s.execute(&format!("SELECT {expr} FROM u WHERE id = {id}"), &[]) {
-                Ok(QueryResult::Select { rows, .. }) => match rows[0][0] {
-                    Value::Boolean(false) => Outcome::Reject,
-                    _ => Outcome::Pass,
-                },
+                Ok(QueryResult::Select { rows, .. }) => {
+                    match rows.get(0).unwrap().get(0).unwrap().to_owned() {
+                        Value::Boolean(false) => Outcome::Reject,
+                        _ => Outcome::Pass,
+                    }
+                }
                 Ok(other) => panic!("{other:?}"),
                 Err(error) => match error.kind() {
                     ErrorKind::DivisionByZero => Outcome::DivisionByZero,

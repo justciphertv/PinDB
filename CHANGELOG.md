@@ -9,7 +9,8 @@ The first pre-alpha of PinDB, an embedded transactional database in Rust. Not pr
 
 - **`pindb` crate:** the public API. `Database::open("app.pindb")` creates or opens a database from one path,
   `connect` gives a connection, and connections run SQL, prepared statements and transactions that roll back unless
-  committed. Rows convert to Rust types, and every failure is one `Error` with a stable `ErrorKind`. The engine
+  committed. Rows convert to Rust types, and every failure is one `Error` with a stable `ErrorKind`. A row's
+  values are borrowed from its result (`Row::value` gives a `ValueRef`; ADR 0036). The engine
   crates underneath stay public but are internal ([STABILITY.md](docs/STABILITY.md)).
 - **PinCore storage engine:** 8 KiB checksummed pages, a B+ tree, a validated page cache, a write-ahead log with
   checkpoints and recovery, snapshot reads and concurrent writers grouped by one commit owner.

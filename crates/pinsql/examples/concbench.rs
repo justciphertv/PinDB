@@ -269,6 +269,14 @@ fn load(db: &RelationalDatabase, rows: u64) -> BenchResult<()> {
     Ok(())
 }
 
+fn get_u64_ref(value: Option<pincore::relational::ValueRef<'_>>) -> BenchResult<u64> {
+    match value {
+        Some(pincore::relational::ValueRef::Int64(v)) => Ok(u64::try_from(v)?),
+        other => Err(format!("expected BIGINT, got {other:?}").into()),
+    }
+}
+
+#[allow(dead_code)]
 fn get_u64(value: &Value) -> BenchResult<u64> {
     match value {
         Value::Int64(v) => Ok(u64::try_from(*v)?),
@@ -332,7 +340,7 @@ fn read_side(
         let (Some(row), 1) = (got.first(), got.len()) else {
             return Err(format!("id {id}: {} rows", got.len()).into());
         };
-        let (got_id, score) = (get_u64(&row[0])?, get_u64(&row[1])?);
+        let (got_id, score) = (get_u64_ref(row.get(0))?, get_u64_ref(row.get(1))?);
         if got_id != id || (score < rows && score != score_of(rows, id)) {
             return Err(format!("id {id}: wrong row ({got_id}, {score})").into());
         }

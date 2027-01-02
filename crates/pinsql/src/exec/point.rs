@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pincore::relational::{Error as StorageError, RelationalRead, Value};
+use pincore::relational::{Error as StorageError, RelationalRead, Value, ValueRef};
 
 use crate::binder::{BoundExprKind, SqlType};
 use crate::exec::{QueryResult, Rows, eval, run};
@@ -95,21 +95,25 @@ pub(super) fn select(
             if let Err(error) = charged {
                 return Ok(Err(error));
             }
-            columns
-                .iter()
-                .map(|column| {
-                    let BoundExprKind::Column(position) = column.expr.kind else {
-                        unreachable!("projection was checked above");
-                    };
-                    Ok(row.get(position)?.to_owned())
+            let mut rows = Rows::with_limits(columns.len(), limits);
+            let mut failure = None;
+            let pushed = rows.try_push(columns.iter().map(|column| {
+                let BoundExprKind::Column(position) = column.expr.kind else {
+                    unreachable!("projection was checked above");
+                };
+                row.get(position).unwrap_or_else(|error| {
+                    failure.get_or_insert(error);
+                    ValueRef::Null
                 })
-                .collect::<pincore::relational::Result<Vec<_>>>()
-                .map(Ok)
+            }));
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            Ok(Ok(pushed.map(|()| rows).map_err(|_| run::result_limit())))
         })?;
-        found.transpose()?
+        found.transpose()?.transpose()?
     };
-    // The row's own vector becomes the result's value run: no second allocation.
-    let rows = row.map_or_else(|| Rows::new(columns.len()), Rows::single);
+    let rows = row.unwrap_or_else(|| Rows::new(columns.len()));
     Ok(Some(QueryResult::Select {
         columns: Arc::clone(statement.shared_columns()),
         rows,

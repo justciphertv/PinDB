@@ -92,11 +92,18 @@ are allocated full, and no chunk is ever copied on growth. A result therefore ma
 allocation per chunk instead of one per row, drops with one deallocation per chunk, and holds
 at most one partly filled chunk of slack. TEXT and BLOB payloads are still owned per value.
 
-API: `rows.len()`, `rows.width()`, `rows.get(i)` / `rows[i]` (a `&[Value]` slice),
-`rows.first()`, `for row in &rows` (slices), `for row in rows` (owned `Vec<Value>` per row),
-`rows.to_vecs()` / `into_vecs()` for the old shape, `Rows::from_rows`, and comparison with
-`Vec<Vec<Value>>`. `rows.len()`, `rows[i][j]` and `for row in &rows` work unchanged; code that
-called `Vec` methods such as `as_slice()`, or needs `Vec<Vec<Value>>`, calls `into_vecs()`.
+Since Jan 1, 2027 ([ADR 0036](adr/0036-shared-result-payloads.md)) a chunk holds 16-byte cells
+instead of `Value`s (4,000 cells, 62.5 KiB). A cell holds no heap data: every TEXT and BLOB
+payload of a result is appended to a few shared buffers that only grow (512 bytes first,
+doubling to 1 MiB; a longer value gets a buffer of its own), so a result of 32 rows with a name
+each makes one payload allocation instead of 32 and drops without freeing any value.
+
+API: `rows.len()`, `rows.width()`, `rows.get(i)` and `rows.first()` (a `RowView`, whose
+`get(j)` and `iter()` give `ValueRef`s borrowed from the result), `for row in &rows` (views),
+`for row in rows` (owned `Vec<Value>` per row), `rows.to_vecs()` / `into_vecs()` and
+`RowView::to_vec()` for owned values, `Rows::from_rows`, and comparison with `Vec<Vec<Value>>`
+(a `RowView` compares with `[Value]` and `Vec<Value>`). Indexing (`rows[i][j]`) is gone, since a
+row no longer is a `[Value]` slice.
 
 Measured with `pinprofile results` (raw data and full table:
 [sql-contiguous-rows](../benchmarks/raw/sql-contiguous-rows/)), call plus iteration plus drop,
@@ -133,16 +140,16 @@ back in. The result-chunk cache below removes that regression on the measured wo
 ## Result-chunk cache (Phase 12 stabilization)
 
 When a materialized result is dropped, its full chunks (exactly 4,000 slots, 125 KiB) are
-emptied and up to four of them stay on the dropping thread for the next result to reuse. Every
-`Value` in a chunk, with its TEXT or BLOB payload, is dropped before the chunk is kept, so a
-cached chunk holds no values, page guards, snapshots or database handles. A small result's
-first chunk starts at four rows and doubles. Since Jan 1, 2027 a thread also keeps one such first
-chunk, emptied the same way, when a dropped result had only that chunk and it holds at most 512
-slots (16 KiB); the thread's next result starts in it when it is large enough. It counts 16 KiB
-against the per-process bound (on top of the per-thread chunk bound) and is freed with the
-thread's other chunks.
-On the 100,000-row `sqlbench` fixture this made prepared 32-row range reads 3 to 4% faster
-(7.93 to 7.58 us, eight alternating rounds, cloud VM).
+emptied and up to four of them stay on the dropping thread for the next result to reuse. Cells
+hold no heap data, so a cached chunk holds no values, page guards, snapshots or database handles.
+A small result's first chunk starts at four rows and doubles. Since Jan 1, 2027 a thread also
+keeps one such first chunk when a dropped result had only that chunk and it holds at most 512
+cells (8 KiB), and one emptied text buffer of at most 16 KiB from a result that had only one;
+the thread's next result starts in them when they are large enough. They count 8 KiB and
+16 KiB against the per-process bound (on top of the per-thread chunk bound) and are freed with
+the thread's other chunks. On the 100,000-row `sqlbench` fixture the small chunk alone made
+prepared 32-row range reads 3 to 4% faster (7.93 to 7.58 us, eight alternating rounds, cloud
+VM); see ADR 0036 for the shared payload buffers.
 
 | Bound | Default | Setting |
 |---|---:|---|

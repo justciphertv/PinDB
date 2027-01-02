@@ -1894,8 +1894,9 @@ fn shared_result_columns_are_reused_outlive_statements_and_stay_correct_concurre
                         panic!("rows expected");
                     };
                     assert_eq!(rows.len(), 1);
-                    assert_eq!(rows[0][0], Value::Int64(id));
-                    assert_eq!(rows[0][1], Value::Text(format!("a{id}")));
+                    let row = rows.first().unwrap();
+                    assert_eq!(row.get(0), Some(ValueRef::Int64(id)));
+                    assert_eq!(row.get(1), Some(ValueRef::Text(&format!("a{id}"))));
                     if let Some(previous) = &list {
                         assert!(Arc::ptr_eq(previous, &columns));
                     }

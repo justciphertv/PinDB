@@ -127,7 +127,8 @@ fn session_reads(session: &mut Session<'static>) -> Result<f64, Box<dyn std::err
     for i in 0..READS {
         if let QueryResult::Select { rows, .. } =
             session.execute_prepared(&mut stmt, &[Value::Int64(key(i))])?
-            && let Some(Value::Int64(v)) = rows.first().map(|r| &r[0])
+            && let Some(pincore::relational::ValueRef::Int64(v)) =
+                rows.first().and_then(|r| r.get(0))
         {
             sum += v;
         }

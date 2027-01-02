@@ -75,6 +75,23 @@ fn check(id: u64, row: &[ValueRef<'_>]) -> BenchResult<()> {
     }
 }
 
+fn check_view(id: u64, row: pinsql::exec::RowView<'_>) -> BenchResult<()> {
+    match (row.len(), row.get(0), row.get(1), row.get(2)) {
+        (
+            3,
+            Some(ValueRef::Int64(got)),
+            Some(ValueRef::Text(name)),
+            Some(ValueRef::Int64(balance)),
+        ) if got == i64::try_from(id)?
+            && name_matches(id, name.as_bytes())
+            && balance == balance_of(id) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!("row {id} mismatch").into()),
+    }
+}
+
 fn check_owned(id: u64, row: &[Value]) -> BenchResult<()> {
     match row {
         [Value::Int64(got), Value::Text(name), Value::Int64(balance)]
@@ -387,7 +404,7 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
                     return Err("prepared count".into());
                 }
                 for (offset, row) in rows.iter().enumerate() {
-                    check_owned(start + offset as u64, row)?;
+                    check_view(start + offset as u64, row)?;
                 }
                 Ok(())
             }),
@@ -407,7 +424,7 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
                     return Err("unprepared count".into());
                 }
                 for (offset, row) in rows.iter().enumerate() {
-                    check_owned(start + offset as u64, row)?;
+                    check_view(start + offset as u64, row)?;
                 }
                 Ok(())
             }),

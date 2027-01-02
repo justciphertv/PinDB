@@ -239,6 +239,14 @@ fn int(v: u64) -> Value {
     Value::Int64(i64::try_from(v).expect("fits i64"))
 }
 
+fn get_u64_ref(value: Option<pincore::relational::ValueRef<'_>>) -> BenchResult<u64> {
+    match value {
+        Some(pincore::relational::ValueRef::Int64(v)) => Ok(u64::try_from(v)?),
+        other => Err(format!("expected BIGINT, got {other:?}").into()),
+    }
+}
+
+#[allow(dead_code)]
 fn get_u64(value: &Value) -> BenchResult<u64> {
     match value {
         Value::Int64(v) => Ok(u64::try_from(*v)?),
@@ -523,8 +531,8 @@ fn explain(s: &mut Session<'_>, sql: &str) -> BenchResult<Vec<String>> {
     };
     Ok(rows
         .iter()
-        .map(|row| match &row[0] {
-            Value::Text(line) => line.clone(),
+        .map(|row| match row.get(0) {
+            Some(pincore::relational::ValueRef::Text(line)) => line.to_owned(),
             _ => String::new(),
         })
         .collect())
@@ -561,7 +569,7 @@ fn run_reads(
                 };
                 let got = rows
                     .iter()
-                    .map(|row| Ok((get_u64(&row[0])?, get_u64(&row[1])?)))
+                    .map(|row| Ok((get_u64_ref(row.get(0))?, get_u64_ref(row.get(1))?)))
                     .collect::<BenchResult<Vec<_>>>()?;
                 check(got, expect)
             })?;

@@ -45,7 +45,7 @@ use pincore::relational::{IndexState, RelationalDatabase, RelationalWrite, Value
 
 pub use chunk_cache::{MAX_THREAD_CHUNKS, result_cache_retained_bytes, trim_result_cache};
 pub use context::{CANCEL_CHECK_ROWS, CancelToken};
-pub use rows::{IntoIter as RowsIntoIter, Iter as RowsIter, Rows};
+pub use rows::{IntoIter as RowsIntoIter, Iter as RowsIter, RowValues, RowView, Rows};
 pub use spill::{set_spill_directory, spill_directory};
 
 use crate::ast::{ExplainMode, Statement};
@@ -385,7 +385,7 @@ impl<'db> Session<'db> {
         };
         let mut rows = Rows::with_limits(1, &self.limits);
         for line in text.lines() {
-            rows.try_push(std::iter::once(Value::Text(line.to_owned())))
+            rows.try_push(std::iter::once(ValueRef::Text(line)))
                 .map_err(|_| Error::new(ErrorKind::LimitExceeded, "EXPLAIN output too large"))?;
         }
         Ok(QueryResult::Select {

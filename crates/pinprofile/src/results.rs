@@ -139,17 +139,7 @@ pub(crate) fn build(
 }
 
 /// Touches every value so iteration cannot be optimized out.
-pub(crate) fn touch(value: &Value) -> u64 {
-    match value {
-        Value::Int64(v) => *v as u64,
-        Value::Text(s) => s.len() as u64,
-        Value::Blob(b) => b.len() as u64,
-        Value::Null => 1,
-        _ => 2,
-    }
-}
-
-fn touch_ref(value: ValueRef<'_>) -> u64 {
+pub(crate) fn touch_ref(value: ValueRef<'_>) -> u64 {
     match value {
         ValueRef::Int64(v) => v as u64,
         ValueRef::Text(s) => s.len() as u64,
@@ -245,7 +235,7 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
                 for row in &rows {
                     count += 1;
                     for value in row.iter() {
-                        sum = sum.wrapping_add(touch(value));
+                        sum = sum.wrapping_add(touch_ref(value));
                     }
                 }
                 black_box(sum);

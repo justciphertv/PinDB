@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright © 2026 Hive Foundry LLC
 
-use crate::{Error, ErrorKind, Result, Value};
+use crate::{Error, ErrorKind, Result, Value, ValueRef};
 
 /// Converts a Rust value into a statement parameter.
 ///
@@ -17,6 +17,13 @@ pub trait ToValue {
 /// `Option` or a [`Value`] fails with [`ErrorKind::Type`].
 pub trait FromValue: Sized {
     fn from_value(value: &Value) -> Result<Self>;
+
+    /// Converts a borrowed value. The default copies it first; the text, blob and `Option`
+    /// conversions copy only the payload they return.
+    #[inline]
+    fn from_value_ref(value: ValueRef<'_>) -> Result<Self> {
+        Self::from_value(&value.to_owned())
+    }
 }
 
 /// Statement parameters: `()`, `&[Value]`, `[Value; N]`, `Vec<Value>`, or [`params!`](crate::params).
@@ -217,6 +224,14 @@ impl FromValue for String {
             other => Err(mismatch(other, "String")),
         }
     }
+
+    #[inline]
+    fn from_value_ref(value: ValueRef<'_>) -> Result<Self> {
+        match value {
+            ValueRef::Text(v) => Ok(v.to_owned()),
+            other => Err(mismatch(&other.to_owned(), "String")),
+        }
+    }
 }
 
 impl FromValue for Vec<u8> {
@@ -225,6 +240,14 @@ impl FromValue for Vec<u8> {
         match value {
             Value::Blob(v) => Ok(v.clone()),
             other => Err(mismatch(other, "Vec<u8>")),
+        }
+    }
+
+    #[inline]
+    fn from_value_ref(value: ValueRef<'_>) -> Result<Self> {
+        match value {
+            ValueRef::Blob(v) => Ok(v.to_vec()),
+            other => Err(mismatch(&other.to_owned(), "Vec<u8>")),
         }
     }
 }
@@ -242,6 +265,14 @@ impl<T: FromValue> FromValue for Option<T> {
         match value {
             Value::Null => Ok(None),
             other => T::from_value(other).map(Some),
+        }
+    }
+
+    #[inline]
+    fn from_value_ref(value: ValueRef<'_>) -> Result<Self> {
+        match value {
+            ValueRef::Null => Ok(None),
+            other => T::from_value_ref(other).map(Some),
         }
     }
 }

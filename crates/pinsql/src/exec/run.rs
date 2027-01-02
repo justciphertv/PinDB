@@ -50,7 +50,7 @@ pub(crate) fn select<S: Store + ?Sized>(
         let _ = ops::produce(store, root, &ctx, &mut |row| {
             ctx.meter
                 .charge(row_cost(row.len(), row.iter().map(Value::as_ref))?)?;
-            rows.try_push(row.iter().cloned())
+            rows.try_push(row.iter().map(Value::as_ref))
                 .map_err(|_| result_limit())?;
             Ok(ControlFlow::Continue(()))
         })?;
@@ -66,7 +66,7 @@ pub(crate) fn select<S: Store + ?Sized>(
             .checked_sub(bytes)
             .and_then(|left| left.checked_sub(size_of::<Vec<Value>>()))
             .ok_or_else(result_limit)?;
-        rows.try_push(row.iter().copied().map(ValueRef::to_owned))
+        rows.try_push(row.iter().copied())
             .map_err(|_| result_limit())?;
         Ok(ControlFlow::Continue(()))
     })?;
@@ -224,7 +224,7 @@ pub(super) fn row_cost<'v>(
         .ok_or_else(result_limit)
 }
 
-fn result_limit() -> Error {
+pub(super) fn result_limit() -> Error {
     Error::new(
         ErrorKind::LimitExceeded,
         "statement exceeds query result memory limit",

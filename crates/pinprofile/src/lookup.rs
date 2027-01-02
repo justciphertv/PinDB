@@ -207,7 +207,7 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
         else {
             return Err("EXPLAIN returned no rows".into());
         };
-        let plan: Vec<String> = rows.iter().map(|row| format!("{:?}", row[0])).collect();
+        let plan: Vec<String> = rows.iter().map(|row| format!("{:?}", row.get(0))).collect();
         let plan = plan.join(" | ");
         if !plan.contains(want) || plan.contains("covering") {
             return Err(format!("unexpected plan: {plan}").into());
@@ -328,7 +328,12 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
                 else {
                     return Err("not a SELECT".into());
                 };
-                if out.len() != 1 || out[0][1] != Value::Int64(score_of(rows, id) as i64) {
+                if out.len() != 1
+                    || out.first().and_then(|row| row.get(1))
+                        != Some(pincore::relational::ValueRef::Int64(
+                            score_of(rows, id) as i64
+                        ))
+                {
                     return Err("sql_unique_owned mismatch".into());
                 }
                 Ok(())

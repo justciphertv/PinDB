@@ -3,13 +3,14 @@
 
 //! A bounded, per-thread cache of empty result chunks (Phase 12 stabilization).
 //!
-//! A large materialized `SELECT` fills full chunks of exactly [`CHUNK_VALUES`] value slots.
-//! When a [`Rows`](super::Rows) is dropped, its full chunks are emptied (every `Value`, and with
-//! it every TEXT and BLOB payload, is dropped first) and up to [`MAX_THREAD_CHUNKS`] of them are
-//! kept on the dropping thread for the next result to reuse. A result whose only chunk is a small
-//! first chunk (at most [`SMALL_VALUES`] slots) may instead leave that chunk, emptied the same
-//! way, as the thread's one small chunk. Nothing else is cached: a chunk in the cache holds no
-//! values, no page guards, no snapshots and no database handles.
+//! A large materialized `SELECT` fills full chunks of exactly [`CHUNK_VALUES`] cells. When a
+//! [`Rows`](super::Rows) is dropped, its full chunks are emptied and up to [`MAX_THREAD_CHUNKS`]
+//! of them are kept on the dropping thread for the next result to reuse. A result whose only
+//! chunk is a small first chunk (at most [`SMALL_VALUES`] cells) may instead leave that chunk as
+//! the thread's one small chunk, and a result whose text fits one buffer of at most
+//! [`SMALL_TEXT`] bytes may leave that buffer, emptied, as the thread's one text buffer. Cells
+//! hold no heap data (a result's TEXT and BLOB payloads sit in its own buffers). Nothing else is
+//! cached: the cache holds no values, no page guards, no snapshots and no database handles.
 //!
 //! Bounds:
 //!
@@ -27,23 +28,24 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use pincore::relational::Value;
-
-use super::rows::CHUNK_VALUES;
+use super::rows::{CHUNK_VALUES, Cell};
 
 /// Most chunks one thread retains, whatever the byte limits allow.
 pub const MAX_THREAD_CHUNKS: usize = 4;
 
 /// Capacity in bytes of one cacheable chunk.
-pub(crate) const CHUNK_BYTES: usize = CHUNK_VALUES * size_of::<Value>();
+pub(crate) const CHUNK_BYTES: usize = CHUNK_VALUES * size_of::<Cell>();
 
-/// Most value slots of the one small first chunk a thread retains: 16 KiB with today's 32-byte
-/// `Value`. Small results (a range of a few dozen rows) then reuse the previous result's chunk
-/// instead of allocating and growing a new one.
+/// Most cells of the one small first chunk a thread retains: 8 KiB with today's 16-byte cell.
+/// Small results (a range of a few dozen rows) then reuse the previous result's chunk instead of
+/// allocating and growing a new one.
 pub(crate) const SMALL_VALUES: usize = 512;
 
 /// Capacity in bytes charged for a retained small chunk: the most it can be.
-const SMALL_BYTES: usize = SMALL_VALUES * size_of::<Value>();
+const SMALL_BYTES: usize = SMALL_VALUES * size_of::<Cell>();
+
+/// Most bytes of the one text buffer a thread retains from a dropped small result.
+pub(crate) const SMALL_TEXT: usize = 16 << 10;
 
 /// Capacity bytes retained by every thread's cache.
 static RETAINED: AtomicUsize = AtomicUsize::new(0);
@@ -58,6 +60,7 @@ pub(crate) struct CachePolicy {
 }
 
 impl CachePolicy {
+    #[cfg(test)]
     pub(crate) const DISABLED: Self = Self {
         thread_bytes: 0,
         process_bytes: 0,
@@ -87,9 +90,11 @@ impl CachePolicy {
 }
 
 struct Local {
-    chunks: Vec<Vec<Value>>,
+    chunks: Vec<Vec<Cell>>,
     /// One empty first chunk of a small result, at most [`SMALL_VALUES`] slots.
-    small: Option<Vec<Value>>,
+    small: Option<Vec<Cell>>,
+    /// One empty text buffer of a small result, at most [`SMALL_TEXT`] bytes.
+    text: Option<String>,
     generation: u64,
 }
 
@@ -104,7 +109,9 @@ impl Local {
     }
 
     fn clear(&mut self) {
-        let held = self.chunks.len() * CHUNK_BYTES + self.small.take().map_or(0, |_| SMALL_BYTES);
+        let held = self.chunks.len() * CHUNK_BYTES
+            + self.small.take().map_or(0, |_| SMALL_BYTES)
+            + self.text.take().map_or(0, |_| SMALL_TEXT);
         self.chunks.clear();
         if held > 0 {
             RETAINED.fetch_sub(held, Ordering::Relaxed);
@@ -123,13 +130,14 @@ thread_local! {
         RefCell::new(Local {
             chunks: Vec::new(),
             small: None,
+            text: None,
             generation: 0,
         })
     };
 }
 
 /// Takes an empty chunk of capacity [`CHUNK_VALUES`] from this thread's cache, if it has one.
-pub(crate) fn acquire(policy: CachePolicy) -> Option<Vec<Value>> {
+pub(crate) fn acquire(policy: CachePolicy) -> Option<Vec<Cell>> {
     if !policy.enabled() {
         return None;
     }
@@ -146,7 +154,7 @@ pub(crate) fn acquire(policy: CachePolicy) -> Option<Vec<Value>> {
 }
 
 /// Takes the thread's retained small chunk if it holds at least `min` slots.
-pub(crate) fn acquire_small(policy: CachePolicy, min: usize) -> Option<Vec<Value>> {
+pub(crate) fn acquire_small(policy: CachePolicy, min: usize) -> Option<Vec<Cell>> {
     if !policy.enabled() {
         return None;
     }
@@ -165,11 +173,28 @@ pub(crate) fn acquire_small(policy: CachePolicy, min: usize) -> Option<Vec<Value
         .flatten()
 }
 
+/// Takes the thread's retained text buffer, emptied, if it has one.
+pub(crate) fn acquire_text(policy: CachePolicy) -> Option<String> {
+    if !policy.enabled() {
+        return None;
+    }
+    LOCAL
+        .try_with(|local| {
+            let mut local = local.try_borrow_mut().ok()?;
+            local.sync();
+            let text = local.text.take()?;
+            RETAINED.fetch_sub(SMALL_TEXT, Ordering::Relaxed);
+            Some(text)
+        })
+        .ok()
+        .flatten()
+}
+
 /// Offers the chunks of a dropped result to this thread's cache, last chunk first. A result
 /// whose one chunk is a small first chunk (at most [`SMALL_VALUES`] slots) may leave it as the
 /// thread's small chunk. Other chunks that are not exactly [`CHUNK_VALUES`] slots, or do not fit
 /// the bounds, are freed as usual.
-pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
+pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Cell>>, text: &mut Vec<String>) {
     if !policy.enabled() {
         return;
     }
@@ -180,6 +205,17 @@ pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
             return;
         };
         local.sync();
+        // A result with one text buffer of at most SMALL_TEXT bytes leaves it, emptied, when
+        // the thread holds none.
+        if let [buffer] = text.as_slice()
+            && buffer.capacity() <= SMALL_TEXT
+            && local.text.is_none()
+            && reserve(policy.process_bytes, SMALL_TEXT)
+            && let Some(mut buffer) = text.pop()
+        {
+            buffer.clear();
+            local.text = Some(buffer);
+        }
         if let [chunk] = chunks.as_slice()
             && chunk.capacity() <= SMALL_VALUES
             && local
@@ -190,7 +226,6 @@ pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
             // A replaced smaller chunk was already charged; a first one must fit the bound.
             let charged = local.small.is_some() || reserve(policy.process_bytes, SMALL_BYTES);
             if charged && let Some(mut chunk) = chunks.pop() {
-                // Drop every value (and its TEXT/BLOB payload) before the chunk is retained.
                 chunk.clear();
                 local.small = Some(chunk);
             }
@@ -213,7 +248,6 @@ pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
                 RETAINED.fetch_sub(CHUNK_BYTES, Ordering::Relaxed);
                 return;
             }
-            // Drop every value (and its TEXT/BLOB payload) before the chunk is retained.
             chunk.clear();
             local.chunks.push(chunk);
         }

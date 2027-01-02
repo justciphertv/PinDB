@@ -100,30 +100,34 @@ impl<'a> IntoIterator for &'a Rows {
     }
 }
 
-/// One row of [`Rows`].
+/// One row of [`Rows`]. Its values are borrowed from the result: a result keeps all its text
+/// and blobs in a few shared buffers, not one allocation per value.
 #[derive(Clone, Copy, Debug)]
 pub struct Row<'r> {
     columns: &'r [Column],
-    values: &'r [Value],
+    values: pinsql::exec::RowView<'r>,
 }
 
 impl<'r> Row<'r> {
     /// The value of a column, converted: `row.get::<i64>(0)` or `row.get::<String>("name")`.
     #[inline]
     pub fn get<T: FromValue>(&self, column: impl RowIndex) -> Result<T> {
-        T::from_value(&self.values[column.position(self.columns)?])
+        T::from_value_ref(self.value(column)?)
     }
 
-    /// The raw value of a column.
+    /// The borrowed value of a column.
     #[inline]
-    pub fn value(&self, column: impl RowIndex) -> Result<&'r Value> {
-        Ok(&self.values[column.position(self.columns)?])
-    }
-
-    /// Every value, in column order.
-    #[inline]
-    pub fn values(&self) -> &'r [Value] {
+    pub fn value(&self, column: impl RowIndex) -> Result<ValueRef<'r>> {
+        let position = column.position(self.columns)?;
         self.values
+            .get(position)
+            .ok_or_else(|| Error::new(ErrorKind::Misuse, format!("column {position} is missing")))
+    }
+
+    /// Every borrowed value, in column order.
+    #[inline]
+    pub fn values(&self) -> pinsql::exec::RowValues<'r> {
+        self.values.iter()
     }
 
     /// The row's columns.
@@ -187,7 +191,7 @@ impl<'a> RowRef<'a> {
     /// The value of a column, copied and converted.
     #[inline]
     pub fn get<T: FromValue>(&self, column: impl RowIndex) -> Result<T> {
-        T::from_value(&self.values[column.position(self.columns)?].to_owned())
+        T::from_value_ref(self.values[column.position(self.columns)?])
     }
 
     /// The borrowed value of a column.

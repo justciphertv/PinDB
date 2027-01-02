@@ -16,8 +16,8 @@ use pincore::{
 use pinsql::exec::{MAX_THREAD_CHUNKS, result_cache_retained_bytes, trim_result_cache};
 use pinsql::{Limits, QueryResult, Session};
 
-/// Capacity of one cached chunk: 4,000 value slots.
-const CHUNK_BYTES: usize = 4_000 * size_of::<Value>();
+/// Capacity of one cached chunk: 4,000 cells of 16 bytes.
+const CHUNK_BYTES: usize = 4_000 * 16;
 const ROWS: i64 = 20_000;
 
 struct Scratch(PathBuf);
@@ -57,8 +57,11 @@ fn select_all(session: &mut Session<'_>) {
     };
     assert_eq!(rows.len(), ROWS as usize);
     for (i, row) in rows.iter().enumerate() {
-        assert_eq!(row[0], Value::Int64(i as i64));
-        assert_eq!(row[1], Value::Text(format!("name-{i}")));
+        assert_eq!(row.get(0).unwrap().to_owned(), Value::Int64(i as i64));
+        assert_eq!(
+            row.get(1).unwrap().to_owned(),
+            Value::Text(format!("name-{i}"))
+        );
     }
 }
 

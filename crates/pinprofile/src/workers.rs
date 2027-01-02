@@ -32,7 +32,7 @@ use pinsql::QueryResult;
 use crate::alloc;
 use crate::cache_cfg;
 use crate::fixture::BenchResult;
-use crate::results::{Lcg, build, definition, list, touch};
+use crate::results::{Lcg, build, definition, list, touch_ref};
 
 const SIZES: [u64; 6] = [1, 32, 128, 1_024, 10_000, 100_000];
 const WORKERS: [usize; 6] = [1, 4, 8, 16, 32, 64];
@@ -140,7 +140,7 @@ fn run_cell(
                         for row in &rows {
                             count += 1;
                             for value in row.iter() {
-                                sum = sum.wrapping_add(touch(value));
+                                sum = sum.wrapping_add(touch_ref(value));
                             }
                         }
                         drop(rows);

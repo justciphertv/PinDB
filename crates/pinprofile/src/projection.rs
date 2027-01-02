@@ -119,17 +119,6 @@ fn build(scratch: &Path, tables: &[&str], total: u64) -> BenchResult<RelationalD
     Ok(db)
 }
 
-fn touch(value: &Value) -> u64 {
-    match value {
-        Value::Int64(v) => *v as u64,
-        Value::Float64(v) => v.to_bits(),
-        Value::Text(s) => s.len() as u64,
-        Value::Blob(b) => b.len() as u64,
-        Value::Null => 1,
-        _ => 2,
-    }
-}
-
 fn touch_ref(value: ValueRef<'_>) -> u64 {
     match value {
         ValueRef::Int64(v) => v as u64,
@@ -212,7 +201,7 @@ pub fn run(scratch: &Path) -> BenchResult<()> {
                     let mut sum = 0u64;
                     for row in &rows {
                         for value in row {
-                            sum = sum.wrapping_add(touch(value));
+                            sum = sum.wrapping_add(touch_ref(value));
                         }
                     }
                     black_box(sum);

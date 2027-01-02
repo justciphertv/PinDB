@@ -18,7 +18,7 @@
 
 use std::{hint::black_box, path::Path};
 
-use pincore::relational::Value;
+use pincore::relational::{Value, ValueRef};
 use pinsql::{Limits, QueryResult, Session};
 
 use crate::fixture::{self, BenchResult, ROWS, balance_of, name_matches};
@@ -31,11 +31,15 @@ type Stage<'a> = (&'static str, Box<dyn FnMut(u64) -> BenchResult<()> + 'a>);
 fn check(id: u64, result: QueryResult) -> BenchResult<()> {
     match result {
         QueryResult::Select { rows, .. } => match (rows.len(), rows.first()) {
-            (1, Some(row)) => match row {
-                [Value::Int64(got), Value::Text(name), Value::Int64(balance)]
-                    if *got == i64::try_from(id)?
-                        && name_matches(id, name.as_bytes())
-                        && *balance == balance_of(id) =>
+            (1, Some(row)) => match (row.len(), row.get(0), row.get(1), row.get(2)) {
+                (
+                    3,
+                    Some(ValueRef::Int64(got)),
+                    Some(ValueRef::Text(name)),
+                    Some(ValueRef::Int64(balance)),
+                ) if got == i64::try_from(id)?
+                    && name_matches(id, name.as_bytes())
+                    && balance == balance_of(id) =>
                 {
                     Ok(())
                 }
