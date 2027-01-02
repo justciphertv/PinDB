@@ -303,7 +303,8 @@ impl BTree {
         }
         let mut path = {
             let _scope = crate::profile::scope(crate::profile::Phase::TreeDescend);
-            self.descend(store, Some(key))?
+            let path = store.take_path();
+            self.descend_into(store, Some(key), path)?
         };
         let (page, leaf) = path.pop().ok_or(Error::Corruption("empty tree path"))?;
         let (slot, previous) = match leaf.search(key) {
@@ -369,6 +370,7 @@ impl BTree {
                 store.put(page, leaf)?;
                 store.note_insert(key, adjacent);
                 self.write_root_count(store, &mut path, root_count_changed, entries)?;
+                store.keep_path(path);
                 return Ok(previous);
             }
             Err(Error::PageFull) => {}
@@ -774,9 +776,19 @@ impl BTree {
         store: &S,
         key: Option<&[u8]>,
     ) -> PagerResult<S::Pager, Vec<(PageRef, Arc<Node>)>> {
+        self.descend_into(store, key, Vec::new())
+    }
+
+    /// [`Self::descend`] into `path`, an empty vector whose allocation it reuses.
+    fn descend_into<S: NodeStore>(
+        self,
+        store: &S,
+        key: Option<&[u8]>,
+        mut path: Vec<(PageRef, Arc<Node>)>,
+    ) -> PagerResult<S::Pager, Vec<(PageRef, Arc<Node>)>> {
+        debug_assert!(path.is_empty());
         let mut page = self.root;
         let mut node = store.node(page)?;
-        let mut path = Vec::new();
         while !node.is_leaf() {
             let child = match key {
                 Some(key) => node.child_for(key)?,
@@ -1858,6 +1870,21 @@ pub(crate) struct Node {
     checked: bool,
 }
 
+impl Node {
+    /// A node with no records that no operation may read. It only holds a shared allocation
+    /// kept for reuse ([`own_node_keeping`]), and building it allocates nothing.
+    const fn vacant() -> Self {
+        Self {
+            level: 0,
+            root_entries: 0,
+            link: None,
+            area: SlottedPage::vacant(),
+            mark: AtomicU64::new(0),
+            checked: false,
+        }
+    }
+}
+
 impl Clone for Node {
     /// A copy holds the same records, so it keeps the mark (a reader's private copy of a
     /// checked leaf stays checked). A copy taken for change is unmarked by [`own_node`].
@@ -2367,6 +2394,15 @@ pub(crate) trait NodeStore {
         None
     }
     fn remember_gap(&mut self, _gap: InsertGap) {}
+    /// An empty vector for a tree path, in an allocation [`NodeStore::keep_path`] kept.
+    fn take_path(&mut self) -> Vec<(PageRef, Arc<Node>)> {
+        Vec::new()
+    }
+    /// Keeps the allocation of a path the caller is done with, for [`NodeStore::take_path`].
+    /// The nodes in it are released at once: holding them would make nodes look shared.
+    fn keep_path(&mut self, path: Vec<(PageRef, Arc<Node>)>) {
+        drop(path);
+    }
     fn dirty_mut(&mut self, _page: PageRef) -> Option<&mut Node> {
         None
     }
@@ -2384,6 +2420,35 @@ pub(crate) trait NodeStore {
     fn run_length(&self) -> usize {
         0
     }
+}
+
+/// Like [`own_node`], except that when `node` is the only reference and `spare` is empty, the
+/// node's shared allocation is kept there (holding a [`Node::vacant`]) for [`share_node`]
+/// to fill, so a store that takes and puts back the same pages allocates nothing for them.
+pub(crate) fn own_node_keeping(mut node: Arc<Node>, spare: &mut Option<Arc<Node>>) -> Node {
+    if spare.is_none()
+        && let Some(held) = Arc::get_mut(&mut node)
+    {
+        STAGE_COUNTERS
+            .node_moves
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        let mut taken = std::mem::replace(held, Node::vacant());
+        taken.unmark();
+        *spare = Some(node);
+        return taken;
+    }
+    own_node(node)
+}
+
+/// Shares `node`, in the allocation kept in `spare` by [`own_node_keeping`] when there is one.
+pub(crate) fn share_node(node: Node, spare: &mut Option<Arc<Node>>) -> Arc<Node> {
+    if let Some(mut shared) = spare.take()
+        && let Some(held) = Arc::get_mut(&mut shared)
+    {
+        *held = node;
+        return shared;
+    }
+    Arc::new(node)
 }
 
 /// Takes a shared node for modification: moved out when this is the only reference, copied
@@ -3407,6 +3472,44 @@ mod tests {
         // Sole reference: moved out for change.
         let moved = own_node(held);
         assert_eq!(moved.mark.load(AtomicOrdering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_node_taken_whole_leaves_its_allocation_for_the_next_one_shared() {
+        let mut spare = None;
+        let mut node = Node::new(0, None).unwrap();
+        node.insert_record(0, b"k", b"v").unwrap();
+        node.mark.store(7, AtomicOrdering::Release);
+        let shared = Arc::new(node);
+        let allocation = Arc::as_ptr(&shared);
+        // Held elsewhere too: copied, and nothing kept.
+        let held = Arc::clone(&shared);
+        let copied = own_node_keeping(shared, &mut spare);
+        assert!(spare.is_none());
+        assert_eq!(copied.mark.load(AtomicOrdering::Acquire), 0);
+        // Sole reference: moved out unmarked, its allocation kept.
+        let moved = own_node_keeping(held, &mut spare);
+        assert_eq!(moved.mark.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(moved.area.len(), 1);
+        assert!(
+            spare
+                .as_ref()
+                .is_some_and(|kept| Arc::as_ptr(kept) == allocation)
+        );
+        // A second sole reference is not kept over the first.
+        let other = own_node_keeping(Arc::new(copied), &mut spare);
+        assert!(
+            spare
+                .as_ref()
+                .is_some_and(|kept| Arc::as_ptr(kept) == allocation)
+        );
+        // The next share fills the kept allocation with the node, and the one after allocates.
+        let back = share_node(moved, &mut spare);
+        assert_eq!(Arc::as_ptr(&back), allocation);
+        assert!(spare.is_none());
+        assert_eq!(back.value_at(0), b"v");
+        let fresh = share_node(other, &mut spare);
+        assert_ne!(Arc::as_ptr(&fresh), allocation);
     }
 
     fn scan(

@@ -765,6 +765,7 @@ impl Database {
             savepoints: 0,
             catalog_version: 0,
             near: LeafSet::default(),
+            entries: Vec::new(),
         })
     }
 
@@ -1579,6 +1580,9 @@ pub struct WriteTransaction {
     /// The snapshot leaves that `contains_near` searched: one per key range checked in a row
     /// (a primary key and each unique index).
     near: LeafSet,
+    /// An empty list whose allocation the next [`WriteTransaction::apply_entries`] caller
+    /// fills, so a row with indexes does not allocate one each time.
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// One recorded overlay change. Its key is the last `key_len` bytes of `undo_keys` once every
@@ -1871,9 +1875,14 @@ impl WriteTransaction {
 
     /// `apply` for a row and its index entries, whose keys must be distinct: same limits, charges,
     /// conflict check and undo, without building a map or searching the overlay twice per key.
+    /// An empty list to fill for [`Self::apply_entries`], which keeps its allocation.
+    pub(crate) fn take_entries(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        std::mem::take(&mut self.entries)
+    }
+
     pub(crate) fn apply_entries(
         &mut self,
-        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        mut entries: Vec<(Vec<u8>, Vec<u8>)>,
         check: &[u8],
     ) -> Result<(), DatabaseError> {
         let config = self.read.shared.config;
@@ -1895,7 +1904,7 @@ impl WriteTransaction {
                 .collect();
             return self.apply(writes, Some(check.to_vec()));
         }
-        for (key, value) in entries {
+        for (key, value) in entries.drain(..) {
             let key_len = key.len();
             let added = key_len + value.len();
             if self.savepoints > 0 {
@@ -1920,6 +1929,7 @@ impl WriteTransaction {
                 });
             }
         }
+        self.entries = entries;
         Ok(())
     }
 

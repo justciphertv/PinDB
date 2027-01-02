@@ -1259,7 +1259,8 @@ impl WriteTable<'_> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let _scope = profile::scope(Phase::IndexEntry);
         let definition = self.table.layout.definition();
-        let mut entries = Vec::with_capacity(self.table.indexes.len() + 1);
+        let mut entries = self.tx.take_entries();
+        entries.reserve(self.table.indexes.len() + 1);
         for index in &self.table.indexes {
             let (entry, primary) = index::entry(
                 index,
