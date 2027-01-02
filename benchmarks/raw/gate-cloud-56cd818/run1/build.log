@@ -1,0 +1,4 @@
+   Compiling pindb-types v0.1.0-pre-alpha.1 (/home/claude/gate-wt/crates/pindb-types)
+   Compiling pincore v0.1.0-pre-alpha.1 (/home/claude/gate-wt/crates/pincore)
+   Compiling pinsql v0.1.0-pre-alpha.1 (/home/claude/gate-wt/crates/pinsql)
+    Finished `latency` profile [optimized] target(s) in 59.60s
