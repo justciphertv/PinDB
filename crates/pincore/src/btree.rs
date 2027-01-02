@@ -1923,11 +1923,13 @@ impl Node {
         records: &[impl AsRef<[u8]>],
         compact: bool,
     ) -> Result<Self> {
+        // Records must come in strictly ascending key order: see `ordered`.
+        let mut previous = None;
         if !compact || level != 0 {
             let mut node = Self::new(level, link)?;
             for record in records {
+                ordered(&mut previous, record.as_ref())?;
                 node.area.push(record.as_ref())?;
-                node.check_order_at(node.area.len() - 1)?;
             }
             return Ok(node);
         }
@@ -1949,6 +1951,7 @@ impl Node {
             checked: true,
         };
         for record in records {
+            ordered(&mut previous, record.as_ref())?;
             let (key, value) = split_record(record.as_ref())?;
             let suffix = key
                 .strip_prefix(prefix)
@@ -1958,7 +1961,6 @@ impl Node {
                 .area
                 .insert_space(slot, compact_record_len(suffix.len(), value.len()))?;
             write_compact_record(dst, suffix, value);
-            node.check_order_at(slot)?;
         }
         Ok(node)
     }
@@ -2094,9 +2096,10 @@ impl Node {
     }
 
     /// Refuses a record just placed in `slot` whose key is not strictly between its neighbours'.
-    /// Every change that places a record calls it, so a node the tree builds keeps its keys in
-    /// order without a check of the whole node when it is written. Reads leave key order to
-    /// this (ADR 0026).
+    /// Every change that places a record calls it, or, when a split or merge builds a node from
+    /// records in order, checks each against the one before it ([`ordered`]), so a node the
+    /// tree builds keeps its keys in order without a check of the whole node when it is
+    /// written. Reads leave key order to this (ADR 0026).
     fn check_order_at(&self, slot: usize) -> Result<()> {
         // The keys of one node share its prefix, so their stored parts order like them.
         let key = |slot: usize| self.stored_key(slot);
@@ -3264,6 +3267,20 @@ fn split_entry(record: &[u8]) -> (&[u8], &[u8]) {
         return (&[], &[]);
     }
     rest.split_at(length)
+}
+
+/// Refuses `record` unless its key is above the key of the record before it, which `previous`
+/// holds and then takes `record`'s. Checking each record of a node being built against the one
+/// before it, in full, is the same check as [`Node::check_order_at`] on the placed node (the
+/// keys of one node share its prefix) without reading the node back.
+#[inline]
+fn ordered<'a>(previous: &mut Option<&'a [u8]>, record: &'a [u8]) -> Result<()> {
+    let key = record_key(record);
+    if previous.is_some_and(|previous| compare_keys(previous, key).is_ge()) {
+        return Err(Error::Corruption("node keys out of order"));
+    }
+    *previous = Some(key);
+    Ok(())
 }
 
 /// The key of a record, or nothing for a record [`split_record`] would reject. Same result as
