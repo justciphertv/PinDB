@@ -135,8 +135,14 @@ back in. The result-chunk cache below removes that regression on the measured wo
 When a materialized result is dropped, its full chunks (exactly 4,000 slots, 125 KiB) are
 emptied and up to four of them stay on the dropping thread for the next result to reuse. Every
 `Value` in a chunk, with its TEXT or BLOB payload, is dropped before the chunk is kept, so a
-cached chunk holds no values, page guards, snapshots or database handles. Small results never
-touch the cache: their first chunk starts at four rows and only full chunks are cached.
+cached chunk holds no values, page guards, snapshots or database handles. A small result's
+first chunk starts at four rows and doubles. Since Jan 1, 2027 a thread also keeps one such first
+chunk, emptied the same way, when a dropped result had only that chunk and it holds at most 512
+slots (16 KiB); the thread's next result starts in it when it is large enough. It counts 16 KiB
+against the per-process bound (on top of the per-thread chunk bound) and is freed with the
+thread's other chunks.
+On the 100,000-row `sqlbench` fixture this made prepared 32-row range reads 3 to 4% faster
+(7.93 to 7.58 us, eight alternating rounds, cloud VM).
 
 | Bound | Default | Setting |
 |---|---:|---|

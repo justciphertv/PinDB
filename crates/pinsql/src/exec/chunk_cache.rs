@@ -6,8 +6,10 @@
 //! A large materialized `SELECT` fills full chunks of exactly [`CHUNK_VALUES`] value slots.
 //! When a [`Rows`](super::Rows) is dropped, its full chunks are emptied (every `Value`, and with
 //! it every TEXT and BLOB payload, is dropped first) and up to [`MAX_THREAD_CHUNKS`] of them are
-//! kept on the dropping thread for the next result to reuse. Nothing else is cached: a chunk in
-//! the cache holds no values, no page guards, no snapshots and no database handles.
+//! kept on the dropping thread for the next result to reuse. A result whose only chunk is a small
+//! first chunk (at most [`SMALL_VALUES`] slots) may instead leave that chunk, emptied the same
+//! way, as the thread's one small chunk. Nothing else is cached: a chunk in the cache holds no
+//! values, no page guards, no snapshots and no database handles.
 //!
 //! Bounds:
 //!
@@ -34,6 +36,14 @@ pub const MAX_THREAD_CHUNKS: usize = 4;
 
 /// Capacity in bytes of one cacheable chunk.
 pub(crate) const CHUNK_BYTES: usize = CHUNK_VALUES * size_of::<Value>();
+
+/// Most value slots of the one small first chunk a thread retains: 16 KiB with today's 32-byte
+/// `Value`. Small results (a range of a few dozen rows) then reuse the previous result's chunk
+/// instead of allocating and growing a new one.
+pub(crate) const SMALL_VALUES: usize = 512;
+
+/// Capacity in bytes charged for a retained small chunk: the most it can be.
+const SMALL_BYTES: usize = SMALL_VALUES * size_of::<Value>();
 
 /// Capacity bytes retained by every thread's cache.
 static RETAINED: AtomicUsize = AtomicUsize::new(0);
@@ -78,6 +88,8 @@ impl CachePolicy {
 
 struct Local {
     chunks: Vec<Vec<Value>>,
+    /// One empty first chunk of a small result, at most [`SMALL_VALUES`] slots.
+    small: Option<Vec<Value>>,
     generation: u64,
 }
 
@@ -92,7 +104,7 @@ impl Local {
     }
 
     fn clear(&mut self) {
-        let held = self.chunks.len() * CHUNK_BYTES;
+        let held = self.chunks.len() * CHUNK_BYTES + self.small.take().map_or(0, |_| SMALL_BYTES);
         self.chunks.clear();
         if held > 0 {
             RETAINED.fetch_sub(held, Ordering::Relaxed);
@@ -110,6 +122,7 @@ thread_local! {
     static LOCAL: RefCell<Local> = const {
         RefCell::new(Local {
             chunks: Vec::new(),
+            small: None,
             generation: 0,
         })
     };
@@ -132,8 +145,30 @@ pub(crate) fn acquire(policy: CachePolicy) -> Option<Vec<Value>> {
         .flatten()
 }
 
-/// Offers the chunks of a dropped result to this thread's cache, last chunk first. Chunks that
-/// are not exactly [`CHUNK_VALUES`] slots, or do not fit the bounds, are freed as usual.
+/// Takes the thread's retained small chunk if it holds at least `min` slots.
+pub(crate) fn acquire_small(policy: CachePolicy, min: usize) -> Option<Vec<Value>> {
+    if !policy.enabled() {
+        return None;
+    }
+    LOCAL
+        .try_with(|local| {
+            let mut local = local.try_borrow_mut().ok()?;
+            local.sync();
+            if local.small.as_ref()?.capacity() < min {
+                return None;
+            }
+            let chunk = local.small.take()?;
+            RETAINED.fetch_sub(SMALL_BYTES, Ordering::Relaxed);
+            Some(chunk)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Offers the chunks of a dropped result to this thread's cache, last chunk first. A result
+/// whose one chunk is a small first chunk (at most [`SMALL_VALUES`] slots) may leave it as the
+/// thread's small chunk. Other chunks that are not exactly [`CHUNK_VALUES`] slots, or do not fit
+/// the bounds, are freed as usual.
 pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
     if !policy.enabled() {
         return;
@@ -145,6 +180,22 @@ pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
             return;
         };
         local.sync();
+        if let [chunk] = chunks.as_slice()
+            && chunk.capacity() <= SMALL_VALUES
+            && local
+                .small
+                .as_ref()
+                .is_none_or(|small| small.capacity() < chunk.capacity())
+        {
+            // A replaced smaller chunk was already charged; a first one must fit the bound.
+            let charged = local.small.is_some() || reserve(policy.process_bytes, SMALL_BYTES);
+            if charged && let Some(mut chunk) = chunks.pop() {
+                // Drop every value (and its TEXT/BLOB payload) before the chunk is retained.
+                chunk.clear();
+                local.small = Some(chunk);
+            }
+            return;
+        }
         while local.chunks.len() < limit {
             let Some(mut chunk) = chunks.pop() else {
                 return;
@@ -152,7 +203,7 @@ pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
             if chunk.capacity() != CHUNK_VALUES {
                 continue;
             }
-            if !reserve_process(policy.process_bytes) {
+            if !reserve(policy.process_bytes, CHUNK_BYTES) {
                 return;
             }
             // `try_reserve_exact` takes additional slots, not a total. Asking for the
@@ -169,11 +220,11 @@ pub(crate) fn release(policy: CachePolicy, chunks: &mut Vec<Vec<Value>>) {
     });
 }
 
-/// Adds one chunk to the process-wide total if it stays within `limit`.
-fn reserve_process(limit: usize) -> bool {
+/// Adds `bytes` of retained capacity to the process-wide total if it stays within `limit`.
+fn reserve(limit: usize, bytes: usize) -> bool {
     RETAINED
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-            held.checked_add(CHUNK_BYTES).filter(|&next| next <= limit)
+            held.checked_add(bytes).filter(|&next| next <= limit)
         })
         .is_ok()
 }
@@ -201,6 +252,15 @@ pub(crate) fn local_list_capacity() -> usize {
     LOCAL
         .try_with(|local| local.try_borrow().map_or(0, |l| l.chunks.capacity()))
         .unwrap_or(0)
+}
+
+/// Capacity of the calling thread's retained small chunk, if it holds one.
+#[cfg(test)]
+pub(crate) fn local_small() -> Option<usize> {
+    LOCAL
+        .try_with(|local| local.try_borrow().ok()?.small.as_ref().map(Vec::capacity))
+        .ok()
+        .flatten()
 }
 
 /// Chunks the calling thread's cache holds.

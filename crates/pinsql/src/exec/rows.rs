@@ -125,9 +125,14 @@ impl Rows {
                     // The first chunk starts at four rows; later chunks are allocated full.
                     let first = self.width.saturating_mul(4);
                     let chunk = if self.chunks.is_empty() && first < full {
-                        let mut chunk = Vec::new();
-                        chunk.try_reserve_exact(first).map_err(|_| RowsFull)?;
-                        chunk
+                        match chunk_cache::acquire_small(self.cache, first) {
+                            Some(chunk) => chunk,
+                            None => {
+                                let mut chunk = Vec::new();
+                                chunk.try_reserve_exact(first).map_err(|_| RowsFull)?;
+                                chunk
+                            }
+                        }
                     } else {
                         full_chunk(self.cache, full)?
                     };
@@ -505,9 +510,47 @@ mod tests {
             small.try_push([int(1), Value::Null].into_iter()).unwrap();
             drop(small);
             assert_eq!(chunk_cache::local_chunks(), 0);
+            chunk_cache::acquire_small(ON, 0);
             // into_vecs moves the chunks out; nothing is returned to the cache.
             assert_eq!(full_rows(ON, 2).into_vecs().len(), CHUNK_VALUES);
             assert_eq!(chunk_cache::local_chunks(), 0);
+        });
+    }
+
+    fn small_rows(cache: CachePolicy, count: usize) -> Rows {
+        let mut rows = Rows::with_cache(3, cache);
+        for i in 0..count {
+            rows.try_push([int(i as i64), Value::Text(format!("v{i}")), Value::Null].into_iter())
+                .unwrap();
+        }
+        rows
+    }
+
+    #[test]
+    fn a_small_result_leaves_its_chunk_for_the_next() {
+        on_fresh_thread(|| {
+            drop(small_rows(CachePolicy::DISABLED, 32));
+            assert_eq!(chunk_cache::local_small(), None);
+            drop(small_rows(ON, 32));
+            let kept = chunk_cache::local_small().unwrap();
+            assert!((96..=chunk_cache::SMALL_VALUES).contains(&kept));
+            // The next small result takes it, empty, and gives the same rows; its drop puts it
+            // back.
+            let reused = small_rows(ON, 20);
+            assert_eq!(chunk_cache::local_small(), None);
+            assert_eq!(reused, small_rows(CachePolicy::DISABLED, 20));
+            drop(reused);
+            assert_eq!(chunk_cache::local_small(), Some(kept));
+            // A smaller chunk does not replace a larger one.
+            drop(small_rows(ON, 1).clone());
+            drop(small_rows(CachePolicy::new(512 << 10, 1 << 30), 1));
+            assert_eq!(chunk_cache::local_small(), Some(kept));
+            // A result that takes the chunk and grows past the small bound frees it, and a
+            // result of several chunks leaves none.
+            drop(small_rows(ON, 200));
+            assert_eq!(chunk_cache::local_small(), None);
+            drop(full_rows(ON, 2));
+            assert_eq!(chunk_cache::local_small(), None);
         });
     }
 }
